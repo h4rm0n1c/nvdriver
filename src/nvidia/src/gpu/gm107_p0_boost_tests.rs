@@ -166,6 +166,8 @@ fn assert_fallback(io: &Io) {
         GPC_PLL,
         HUBK07_PLL,
         HUBK06_PLL,
+        GPC_UPDATE,
+        GPC_DETECTOR_CONTROL,
         PWM_DUTY,
     ] {
         let expected = BASELINE.iter().find(|&&(key, _)| key == offset).unwrap().1;
@@ -334,6 +336,64 @@ fn incomplete_fallback_keeps_voltage_raised_and_can_retry() {
     io.drop_write = None;
     restore_gm107_p0(&mut io, failed.saved, |_| {}).unwrap();
     assert_fallback(&io);
+}
+
+#[test]
+fn dropped_gpc_cleanup_keeps_voltage_raised_and_can_retry() {
+    let detector_enable = INITIAL_WRITES
+        .iter()
+        .position(|&(offset, value)| {
+            offset == GPC_DETECTOR_CONTROL && value & DETECTOR_WRITE_ENABLE != 0
+        })
+        .unwrap();
+    for (offset, cleared, armed, fail_after_write, transition_error) in [
+        (
+            GPC_UPDATE,
+            0x4100_1f12,
+            0xc140_1f12,
+            None,
+            ClockError::Timeout {
+                offset: GPC_COMPLETION,
+            },
+        ),
+        (
+            GPC_DETECTOR_CONTROL,
+            0xe600_1e00,
+            0xe600_1e80,
+            Some(detector_enable + 1),
+            ClockError::Register {
+                offset: GPC_DETECTOR_CONTROL,
+                status: NvStatus::INVALID_ARGUMENT,
+            },
+        ),
+    ] {
+        let mut io = Io {
+            completion: 0,
+            drop_write: Some((offset, cleared)),
+            fail_after_write,
+            ..Io::default()
+        };
+        let BoostError::Transition {
+            cause,
+            recovery: Err(recovery),
+        } = run(&mut io).unwrap_err()
+        else {
+            panic!("expected failed automatic restore for {offset:#x}");
+        };
+        assert_eq!(cause, transition_error);
+        assert_eq!(
+            recovery.cause,
+            ClockError::Readback {
+                offset,
+                value: armed,
+            }
+        );
+        assert_eq!(io.regs[&PWM_DUTY], BOOST_DUTY);
+
+        io.drop_write = None;
+        restore_gm107_p0(&mut io, recovery.saved, |_| {}).unwrap();
+        assert_fallback(&io);
+    }
 }
 
 #[test]

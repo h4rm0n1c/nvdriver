@@ -415,9 +415,9 @@ fn disable_pll(
 
 /// Selects the board's first graphics PLL point from its initial state.
 /// Pass the subsystem device in bits 31:16 and subsystem vendor in bits 15:0.
-/// The recovery result reports whether all fallback routes and the restored
-/// PWM setting were confirmed after a transition failure. Failed recovery
-/// returns the state needed to retry restore on the same GPU.
+/// The recovery result reports whether the fallback routes, GPC cleanup,
+/// and restored PWM setting were confirmed after a transition failure.
+/// Failed recovery returns the state needed to retry restore on the same GPU.
 pub fn boost_gm107_p0(
     io: &mut impl RegisterIo,
     device_id: u16,
@@ -432,8 +432,9 @@ pub fn boost_gm107_p0(
     Ok(saved)
 }
 
-/// Restores the pre-boost routes before restoring the voltage. An error
-/// before route verification leaves the last commanded voltage in effect.
+/// Confirms the pre-boost routes and GPC cleanup before restoring the
+/// voltage. An error before these checks pass leaves the last commanded
+/// voltage in effect.
 /// Restore consumes the saved state on success and returns it on error.
 /// Use it only with the GPU and uninterrupted ownership that produced it.
 /// The inactive PLL coefficients retain their programmed values.
@@ -480,6 +481,8 @@ fn restore_routes_and_voltage(
         check(io, GPC_DIVIDER, u32::MAX, FALLBACK_DIVIDER)?;
         change(io, GPC_UPDATE, UPDATE_TRIGGER | UPDATE_SETUP, 0)?;
         change(io, GPC_DETECTOR_CONTROL, DETECTOR_WRITE_ENABLE, 0)?;
+        check(io, GPC_UPDATE, UPDATE_TRIGGER | UPDATE_SETUP, 0)?;
+        check(io, GPC_DETECTOR_CONTROL, DETECTOR_WRITE_ENABLE, 0)?;
         disable_pll(io, GPC_PLL, &mut delay_us)?;
     }
     check(io, MUX, GPC_MUX_BIT | HUBK07_MUX_BIT, 0)?;
