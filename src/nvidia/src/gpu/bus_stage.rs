@@ -270,6 +270,10 @@ fn enable_bus_interrupts<S: RegisterIo + Diagnostics>(
 }
 
 /// GM107 OBJBUS+220 (_nv018640rm), called before and after host VBIOS POST.
+///
+/// On error, the software interrupt mask and hardware state may differ and
+/// the window writes may be incomplete. The caller must recover a known bus
+/// state before continuing POST.
 pub fn gm107_reset_devinit_bus<S: RegisterIo + Diagnostics>(
     services: &mut S,
     bus_668: &mut u32,

@@ -294,7 +294,8 @@ pub trait Gm107Services: RegisterIo {
 /// GM107 OBJMC+130 (_nv043608rm), all engines, for first-owner VBIOS POST.
 /// The caller runs OBJBUS+220 after this returns successfully. If a provider
 /// fails during reset or the interrupt snapshot needs error recovery, return
-/// before restoring bus mastering.
+/// before restoring bus mastering. Recover the device to a known state before
+/// retrying, since the next attempt samples the current PCI command word.
 pub fn gm107_reset_all_engines(
     services: &mut impl Gm107Services,
     inputs: Gm107Inputs,
