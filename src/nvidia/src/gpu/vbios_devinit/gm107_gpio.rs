@@ -164,6 +164,22 @@ pub trait Io: RegisterIo {
     fn check_timeout(&mut self, source_line: u32) -> Result<NvStatus, NvStatus>;
 }
 
+#[must_use = "advance POST only after the GPIO latch is confirmed"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Latched,
+    TriggerFailed,
+}
+
+impl Outcome {
+    pub const fn status(self) -> NvStatus {
+        match self {
+            Self::Latched => NvStatus::OK,
+            Self::TriggerFailed => TRIGGER_FAILED,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidArgument,
@@ -181,11 +197,11 @@ impl From<NvStatus> for Error {
 /// GPIO function IDs, exclusions and controller routing before invoking this
 /// on a single pin. The first-owner path has exclusive register access.
 ///
-/// An executed trigger returns its status in `Ok`. A failure after a write
-/// can leave the latch pending. The caller retains device ownership and stops
-/// POST until it recovers the GPIO state and establishes that the trigger is
-/// idle, before retrying or programming another pin.
-pub fn configure_pin<I: Io>(io: &mut I, entry: DcbGpioEntry) -> Result<NvStatus, Error> {
+/// Only `Outcome::Latched` permits advancing to the next pin. Trigger
+/// expiry and errors after a write can leave the latch pending. The caller
+/// retains device ownership and stops POST until it recovers the GPIO state
+/// and establishes that the trigger is idle, before retrying or resuming.
+pub fn configure_pin<I: Io>(io: &mut I, entry: DcbGpioEntry) -> Result<Outcome, Error> {
     if usize::from(entry.pin) >= PIN_COUNT {
         return Err(Error::InvalidArgument);
     }
@@ -210,10 +226,10 @@ pub fn configure_pin<I: Io>(io: &mut I, entry: DcbGpioEntry) -> Result<NvStatus,
     let limit = io.begin_timeout()?;
     for _ in 0..limit.get() {
         if io.read32(GPIO_OUTPUT_TRIGGER)? & TRIGGER_PENDING == 0 {
-            return Ok(NvStatus::OK);
+            return Ok(Outcome::Latched);
         }
         if io.check_timeout(TRIGGER_CHECK_LINE)? == timeout::EXPIRED {
-            return Ok(TRIGGER_FAILED);
+            return Ok(Outcome::TriggerFailed);
         }
     }
     Err(Error::PollLimit)
@@ -325,7 +341,7 @@ mod tests {
                 &mut io,
                 entry(vector.pin, vector.state, vector.mode, vector.bits),
             );
-            assert_eq!(result, Ok(NvStatus(vector.status)));
+            assert_eq!(result.map(Outcome::status), Ok(NvStatus(vector.status)));
             assert!(io.events.is_empty());
         }
     }
