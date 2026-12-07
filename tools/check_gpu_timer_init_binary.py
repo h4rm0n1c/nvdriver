@@ -15,7 +15,8 @@ options = parser.parse_args()
 R=Path(__file__).resolve().parents[1]
 P=resolve_580_binary()
 SHA='5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b'
-assert hashlib.sha256(P.read_bytes()).hexdigest()==SHA
+if hashlib.sha256(P.read_bytes()).hexdigest() != SHA:
+    raise ValueError(f"unexpected reference binary digest: {P}")
 TEXT,DATA,STACK,STOP,RODATA=0x10000000,0x30000000,0x40000000,0x50000000,0x60000000
 program = '_nv059660rm' if options.gm107 else '_nv059661rm'
 names=['_nv059663rm',program,'_nv049684rm'];undefined={};bindings=[]
@@ -24,7 +25,8 @@ if options.gm107:
 with P.open('rb') as stream:
     e=ELFFile(stream);symbols=list(e.get_section_by_name('.symtab').iter_symbols());syms={s.name:s for s in symbols}
     for n in names+['_nv006696rm','_nv059665rm','_nv003164rm']:
-        assert len([s for s in symbols if s.name==n])==1,('ambiguous symbol',n)
+        if sum(s.name == n for s in symbols) != 1:
+            raise ValueError(f"expected exactly one symbol named {n}")
     text=bytearray(e.get_section_by_name('.text').data());tx=e.get_section_index('.text');rd=e.get_section_index('.rodata')
     spans=[(syms[n]['st_value'],syms[n]['st_size']) for n in names]
     # Prove static table identity from the real constructor's relocation, not
@@ -48,7 +50,8 @@ with P.open('rb') as stream:
         else:raise AssertionError((symbol.name,symbol['st_shndx']))
         value=target+rel['r_addend']
         if rel['r_info_type'] in (2,4):value-=TEXT+off
-        else:assert rel['r_info_type']==11
+        elif rel['r_info_type'] != 11:
+            raise ValueError(f"unexpected timer relocation type: {rel['r_info_type']}")
         struct.pack_into('<i',text,off,value)
     assert len(tables)==1
 uc=Uc(UC_ARCH_X86,UC_MODE_64)
@@ -68,7 +71,8 @@ def call(name, *args):
     uc.reg_write(UC_X86_REG_RBP, STACK + 0x8000)
     w64(STACK + 0xfff8, STOP)
     uc.emu_start(TEXT + syms[name]['st_value'], STOP, count=2000)
-    assert uc.reg_read(UC_X86_REG_RIP) == STOP
+    if uc.reg_read(UC_X86_REG_RIP) != STOP:
+        raise RuntimeError(f"{name} did not return")
     return uc.reg_read(UC_X86_REG_RAX) & 0xffffffff
 
 def ret(value):
@@ -81,16 +85,21 @@ def hook(emu,pc,size,user):
     if name=='__x86_indirect_thunk_rax':emu.reg_write(UC_X86_REG_RIP,emu.reg_read(UC_X86_REG_RAX));return
     a,b,c,d,x,y=[emu.reg_read(reg) for reg in (UC_X86_REG_RDI,UC_X86_REG_RSI,UC_X86_REG_RDX,UC_X86_REG_RCX,UC_X86_REG_R8,UC_X86_REG_R9)]
     busy_observations.append(r32(TIMER+0x2518))
-    if operation==1:assert busy_observations[-1]==1
+    if operation == 1 and busy_observations[-1] != 1:
+        raise ValueError(f"timer busy marker was not set at {name}")
     if options.gm107:
-        assert name in ('_nv053912rm', 'os_get_system_time'), name
-        assert uc.mem_read(TIMER + 0x251c, 1)[0] == initial_started
+        if name not in ('_nv053912rm', 'os_get_system_time'):
+            raise ValueError(f"unexpected GM107 timer helper: {name}")
+        if uc.mem_read(TIMER + 0x251c, 1)[0] != initial_started:
+            raise ValueError(f"GM107 timer started marker changed before {name}")
     if name=='_nv053907rm':
         assert (a,b,c,d,x)==(GPU+0x4120,0,0,0x9430,0)
         events.append((0,d,control));ret(control)
     elif name=='_nv053912rm':
-        assert (a,b,c,y)==(GPU+0x4120,0,0,0)
-        assert d in (0x9410,0x9400);events.append((2,d,x&0xffffffff));ret(0x56)
+        if (a, b, c, y) != (GPU + 0x4120, 0, 0, 0) or d not in (0x9410, 0x9400):
+            raise ValueError(f"unexpected timer MMIO write arguments: {(a, b, c, d, x, y)}")
+        events.append((2, d, x & 0xffffffff))
+        ret(0x56)
     elif name=='os_get_system_time':
         w32(a,time[0]);w32(b,time[1]);events.append((1,*time));ret(0x56)
     elif name=='_nv047869rm':
@@ -105,7 +114,8 @@ if options.gm107:
     uc.mem_write(RM + 0x10, struct.pack('<H', 2))
     call('_nv006016rm', TIMER, CHIP, RM)
     binding = bytes(uc.mem_read(TIMER + 0x190, 8))
-    assert binding == struct.pack('<Q', TEXT + syms[program]['st_value'])
+    if binding != struct.pack('<Q', TEXT + syms[program]['st_value']):
+        raise ValueError(f"GM107 timer HAL slot 0x190 did not bind {program}")
 
     operation = 1
     rows = []
@@ -124,7 +134,8 @@ if options.gm107:
         fields = (bits, gpu_mode, busy, initial_started, *time, *result)
         rows.append(' '.join(map(str, fields)) + ';' + ' '.join(
             ':'.join(map(str, event)) for event in events))
-    assert len(rows) == 1440
+    if len(rows) != 1440:
+        raise ValueError(f"expected 1440 GM107 timer rows, got {len(rows)}")
     path = R / 'target/gpu-stage/original-gm107-timer-init.txt'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text('\n'.join(rows) + '\n')
