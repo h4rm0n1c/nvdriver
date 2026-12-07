@@ -164,17 +164,35 @@ pub trait Io: RegisterIo {
     fn check_timeout(&mut self, source_line: u32) -> Result<NvStatus, NvStatus>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidArgument,
+    PollLimit,
+    Service(NvStatus),
+}
+
+impl From<NvStatus> for Error {
+    fn from(status: NvStatus) -> Self {
+        Self::Service(status)
+    }
+}
+
 /// Program one pin's ROM-selected state and latch it. The caller resolves
 /// GPIO function IDs, exclusions and controller routing before invoking this
 /// on a single pin. The first-owner path has exclusive register access.
-pub fn configure_pin<I: Io>(io: &mut I, entry: DcbGpioEntry) -> Result<(), NvStatus> {
+///
+/// An executed trigger returns its status in `Ok`. A failure after a write
+/// can leave the latch pending. The caller retains device ownership and stops
+/// POST until it recovers the GPIO state and establishes that the trigger is
+/// idle, before retrying or programming another pin.
+pub fn configure_pin<I: Io>(io: &mut I, entry: DcbGpioEntry) -> Result<NvStatus, Error> {
     if usize::from(entry.pin) >= PIN_COUNT {
-        return Err(NvStatus::INVALID_ARGUMENT);
+        return Err(Error::InvalidArgument);
     }
     let (data, enabled) = match entry.init_state {
         0 => (entry.off_data, entry.off_enable),
         1 => (entry.on_data, entry.on_enable),
-        _ => return Err(NvStatus::INVALID_ARGUMENT),
+        _ => return Err(Error::InvalidArgument),
     };
     let register = GPIO_LINE_BASE + u32::from(entry.pin) * 4;
     let previous = io.read32(register)?;
@@ -192,13 +210,13 @@ pub fn configure_pin<I: Io>(io: &mut I, entry: DcbGpioEntry) -> Result<(), NvSta
     let limit = io.begin_timeout()?;
     for _ in 0..limit.get() {
         if io.read32(GPIO_OUTPUT_TRIGGER)? & TRIGGER_PENDING == 0 {
-            return Ok(());
+            return Ok(NvStatus::OK);
         }
         if io.check_timeout(TRIGGER_CHECK_LINE)? == timeout::EXPIRED {
-            return Err(TRIGGER_FAILED);
+            return Ok(TRIGGER_FAILED);
         }
     }
-    Err(timeout::INVALID_STATE)
+    Err(Error::PollLimit)
 }
 
 #[cfg(test)]
@@ -211,6 +229,7 @@ mod tests {
         Write(u32, u32),
         Begin,
         Check(u32, u32),
+        CheckError(u32, NvStatus),
     }
 
     use Event::*;
@@ -269,11 +288,13 @@ mod tests {
         }
 
         fn check_timeout(&mut self, line: u32) -> Result<NvStatus, NvStatus> {
-            let Check(expected, status) = self.next() else {
-                panic!("expected a GPIO timeout check");
+            let (expected, result) = match self.next() {
+                Check(expected, status) => (expected, Ok(NvStatus(status))),
+                CheckError(expected, status) => (expected, Err(status)),
+                _ => panic!("expected a GPIO timeout check"),
             };
             assert_eq!(line, expected);
-            Ok(NvStatus(status))
+            result
         }
     }
 
@@ -304,10 +325,7 @@ mod tests {
                 &mut io,
                 entry(vector.pin, vector.state, vector.mode, vector.bits),
             );
-            assert_eq!(
-                result.err().unwrap_or(NvStatus::OK),
-                NvStatus(vector.status)
-            );
+            assert_eq!(result, Ok(NvStatus(vector.status)));
             assert!(io.events.is_empty());
         }
     }
@@ -377,7 +395,27 @@ mod tests {
         };
         assert_eq!(
             configure_pin(&mut io, entry(0, 0, 0, 0)),
-            Err(timeout::INVALID_STATE)
+            Err(Error::PollLimit)
+        );
+        assert!(io.events.is_empty());
+    }
+
+    #[test]
+    fn timeout_service_failure_preserves_its_status() {
+        let mut io = Trace {
+            events: &[
+                Read(0xd610, 0),
+                Write(0xd610, 0x2000),
+                Write(0xd604, 1),
+                Begin,
+                Read(0xd604, 1),
+                CheckError(0x62, TRIGGER_FAILED),
+            ],
+            limit: NonZeroU32::MIN,
+        };
+        assert_eq!(
+            configure_pin(&mut io, entry(0, 0, 0, 0)),
+            Err(Error::Service(TRIGGER_FAILED))
         );
         assert!(io.events.is_empty());
     }
