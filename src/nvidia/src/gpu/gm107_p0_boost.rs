@@ -6,7 +6,9 @@
 //! The caller must own exclusive clock, voltage and register access from
 //! boost through restore, including against firmware and other clock owners.
 //! The initial routes are checked against the captured board state. The
-//! caller supplies the PCI identity from the same device as the backend.
+//! caller supplies the PCI identity from the same device as the backend and
+//! retains its ownership until the saved state is restored or invalidated
+//! by reset, removal, or loss of exclusive access.
 
 use super::hbm_clock::is_bus_error;
 use super::registers::RegisterIo;
@@ -74,12 +76,12 @@ pub enum ClockError {
     Timeout { offset: u32 },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum BoostError {
     Preflight(ClockError),
     Transition {
         cause: ClockError,
-        recovery: Result<(), ClockError>,
+        recovery: Result<(), RestoreError>,
     },
 }
 
@@ -91,11 +93,19 @@ enum Stage {
     HubK06,
 }
 
-#[derive(Debug)]
+/// Fallback state for one transition on the GPU that produced it.
+#[must_use = "retain this state until the graphics clocks are restored"]
+#[derive(Debug, PartialEq, Eq)]
 pub struct SavedGraphicsClock {
     hubk06_source: u32,
     hubk06_divider: u32,
     stage: Stage,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RestoreError {
+    pub cause: ClockError,
+    pub saved: SavedGraphicsClock,
 }
 
 fn read(io: &mut impl RegisterIo, offset: u32) -> Result<u32, ClockError> {
@@ -406,7 +416,8 @@ fn disable_pll(
 /// Selects the board's first graphics PLL point from its initial state.
 /// Pass the subsystem device in bits 31:16 and subsystem vendor in bits 15:0.
 /// The recovery result reports whether all fallback routes and the restored
-/// PWM setting were confirmed after a transition failure.
+/// PWM setting were confirmed after a transition failure. Failed recovery
+/// returns the state needed to retry restore on the same GPU.
 pub fn boost_gm107_p0(
     io: &mut impl RegisterIo,
     device_id: u16,
@@ -415,7 +426,7 @@ pub fn boost_gm107_p0(
 ) -> Result<SavedGraphicsClock, BoostError> {
     let mut saved = capture(io, device_id, subsystem_id).map_err(BoostError::Preflight)?;
     if let Err(cause) = boost(io, &mut saved, &mut delay_us) {
-        let recovery = restore_gm107_p0(io, &saved, &mut delay_us);
+        let recovery = restore_gm107_p0(io, saved, &mut delay_us);
         return Err(BoostError::Transition { cause, recovery });
     }
     Ok(saved)
@@ -423,8 +434,19 @@ pub fn boost_gm107_p0(
 
 /// Restores the pre-boost routes before restoring the voltage. An error
 /// before route verification leaves the last commanded voltage in effect.
+/// Restore consumes the saved state on success and returns it on error.
+/// Use it only with the GPU and uninterrupted ownership that produced it.
 /// The inactive PLL coefficients retain their programmed values.
 pub fn restore_gm107_p0(
+    io: &mut impl RegisterIo,
+    saved: SavedGraphicsClock,
+    mut delay_us: impl FnMut(u32),
+) -> Result<(), RestoreError> {
+    restore_routes_and_voltage(io, &saved, &mut delay_us)
+        .map_err(|cause| RestoreError { cause, saved })
+}
+
+fn restore_routes_and_voltage(
     io: &mut impl RegisterIo,
     saved: &SavedGraphicsClock,
     mut delay_us: impl FnMut(u32),

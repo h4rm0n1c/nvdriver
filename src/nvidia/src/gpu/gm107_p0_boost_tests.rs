@@ -204,7 +204,7 @@ fn first_point_matches_stock_order_and_restores_fallback_before_voltage() {
     }
 
     io.events.clear();
-    restore_gm107_p0(&mut io, &saved, |_| {}).unwrap();
+    restore_gm107_p0(&mut io, saved, |_| {}).unwrap();
     assert_fallback(&io);
     let voltage = index(&io.events, Event::Write(PWM_DUTY, PWM_PENDING | BOOT_DUTY));
     for (source, value, ctl) in [
@@ -223,7 +223,7 @@ fn first_point_matches_stock_order_and_restores_fallback_before_voltage() {
 fn restored_routes_do_not_make_retained_gpc_settings_safe_to_reuse() {
     let mut io = Io::default();
     let saved = run(&mut io).unwrap();
-    restore_gm107_p0(&mut io, &saved, |_| {}).unwrap();
+    restore_gm107_p0(&mut io, saved, |_| {}).unwrap();
     assert_fallback(&io);
 
     // These three values also persisted on the unbound EVGA board after
@@ -295,26 +295,45 @@ fn absent_or_stale_coefficient_completion_recovers_the_gpc_route() {
 }
 
 #[test]
-fn incomplete_fallback_keeps_voltage_raised() {
+fn incomplete_fallback_keeps_voltage_raised_and_can_retry() {
     let mut io = Io {
         completion: 0,
         drop_write: Some((MUX, 0)),
         ..Io::default()
     };
+    let BoostError::Transition {
+        cause,
+        recovery: Err(RestoreError {
+            cause: recovery,
+            saved,
+        }),
+    } = run(&mut io).unwrap_err()
+    else {
+        panic!("expected failed automatic restore");
+    };
     assert_eq!(
-        run(&mut io).unwrap_err(),
-        BoostError::Transition {
-            cause: ClockError::Timeout {
-                offset: GPC_COMPLETION
-            },
-            recovery: Err(ClockError::Readback {
-                offset: MUX,
-                value: 1
-            }),
+        cause,
+        ClockError::Timeout {
+            offset: GPC_COMPLETION
+        }
+    );
+    assert_eq!(
+        recovery,
+        ClockError::Readback {
+            offset: MUX,
+            value: 1
         }
     );
     assert_eq!(io.regs[&PWM_DUTY], BOOST_DUTY);
     assert_ne!(io.regs[&GPC_PLL] & PLL_ENABLE, 0);
+
+    let failed = restore_gm107_p0(&mut io, saved, |_| {}).unwrap_err();
+    assert_eq!(failed.cause, recovery);
+    assert_eq!(io.regs[&PWM_DUTY], BOOST_DUTY);
+
+    io.drop_write = None;
+    restore_gm107_p0(&mut io, failed.saved, |_| {}).unwrap();
+    assert_fallback(&io);
 }
 
 #[test]
@@ -349,7 +368,7 @@ fn retained_hub_route_and_other_mux_bits_survive_restore() {
     io.regs.insert(HUBK06_DIVIDER, 0x8120_0002);
     let saved = run(&mut io).unwrap();
     assert_eq!(io.regs[&MUX], other_mux | GPC_MUX_BIT | HUBK07_MUX_BIT);
-    restore_gm107_p0(&mut io, &saved, |_| {}).unwrap();
+    restore_gm107_p0(&mut io, saved, |_| {}).unwrap();
     assert_eq!(io.regs[&MUX], other_mux);
     assert_eq!(io.regs[&HUBK06_SOURCE], 0x6000_0003);
     assert_eq!(io.regs[&HUBK06_DIVIDER], 0x8120_0002);
