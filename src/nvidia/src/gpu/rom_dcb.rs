@@ -61,9 +61,18 @@ pub fn parse_header(
         if position + bytes > needed {
             break;
         }
-        let mut scalar = [0; 4];
-        scalar[..bytes].copy_from_slice(&input[position..position + bytes]);
-        *value = u32::from_le_bytes(scalar);
+        // Use fixed-width loads so the kernel build needs no memcpy for a ROM field.
+        *value = match bytes {
+            1 => u32::from(input[position]),
+            2 => u32::from(u16::from_le_bytes([input[position], input[position + 1]])),
+            4 => u32::from_le_bytes([
+                input[position],
+                input[position + 1],
+                input[position + 2],
+                input[position + 3],
+            ]),
+            _ => unreachable!(),
+        };
         position += bytes;
     }
     put(output, 0, values[1]);

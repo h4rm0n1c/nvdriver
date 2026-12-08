@@ -12,6 +12,10 @@ pub trait Io {
     fn check_delay_us(&self, _us: u32) -> Result<(), i32> {
         Ok(())
     }
+    /// Apply defaults for primary GPIO functions outside the ROM exclusion list.
+    fn configure_gpio(&mut self, _rom: &[u8], _excluded: &[u8]) -> Result<(), i32> {
+        Err(-95)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -673,13 +677,24 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                 0xa9 => {
                     // INIT_GPIO_NE
                     let count = rd8(self.rom, off + 1).ok_or(ExecError::Truncated(off as u16))?;
+                    let end = off + 2 + usize::from(count);
+                    let excluded = self
+                        .rom
+                        .get(off + 2..end)
+                        .ok_or(ExecError::Truncated(op_off))?;
                     if self.is_exec() {
-                        return Err(ExecError::UnsupportedOpcode {
-                            opcode: op,
-                            offset: op_off,
-                        });
+                        self.io.configure_gpio(self.rom, excluded).map_err(|err| {
+                            if err == -95 {
+                                ExecError::UnsupportedOpcode {
+                                    opcode: op,
+                                    offset: op_off,
+                                }
+                            } else {
+                                ExecError::Io(err)
+                            }
+                        })?;
                     }
-                    off += 2 + usize::from(count);
+                    off = end;
                 }
                 _ => {
                     return Err(ExecError::UnknownOpcode {
@@ -984,6 +999,105 @@ mod tests {
                 offset: 0x90,
             })
         );
+    }
+
+    #[test]
+    fn gpio_ne_replays_primary_pin_defaults() {
+        use crate::gpu::{registers::RegisterIo, vbios_devinit::gm107_gpio as gpio};
+        use core::num::NonZeroU32;
+        use nv_rs_abi::NvStatus;
+
+        struct Replay<'a>(&'a [(bool, u32, u32)]);
+        impl RegisterIo for Replay<'_> {
+            fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+                let (&(write, expected, value), rest) = self.0.split_first().unwrap();
+                assert_eq!((write, expected), (false, reg));
+                self.0 = rest;
+                Ok(value)
+            }
+            fn write32(&mut self, reg: u32, value: u32) -> Result<(), NvStatus> {
+                let (event, rest) = self.0.split_first().unwrap();
+                assert_eq!(*event, (true, reg, value));
+                self.0 = rest;
+                Ok(())
+            }
+        }
+        impl gpio::Io for Replay<'_> {
+            fn begin_timeout(&mut self) -> Result<NonZeroU32, NvStatus> {
+                Ok(NonZeroU32::MIN)
+            }
+            fn check_timeout(&mut self, _line: u32) -> Result<NvStatus, NvStatus> {
+                unreachable!("the replay clears each trigger immediately")
+            }
+        }
+        impl Io for Replay<'_> {
+            fn read32(&mut self, _reg: u32) -> Result<u32, i32> {
+                unreachable!("unexpected script MMIO read")
+            }
+            fn write32(&mut self, _reg: u32, _value: u32) -> Result<(), i32> {
+                unreachable!("unexpected script MMIO write")
+            }
+            fn delay_us(&mut self, _us: u32) -> Result<(), i32> {
+                unreachable!("unexpected script delay")
+            }
+            fn configure_gpio(&mut self, rom: &[u8], excluded: &[u8]) -> Result<(), i32> {
+                let primary = gpio::PrimaryGpio::parse(rom).unwrap();
+                assert_eq!(
+                    primary.apply_defaults(self, excluded),
+                    Ok(gpio::Outcome::Latched)
+                );
+                Ok(())
+            }
+        }
+
+        let mut rom = make_bit_i_rom(0x90);
+        rom[0x90..0x9c].copy_from_slice(&[
+            0xa9, 9, 0x81, 0x04, 0x05, 0x06, 0x1a, 0x73, 0x74, 0x75, 0x76, 0x71,
+        ]);
+        rom[0x36] = 0xa0;
+        rom[0xa0..0xa4].copy_from_slice(&[0x40, 23, 0, 8]);
+        rom[0xa6..0xaa].copy_from_slice(&0x4edc_bdcbu32.to_le_bytes());
+        rom[0xaa] = 0xc0;
+        rom[0xc0..0xc6].copy_from_slice(&[0x41, 6, 6, 5, 0, 0]);
+        let (entries, _) = rom[0xc6..0xe4].as_chunks_mut::<5>();
+        for (slot, (pin, function, flags)) in entries.iter_mut().zip([
+            (31, 0x44, 0x20),
+            (0, 0x81, 0x30),
+            (16, 0x09, 0x20),
+            (14, 0x07, 0x30),
+            (18, 0x51, 0x30),
+            (15, 0x08, 0x30),
+        ]) {
+            *slot = [pin, function, 4, 0, flags];
+        }
+
+        // GPIO line reads and writes from the EVGA GM107 POST replay.
+        let events = [
+            (0xd648, 0x400e, 0x500e),
+            (0xd64c, 0x400f, 0x500f),
+            (0xd650, 0x4805e, 0x4805e),
+            (0xd658, 0x12, 0x1012),
+            (0xd68c, 0x1f, 0x1f),
+        ]
+        .map(|(reg, before, after)| {
+            [
+                (false, reg, before),
+                (true, reg, after),
+                (true, 0xd604, 1),
+                (false, 0xd604, 0),
+            ]
+        });
+        let mut io = Replay(events.as_flattened());
+        assert_eq!(exec_post(&rom, &mut io), Ok(2));
+        assert!(io.0.is_empty());
+        assert_eq!(
+            exec_post(&rom[..0x9a], &mut io),
+            Err(ExecError::Truncated(0x90))
+        );
+
+        rom.copy_within(0x90..0x9c, 0x91);
+        rom[0x90] = 0x38; // INIT_NOT
+        assert_eq!(exec_post(&rom, &mut io), Ok(3));
     }
 
     #[test]

@@ -43,6 +43,7 @@ const DMA_BUF_BYTES: usize = 0x8000;
 const SCRATCH_BYTES: usize = 0x2000;
 const MAX_IMEM_WORDS: u32 = 0x4000;
 const TIMEOUT_POLLS: u64 = 1_000_000;
+const DEFAULT_PRE_COMPUTE_TIMEOUT_NS: u64 = 4_000_000_000;
 const PCI_COMMAND: u32 = 0x8_8004;
 
 pub(crate) struct HeapBuf {
@@ -147,7 +148,7 @@ impl flcn::Io for DevinitIo<'_> {
         let mut clock = crate::clock::LinuxClock;
         // Default pre-compute Linux timeout from _nv049687.
         let duration = if microseconds == 0 {
-            4_000_000_000
+            DEFAULT_PRE_COMPUTE_TIMEOUT_NS
         } else {
             u64::from(microseconds) * 1000 + clock.tick_resolution_ns()
         };
@@ -867,7 +868,13 @@ fn gm108_readiness_ok(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
+    use core::num::NonZeroU32;
+    use nv_rs_core::gpu::{timeout, vbios_devinit::gm107_gpio as gpio};
+
     const MAX_POST_DELAY_US: u32 = 5_000_000;
+    if guard.devinit_progress().get() == DevinitProgress::LaunchIncomplete {
+        return Err(-5);
+    }
     if gm108_readiness_ok(guard)? {
         return Ok(true);
     }
@@ -911,6 +918,32 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
     struct GuardIo<'a> {
         guard: &'a mut LockedGpuRegisters,
         total_delay_us: u32,
+        gpio_deadline_ns: u64,
+    }
+    impl RegisterIo for GuardIo<'_> {
+        fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+            self.guard.read32(reg)
+        }
+        fn write32(&mut self, reg: u32, value: u32) -> Result<(), NvStatus> {
+            self.guard.write32(reg, value)
+        }
+    }
+    impl gpio::Io for GuardIo<'_> {
+        fn begin_timeout(&mut self) -> Result<NonZeroU32, NvStatus> {
+            self.gpio_deadline_ns = crate::clock::LinuxClock
+                .monotonic_ns()
+                .saturating_add(DEFAULT_PRE_COMPUTE_TIMEOUT_NS);
+            Ok(NonZeroU32::new(TIMEOUT_POLLS as u32).unwrap())
+        }
+        fn check_timeout(&mut self, _source_line: u32) -> Result<NvStatus, NvStatus> {
+            Ok(
+                if crate::clock::LinuxClock.monotonic_ns() >= self.gpio_deadline_ns {
+                    timeout::EXPIRED
+                } else {
+                    NvStatus::OK
+                },
+            )
+        }
     }
     impl nv_rs_core::gpu::maxwell1_devinit::Io for GuardIo<'_> {
         fn read32(&mut self, reg: u32) -> Result<u32, i32> {
@@ -936,11 +969,32 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
                 Ok(())
             }
         }
+        fn configure_gpio(&mut self, rom: &[u8], excluded: &[u8]) -> Result<(), i32> {
+            let primary = gpio::PrimaryGpio::parse(rom).map_err(|status| {
+                if status == NvStatus::NOT_SUPPORTED {
+                    -95
+                } else {
+                    -22
+                }
+            })?;
+            // Prevent another first-open from replaying GPIO after a partial
+            // update. Clear the state only on successful POST and readiness.
+            self.guard
+                .devinit_progress()
+                .set(DevinitProgress::LaunchIncomplete);
+            match primary.apply_defaults(self, excluded) {
+                Ok(gpio::Outcome::Latched) => Ok(()),
+                Ok(gpio::Outcome::TriggerFailed) | Err(gpio::Error::PollLimit) => Err(-110),
+                Err(gpio::Error::InvalidArgument) => Err(-22),
+                Err(gpio::Error::Service(_)) => Err(-5),
+            }
+        }
     }
 
     let mut io = GuardIo {
         guard,
         total_delay_us: 0,
+        gpio_deadline_ns: 0,
     };
     let res = nv_rs_core::gpu::maxwell1_devinit::exec_post(rom_slice, &mut io);
     let code = match res {
@@ -976,5 +1030,9 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
     if res.is_err() {
         return Ok(false);
     }
-    gm108_readiness_ok(guard)
+    let ready = gm108_readiness_ok(guard)?;
+    if ready && guard.devinit_progress().get() == DevinitProgress::LaunchIncomplete {
+        guard.devinit_progress().set(DevinitProgress::Idle);
+    }
+    Ok(ready)
 }
