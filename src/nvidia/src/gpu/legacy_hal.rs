@@ -2517,7 +2517,7 @@ mod tests {
             fifo::ccsr_enable_mmio(5, 0),
             MmioOp::Write32 {
                 reg: 0x80002c,
-                val: 0x100
+                val: 0x400
             }
         );
         assert_eq!(
