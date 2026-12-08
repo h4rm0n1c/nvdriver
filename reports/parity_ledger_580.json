@@ -14,7 +14,7 @@
       "INTENTIONALLY_EXCLUDED": 0
     },
     "rm_controls_userspace": {
-      "PORTED": 294,
+      "PORTED": 295,
       "PARTIAL": 0,
       "MISSING": 0,
       "INTENTIONALLY_EXCLUDED": 14
@@ -51,7 +51,7 @@
     }
   },
   "totals": {
-    "PORTED": 2563,
+    "PORTED": 2564,
     "PARTIAL": 52,
     "MISSING": 0,
     "INTENTIONALLY_EXCLUDED": 19
@@ -13701,10 +13701,9 @@
       "domain": "rm_controls_userspace",
       "status": "PORTED",
       "callers": [
-        "cuda",
-        "nvml"
+        "cuda"
       ],
-      "note": "Dispatched in src/nvidia/src/rmapi/ (callers: cuda,nvml)"
+      "note": "Dispatched in src/nvidia/src/rmapi/ (callers: cuda)"
     },
     {
       "id": "0x00000902:NV0000_CTRL_CMD_DISABLE_SUB_PROCESS_USERD_ISOLATION",
@@ -14202,6 +14201,15 @@
     },
     {
       "id": "0x00801108:NV0080_CTRL_CMD_GR_SET_TPC_PARTITION_MODE",
+      "domain": "rm_controls_userspace",
+      "status": "PORTED",
+      "callers": [
+        "cuda"
+      ],
+      "note": "Dispatched in src/nvidia/src/rmapi/ (callers: cuda)"
+    },
+    {
+      "id": "0x00801301:NV0080_CTRL_CMD_FB_GET_CAPS",
       "domain": "rm_controls_userspace",
       "status": "PORTED",
       "callers": [
@@ -16952,236 +16960,137 @@
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "pmu_bringup.rs:L2158",
+      "id": "pmu_bringup.rs:L2164",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/pmu_bringup.rs:L2158",
+      "rust_location": "src/nvidia/kernel/pmu_bringup.rs:L2164",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "pmu_bringup.rs:L2179",
+      "id": "pmu_bringup.rs:L2185",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/pmu_bringup.rs:L2179",
+      "rust_location": "src/nvidia/kernel/pmu_bringup.rs:L2185",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "pmu_bringup.rs:L2227",
+      "id": "pmu_bringup.rs:L2233",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/pmu_bringup.rs:L2227",
+      "rust_location": "src/nvidia/kernel/pmu_bringup.rs:L2233",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "pmu_bringup.rs:L2248",
+      "id": "pmu_bringup.rs:L2254",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/pmu_bringup.rs:L2248",
+      "rust_location": "src/nvidia/kernel/pmu_bringup.rs:L2254",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "pmu_bringup.rs:L2264",
+      "id": "pmu_bringup.rs:L2270",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/pmu_bringup.rs:L2264",
+      "rust_location": "src/nvidia/kernel/pmu_bringup.rs:L2270",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "pmu_bringup.rs:L2281",
+      "id": "pmu_bringup.rs:L2287",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/pmu_bringup.rs:L2281",
+      "rust_location": "src/nvidia/kernel/pmu_bringup.rs:L2287",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "rmapi_engine.rs:L1737",
+      "id": "rmapi_engine.rs:L2746",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L1737",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2746",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "rmapi_engine.rs:L1755",
+      "id": "rmapi_engine.rs:L2770",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L1755",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2770",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "rmapi_engine.rs:L2014",
+      "id": "rmapi_engine.rs:L3034",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2014",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3034",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "rmapi_engine.rs:L2031",
+      "id": "rmapi_engine.rs:L3051",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2031",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3051",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "rmapi_engine.rs:L2255",
+      "id": "rmapi_engine.rs:L3275",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2255",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3275",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "rmapi_engine.rs:L2282",
+      "id": "rmapi_engine.rs:L3302",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2282",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3302",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "rmapi_engine.rs:L2310",
+      "id": "rmapi_engine.rs:L3330",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2310",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3330",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "rmapi_engine.rs:L2643",
+      "id": "rmapi_engine.rs:L3676",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2643",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3676",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "rmapi_engine.rs:L2669",
+      "id": "rmapi_engine.rs:L3702",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2669",
-      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
-      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
-    },
-    {
-      "id": "rmapi_engine.rs:L2691",
-      "domain": "mmio_bus_loss_guards",
-      "status": "PORTED",
-      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2691",
-      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
-      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
-    },
-    {
-      "id": "rmapi_engine.rs:L2701",
-      "domain": "mmio_bus_loss_guards",
-      "status": "PORTED",
-      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2701",
-      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
-      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
-    },
-    {
-      "id": "rmapi_engine.rs:L2885",
-      "domain": "mmio_bus_loss_guards",
-      "status": "PORTED",
-      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2885",
-      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
-      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
-    },
-    {
-      "id": "rmapi_engine.rs:L2904",
-      "domain": "mmio_bus_loss_guards",
-      "status": "PORTED",
-      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2904",
-      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
-      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
-    },
-    {
-      "id": "rmapi_engine.rs:L2934",
-      "domain": "mmio_bus_loss_guards",
-      "status": "PORTED",
-      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2934",
-      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
-      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
-    },
-    {
-      "id": "rmapi_engine.rs:L2979",
-      "domain": "mmio_bus_loss_guards",
-      "status": "PORTED",
-      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L2979",
-      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
-      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
-    },
-    {
-      "id": "rmapi_engine.rs:L3043",
-      "domain": "mmio_bus_loss_guards",
-      "status": "PORTED",
-      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3043",
-      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
-      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
-    },
-    {
-      "id": "rmapi_engine.rs:L3091",
-      "domain": "mmio_bus_loss_guards",
-      "status": "PORTED",
-      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3091",
-      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
-      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
-    },
-    {
-      "id": "rmapi_engine.rs:L3628",
-      "domain": "mmio_bus_loss_guards",
-      "status": "PORTED",
-      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3628",
-      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
-      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
-    },
-    {
-      "id": "rmapi_engine.rs:L3638",
-      "domain": "mmio_bus_loss_guards",
-      "status": "PORTED",
-      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3638",
-      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
-      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
-    },
-    {
-      "id": "rmapi_engine.rs:L3665",
-      "domain": "mmio_bus_loss_guards",
-      "status": "PORTED",
-      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3665",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3702",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
@@ -17195,38 +17104,137 @@
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "rmapi_engine.rs:L3731",
+      "id": "rmapi_engine.rs:L3734",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3731",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3734",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "rmapi_engine.rs:L3742",
+      "id": "rmapi_engine.rs:L3919",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3742",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3919",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "rmapi_engine.rs:L4443",
+      "id": "rmapi_engine.rs:L3938",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L4443",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3938",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     },
     {
-      "id": "rmapi_engine.rs:L4581",
+      "id": "rmapi_engine.rs:L3968",
       "domain": "mmio_bus_loss_guards",
       "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L4581",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L3968",
+      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
+      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
+    },
+    {
+      "id": "rmapi_engine.rs:L4013",
+      "domain": "mmio_bus_loss_guards",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L4013",
+      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
+      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
+    },
+    {
+      "id": "rmapi_engine.rs:L4077",
+      "domain": "mmio_bus_loss_guards",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L4077",
+      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
+      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
+    },
+    {
+      "id": "rmapi_engine.rs:L4125",
+      "domain": "mmio_bus_loss_guards",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L4125",
+      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
+      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
+    },
+    {
+      "id": "rmapi_engine.rs:L4679",
+      "domain": "mmio_bus_loss_guards",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L4679",
+      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
+      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
+    },
+    {
+      "id": "rmapi_engine.rs:L4689",
+      "domain": "mmio_bus_loss_guards",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L4689",
+      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
+      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
+    },
+    {
+      "id": "rmapi_engine.rs:L4716",
+      "domain": "mmio_bus_loss_guards",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L4716",
+      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
+      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
+    },
+    {
+      "id": "rmapi_engine.rs:L4775",
+      "domain": "mmio_bus_loss_guards",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L4775",
+      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
+      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
+    },
+    {
+      "id": "rmapi_engine.rs:L4782",
+      "domain": "mmio_bus_loss_guards",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L4782",
+      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
+      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
+    },
+    {
+      "id": "rmapi_engine.rs:L4793",
+      "domain": "mmio_bus_loss_guards",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L4793",
+      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
+      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
+    },
+    {
+      "id": "rmapi_engine.rs:L5555",
+      "domain": "mmio_bus_loss_guards",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L5555",
+      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
+      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
+    },
+    {
+      "id": "rmapi_engine.rs:L5700",
+      "domain": "mmio_bus_loss_guards",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
+      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L5700",
       "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
       "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit"
     }

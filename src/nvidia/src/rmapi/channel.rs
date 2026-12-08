@@ -2108,9 +2108,8 @@ impl<A: RmAlloc> Table<A> {
         } else {
             physical.space.space.limit
         };
-        let mut result = image::directory_words(base, limit, &mut |op| {
-            apply(engine, gpu, instance, op)
-        });
+        let mut result =
+            image::directory_words(base, limit, &mut |op| apply(engine, gpu, instance, op));
         if result == status::OK {
             result = image::subcontext_words(&space_of, &mut |op| apply(engine, gpu, instance, op));
         }
@@ -2300,11 +2299,19 @@ impl<A: RmAlloc> Table<A> {
                 .unwrap_or((!0, false, false));
             let members = self.member_count(request.client, grp) as u32;
             engine.note(1, request.class, descriptor, engine_type, request.parent);
-            engine.note(2, rl, rl_set as u32, g_rl, (g_asg as u32) | ((g_legacy as u32) << 1) | (members << 8));
+            engine.note(
+                2,
+                rl,
+                rl_set as u32,
+                g_rl,
+                (g_asg as u32) | ((g_legacy as u32) << 1) | (members << 8),
+            );
             if is_copy_class(request.class) {
                 for i in 0..10u32 {
                     let on = (request.class_on)(request.class, ENGDESC_COPY | i) as u32;
-                    let r = engine.engine_runlist(ch_gpu, ENGINE_COPY0 + i).unwrap_or(!0);
+                    let r = engine
+                        .engine_runlist(ch_gpu, ENGINE_COPY0 + i)
+                        .unwrap_or(!0);
                     engine.note(3, i, on, r, 0);
                 }
                 let gr = engine.engine_runlist(ch_gpu, ENGINE_GR0).unwrap_or(!0);

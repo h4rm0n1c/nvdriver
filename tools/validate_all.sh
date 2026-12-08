@@ -42,6 +42,7 @@ optional_step() {
         rc=1
     fi
 }
+step parity_ledger_legacy python3 tools/build_parity_ledger.py --check || exit 1
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace

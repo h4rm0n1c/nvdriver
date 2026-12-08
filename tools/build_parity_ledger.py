@@ -784,7 +784,7 @@ def audit_mmio_bus_loss_guards() -> list[dict]:
     return entries
 
 
-def write_markdown(report: dict) -> None:
+def render_markdown(report: dict) -> str:
     lines = [
         "# Stock 580.178.04 Closed-World Parity Ledger",
         "",
@@ -809,11 +809,12 @@ def write_markdown(report: dict) -> None:
             lines.append(
                 f"- **[{e['status']}]** `{e['domain']}` `{e['id']}` — {e['note']}"
             )
-    (ROOT / "docs" / "PARITY_LEDGER.md").write_text("\n".join(lines) + "\n")
+    return "\n".join(lines) + "\n"
 
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--check", action="store_true", help="verify the generated ledger without writing it")
     ap.add_argument(
         "--stock-dir",
         type=pathlib.Path,
@@ -905,10 +906,17 @@ def main() -> int:
         },
         "entries": all_entries,
     }
-    (ROOT / "reports" / "parity_ledger_580.json").write_text(
-        json.dumps(report, indent=2) + "\n"
-    )
-    write_markdown(report)
+    outputs = {
+        ROOT / "reports" / "parity_ledger_580.json": json.dumps(report, indent=2) + "\n",
+        ROOT / "docs" / "PARITY_LEDGER.md": render_markdown(report),
+    }
+    for path, expected in outputs.items():
+        if args.check:
+            if not path.is_file() or path.read_text() != expected:
+                print(f"ERROR: parity ledger out of sync: {path}", file=sys.stderr)
+                return 4
+        else:
+            path.write_text(expected)
 
     print("=== Closed-World 580.178.04 Parity Ledger Summary ===")
     for dom, counts in by_domain.items():

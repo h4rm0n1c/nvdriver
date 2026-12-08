@@ -6234,7 +6234,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 class_on: &class_on,
             },
         );
-        self.engine.note(9, object.class, result.0, object.parent, object.handle);
+        self.engine
+            .note(9, object.class, result.0, object.parent, object.handle);
         if result != status::OK {
             return result;
         }
