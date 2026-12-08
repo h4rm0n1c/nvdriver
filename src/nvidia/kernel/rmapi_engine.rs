@@ -54,6 +54,7 @@ unsafe extern "C" {
         site: *const c_char, unit: u32, intr0: u32, enable0: u32,
         intr1: u32, enable1: u32, channel_state: u32,
     );
+    fn nv_rs_gm107_lifecycle(site: *const c_char, start_ns: u64, end_ns: u64, words: *const u32);
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
@@ -1132,6 +1133,8 @@ pub struct LiveEngine {
     pub runlist_write_pos: u32,
     pub runlist_entries: u32,
     gm107_pbdma_sites: u8,
+    gm107_first_publish: bool,
+    gm107_first_pbdma_ack: bool,
     /// Active PRAMIN window saved value during `instance_begin`..`instance_end`.
     pub saved_pramin: u32,
     pub pramin_depth: u32,
@@ -1219,6 +1222,8 @@ impl LiveEngine {
             runlist_write_pos: 0,
             runlist_entries: 0,
             gm107_pbdma_sites: 0,
+            gm107_first_publish: false,
+            gm107_first_pbdma_ack: false,
             saved_pramin: 0,
             pramin_depth: 0,
             gr_ctx_sizes: [ContextBuffer {
@@ -2857,6 +2862,33 @@ impl LiveEngine {
         }
     }
 
+    fn gm107_lifecycle_enabled(&self) -> bool {
+        matches!(self.arch_mode, EngineArchMode::Maxwell(ChipId::Gm107)) && !self.pci.is_null()
+    }
+
+    #[inline(never)]
+    fn sample_gm107_lifecycle(&self) -> (u64, u64, [u32; 18]) {
+        // GR0 and CE2 share runlist 0/PBDMA0 on the GM107 750 Ti fixture.
+        // Bracket the unit reads with channel status to expose transitions mid-sample.
+        let start = crate::clock::LinuxClock.monotonic_ns();
+        let mut words = [u32::MAX; 18];
+        for (word, reg) in words.iter_mut().zip([
+            0x3080, 0x200, 0x2640, 0x2668, 0x404170, 0x409614, 0x400500, 0x400100,
+            0x40100, 0x40120, 0x40050, 0x40108, 0x4010c, 0x40148, 0x2100, 0x25a0,
+            0x2284, 0x3080,
+        ]) {
+            if unsafe { nv_rs_pci_read32(self.pci, reg, word) } != 0 {
+                *word = u32::MAX;
+            }
+        }
+        (start, crate::clock::LinuxClock.monotonic_ns(), words)
+    }
+
+    fn log_gm107_lifecycle(site: &core::ffi::CStr, sample: &(u64, u64, [u32; 18])) {
+        let (start, end, words) = sample;
+        unsafe { nv_rs_gm107_lifecycle(site.as_ptr(), *start, *end, words.as_ptr()) };
+    }
+
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
     /// MMU fault (`0x100e60`/`0x259c`) interrupt bits so subsequent runlists and unload
     /// see a clean PFIFO state.
@@ -2872,6 +2904,10 @@ impl LiveEngine {
                 return;
             }
             if i0 != 0 {
+                if p == 0 && self.gm107_first_publish && !self.gm107_first_pbdma_ack {
+                    self.gm107_first_pbdma_ack = true;
+                    Self::log_gm107_lifecycle(c"before_pbdma0_ack", &self.sample_gm107_lifecycle());
+                }
                 self.wr32(0x4_0108 + p * 0x2000, i0);
             }
             let i1 = self.rd32(0x4_0148 + p * 0x2000);
@@ -3732,6 +3768,10 @@ impl LiveEngine {
 
     #[inline(never)]
     pub fn deactivate(&mut self) {
+        let observe = self.active && self.gm107_first_publish && self.gm107_lifecycle_enabled();
+        if observe {
+            Self::log_gm107_lifecycle(c"teardown_enter", &self.sample_gm107_lifecycle());
+        }
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.restore_bar1_extended_pde1();
@@ -3843,6 +3883,9 @@ impl LiveEngine {
                 let _ = self.rd32(0x200);
                 unsafe { nv_rs_os_busy_us(20) };
             }
+            if observe {
+                Self::log_gm107_lifecycle(c"teardown_before_clear", &self.sample_gm107_lifecycle());
+            }
             self.clear_pfifo_pbdma_intrs();
             // Acknowledge any pending FIFO runlist/PGRAPH interrupts so PGRAPH can go idle.
             let rl_evt = self.rd32(0x2a00);
@@ -3907,6 +3950,9 @@ impl LiveEngine {
         self.rm_default_pdb = 0;
         if self.pascal_userd_bar1.is_none() {
             self.gpu_id = 0;
+        }
+        if observe {
+            Self::log_gm107_lifecycle(c"teardown_exit", &self.sample_gm107_lifecycle());
         }
         self.pci = core::ptr::null_mut();
     }
@@ -4493,6 +4539,8 @@ impl LiveEngine {
             EngineArchMode::Pascal(profile.id)
         };
         self.gm107_pbdma_sites = 0;
+        self.gm107_first_publish = false;
+        self.gm107_first_pbdma_ack = false;
         self.num_channels = profile.max_channels;
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
@@ -5631,7 +5679,11 @@ impl Engine for LiveEngine {
             self.observe_gm107_pbdma(Gm107PbdmaSite::BeforeRunlist, runlist);
         }
         self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
+        let first_publish = runlist == 0 && !self.gm107_first_publish && self.gm107_lifecycle_enabled();
+        let before = first_publish.then(|| self.sample_gm107_lifecycle());
         self.wr32(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries);
+        self.gm107_first_publish |= first_publish;
+        let after = first_publish.then(|| self.sample_gm107_lifecycle());
         // `_nv028101rm` (slot +0x1e0): wait for NV_PFIFO_ENG_RUNLIST(rl) PENDING (bit 20) to
         // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
         // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
@@ -5647,6 +5699,12 @@ impl Engine for LiveEngine {
                 break;
             }
             unsafe { nv_rs_os_busy_us(1) };
+        }
+        if let (Some(before), Some(after)) = (before, after) {
+            let settled = self.sample_gm107_lifecycle();
+            Self::log_gm107_lifecycle(c"before_publish", &before);
+            Self::log_gm107_lifecycle(c"after_publish", &after);
+            Self::log_gm107_lifecycle(c"after_pending_wait", &settled);
         }
         if cleared {
             self.runlist_pending[rl] = [false; 2];

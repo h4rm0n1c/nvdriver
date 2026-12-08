@@ -73,6 +73,7 @@ void nv_rs_gm107_pbdma_snapshot(const char *site, u32 id, u32 status_before,
                               u32 pending_after, u32 count, u32 sampled);
 void nv_rs_gm107_pbdma_unit(const char *site, u32 unit, u32 intr0, u32 enable0,
                           u32 intr1, u32 enable1, u32 channel_state);
+void nv_rs_gm107_lifecycle(const char *site, u64 start_ns, u64 end_ns, const u32 words[18]);
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);

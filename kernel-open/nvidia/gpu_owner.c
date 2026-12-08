@@ -591,6 +591,16 @@ void nv_rs_gm107_pbdma_unit(const char *site, u32 unit, u32 intr0, u32 enable0,
     pr_info("nvidia_rs: gm107_pbdma_unit site=%s unit=%u intr0=0x%x enable0=0x%x intr1=0x%x enable1=0x%x channel_state=0x%x\n",
             site, unit, intr0, enable0, intr1, enable1, channel_state);
 }
+void nv_rs_gm107_lifecycle(const char *site, u64 start_ns, u64 end_ns, const u32 words[18])
+{
+    pr_info("nvidia_rs: gm107_lifecycle site=%s start_ns=%llu end_ns=%llu "
+            "chstat=0x%x pmc_enable=0x%x gr0=0x%x ce2=0x%x gr_reset=0x%x fecs_reset=0x%x "
+            "gr_fifo=0x%x gr_intr=0x%x live=0x%x chid=0x%x gp_fetch=0x%x intr0=0x%x "
+            "enable0=0x%x intr1=0x%x fifo_intr=0x%x units=0x%x runlist0=0x%x chstat_end=0x%x\n",
+            site, start_ns, end_ns, words[0], words[1], words[2], words[3],
+            words[4], words[5], words[6], words[7], words[8], words[9], words[10],
+            words[11], words[12], words[13], words[14], words[15], words[16], words[17]);
+}
 #define NV_RS_MAX_RUNTIME_OWNERS 32
 static DEFINE_MUTEX(runtime_owner_lock);
 static struct nv_rs_gpu_owner *nv_rs_runtime_owners[NV_RS_MAX_RUNTIME_OWNERS];
