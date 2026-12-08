@@ -2711,7 +2711,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     level: u32,
     runtime: bool,
 ) -> Result<(), i32> {
-    use nv_rs_core::gpu::legacy_hal::{mmu_v2_pascal, pre_gsp_boot, MmioOp};
+    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
     let pci = lease.pci_token();
     unsafe {
@@ -2840,6 +2840,25 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let init_res: Result<u64, i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
+        // On the GTX 750 Ti, GR0 and CE2 share runlist 0. Enable CE2 before
+        // GR bring-up so that the first submission can use both engines.
+        if runtime && profile.id == ChipId::Gm107 && lease.device()? == 0x1380 {
+            const PMC_ENABLE_CE2: u32 = 1 << 21;
+            let enabled = guard.read(mc_load::PMC_ENABLE)?;
+            if enabled == u32::MAX || (enabled >> 20) == 0xbad {
+                return Err(-5);
+            }
+            if enabled & PMC_ENABLE_CE2 == 0 {
+                guard.write(mc_load::PMC_ENABLE, enabled | PMC_ENABLE_CE2)?;
+                let readback = guard.read(mc_load::PMC_ENABLE)?;
+                unsafe { nv_rs_os_busy_us(2) };
+                if readback == u32::MAX || (readback >> 20) == 0xbad
+                    || readback & PMC_ENABLE_CE2 == 0
+                {
+                    return Err(-5);
+                }
+            }
+        }
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
         //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
         //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
