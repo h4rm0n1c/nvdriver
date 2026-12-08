@@ -2288,11 +2288,13 @@ impl Nvd13Images {
 }
 
 /// NVD-20: the BAR0 guard as the shared sequences' register access; a failed access reads as all-ones and is counted.
+#[cfg(not(nv_rs_edu_guest))]
 struct Nvd20Guard<'a> {
     guard: &'a mut LockedGpuRegisters,
     errors: u32,
 }
 
+#[cfg(not(nv_rs_edu_guest))]
 impl crate::rmapi_engine::Nvd20Io for Nvd20Guard<'_> {
     fn rd(&mut self, addr: u32) -> u32 {
         match self.guard.read(addr) {
@@ -2314,6 +2316,7 @@ impl crate::rmapi_engine::Nvd20Io for Nvd20Guard<'_> {
 }
 
 /// NVD-20 (R2): GM107 graphics non-context init, after the GR reset and before the FECS/GPCCS load.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn nvd20_r2(guard: &mut LockedGpuRegisters, images: &Nvd13Images) {
     let mut io = Nvd20Guard { guard, errors: 0 };
@@ -2438,6 +2441,7 @@ fn nvd13_prepare(firmware: &Result<LoadedPack, firmware_pack::Error>) -> Option<
         lists[2].1 as u32,
         lists[3].1 as u32,
     );
+    #[cfg(not(nv_rs_edu_guest))]
     {
         let dst = unsafe { &mut *core::ptr::addr_of_mut!(crate::rmapi_engine::NVD20_LISTS) };
         dst.ready = false;
@@ -2651,6 +2655,7 @@ fn nvd13_boot_inner(guard: &mut LockedGpuRegisters, images: &Nvd13Images) -> Res
     );
     nvd13_log(0x34, a, b, c, d);
     // NVD-20 (R2): graphics non-context init before the falcons load (nouveau gf100_gr_init, then ctxctl).
+    #[cfg(not(nv_rs_edu_guest))]
     nvd20_r2(guard, images);
     // Load FECS data then code, GPCCS data then code (nouveau gf100_gr_init_fw).
     nvd13_load_dmem(guard, f, images.region(0))?;
