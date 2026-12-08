@@ -2840,21 +2840,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let init_res: Result<u64, i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
-        // On the GTX 750 Ti, GR0 and CE2 share runlist 0. Enable CE2 before
-        // GR bring-up so that the first submission can use both engines.
+        // On the GTX 750 Ti, CE0 serves runlist 4 and CE2 shares runlist 0
+        // with GR0. Enable both in hardware initialization order before GR.
         if runtime && profile.id == ChipId::Gm107 && lease.device()? == 0x1380 {
+            const PMC_ENABLE_CE0: u32 = 1 << 6;
             const PMC_ENABLE_CE2: u32 = 1 << 21;
-            let enabled = guard.read(mc_load::PMC_ENABLE)?;
-            if enabled == u32::MAX || (enabled >> 20) == 0xbad {
-                return Err(-5);
-            }
-            if enabled & PMC_ENABLE_CE2 == 0 {
-                guard.write(mc_load::PMC_ENABLE, enabled | PMC_ENABLE_CE2)?;
+            for mask in [PMC_ENABLE_CE0, PMC_ENABLE_CE2] {
+                let enabled = guard.read(mc_load::PMC_ENABLE)?;
+                if enabled == u32::MAX || (enabled >> 20) == 0xbad {
+                    return Err(-5);
+                }
+                if enabled & mask != 0 {
+                    continue;
+                }
+                guard.write(mc_load::PMC_ENABLE, enabled | mask)?;
                 let readback = guard.read(mc_load::PMC_ENABLE)?;
                 unsafe { nv_rs_os_busy_us(2) };
-                if readback == u32::MAX || (readback >> 20) == 0xbad
-                    || readback & PMC_ENABLE_CE2 == 0
-                {
+                if readback == u32::MAX || (readback >> 20) == 0xbad || readback & mask == 0 {
                     return Err(-5);
                 }
             }
