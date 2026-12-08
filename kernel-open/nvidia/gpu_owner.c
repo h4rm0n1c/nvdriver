@@ -577,6 +577,20 @@ void nv_rs_nvd9_log(u32 tag, u32 a, u32 b, u32 c, u32 d)
 {
     pr_info("nvidia_rs: NVD9 tag=%u a=0x%x b=0x%x c=0x%x d=0x%x\n", tag, a, b, c, d);
 }
+void nv_rs_gm107_pbdma_snapshot(const char *site, u32 id, u32 status_before,
+                              u32 enable, u32 pending, u32 status_after,
+                              u32 pending_after, u32 count, u32 sampled)
+{
+    pr_info("nvidia_rs: gm107_pbdma_snapshot site=%s id=%u status_before=0x%x enable=0x%x pending=0x%x status_after=0x%x pending_after=0x%x count=%u sampled=0x%x\n",
+            site, id, status_before, enable, pending, status_after,
+            pending_after, count, sampled);
+}
+void nv_rs_gm107_pbdma_unit(const char *site, u32 unit, u32 intr0, u32 enable0,
+                          u32 intr1, u32 enable1, u32 channel_state)
+{
+    pr_info("nvidia_rs: gm107_pbdma_unit site=%s unit=%u intr0=0x%x enable0=0x%x intr1=0x%x enable1=0x%x channel_state=0x%x\n",
+            site, unit, intr0, enable0, intr1, enable1, channel_state);
+}
 #define NV_RS_MAX_RUNTIME_OWNERS 32
 static DEFINE_MUTEX(runtime_owner_lock);
 static struct nv_rs_gpu_owner *nv_rs_runtime_owners[NV_RS_MAX_RUNTIME_OWNERS];

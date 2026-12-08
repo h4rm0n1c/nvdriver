@@ -6,7 +6,7 @@
 //! BAR0 PRAMIN window `0x1700` / `0x700000`, saving and restoring `0x1700`).
 use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
 use crate::kernel_vec::KernelVec;
-use core::ffi::c_void;
+use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 static NVD9_PTOP_DUMPED: AtomicBool = AtomicBool::new(false);
@@ -46,6 +46,14 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
     fn nv_rs_nvd9_log(tag: u32, a: u32, b: u32, c: u32, d: u32);
+    fn nv_rs_gm107_pbdma_snapshot(
+        site: *const c_char, id: u32, status_before: u32, enable: u32, pending: u32,
+        status_after: u32, pending_after: u32, count: u32, sampled: u32,
+    );
+    fn nv_rs_gm107_pbdma_unit(
+        site: *const c_char, unit: u32, intr0: u32, enable0: u32,
+        intr1: u32, enable1: u32, channel_state: u32,
+    );
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
@@ -1083,6 +1091,16 @@ struct PascalUserdBar1 {
     ready: bool,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy)]
+enum Gm107PbdmaSite {
+    FirstEnable,
+    BeforeRunlist,
+    AfterRunlist,
+    FirstClear,
+    FirstService,
+}
+
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     pub active: bool,
@@ -1113,6 +1131,7 @@ pub struct LiveEngine {
     pub runlist_active: u32,
     pub runlist_write_pos: u32,
     pub runlist_entries: u32,
+    gm107_pbdma_sites: u8,
     /// Active PRAMIN window saved value during `instance_begin`..`instance_end`.
     pub saved_pramin: u32,
     pub pramin_depth: u32,
@@ -1199,6 +1218,7 @@ impl LiveEngine {
             runlist_active: 0,
             runlist_write_pos: 0,
             runlist_entries: 0,
+            gm107_pbdma_sites: 0,
             saved_pramin: 0,
             pramin_depth: 0,
             gr_ctx_sizes: [ContextBuffer {
@@ -2779,14 +2799,73 @@ impl LiveEngine {
         false
     }
 
+    /// One read-only snapshot per site, on the GM107 comparison build.
+    #[inline(never)]
+    fn observe_gm107_pbdma(&mut self, site: Gm107PbdmaSite, id: u32) {
+        let flag = 1 << site as u8;
+        if !matches!(self.arch_mode, EngineArchMode::Maxwell(ChipId::Gm107))
+            || self.gm107_pbdma_sites & flag != 0 || self.pci.is_null()
+        {
+            return;
+        }
+        self.gm107_pbdma_sites |= flag;
+        let site = match site {
+            Gm107PbdmaSite::FirstEnable => c"first_enable",
+            Gm107PbdmaSite::BeforeRunlist => c"before_runlist",
+            Gm107PbdmaSite::AfterRunlist => c"after_runlist",
+            Gm107PbdmaSite::FirstClear => c"first_clear",
+            Gm107PbdmaSite::FirstService => c"first_service",
+        }.as_ptr();
+        let status_before = self.rd32(0x2100);
+        let enable = self.rd32(0x2140);
+        let pending = self.rd32(0x25a0);
+        // GM107 exposes two PBDMA units.
+        const PBDMA_UNITS: usize = 2;
+        let mut units = [core::mem::MaybeUninit::<[u32; 5]>::uninit(); PBDMA_UNITS];
+        let mut sampled = 0;
+        if status_before != u32::MAX && pending != u32::MAX && status_before & 0x2000_0000 != 0
+        {
+            for (unit, values) in units.iter_mut().enumerate() {
+                let bit = 1 << unit;
+                if pending & bit == 0 {
+                    continue;
+                }
+                let offset = 0x2000 * unit as u64;
+                values.write([
+                    self.rd32(0x40108 + offset),
+                    self.rd32(0x4010c + offset),
+                    self.rd32(0x40148 + offset),
+                    self.rd32(0x4014c + offset),
+                    self.rd32(0x3080 + 4 * unit as u64),
+                ]);
+                sampled |= bit;
+            }
+        }
+        let pending_after = self.rd32(0x25a0);
+        let status_after = self.rd32(0x2100);
+        unsafe {
+            nv_rs_gm107_pbdma_snapshot(
+                site, id, status_before, enable, pending, status_after, pending_after, PBDMA_UNITS as u32, sampled,
+            );
+            for (unit, values) in units.iter().enumerate() {
+                if sampled & (1 << unit) != 0 {
+                    // The sample bit is set only after writing every word.
+                    let &[intr0, enable0, intr1, enable1, channel_state] = values.assume_init_ref();
+                    nv_rs_gm107_pbdma_unit(site, unit as u32, intr0, enable0, intr1, enable1, channel_state);
+                }
+            }
+        }
+    }
+
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
     /// MMU fault (`0x100e60`/`0x259c`) interrupt bits so subsequent runlists and unload
     /// see a clean PFIFO state.
     #[inline(never)]
-    fn clear_pfifo_pbdma_intrs(&self) {
+    fn clear_pfifo_pbdma_intrs(&mut self) {
         if self.pci.is_null() {
             return;
         }
+        self.observe_gm107_pbdma(Gm107PbdmaSite::FirstClear, 0);
         for p in 0..14u64 {
             let i0 = self.rd32(0x4_0108 + p * 0x2000);
             if i0 == u32::MAX {
@@ -4413,6 +4492,7 @@ impl LiveEngine {
         } else {
             EngineArchMode::Pascal(profile.id)
         };
+        self.gm107_pbdma_sites = 0;
         self.num_channels = profile.max_channels;
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
@@ -4838,6 +4918,7 @@ impl LiveEngine {
         if fifo == u32::MAX {
             return;
         }
+        self.observe_gm107_pbdma(Gm107PbdmaSite::FirstService, 0);
         if (fifo & 0x4000_0000) != 0 {
             let rl_evt = self.rd32(0x2a00);
             if rl_evt != 0 && rl_evt != u32::MAX {
@@ -5302,6 +5383,7 @@ impl Engine for LiveEngine {
 
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         self.record_channel(channel);
+        self.observe_gm107_pbdma(Gm107PbdmaSite::FirstEnable, channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
@@ -5545,6 +5627,9 @@ impl Engine for LiveEngine {
         let idx = usize::from(self.runlist_flip[rl]);
         let buf = self.runlist_bufs[rl][idx];
         self.flush_bus();
+        if runlist == 0 {
+            self.observe_gm107_pbdma(Gm107PbdmaSite::BeforeRunlist, runlist);
+        }
         self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
         self.wr32(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries);
         // `_nv028101rm` (slot +0x1e0): wait for NV_PFIFO_ENG_RUNLIST(rl) PENDING (bit 20) to
@@ -5573,6 +5658,9 @@ impl Engine for LiveEngine {
             let intr = self.rd32(0x2100);
             let bind = self.rd32(0x252c);
             unsafe { nv_rs_nvd9_log(21, runlist | ((cleared as u32) << 8), state, intr, bind) };
+        }
+        if runlist == 0 {
+            self.observe_gm107_pbdma(Gm107PbdmaSite::AfterRunlist, runlist);
         }
         self.runlist_flip[rl] ^= 1;
         if cleared {
