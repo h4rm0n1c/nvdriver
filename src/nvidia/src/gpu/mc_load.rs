@@ -50,6 +50,9 @@ pub fn load<I: Io>(io: &mut I, inputs: Inputs) -> Result<NvStatus, NvStatus> {
 }
 
 /// Release both GTX 750 Ti copy engines in the observed GM107 bring-up order.
+///
+/// If CE0 latches and CE2 fails, bring-up stops with CE0 enabled. A retry reads
+/// PMC_ENABLE again and enables only the copy engines whose bits are clear.
 pub fn enable_gm107_copy_engines(io: &mut impl Io) -> Result<(), NvStatus> {
     for mask in [GM107_CE0_ENABLE, GM107_CE2_ENABLE] {
         let enabled = read_pmc_enable(io)?;
@@ -153,6 +156,46 @@ mod tests {
         assert_eq!(
             model.trace,
             ["r:200:f011312c", "w:200:f011316c", "r:200:f011312c", "t:2"]
+        );
+    }
+
+    #[test]
+    fn gm107_copy_engine_enable_resumes_after_ce2_does_not_latch() {
+        let mut model = Model {
+            reads: std::vec![0xf011_312c, 0xf011_316c, 0xf011_316c, 0xf011_316c],
+            trace: Vec::new(),
+            fail_delay: false,
+        };
+        assert_eq!(
+            enable_gm107_copy_engines(&mut model),
+            Err(PMC_ACCESS_FAILED)
+        );
+        assert_eq!(
+            model.trace,
+            [
+                "r:200:f011312c",
+                "w:200:f011316c",
+                "r:200:f011316c",
+                "t:2",
+                "r:200:f011316c",
+                "w:200:f031316c",
+                "r:200:f011316c",
+                "t:2",
+            ]
+        );
+
+        model.trace.clear();
+        model.reads = std::vec![0xf011_316c, 0xf011_316c, 0xf031_316c];
+        assert_eq!(enable_gm107_copy_engines(&mut model), Ok(()));
+        assert_eq!(
+            model.trace,
+            [
+                "r:200:f011316c",
+                "r:200:f011316c",
+                "w:200:f031316c",
+                "r:200:f031316c",
+                "t:2",
+            ]
         );
     }
 
