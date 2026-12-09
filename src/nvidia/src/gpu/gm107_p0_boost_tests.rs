@@ -467,3 +467,88 @@ fn bus_error_and_unrecognized_baseline_fail_closed() {
     );
     assert_eq!(io.write_count, 0);
 }
+
+// Stock `_nv020801rm` Unicorn replay (check-stock-clock.py with extra entry states)
+// from native entry states with different latched N, limits and detector scale.
+// Only the GPC writes that differ from INITIAL_WRITES are listed, by index.
+const ENTRY_LATCHED_21408: (&[(u32, u32)], &[(usize, u32, u32)]) = (
+    &[
+        (0x137004, 0x21408),
+        (0x13701c, 0x41001c14),
+        (0x137010, 0xe19),
+        (0x1328a0, 0x1010014),
+    ],
+    &[
+        (4, 0x137004, 0x21408),
+        (5, 0x13701c, 0x41001c14),
+        (7, 0x137010, 0xe19),
+        (18, 0x137004, 0x11408),
+        (22, 0x13701c, 0x41401c14),
+        (25, 0x13701c, 0xc1401c14),
+        (27, 0x13701c, 0x41401c14),
+        (28, 0x13701c, 0x41001c14),
+    ],
+);
+const ENTRY_LATCHED_N_ONLY: (&[(u32, u32)], &[(usize, u32, u32)]) = (
+    &[
+        (0x137004, 0x21408),
+        (0x13701c, 0x41001c14),
+        (0x1328a0, 0x1010014),
+    ],
+    &[
+        (4, 0x137004, 0x21408),
+        (5, 0x13701c, 0x41001c14),
+        (18, 0x137004, 0x11408),
+        (22, 0x13701c, 0x41401c14),
+        (25, 0x13701c, 0xc1401c14),
+        (27, 0x13701c, 0x41401c14),
+        (28, 0x13701c, 0x41001c14),
+    ],
+);
+const ENTRY_SCALE_ONLY: (&[(u32, u32)], &[(usize, u32, u32)]) =
+    (&[(0x137010, 0xe19)], &[(7, 0x137010, 0xe19)]);
+
+#[test]
+fn latched_entry_states_match_the_stock_transition() {
+    for (entry, differences) in [ENTRY_LATCHED_21408, ENTRY_LATCHED_N_ONLY, ENTRY_SCALE_ONLY] {
+        let mut io = Io::default();
+        for &(offset, value) in entry {
+            io.regs.insert(offset, value);
+        }
+        let mut expected = INITIAL_WRITES.to_vec();
+        for &(at, offset, value) in differences {
+            assert_eq!(expected[at].0, offset);
+            expected[at].1 = value;
+        }
+        let _saved = run(&mut io).unwrap();
+        let writes: Vec<_> = io
+            .events
+            .iter()
+            .filter_map(|event| match *event {
+                Event::Write(offset, value) => Some((offset, value)),
+                Event::Read(..) => None,
+            })
+            .collect();
+        assert_eq!(writes, expected);
+        assert_eq!(io.regs[&GPC_COEFF], 0x12408);
+    }
+}
+
+#[test]
+fn latched_target_n_and_other_m_are_refused_before_any_write() {
+    for coeff in [0x12408, 0x22408, 0x21209] {
+        let mut io = Io::default();
+        io.regs.insert(GPC_COEFF, coeff);
+        assert!(matches!(
+            run(&mut io),
+            Err(BoostError::Preflight(ClockError::Readback {
+                offset: GPC_COEFF,
+                ..
+            }))
+        ));
+        assert!(!io
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Write(..))));
+    }
+}
