@@ -3290,7 +3290,7 @@ impl LiveEngine {
         use nv_rs_core::mmu::bar1_setup::BIND_STATUS;
 
         for _ in 0..1000 {
-            let Some(word) = self.read_pascal_register(BIND_STATUS) else {
+            let Some(word) = self.read_pri_register(BIND_STATUS) else {
                 return false;
             };
             if word & 3 == 0 {
@@ -3325,8 +3325,8 @@ impl LiveEngine {
 
         self.pascal_userd_bar1.is_some_and(|binding| {
             self.wait_pascal_bar1_bind()
-                && self.read_pascal_register(BAR1_BLOCK) == Some(binding.previous_block)
-                && self.read_pascal_register(BAR1_USERD_BASE) == Some(binding.previous_userd)
+                && self.read_pri_register(BAR1_BLOCK) == Some(binding.previous_block)
+                && self.read_pri_register(BAR1_USERD_BASE) == Some(binding.previous_userd)
         })
     }
 
@@ -3336,7 +3336,7 @@ impl LiveEngine {
             .then_some(value)
     }
 
-    fn read_pascal_register(&self, reg: u32) -> Option<u32> {
+    fn read_pri_register(&self, reg: u32) -> Option<u32> {
         self.read_pci_checked(u64::from(reg))
             .filter(|&value| value != u32::MAX && value >> 20 != 0xbad)
     }
@@ -3354,7 +3354,7 @@ impl LiveEngine {
     fn flush_pascal_bar1(&self) -> Result<(), i32> {
         self.write_pascal_register(BUS_FLUSH_REG, 1)?;
         for _ in 0..10_000 {
-            let value = self.read_pascal_register(BUS_FLUSH_REG as u32).ok_or(-5)?;
+            let value = self.read_pri_register(BUS_FLUSH_REG as u32).ok_or(-5)?;
             if value & 3 == 0 {
                 return Ok(());
             }
@@ -3364,18 +3364,18 @@ impl LiveEngine {
 
     #[inline(never)]
     fn pramin_read32_checked(&self, phys: u64) -> Option<u32> {
-        let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32)?;
+        let saved = self.read_pri_register(PRAMIN_WIN_REG as u32)?;
         let window = (phys >> 16) as u32;
         let word = self.write_pascal_register(PRAMIN_WIN_REG, window).ok()
-            .filter(|_| self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(window))
+            .filter(|_| self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(window))
             .and_then(|_| self.read_pci_checked(PRAMIN_BASE + (phys & 0xffff)));
         self.write_pascal_register(PRAMIN_WIN_REG, saved).ok()?;
-        (self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
+        (self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
     }
 
     #[inline(never)]
     fn pramin_zero_pascal_checked(&self, phys: u64, bytes: u64) -> Result<(), i32> {
-        let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
+        let saved = self.read_pri_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
         let result = (|| {
             let mut selected = None;
             for offset in (0..bytes).step_by(4) {
@@ -3383,7 +3383,7 @@ impl LiveEngine {
                 let window = (address >> 16) as u32;
                 if selected != Some(window) {
                     self.write_pascal_register(PRAMIN_WIN_REG, window)?;
-                    if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(window) {
+                    if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(window) {
                         return Err(-5);
                     }
                     selected = Some(window);
@@ -3393,7 +3393,7 @@ impl LiveEngine {
             Ok(())
         })();
         self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
-        if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(saved) {
+        if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(saved) {
             return Err(-5);
         }
         result
@@ -3403,7 +3403,7 @@ impl LiveEngine {
     fn wait_pascal_mmu(&self, mask: u32) -> Result<(), i32> {
         for _ in 0..10_000 {
             let state = self
-                .read_pascal_register(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL)
+                .read_pri_register(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL)
                 .ok_or(-5)?;
             if state & mask != 0 {
                 return Ok(());
@@ -3450,9 +3450,9 @@ impl LiveEngine {
         use nv_rs_core::mmu::{bar1_setup::BAR1_BLOCK, ramin};
 
         let reg = u64::from(BAR1_BLOCK);
-        let previous = self.read_pascal_register(BAR1_BLOCK).ok_or(-5)?;
+        let previous = self.read_pri_register(BAR1_BLOCK).ok_or(-5)?;
         let userd_reg = u64::from(nv_rs_core::fifo::load::BAR1_USERD_BASE);
-        let previous_userd = self.read_pascal_register(userd_reg as u32).ok_or(-5)?;
+        let previous_userd = self.read_pri_register(userd_reg as u32).ok_or(-5)?;
         if self.pascal_userd_bar1.is_some()
             || previous & (1 << 31) != 0
             || previous_userd & (1 << 28) != 0
@@ -3539,7 +3539,7 @@ impl LiveEngine {
         });
         let result = (|| {
             self.write_pascal_register(reg, bind)?;
-            if !self.wait_pascal_bar1_bind() || self.read_pascal_register(BAR1_BLOCK) != Some(bind) {
+            if !self.wait_pascal_bar1_bind() || self.read_pri_register(BAR1_BLOCK) != Some(bind) {
                 return Err(-5);
             }
             let invalidate = self.invalidate_pascal_bar1(table);
@@ -3579,7 +3579,7 @@ impl LiveEngine {
             return Err(error);
         }
         if self.write_pascal_register(userd_reg, userd).is_err()
-            || self.read_pascal_register(userd_reg as u32) != Some(userd)
+            || self.read_pri_register(userd_reg as u32) != Some(userd)
         {
             self.restore_pascal_userd_bar1()?;
             return Err(-5);
@@ -3625,8 +3625,8 @@ impl LiveEngine {
         let binding = self.pascal_userd_bar1?;
         (self.active
             && binding.ready
-            && self.read_pascal_register(BAR1_BLOCK) == Some(binding.programmed_block)
-            && self.read_pascal_register(BAR1_USERD_BASE) == Some(binding.programmed_userd))
+            && self.read_pri_register(BAR1_BLOCK) == Some(binding.programmed_block)
+            && self.read_pri_register(BAR1_USERD_BASE) == Some(binding.programmed_userd))
             .then_some(binding)
     }
 
@@ -3655,8 +3655,8 @@ impl LiveEngine {
         if !matches!(chip, ChipId::Gp100 | ChipId::Gp104) {
             return Ok(());
         }
-        let pmc = self.read_pascal_register(PMC_ENABLE).ok_or(-5)?;
-        if pmc & PMC_ENABLE_PFIFO == 0 || self.read_pascal_register(PFIFO_INTR).is_none() {
+        let pmc = self.read_pri_register(PMC_ENABLE).ok_or(-5)?;
+        if pmc & PMC_ENABLE_PFIFO == 0 || self.read_pri_register(PFIFO_INTR).is_none() {
             return Err(-95);
         }
         let bytes = (u64::from(self.num_channels) * nv_rs_core::fifo::USERD_BYTES as u64)
@@ -4108,10 +4108,10 @@ impl LiveEngine {
             self.clear_pfifo_pbdma_intrs();
         }
         for _ in 0..64 {
-            let gr_intr = self.rd32(0x40_0100);
-            if gr_intr == 0 || gr_intr == u32::MAX {
+            // A successful BAR read can still return a PRI error word.
+            let Some(gr_intr) = self.read_pri_register(0x40_0100).filter(|&value| value != 0) else {
                 break;
-            }
+            };
             if (gr_intr & 0x10) != 0 {
                 let trap_addr = self.rd32(0x40_0704);
                 let trap_data = self.rd32(0x40_0708);

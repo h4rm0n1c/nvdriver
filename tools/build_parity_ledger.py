@@ -826,16 +826,16 @@ def _extract_balanced_brace_body(text: str, start_idx: int) -> str | None:
     return None
 
 
-def _pascal_helper_guards_bus_loss(clean_file: str) -> bool:
-    """Verify fn read_pascal_register in the same file filters out u32::MAX / 0xffff_ffff."""
-    m = re.search(r"\bfn\s+read_pascal_register\b[^{]*\{", clean_file)
+def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
+    """Verify fn read_pri_register in the same file filters out u32::MAX / 0xffff_ffff."""
+    m = re.search(r"\bfn\s+read_pri_register\b[^{]*\{", clean_file)
     if not m:
         return False
     body = _extract_balanced_brace_body(clean_file, m.end() - 1)
     return bool(body and re.search(r"!=\s*(?:u32::MAX|0x[fF]{4}_?[fF]{4})\b", body))
 
 
-def _has_verified_bus_loss_exit(loop_body: str, pascal_helper_ok: bool) -> bool:
+def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
     """Verify the comment-stripped loop body checks an MMIO read against u32::MAX / 0xffff_ffff and exits."""
     # 1. Explicit comparison against u32::MAX / 0xffff_ffff / 0xffffffff inside an `if`
     #    whose consequent exits via `return` or `break` (not `unwrap_or(u32::MAX)` or comments).
@@ -846,16 +846,16 @@ def _has_verified_bus_loss_exit(loop_body: str, pascal_helper_ok: bool) -> bool:
         then_body = _extract_balanced_brace_body(loop_body, m.end() - 1)
         if then_body and re.search(r"\b(?:return|break)\b", then_body):
             return True
-    # 2. Checked helper read_pascal_register() that filters u32::MAX -> None, with
+    # 2. Checked helper read_pri_register() that filters u32::MAX -> None, with
     #    immediate early exit on None (`let Some(...) = ... else { return ... }` or `.ok_or(...)?`).
-    if pascal_helper_ok and "read_pascal_register(" in loop_body:
+    if pri_helper_ok and "read_pri_register(" in loop_body:
         if re.search(
-            r"read_pascal_register\([^)]*\)\s*(?:\.\s*ok_or\([^)]*\)\s*\?|\?\s*;)",
+            r"read_pri_register\([^)]*\)\s*(?:\.\s*ok_or\([^)]*\)\s*\?|\?\s*;)",
             loop_body,
         ):
             return True
         if re.search(
-            r"\blet\s+Some\([^)]*\)\s*=\s*[^;]*read_pascal_register\([^)]*\)\s*else\s*\{[^}]*\b(?:return|break)\b",
+            r"\blet\s+Some\([^)]*\)\s*=\s*[^;]*read_pri_register\([^)]*\)\s*else\s*\{[^}]*\b(?:return|break)\b",
             loop_body,
         ):
             return True
@@ -872,11 +872,11 @@ def audit_mmio_bus_loss_guards() -> list[dict]:
         "nv_rs_os_busy_us",
         "udelay",
     )
-    read_hints = ("read32(", "rd32(", "bar0_read(", "read_pascal_register(")
+    read_hints = ("read32(", "rd32(", "bar0_read(", "read_pri_register(")
     for p in sorted((ROOT / "src" / "nvidia" / "kernel").glob("*.rs")):
         raw = p.read_text()
         clean = strip_rust_comments(raw)
-        pascal_helper_ok = _pascal_helper_guards_bus_loss(clean)
+        pri_helper_ok = _pri_helper_guards_bus_loss(clean)
         for m in re.finditer(r"\bfor\s+_\s+in\s+0\.\.[^\n{]*\{", clean):
             line_no = clean.count("\n", 0, m.start()) + 1
             loop_header = m.group(0)
@@ -888,7 +888,7 @@ def audit_mmio_bus_loss_guards() -> list[dict]:
                 continue
             if not any(h in full_loop for h in poll_hints):
                 continue
-            guarded = _has_verified_bus_loss_exit(body, pascal_helper_ok)
+            guarded = _has_verified_bus_loss_exit(body, pri_helper_ok)
             entries.append(
                 {
                     "id": f"{p.name}:L{line_no}",
