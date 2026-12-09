@@ -1,6 +1,7 @@
 #!/bin/bash
 # The handoff's full validation list. Prints one PASS/FAIL/SKIP line per step; logs go
-# to target/validate-logs/. Exit status is nonzero if any step failed.
+# to target/validate-logs/. A strict ledger failure stops before compilation.
+# Exit status is nonzero if any step failed.
 # Pass --offline (or NV_RS_SKIP_LIVE=1) to skip the host-kernel `run_live_control.py` step.
 cd "$(dirname "$0")/.." || exit 2
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -46,6 +47,12 @@ optional_step() {
         rc=1
     fi
 }
+STOCK_KMODS_DIR=${NV_RS_STOCK_KMODS_DIR:-target/stock-580-kmods}
+if [ -f "$STOCK_KMODS_DIR/nvidia/nv-kernel.o_binary" ]; then
+    step parity_ledger_strict python3 tools/build_parity_ledger.py --strict --check || exit "$rc"
+else
+    echo "SKIP parity_ledger_strict (stock 580.178.04 binaries not present in $STOCK_KMODS_DIR)"
+fi
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
@@ -66,12 +73,6 @@ for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.
 step modules make modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
-STOCK_KMODS_DIR=${NV_RS_STOCK_KMODS_DIR:-target/stock-580-kmods}
-if [ -f "$STOCK_KMODS_DIR/nvidia/nv-kernel.o_binary" ]; then
-    step parity_ledger_strict python3 tools/build_parity_ledger.py --strict --check
-else
-    echo "SKIP parity_ledger_strict (stock 580.178.04 binaries not present in $STOCK_KMODS_DIR)"
-fi
 optional_step gsp_620_headers python3 tools/oracle_gsp_620.py
 optional_step gp106_oracles bash tools/gp106/check.sh all
 skip_step() {
