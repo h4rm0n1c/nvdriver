@@ -293,8 +293,8 @@ def audit_rm_controls_userspace(
     dispatched_cmds: set[int],
     stock_dir: pathlib.Path,
     open_gpu_ctrl: pathlib.Path,
-    libcuda_path: pathlib.Path,
-    libnvml_path: pathlib.Path,
+    libcuda: bytes,
+    libnvml: bytes,
 ) -> list[dict]:
     server_rs = strip_rust_comments(
         (ROOT / "src" / "nvidia" / "src" / "rmapi" / "server.rs").read_text()
@@ -320,8 +320,8 @@ def audit_rm_controls_userspace(
 
     nv_kernel = (stock_dir / "nvidia" / "nv-kernel.o_binary").read_bytes()
     lib_bytes = [
-        ("cuda", libcuda_path.read_bytes()),
-        ("nvml", libnvml_path.read_bytes()),
+        ("cuda", libcuda),
+        ("nvml", libnvml),
     ]
 
     # Controls verified absent from stock 580 kernel RM exported tables (userspace-RMAPI-lib-only
@@ -1491,8 +1491,10 @@ def main() -> int:
             print(f"  - {item}", file=sys.stderr)
         return 2
 
+    # Hash and audit the same bytes, so a file changed after the check is never used.
+    userspace = {name: path.read_bytes() for name, path in userspace_paths.items()}
     for name, path in userspace_paths.items():
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest = hashlib.sha256(userspace[name]).hexdigest()
         if digest != USERSPACE_SHA256[name]:
             print(
                 f"ERROR: {path} has SHA-256 {digest}; expected {USERSPACE_SHA256[name]} "
@@ -1509,8 +1511,8 @@ def main() -> int:
             dispatched_cmds,
             args.stock_dir,
             open_gpu_ctrl,
-            userspace_paths["libcuda.so.580.178.04"],
-            userspace_paths["libnvidia-ml.so.580.178.04"],
+            userspace["libcuda.so.580.178.04"],
+            userspace["libnvidia-ml.so.580.178.04"],
         )
         + audit_rm_classes()
         + audit_gsp_rm_rpcs(args.open_gpu_root)
