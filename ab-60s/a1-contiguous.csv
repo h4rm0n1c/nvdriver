@@ -1,0 +1,13 @@
+metric,allocation,bytes,stride,sample,seconds,value
+# allocation=device bytes=67108864 va=0x501ce0000
+read_gb_s,device,67108864,0,0,0.007311292,9.1788
+read_gb_s,device,67108864,0,1,0.007295346,9.1989
+read_gb_s,device,67108864,0,2,0.007291764,9.2034
+read_gb_s,device,67108864,0,3,0.007294565,9.1998
+read_gb_s,device,67108864,0,4,0.007292655,9.2023
+# allocation=device bytes=1073741824 va=0x501ce0000
+read_gb_s,device,1073741824,0,0,0.116391034,9.2253
+read_gb_s,device,1073741824,0,1,0.116470090,9.2190
+read_gb_s,device,1073741824,0,2,0.116559448,9.2120
+read_gb_s,device,1073741824,0,3,0.116576343,9.2106
+read_gb_s,device,1073741824,0,4,0.116458332,9.2200

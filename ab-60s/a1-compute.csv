@@ -1,0 +1,11 @@
+metric,allocation,bytes,stride,sample,seconds,value
+gflops,device,0,0,0,0.004691798,457.7102
+sm_mhz,device,0,0,0,0.049405737,404.8121
+gflops,device,0,0,1,0.004691315,457.7573
+sm_mhz,device,0,0,1,0.049403763,404.8285
+gflops,device,0,0,2,0.004693870,457.5081
+sm_mhz,device,0,0,2,0.049402140,404.8420
+gflops,device,0,0,3,0.004692312,457.6601
+sm_mhz,device,0,0,3,0.049406063,404.8097
+gflops,device,0,0,4,0.004692468,457.6448
+sm_mhz,device,0,0,4,0.049402466,404.8392

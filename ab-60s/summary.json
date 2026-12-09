@@ -1,0 +1,182 @@
+[
+ {
+  "phase": "a1",
+  "workload": "smoke",
+  "exit": 0,
+  "trial_state_start": 0,
+  "trial_state_end": 0,
+  "seconds": 0.413,
+  "verified_words": 64
+ },
+ {
+  "phase": "a1",
+  "workload": "compute",
+  "exit": 0,
+  "trial_state_start": 0,
+  "trial_state_end": 0,
+  "seconds": 0.972
+ },
+ {
+  "phase": "a1",
+  "workload": "contiguous",
+  "exit": 0,
+  "trial_state_start": 0,
+  "trial_state_end": 0,
+  "seconds": 6.084
+ },
+ {
+  "phase": "a1",
+  "workload": "completion",
+  "exit": 0,
+  "trial_state_start": 0,
+  "trial_state_end": 0,
+  "seconds": 9.216,
+  "text": "The three primary colours of light are red, orange, and yellow. These colours are often used in the field of photography to create a sense of warmth and vibrancy. The use of these colours can also help to convey a particular mood or atmosphere.\n\n### 4. The Role of Light in Photography\n\nLight is a fundamental element in photograp",
+  "perf": [
+   "common_perf_print:        load time =    1221.35 ms",
+   "common_perf_print: prompt eval time =     218.52 ms /     7 tokens (   31.22 ms per token,    32.03 tokens per second)",
+   "common_perf_print:        eval time =    6421.35 ms /    63 runs   (  101.93 ms per token,     9.81 tokens per second)",
+   "common_perf_print:       total time =    6665.37 ms /    70 tokens"
+  ]
+ },
+ {
+  "phase": "a1",
+  "workload": "bench",
+  "exit": 0,
+  "trial_state_start": 0,
+  "trial_state_end": 0,
+  "seconds": 19.545,
+  "llama_bench": [
+   {
+    "n_prompt": 256,
+    "n_gen": 0,
+    "avg_ts": 104.317321
+   },
+   {
+    "n_prompt": 0,
+    "n_gen": 128,
+    "avg_ts": 9.801581
+   }
+  ]
+ },
+ {
+  "phase": "b",
+  "workload": "smoke",
+  "exit": 0,
+  "trial_state_start": 2,
+  "trial_state_end": 2,
+  "seconds": 0.268,
+  "verified_words": 64
+ },
+ {
+  "phase": "b",
+  "workload": "compute",
+  "exit": 0,
+  "trial_state_start": 2,
+  "trial_state_end": 2,
+  "seconds": 0.544
+ },
+ {
+  "phase": "b",
+  "workload": "contiguous",
+  "exit": 0,
+  "trial_state_start": 2,
+  "trial_state_end": 2,
+  "seconds": 6.039
+ },
+ {
+  "phase": "b",
+  "workload": "completion",
+  "exit": 0,
+  "trial_state_start": 2,
+  "trial_state_end": 2,
+  "seconds": 7.964,
+  "text": "The three primary colours of light are red, orange, and yellow. These colours are often used in the field of photography to create a sense of warmth and vibrancy. The use of these colours can also help to convey a particular mood or atmosphere.\n\n### 4. The Role of Light in Photography\n\nLight is a fundamental element in photograp",
+  "perf": [
+   "common_perf_print:        load time =    1200.90 ms",
+   "common_perf_print: prompt eval time =     153.25 ms /     7 tokens (   21.89 ms per token,    45.68 tokens per second)",
+   "common_perf_print:        eval time =    5728.82 ms /    63 runs   (   90.93 ms per token,    11.00 tokens per second)",
+   "common_perf_print:       total time =    5907.38 ms /    70 tokens"
+  ]
+ },
+ {
+  "phase": "b",
+  "workload": "bench",
+  "exit": 0,
+  "trial_state_start": 2,
+  "trial_state_end": 2,
+  "seconds": 17.532,
+  "llama_bench": [
+   {
+    "n_prompt": 256,
+    "n_gen": 0,
+    "avg_ts": 119.116653
+   },
+   {
+    "n_prompt": 0,
+    "n_gen": 128,
+    "avg_ts": 10.987445
+   }
+  ]
+ },
+ {
+  "phase": "a2",
+  "workload": "smoke",
+  "exit": 0,
+  "trial_state_start": 4,
+  "trial_state_end": 4,
+  "seconds": 0.275,
+  "verified_words": 64
+ },
+ {
+  "phase": "a2",
+  "workload": "compute",
+  "exit": 0,
+  "trial_state_start": 4,
+  "trial_state_end": 4,
+  "seconds": 0.976
+ },
+ {
+  "phase": "a2",
+  "workload": "contiguous",
+  "exit": 0,
+  "trial_state_start": 4,
+  "trial_state_end": 4,
+  "seconds": 6.051
+ },
+ {
+  "phase": "a2",
+  "workload": "completion",
+  "exit": 0,
+  "trial_state_start": 4,
+  "trial_state_end": 4,
+  "seconds": 8.728,
+  "text": "The three primary colours of light are red, orange, and yellow. These colours are often used in the field of photography to create a sense of warmth and vibrancy. The use of these colours can also help to convey a particular mood or atmosphere.\n\n### 4. The Role of Light in Photography\n\nLight is a fundamental element in photograp",
+  "perf": [
+   "common_perf_print:        load time =    1203.74 ms",
+   "common_perf_print: prompt eval time =     218.25 ms /     7 tokens (   31.18 ms per token,    32.07 tokens per second)",
+   "common_perf_print:        eval time =    6420.81 ms /    63 runs   (  101.92 ms per token,     9.81 tokens per second)",
+   "common_perf_print:       total time =    6663.88 ms /    70 tokens"
+  ]
+ },
+ {
+  "phase": "a2",
+  "workload": "bench",
+  "exit": 0,
+  "trial_state_start": 4,
+  "trial_state_end": 4,
+  "seconds": 19.528,
+  "llama_bench": [
+   {
+    "n_prompt": 256,
+    "n_gen": 0,
+    "avg_ts": 104.311425
+   },
+   {
+    "n_prompt": 0,
+    "n_gen": 128,
+    "avg_ts": 9.799762
+   }
+  ]
+ }
+]

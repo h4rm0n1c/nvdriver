@@ -1,0 +1,43 @@
+--- a/gm107-perf.cpp	2026-12-06 06:20:15.906920083 +0800
++++ b/gm107-perf.cpp	2026-12-10 05:25:42.889860152 +0800
+@@ -122,7 +122,7 @@
+     }
+ }
+ 
+-void memory(CUmodule module, CUdeviceptr out, bool managed) {
++void memory(CUmodule module, CUdeviceptr out, bool managed, bool sparse_pass) {
+     const char *kind = managed ? "managed" : "device";
+     const auto fill = kernel(module, "fill_words");
+     const auto contiguous = kernel(module, "contiguous_read");
+@@ -156,6 +156,8 @@
+         }
+ 
+         for (unsigned stride_bytes : {4096u, 131072u}) {
++            if (!sparse_pass)
++                break;
+             unsigned stride = stride_bytes / sizeof(unsigned);
+             unsigned reads = bytes / stride_bytes;
+             unsigned slot_mask = reads - 1;
+@@ -210,8 +212,9 @@
+ 
+ int main(int argc, char **argv) {
+     if (argc != 3 || (std::strcmp(argv[2], "compute") && std::strcmp(argv[2], "device") &&
+-                      std::strcmp(argv[2], "managed") && std::strcmp(argv[2], "sweep"))) {
+-        std::fprintf(stderr, "Usage: %s KERNEL.cubin compute|device|managed|sweep\n", argv[0]);
++                      std::strcmp(argv[2], "managed") && std::strcmp(argv[2], "sweep") &&
++                      std::strcmp(argv[2], "contiguous"))) {
++        std::fprintf(stderr, "Usage: %s KERNEL.cubin compute|device|contiguous|managed|sweep\n", argv[0]);
+         return 2;
+     }
+     std::setvbuf(stdout, nullptr, _IOLBF, 0);
+@@ -247,7 +250,9 @@
+     } else if (std::strcmp(argv[2], "managed") == 0 && !managed) {
+         std::puts("# device reports no managed allocation support");
+     } else {
+-        memory(module, out, std::strcmp(argv[2], "managed") == 0);
++        // contiguous: device allocations, contiguous reads only (no sparse pass).
++        memory(module, out, std::strcmp(argv[2], "managed") == 0,
++               std::strcmp(argv[2], "contiguous") != 0);
+     }
+     CUDA(cuMemFree(out));
+     CUDA(cuModuleUnload(module));

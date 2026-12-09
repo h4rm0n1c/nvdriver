@@ -1,0 +1,15 @@
+6e9ae48d6bd0101f1f91dd66090fa921c2ce807878f771a80d311ccfc879b309  ./ab-60s/a1-compute.csv
+98ec903f9db2dd7ab38728f958bad363ba970a5ebcd567219961f8ef9a77b212  ./ab-60s/a1-contiguous.csv
+2f07ec7a8b65b3a9b67334be5eb22fb54f0bf887093027f44f4ab4167f2831ec  ./ab-60s/a2-compute.csv
+b68fc8b637beb97f9ca32a2f81551af3b87897bc2bd0335ea0e0c445d0dbcf4d  ./ab-60s/a2-contiguous.csv
+e2812857243d2a2b87b488407e4db19659f7f6dca14fa3301dc67b6344a09196  ./ab-60s/b-compute.csv
+d1fad78a11ebae764450387875eb63c7ee153f8b4103a1bd34ee49722bd33072  ./ab-60s/b-contiguous.csv
+976f75a4a0d10e25909acca5705727733e924e5ebee53c68dbb6288341fd0285  ./ab-60s/summary.json
+3f77ec3b7cc56a21bda5ec52835e626383f68a2a6b6ea6ce65a9ff14503ee43f  ./README.md
+34eb9ce4b4e8a74b44d88afc72fd8595685296c8a3c158bdef8130eebb65ef2d  ./src/contiguous-mode.patch
+c80112304e77579dc07c7a7f22178da903544f0dbb4cba9af48fd216f2e94487  ./src/gm107-perf.cpp
+3124dff6d26628250c0be03a515c25882f51d30db8fab4bfb4e37d0ba14e3c8c  ./src/gm107-perf.cu
+4746867191fb5af632fc14213b208e889b4e07a4de92fa43fc89cc925a577f17  ./sweep/nvdriver-sweep.csv
+db4b64bad36c9614b0ec70816117f3ab93b7f41e857987ed2eb312939d63f239  ./sweep/stock-default-repeat-sweep.csv
+ff879c81a6c7cfc96639ec89c9ecb2cf5e6805ad2e640286b5de7c8eef30fcd6  ./sweep/stock-default-sweep.csv
+389f78aa6cf7ec53e9508c1ec81d593431cf2a823ad459dbac3e9f97b79de85a  ./sweep/stock-sys-sweep.csv
