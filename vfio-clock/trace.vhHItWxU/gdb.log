@@ -1,0 +1,22 @@
+The target architecture is set to "i386:x86-64".
+warning: No executable has been specified and target does not support
+determining executable automatically.  Try using the "file" command.
+0xffffffff<redacted> in ?? ()
+Hardware assisted breakpoint 1 at 0xffffffff<redacted>
+Hardware assisted breakpoint 2 at 0xffffffff<redacted>
+[Switching to Thread 1.2]
+GPC_REQUEST khz=270000 flags=0x1000002
+GPC_REQUEST khz=2039000 flags=0x1000001
+GPC_SOLVE khz=2039000 source=5 flags=0x12
+[Switching to Thread 1.1]
+[Switching to Thread 1.2]
+GPC_REQUEST khz=810000 flags=0x1000002
+GPC_REQUEST khz=270000 flags=0x1000002
+GPC_REQUEST khz=2039000 flags=0x1000001
+GPC_SOLVE khz=2039000 source=5 flags=0x12
+GPC_REQUEST khz=2039000 flags=0x41000001
+GPC_SOLVE khz=2039000 source=5 flags=0xd6
+GPC_REQUEST khz=2248000 flags=0x1004001
+GPC_SOLVE khz=2248000 source=5 flags=0x56
+GPC_REQUEST khz=810000 flags=0x1000002
+[Inferior 1 (process 1) exited normally]

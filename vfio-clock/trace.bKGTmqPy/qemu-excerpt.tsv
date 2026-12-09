@@ -1,0 +1,8 @@
+trace_line	event
+69435	vfio_region_read  (0000:0a:00.0:region0+0x13718c, 4) = 0x2
+69436	vfio_region_write  (0000:0a:00.0:region0+0x13718c, 0x30000, 4)
+70986	vfio_region_read  (0000:0a:00.0:region0+0x13718c, 4) = 0x30000
+329549	vfio_region_read  (0000:0a:00.0:region0+0x212ac, 4) = 0x89bca991
+329550	vfio_region_read  (0000:0a:00.0:region0+0x212ac, 4) = 0x89bca991
+329551	vfio_region_read  (0000:0a:00.0:region0+0x137014, 4) = 0xe6001e00
+329552	vfio_region_read  (0000:0a:00.0:region0+0x137014, 4) = 0xe6001e00
