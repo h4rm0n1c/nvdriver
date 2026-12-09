@@ -1050,3 +1050,30 @@ mod level {
             || event.starts_with("w:41a014")));
     }
 }
+
+#[test]
+fn ppc_units_follow_the_pes_masks() {
+    // GM107 stock trace [T]: 0x500c30 = 0x15, 0x500c34 = 0xa on GPC0.
+    let read = |offset| -> Result<u32, ()> {
+        Ok(match offset {
+            0x50_0c30 => 0x15,
+            0x50_0c34 => 0xa,
+            0x50_8c30 => 0x1_0003, // GPC1: only the low byte counts (`_nv032945rm`).
+            _ => 0,
+        })
+    };
+    let gpc0 = ppc_units(read, 0, 2, 5).unwrap();
+    assert_eq!(gpc0.present, 2);
+    assert_eq!(gpc0.counted, 2);
+    assert_eq!(gpc0.tpcs, [3, 2, 0]);
+    assert_eq!(gpc0.masks, [0x15, 0xa, 0]);
+    let gpc1 = ppc_units(read, 1, 2, 2).unwrap();
+    assert_eq!((gpc1.present, gpc1.tpcs[0], gpc1.masks[0]), (1, 2, 3));
+    // A unit counts only while the TPCs before it are fewer than the graphics TPCs.
+    let tail = ppc_units(read, 0, 2, 3).unwrap();
+    assert_eq!((tail.present, tail.counted), (2, 1));
+    // At most three units are read; a failed read is returned.
+    assert_eq!(ppc_units(read, 0, 9, 5).unwrap().tpcs.len(), MAX_PPCS);
+    assert_eq!(ppc_units(|_| Err::<u32, u8>(7), 0, 2, 5), Err(7));
+    assert_eq!(ppc_tpc_mask_register(1, 2), 0x50_8c38);
+}

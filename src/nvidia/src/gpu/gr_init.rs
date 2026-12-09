@@ -123,8 +123,58 @@ pub struct Record {
     /// +18: TPC mask from the fuse word (`_nv018518rm`).
     pub tpc_mask: u32,
     /// +20.., +30..: TPC count and mask per PPC unit.
-    pub ppc_tpcs: [u32; 3],
-    pub ppc_masks: [u32; 3],
+    pub ppc_tpcs: [u32; MAX_PPCS],
+    pub ppc_masks: [u32; MAX_PPCS],
+}
+
+/// The PPC (PES) units of one GPC as `_nv033193rm` records them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PpcUnits {
+    /// Record +c: units with at least one TPC.
+    pub present: u32,
+    /// Record +8: units that start before the GPC's graphics TPC count.
+    pub counted: u32,
+    /// Record +20.. and +30..: TPC count and mask per unit.
+    pub tpcs: [u32; MAX_PPCS],
+    pub masks: [u32; MAX_PPCS],
+}
+
+/// The most PPC units per GPC any supported chip reports (GPU+420 id 0x1c: 3 on GV100,
+/// 2 on GM107/GM108).
+pub const MAX_PPCS: usize = 3;
+
+/// Graphics+11c0 `_nv033441rm`: the TPC mask of PPC unit `unit` in GPC `gpc` is the GPC
+/// register at +0xc30 + 4 * unit. GV100, GM107 and GM108 bind the same routine.
+pub const fn ppc_tpc_mask_register(gpc: u32, unit: u32) -> u32 {
+    0x50_0c30 + 0x8000 * gpc + 4 * unit
+}
+
+/// `_nv033193rm` over the PPC units of one GPC. Graphics+11c8 `_nv032945rm` keeps the low
+/// byte of each mask; a unit with TPCs counts in `present`, and in `counted` while the TPCs
+/// of the units before it are fewer than `graphics_tpcs` (record +1c). `units` is GPU+420
+/// id 0x1c, at most [`MAX_PPCS`].
+pub fn ppc_units<E>(
+    mut read: impl FnMut(u32) -> Result<u32, E>,
+    gpc: u32,
+    units: u32,
+    graphics_tpcs: u32,
+) -> Result<PpcUnits, E> {
+    let mut out = PpcUnits::default();
+    let mut before = 0u32;
+    for unit in 0..units.min(MAX_PPCS as u32) {
+        let mask = read(ppc_tpc_mask_register(gpc, unit))? & 0xff;
+        let count = mask.count_ones();
+        if count != 0 {
+            out.present += 1;
+            if before < graphics_tpcs {
+                out.counted += 1;
+            }
+            before += count;
+        }
+        out.tpcs[unit as usize] = count;
+        out.masks[unit as usize] = mask;
+    }
+    Ok(out)
 }
 
 /// The four record fields `gr_load_sequence::Gpc` carries.
@@ -578,21 +628,17 @@ pub fn init_locked_into<I: Io>(
     // Graphics+11c0 _nv033441rm and +11c8 _nv032945rm per PPC unit.
     for index in 0..gpcs {
         let record = &mut geometry.records[index];
-        let mut before = 0u32;
-        for unit in 0..chip.ppcs_per_gpc {
-            let word = read(io, 0x500c30 + 0x8000 * index as u32 + 4 * unit)? & 0xff;
-            let count = word.count_ones();
-            if count != 0 {
-                record.ppc_present += 1;
-                if before < record.gpc.graphics_tpc_count {
-                    record.gpc.ppc_count += 1;
-                    geometry.grinfo_560 += 1;
-                }
-                before += count;
-            }
-            record.ppc_tpcs[unit as usize] = count;
-            record.ppc_masks[unit as usize] = word;
-        }
+        let units = ppc_units(
+            |offset| read(io, offset),
+            index as u32,
+            chip.ppcs_per_gpc,
+            record.gpc.graphics_tpc_count,
+        )?;
+        record.ppc_present = units.present;
+        record.gpc.ppc_count += units.counted;
+        geometry.grinfo_560 += units.counted;
+        record.ppc_tpcs = units.tpcs;
+        record.ppc_masks = units.masks;
     }
     if geometry.records[..gpcs]
         .iter()

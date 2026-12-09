@@ -10,6 +10,7 @@
 //! 169469-177468.
 use crate::gpu::gr_fecs_start::Buffers;
 use crate::gpu::gr_global_buffers::GM10X_FAMILY;
+use crate::gpu::gr_init::ppc_units;
 use crate::mmu::ramin::Aperture;
 use nv_rs_abi::NvStatus;
 
@@ -523,31 +524,48 @@ pub fn program_global_ctx_buffers_gm107<I: Io>(
     io.write32(0x40_5830, (ATTRIB_DEFAULT << 16) | ALPHA_DEFAULT);
     io.write32(0x40_64c4, (ALPHA_DEFAULT << 14) | 0xffff);
 
+    // Per-PPC layout over the PES units InitLocked recorded (`_nv033193rm`): units per GPC
+    // is GPU+420 id 0x1c (2 on GM10x), each unit's TPCs from its mask at GPC+0xc30. The
+    // global word index steps by that unit count per GPC.
     let gpc_count = usize::from(regions.gpc_count).min(32);
     let total_tpcs = u32::from(regions.tpc_count);
+    let units = GM10X_FAMILY.chip.id_1c;
     let mut beta_off = 0u32;
     let mut alpha_off = total_tpcs.saturating_mul(ATTRIB_MAX);
-    let mut ppc_global = 0u32;
     for (gpc, &tpc_cnt_u8) in regions.gpc_tpc_counts.iter().enumerate().take(gpc_count) {
-        let tpc_cnt = u32::from(tpc_cnt_u8);
-        if tpc_cnt == 0 {
-            continue;
-        }
+        let ppcs = match ppc_units(
+            |offset| {
+                let word = io.read32(offset);
+                if is_pri_error(word) {
+                    Err(())
+                } else {
+                    Ok(word)
+                }
+            },
+            gpc as u32,
+            units,
+            u32::from(tpc_cnt_u8),
+        ) {
+            Ok(ppcs) => ppcs,
+            Err(()) => return TIMEOUT,
+        };
         let gpc_base = GPC_UNICAST_BASE + (gpc as u32) * GPC_STRIDE;
-        let ppc_base = gpc_base + PPC_IN_GPC_BASE;
-        let beta_size = ATTRIB_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
-        let alpha_size = ALPHA_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
-        io.write32(ppc_base + 0xc0, beta_size);
-        io.write32(ppc_base + 0xf4, beta_off & 0x3f_ffff);
-        io.write32(ppc_base + 0xe4, alpha_size);
-        io.write32(ppc_base + 0xf8, alpha_off & 0x3f_ffff);
-        io.write32(
-            0x41_8ea0 + ppc_global * 4,
-            ((beta_size / 3) << 16) | beta_size,
-        );
-        beta_off = beta_off.saturating_add(ATTRIB_MAX.saturating_mul(tpc_cnt));
-        alpha_off = alpha_off.saturating_add(ALPHA_MAX.saturating_mul(tpc_cnt));
-        ppc_global += 1;
+        for ppc in 0..ppcs.counted {
+            let tpc_cnt = ppcs.tpcs[ppc as usize];
+            let ppc_base = gpc_base + PPC_IN_GPC_BASE + ppc * PPC_STRIDE;
+            let beta_size = ATTRIB_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
+            let alpha_size = ALPHA_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
+            io.write32(ppc_base + 0xc0, beta_size);
+            io.write32(ppc_base + 0xf4, beta_off & 0x3f_ffff);
+            io.write32(ppc_base + 0xe4, alpha_size);
+            io.write32(ppc_base + 0xf8, alpha_off & 0x3f_ffff);
+            io.write32(
+                0x41_8ea0 + ((gpc as u32) * units + ppc) * 4,
+                ((beta_size / 3) << 16) | beta_size,
+            );
+            beta_off = beta_off.saturating_add(ATTRIB_MAX.saturating_mul(tpc_cnt));
+            alpha_off = alpha_off.saturating_add(ALPHA_MAX.saturating_mul(tpc_cnt));
+        }
     }
 
     // `_nv031687rm` (GM107 OBJGR slot `+0xd48`, called by `_nv033275rm`): enable global
@@ -1246,6 +1264,9 @@ mod tests {
         writes: Vec<(u32, u32)>,
         last_fecs_method: u32,
         fail_save: bool,
+        /// GPC0 PES TPC masks (0x500c30, 0x500c34). The default is a synthetic one-PES
+        /// layout holding the 4 TPCs of the GTX 750 regions the tests use.
+        pes_masks: [u32; 2],
     }
 
     impl FakeGr {
@@ -1254,6 +1275,7 @@ mod tests {
                 writes: Vec::new(),
                 last_fecs_method: 0,
                 fail_save: false,
+                pes_masks: [0x0f, 0],
             }
         }
     }
@@ -1268,6 +1290,8 @@ mod tests {
                 FE_CTXSW_USER_STATE => 0,
                 FE_CTXSW_HALT_REG => 0x1800,
                 GR_CLK_GATE_CTRL => 0xfe07_bfe7,
+                0x50_0c30 => self.pes_masks[0],
+                0x50_0c34 => self.pes_masks[1],
                 FECS_MAILBOX0 => match self.last_fecs_method {
                     FECS_METHOD_BIND => 0x10,
                     FECS_METHOD_GOLDEN_SAVE | FECS_METHOD_SAVE => {
@@ -2558,5 +2582,80 @@ mod tests {
             validate_regions_gm107(&bad_gpc_count),
             Err(NvStatus::INVALID_ARGUMENT)
         );
+    }
+
+    #[test]
+    fn gm107_attribute_layout_follows_each_pes_unit() {
+        // EVGA GTX 750 Ti stock 580.178.04 VFIO trace [T]: 0x500c30 = 0x15 (TPCs 0, 2, 4),
+        // 0x500c34 = 0xa (TPCs 1, 3); the driver then programs both PPCs.
+        let mut gpc_tpc_counts = [0u8; 32];
+        gpc_tpc_counts[0] = 5;
+        let regions = GoldenRegions {
+            sw_bundle_init: &[],
+            sw_ctx_load: &[],
+            sw_method_init: &[],
+            sw_veid_bundle_init: &[],
+            gpc_tpc_counts,
+            gpc_count: 1,
+            tpc_count: 5,
+        };
+        let global_cbs = GlobalCtxBuffers {
+            bundle_cb_va: 0x1_0000_6000,
+            bundle_cb_size: 0x3000,
+            pagepool_va: 0x1_0020_0000,
+            attrib_cb_va: 0x1_0100_0000,
+            attrib_cb_size: 0x18_f600,
+        };
+        let mut gr = FakeGr::new();
+        gr.pes_masks = [0x15, 0xa];
+        assert_eq!(
+            program_global_ctx_buffers_gm107(&mut gr, &regions, &global_cbs),
+            NvStatus::OK
+        );
+        for write in [
+            (0x50_30c0, 0x1fe0),
+            (0x50_30f4, 0),
+            (0x50_30e4, 0x3000),
+            (0x50_30f8, 0x4fb0),
+            (0x50_32c0, 0x1540),
+            (0x50_32f4, 0x2fd0),
+            (0x50_32e4, 0x2000),
+            (0x50_32f8, 0x97b0),
+            (0x41_8ea0, 0x0aa0_1fe0),
+            (0x41_8ea4, 0x0715_1540),
+        ] {
+            assert!(gr.writes.contains(&write), "{write:x?}");
+        }
+        // Nothing for a third unit, and the layout stays inside the attribute CB.
+        assert!(!gr
+            .writes
+            .iter()
+            .any(|&(r, _)| r == 0x50_34c0 || r == 0x41_8ea8));
+        assert!((0x97b0 + 2 * 0x1800) * 0x20 <= global_cbs.attrib_cb_size);
+
+        // A PRI error on a mask read stops before any per-PPC write.
+        struct PriMask(FakeGr);
+        impl Io for PriMask {
+            fn read32(&mut self, offset: u32) -> u32 {
+                if offset == 0x50_0c34 {
+                    0xbadf_1100
+                } else {
+                    self.0.read32(offset)
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.0.write32(offset, value)
+            }
+            fn delay_us(&mut self, microseconds: u32) {
+                self.0.delay_us(microseconds)
+            }
+        }
+        let mut gr = PriMask(FakeGr::new());
+        gr.0.pes_masks = [0x15, 0xa];
+        assert_eq!(
+            program_global_ctx_buffers_gm107(&mut gr, &regions, &global_cbs),
+            TIMEOUT
+        );
+        assert!(!gr.0.writes.iter().any(|&(r, _)| r == 0x50_30c0));
     }
 }
