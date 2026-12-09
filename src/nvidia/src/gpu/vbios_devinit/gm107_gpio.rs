@@ -119,16 +119,6 @@ impl<'a> PrimaryGpio<'a> {
             })
             .filter(move |entry| included(entry.function, excluded))
     }
-
-    /// Apply the selected defaults until every latch has completed or a pin fails.
-    pub fn apply_defaults(&self, io: &mut impl Io, excluded: &[u8]) -> Result<Outcome, Error> {
-        for entry in self.defaults(excluded) {
-            if configure_pin(io, entry)? == Outcome::TriggerFailed {
-                return Ok(Outcome::TriggerFailed);
-            }
-        }
-        Ok(Outcome::Latched)
-    }
 }
 
 fn read_word(image: &[u8], offset: usize) -> Result<u16, NvStatus> {
@@ -379,63 +369,6 @@ mod tests {
             image[offset..offset + 5].copy_from_slice(&[pin, function, 4, 0, 0x40]);
         }
         image
-    }
-
-    /// Records GPIO register writes. The trigger reads back idle unless `pending`.
-    struct Recorder {
-        writes: [u32; 8],
-        count: usize,
-        pending: bool,
-    }
-
-    impl RegisterIo for Recorder {
-        fn read32(&mut self, register: u32) -> Result<u32, NvStatus> {
-            Ok(if register == GPIO_OUTPUT_TRIGGER && self.pending {
-                TRIGGER_PENDING
-            } else {
-                0
-            })
-        }
-
-        fn write32(&mut self, register: u32, _value: u32) -> Result<(), NvStatus> {
-            self.writes[self.count] = register;
-            self.count += 1;
-            Ok(())
-        }
-    }
-
-    impl Io for Recorder {
-        fn begin_timeout(&mut self) -> Result<NonZeroU32, NvStatus> {
-            Ok(NonZeroU32::new(4).unwrap())
-        }
-
-        fn check_timeout(&mut self, _line: u32) -> Result<NvStatus, NvStatus> {
-            Ok(timeout::EXPIRED)
-        }
-    }
-
-    #[test]
-    fn apply_defaults_latches_in_pin_order_and_stops_at_a_failed_trigger() {
-        let image = gpio_image(&[(5, 0x09), (3, 0x0a), (7, 0x81)]);
-        let pins = PrimaryGpio::parse(&image).unwrap();
-        let mut io = Recorder {
-            writes: [0; 8],
-            count: 0,
-            pending: false,
-        };
-        assert_eq!(pins.apply_defaults(&mut io, &[0x81]), Ok(Outcome::Latched));
-        assert_eq!(
-            io.writes[..io.count],
-            [0xd61c, GPIO_OUTPUT_TRIGGER, 0xd624, GPIO_OUTPUT_TRIGGER]
-        );
-
-        io.count = 0;
-        io.pending = true;
-        assert_eq!(
-            pins.apply_defaults(&mut io, &[0x81]),
-            Ok(Outcome::TriggerFailed)
-        );
-        assert_eq!(io.writes[..io.count], [0xd61c, GPIO_OUTPUT_TRIGGER]);
     }
 
     #[test]
