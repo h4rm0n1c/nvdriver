@@ -99,6 +99,10 @@ enum Stage {
 pub struct SavedGraphicsClock {
     hubk06_source: u32,
     hubk06_divider: u32,
+    /// Entry `0x137004` and `0x137010`: the latched N/P and detector scale the stock down
+    /// path returns to.
+    entry_coeff: u32,
+    entry_scale: u32,
     stage: Stage,
 }
 
@@ -240,9 +244,13 @@ fn capture(
         }
     };
     check(io, HUBK06_DIVIDER, u32::MAX, hubk06_divider)?;
+    let entry_coeff = read(io, GPC_COEFF)?;
+    let entry_scale = read(io, GPC_DETECTOR_SCALE)?;
     Ok(SavedGraphicsClock {
         hubk06_source,
         hubk06_divider,
+        entry_coeff,
+        entry_scale,
         stage: Stage::Voltage,
     })
 }
@@ -461,6 +469,56 @@ pub fn restore_gm107_p0(
         .map_err(|cause| RestoreError { cause, saved })
 }
 
+/// The stock down path (`offline_fallback_retune`, both QEMU captures): while the GPC PLL is
+/// still selected, a completion-checked update slides N back to the entry's latched N, the
+/// detector scale goes to `0xe00 | (entry & 0x7f)` (as on the way up; both captures write
+/// `0xe19` from an `0xe19` entry) and P goes back to 2. The PLL leaves in its entry state,
+/// so the completion echo is the latched N again and the next boost cannot see a stale echo of
+/// the target. A missing completion stops here, still on the PLL, as stock does (`0x65`).
+fn slide_gpc_to_entry(
+    io: &mut impl RegisterIo,
+    saved: &SavedGraphicsClock,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), ClockError> {
+    let selected = read(io, MUX)? & GPC_MUX_BIT != 0;
+    let active = read(io, GPC_PLL)? & PLL_ACTIVE == PLL_ACTIVE;
+    let entry_n = (saved.entry_coeff >> 8) & 0xff;
+    let coeff = read(io, GPC_COEFF)?;
+    if !selected || !active {
+        return Ok(());
+    }
+    if (coeff >> 8) & 0xff != entry_n {
+        let limits = read(io, GPC_UPDATE)? & !(UPDATE_SETUP | UPDATE_TRIGGER);
+        let sdm = read(io, GPC_SDM)?;
+        write(io, GPC_UPDATE, limits | UPDATE_SETUP)?;
+        write(io, GPC_SDM, sdm & !0xff00)?;
+        write(io, GPC_COEFF, (coeff & !0xff00) | (entry_n << 8))?;
+        write(io, GPC_UPDATE, limits | UPDATE_SETUP | UPDATE_TRIGGER)?;
+        delay_us(1);
+        poll(
+            io,
+            GPC_COMPLETION,
+            UPDATE_DONE | 0xff,
+            UPDATE_DONE | entry_n,
+            GPC_UPDATE_WAIT_US,
+            delay_us,
+        )?;
+        write(io, GPC_SDM, sdm & !0xffff)?;
+        write(io, GPC_UPDATE, limits | UPDATE_SETUP)?;
+        write(io, GPC_UPDATE, limits)?;
+    }
+    let detector = read(io, GPC_DETECTOR_CONTROL)? & !DETECTOR_WRITE_ENABLE;
+    write(io, GPC_DETECTOR_CONTROL, detector | DETECTOR_WRITE_ENABLE)?;
+    write(io, GPC_DETECTOR_SCALE, 0xe00 | (saved.entry_scale & 0x7f))?;
+    write(io, GPC_DETECTOR_CONTROL, detector)?;
+    let coeff = read(io, GPC_COEFF)?;
+    write(
+        io,
+        GPC_COEFF,
+        (coeff & !(0x3f << 16)) | (saved.entry_coeff & (0x3f << 16)),
+    )
+}
+
 fn restore_routes_and_voltage(
     io: &mut impl RegisterIo,
     saved: &SavedGraphicsClock,
@@ -488,6 +546,12 @@ fn restore_routes_and_voltage(
         disable_pll(io, HUBK07_PLL, &mut delay_us)?;
     }
     if saved.stage >= Stage::Gpc {
+        // Only a completed GPC transition (later stages reached) slides back like stock's down
+        // path; a transition that failed inside the GPC stage takes stock's plain recovery
+        // (route, mux, disable), as the replay's `native_no_completion` case does.
+        if saved.stage > Stage::Gpc {
+            slide_gpc_to_entry(io, saved, &mut delay_us)?;
+        }
         change(io, GPC_SOURCE, SOURCE_PLL, 0)?;
         change(io, MUX, GPC_MUX_BIT, 0)?;
         check(io, MUX, GPC_MUX_BIT, 0)?;

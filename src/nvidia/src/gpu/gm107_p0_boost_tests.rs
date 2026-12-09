@@ -86,6 +86,8 @@ const INITIAL_WRITES: &[(u32, u32)] = &[
     (0x13717c, 0x60000103),
 ];
 
+const LIVE_COMPLETION: u32 = 0x0108_0f24;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
     Read(u32, u32),
@@ -108,7 +110,7 @@ impl Default for Io {
             regs: BASELINE.iter().copied().collect(),
             events: Vec::new(),
             unlocked: None,
-            completion: 0x01080f24,
+            completion: LIVE_COMPLETION,
             drop_write: None,
             fail_after_write: None,
             write_count: 0,
@@ -126,7 +128,13 @@ impl RegisterIo for Io {
             value |= PLL_LOCKED;
         }
         if offset == GPC_COMPLETION && self.regs[&GPC_UPDATE] & UPDATE_TRIGGER != 0 {
-            value = self.completion;
+            // The low byte follows the live N (SAFry76, #245 7567213117; stock captures):
+            // the default completion echoes whatever N the update applied.
+            value = if self.completion == LIVE_COMPLETION {
+                (LIVE_COMPLETION & !0xff) | ((self.regs[&GPC_COEFF] >> 8) & 0xff)
+            } else {
+                self.completion
+            };
         }
         self.events.push(Event::Read(offset, value));
         Ok(value)
@@ -221,31 +229,95 @@ fn first_point_matches_stock_order_and_restores_fallback_before_voltage() {
     assert!(index(&io.events, Event::Read(MUX, 0)) < voltage);
 }
 
+// Stock down path from the native 405 MHz entry: `_nv020801rm` replay `offline_fallback_retune`
+// (`native_complete` writer and divider writes), the same sequence both QEMU captures show.
+const STOCK_DOWN_WRITES: &[(u32, u32)] = &[
+    (0x13701c, 0x41401f12),
+    (0x13700c, 0x02000008),
+    (0x137004, 0x11208),
+    (0x13701c, 0xc1401f12),
+    (0x13700c, 0x02000000),
+    (0x13701c, 0x41401f12),
+    (0x13701c, 0x41001f12),
+    (0x137014, 0xe6001e80),
+    (0x137010, 0xe10),
+    (0x137014, 0xe6001e00),
+    (0x137004, 0x21208),
+];
+
+fn writes(io: &Io) -> Vec<(u32, u32)> {
+    io.events
+        .iter()
+        .filter_map(|event| match *event {
+            Event::Write(offset, value) => Some((offset, value)),
+            Event::Read(..) => None,
+        })
+        .collect()
+}
+
 #[test]
-fn restored_routes_do_not_make_retained_gpc_settings_safe_to_reuse() {
+fn restore_slides_the_gpc_pll_back_to_its_entry_state_like_stock() {
+    let mut io = Io::default();
+    let saved = run(&mut io).unwrap();
+    io.events.clear();
+    restore_gm107_p0(&mut io, saved, |_| {}).unwrap();
+    assert_fallback(&io);
+    let all = writes(&io);
+    let start = all
+        .iter()
+        .position(|&write| write == STOCK_DOWN_WRITES[0])
+        .unwrap();
+    assert_eq!(
+        &all[start..start + STOCK_DOWN_WRITES.len()],
+        STOCK_DOWN_WRITES
+    );
+    // The slide runs while the GPC PLL is still selected, before the route and mux change.
+    let deselect = all
+        .iter()
+        .position(|&(offset, _)| offset == GPC_SOURCE)
+        .unwrap();
+    assert!(start + STOCK_DOWN_WRITES.len() <= deselect);
+    assert_eq!(io.regs[&GPC_COEFF], 0x21208);
+    assert_eq!(io.regs[&GPC_SDM], 0x0200_0000);
+    assert_eq!(io.regs[&GPC_DETECTOR_SCALE], 0xe10);
+}
+
+#[test]
+fn a_restored_gpu_boosts_again_with_a_fresh_completion() {
     let mut io = Io::default();
     let saved = run(&mut io).unwrap();
     restore_gm107_p0(&mut io, saved, |_| {}).unwrap();
-    assert_fallback(&io);
-
-    // These three values also persisted on the unbound EVGA board after
-    // the native three-second trial restored the fallback routes.
-    assert_eq!(io.regs[&GPC_COEFF], 0x12408);
-    assert_eq!(io.regs[&GPC_SDM], 0x0200_0808);
-    assert_eq!(io.regs[&GPC_DETECTOR_SCALE], 0xe19);
     io.events.clear();
-    assert_eq!(
-        run(&mut io).unwrap_err(),
-        BoostError::Preflight(ClockError::Readback {
-            offset: GPC_COEFF,
-            value: 0x12408,
-        })
-    );
-    assert!(io
+    let saved = run(&mut io).unwrap();
+    assert_eq!(writes(&io), INITIAL_WRITES);
+    // The update's completion is polled only after this boost's own trigger.
+    let trigger = index(&io.events, Event::Write(GPC_UPDATE, 0xc140_1f12));
+    let done = io
         .events
         .iter()
-        .all(|event| matches!(event, Event::Read(..))));
-    assert_fallback(&io);
+        .position(|event| matches!(event, Event::Read(GPC_COMPLETION, value) if value & UPDATE_DONE != 0 && value & 0xff == GPC_N))
+        .unwrap();
+    assert!(trigger < done);
+    restore_gm107_p0(&mut io, saved, |_| {}).unwrap();
+    assert_eq!(io.regs[&GPC_COEFF], 0x21208);
+}
+
+#[test]
+fn a_down_slide_without_completion_keeps_the_pll_selected_and_the_state_saved() {
+    let mut io = Io::default();
+    let saved = run(&mut io).unwrap();
+    // Stock's `native_expired`: no completion, status 0x65, no P = 2 write.
+    io.completion = 0x0101_0024;
+    let failed = restore_gm107_p0(&mut io, saved, |_| {}).unwrap_err();
+    assert_eq!(
+        failed.cause,
+        ClockError::Timeout {
+            offset: GPC_COMPLETION
+        }
+    );
+    assert_eq!(io.regs[&GPC_COEFF], 0x11208);
+    assert_eq!(io.regs[&MUX] & GPC_MUX_BIT, GPC_MUX_BIT);
+    assert_eq!(io.regs[&PWM_DUTY], BOOST_DUTY);
 }
 
 #[test]
