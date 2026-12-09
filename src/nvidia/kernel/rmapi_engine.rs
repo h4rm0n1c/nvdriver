@@ -10,6 +10,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
+use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
     StormGuardedServicer, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
 };
@@ -296,12 +297,37 @@ const MMU_INVALIDATE_PDB_REG: u64 = 0x10_0cb8;
 const MMU_INVALIDATE_REG: u64 = 0x10_0cbc;
 const MMU_INVALIDATE_UPPER_REG: u64 = 0x10_0cec;
 const GOLDEN_BUNDLE_CB_VA: u64 = 0x1_0000_6000;
-const GOLDEN_BUNDLE_CB_SIZE: u32 = 0x3000;
+// GV100 global context buffer sizes, evaluated at compile time by the original's rules
+// (`nv_rs_core::gpu::gr_global_buffers`). The attribute CB uses the TPC count before
+// InitLocked, which is what the original caches (transcript 0x419e04 = 0x80013058).
+const GOLDEN_BUNDLE_CB_SIZE: u32 = global_buffer_size(gr_global_buffers::bundle_cb(
+    &gr_global_buffers::GV100_FAMILY,
+));
 const GOLDEN_PAGEPOOL_VA: u64 = 0x1_0020_0000;
-const GOLDEN_PAGEPOOL_SIZE: u64 = 0x2_0000;
+const GOLDEN_PAGEPOOL_SIZE: u64 = global_buffer_size(gr_global_buffers::pagepool(
+    &gr_global_buffers::GV100_FAMILY,
+    false,
+)) as u64;
 const GOLDEN_CTX_VA: u64 = 0x1_0040_0000;
 const GOLDEN_ATTRIB_CB_VA: u64 = 0x1_0100_0000;
-const GOLDEN_ATTRIB_CB_SIZE: u32 = 0x98_2c00;
+const GOLDEN_ATTRIB_CB_SIZE: u32 = global_buffer_size(gr_global_buffers::attribute_cb(
+    &gr_global_buffers::GV100_FAMILY,
+    GV100_TPCS_BEFORE_INIT,
+    gr_global_buffers::GV100_FAMILY.chip.id_14,
+));
+const GV100_TPCS_BEFORE_INIT: u32 =
+    match gr_global_buffers::tpcs_before_init(&gr_global_buffers::GV100_FAMILY.chip) {
+        Some(tpcs) => tpcs,
+        None => panic!("GV100 TPC count out of range"),
+    };
+
+/// A global buffer size that must exist; evaluated in constant context, so `None` fails the build.
+const fn global_buffer_size(size: Option<gr_global_buffers::Size>) -> u32 {
+    match size {
+        Some(size) => size.bytes,
+        None => panic!("global context buffer size out of range"),
+    }
+}
 
 const PRAMIN_WIN_REG: u64 = 0x1700;
 const PRAMIN_BASE: u64 = 0x70_0000;
