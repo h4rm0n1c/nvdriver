@@ -321,6 +321,24 @@ const GV100_TPCS_BEFORE_INIT: u32 =
         None => panic!("GV100 TPC count out of range"),
     };
 
+// GM107/GM108 global context buffer sizes by the same rules: bundle CB 0x3000, page pool
+// 0x8000 (GRinfo+40 = 0x80) and the attribute CB for the TPC count before InitLocked
+// (GPU+420 ids 0x14 * 0x17 = 5), 0x18f600.
+const GM10X_BUNDLE_CB_SIZE: u32 =
+    global_buffer_size(gr_global_buffers::bundle_cb(&gr_global_buffers::GM10X_FAMILY));
+const GM10X_PAGEPOOL_SIZE: u32 =
+    global_buffer_size(gr_global_buffers::pagepool(&gr_global_buffers::GM10X_FAMILY, false));
+const GM10X_ATTRIB_CB_SIZE: u32 = global_buffer_size(gr_global_buffers::attribute_cb(
+    &gr_global_buffers::GM10X_FAMILY,
+    GM10X_TPCS_BEFORE_INIT,
+    gr_global_buffers::GM10X_FAMILY.chip.id_14,
+));
+const GM10X_TPCS_BEFORE_INIT: u32 =
+    match gr_global_buffers::tpcs_before_init(&gr_global_buffers::GM10X_FAMILY.chip) {
+        Some(tpcs) => tpcs,
+        None => panic!("GM10x TPC count out of range"),
+    };
+
 /// A global buffer size that must exist; evaluated in constant context, so `None` fails the build.
 const fn global_buffer_size(size: Option<gr_global_buffers::Size>) -> u32 {
     match size {
@@ -599,6 +617,8 @@ pub struct LiveEngine {
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) mapped into every GR channel VA space.
     pub bundle_cb_phys: u64,
     pub pagepool_phys: u64,
+    /// Bytes allocated and mapped for the global page pool (chip-dependent).
+    pub pagepool_size: u64,
     pub attrib_cb_phys: u64,
     pub attrib_cb_size: u32,
     /// VRAM page-directory roots confirmed to already hold global GR circular-buffer mappings,
@@ -707,6 +727,7 @@ impl LiveEngine {
             tsg_gr_ctxs: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
+            pagepool_size: GOLDEN_PAGEPOOL_SIZE,
             attrib_cb_phys: 0,
             attrib_cb_size: GOLDEN_ATTRIB_CB_SIZE,
             mapped_global_roots: KernelVec::new(),
@@ -3793,6 +3814,7 @@ impl LiveEngine {
         self.bundle_cb_phys = bundle_phys;
         self.pagepool_phys = pagepool_phys;
         self.attrib_cb_phys = attrib_phys;
+        self.pagepool_size = GOLDEN_PAGEPOOL_SIZE;
         self.attrib_cb_size = GOLDEN_ATTRIB_CB_SIZE;
 
         self.map_v2_range_in_pde0(pde0, GOLDEN_CTX_VA, ctx_vram, ctx_size)?;
@@ -3870,7 +3892,6 @@ impl LiveEngine {
         ctx_vram: u64,
         ctx_size: u64,
     ) -> Option<nv_rs_core::gpu::gr_golden::GlobalCtxBuffers> {
-        const GM107_ATTRIB_CB_SIZE: u32 = 0x20_0000; // 2 MiB (>= 0x13_f800 for 4-5 TPC GM107)
         // Reject oversized FECS context sizes before allocating VRAM or writing PTEs so
         // the context range [GOLDEN_CTX_VA ..) never overlaps GOLDEN_ATTRIB_CB_VA.
         const GOLDEN_CTX_MAX: u64 = GOLDEN_ATTRIB_CB_VA - GOLDEN_CTX_VA;
@@ -3915,15 +3936,17 @@ impl LiveEngine {
             return None;
         }
 
-        let bundle_phys = self.alloc_vram(u64::from(GOLDEN_BUNDLE_CB_SIZE), 0x1000)?;
-        if !self.pramin_zero_ok(bundle_phys, u64::from(GOLDEN_BUNDLE_CB_SIZE)) {
+        let bundle_bytes = u64::from(GM10X_BUNDLE_CB_SIZE).div_ceil(0x1000) * 0x1000;
+        let bundle_phys = self.alloc_vram(bundle_bytes, 0x1000)?;
+        if !self.pramin_zero_ok(bundle_phys, bundle_bytes) {
             return None;
         }
-        let pagepool_phys = self.alloc_vram(GOLDEN_PAGEPOOL_SIZE, 0x1000)?;
-        if !self.pramin_zero_ok(pagepool_phys, GOLDEN_PAGEPOOL_SIZE) {
+        let pagepool_bytes = u64::from(GM10X_PAGEPOOL_SIZE).div_ceil(0x1000) * 0x1000;
+        let pagepool_phys = self.alloc_vram(pagepool_bytes, 0x1000)?;
+        if !self.pramin_zero_ok(pagepool_phys, pagepool_bytes) {
             return None;
         }
-        let attrib_bytes = u64::from(GM107_ATTRIB_CB_SIZE);
+        let attrib_bytes = u64::from(GM10X_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
         let attrib_phys = self.alloc_vram(attrib_bytes, 0x1000)?;
         if !self.pramin_zero_ok(attrib_phys, attrib_bytes) {
             return None;
@@ -3932,12 +3955,8 @@ impl LiveEngine {
         let pde_base_va = pde_idx << pde_shift;
         let ranges = [
             (GOLDEN_CTX_VA, ctx_vram, ctx_rounded),
-            (
-                GOLDEN_BUNDLE_CB_VA,
-                bundle_phys,
-                u64::from(GOLDEN_BUNDLE_CB_SIZE),
-            ),
-            (GOLDEN_PAGEPOOL_VA, pagepool_phys, GOLDEN_PAGEPOOL_SIZE),
+            (GOLDEN_BUNDLE_CB_VA, bundle_phys, bundle_bytes),
+            (GOLDEN_PAGEPOOL_VA, pagepool_phys, pagepool_bytes),
             (GOLDEN_ATTRIB_CB_VA, attrib_phys, attrib_bytes),
         ];
         for (va_start, phys_start, bytes) in ranges {
@@ -4031,15 +4050,16 @@ impl LiveEngine {
 
         self.bundle_cb_phys = bundle_phys;
         self.pagepool_phys = pagepool_phys;
+        self.pagepool_size = pagepool_bytes;
         self.attrib_cb_phys = attrib_phys;
-        self.attrib_cb_size = GM107_ATTRIB_CB_SIZE;
+        self.attrib_cb_size = GM10X_ATTRIB_CB_SIZE;
 
         Some(nv_rs_core::gpu::gr_golden::GlobalCtxBuffers {
             bundle_cb_va: GOLDEN_BUNDLE_CB_VA,
-            bundle_cb_size: GOLDEN_BUNDLE_CB_SIZE,
+            bundle_cb_size: GM10X_BUNDLE_CB_SIZE,
             pagepool_va: GOLDEN_PAGEPOOL_VA,
             attrib_cb_va: GOLDEN_ATTRIB_CB_VA,
-            attrib_cb_size: GM107_ATTRIB_CB_SIZE,
+            attrib_cb_size: GM10X_ATTRIB_CB_SIZE,
         })
     }
 
@@ -4969,7 +4989,7 @@ impl LiveEngine {
                 self.bundle_cb_phys,
                 u64::from(GOLDEN_BUNDLE_CB_SIZE),
             ),
-            (GOLDEN_PAGEPOOL_VA, self.pagepool_phys, GOLDEN_PAGEPOOL_SIZE),
+            (GOLDEN_PAGEPOOL_VA, self.pagepool_phys, self.pagepool_size),
             (GOLDEN_ATTRIB_CB_VA, self.attrib_cb_phys, attrib_bytes),
         ]
     }
@@ -5347,6 +5367,7 @@ impl LiveEngine {
         self.gr_ctx_vram = 0;
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;
+        self.pagepool_size = 0;
         self.attrib_cb_phys = 0;
         self.mapped_global_roots.clear_and_free();
         self.maxwell_uvm_roots.clear_and_free();
@@ -6086,6 +6107,7 @@ impl LiveEngine {
                 this.gr_ctx_vram = 0;
                 this.bundle_cb_phys = 0;
                 this.pagepool_phys = 0;
+                this.pagepool_size = 0;
                 this.attrib_cb_phys = 0;
                 this.attrib_cb_size = 0;
                 this.mapped_global_roots.clear_and_free();

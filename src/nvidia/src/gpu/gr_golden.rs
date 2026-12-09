@@ -8,6 +8,8 @@
 //! `_nv033352rm`), and method class filter (`_nv041172rm`) is verified against
 //! `nv-kernel.o_binary` (580.178.04) and physical GV100 transcript lines
 //! 169469-177468.
+use crate::gpu::gr_fecs_start::Buffers;
+use crate::gpu::gr_global_buffers::GM10X_FAMILY;
 use crate::mmu::ramin::Aperture;
 use nv_rs_abi::NvStatus;
 
@@ -481,11 +483,14 @@ pub fn program_global_ctx_buffers_gm107<I: Io>(
     if cb.bundle_cb_va == 0 || cb.pagepool_va == 0 || cb.attrib_cb_va == 0 {
         return NvStatus::OK;
     }
-    const ATTRIB_DEFAULT: u32 = 0xaa0;
-    const ATTRIB_MAX: u32 = 0xff0;
-    const ALPHA_DEFAULT: u32 = 0x1000;
-    const ALPHA_MAX: u32 = 0x1800;
-    const PAGEPOOL_PAGES: u32 = 0x80;
+    // The GRinfo words of `gr_global_buffers::GM10X_FAMILY`, the same ones the buffer
+    // sizes are computed from.
+    const SIZES: Buffers = GM10X_FAMILY.buffers;
+    const ATTRIB_DEFAULT: u32 = SIZES.grinfo_14;
+    const ATTRIB_MAX: u32 = SIZES.grinfo_c;
+    const ALPHA_DEFAULT: u32 = SIZES.grinfo_1c;
+    const ALPHA_MAX: u32 = SIZES.grinfo_18;
+    const PAGEPOOL_PAGES: u32 = SIZES.grinfo_40;
 
     let pagepool_base = (cb.pagepool_va >> 8) as u32;
     let bundle_base = (cb.bundle_cb_va >> 8) as u32;

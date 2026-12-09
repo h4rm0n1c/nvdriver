@@ -158,3 +158,18 @@ fn overflow_gives_no_size() {
     volta.chip.id_14 = u32::MAX;
     assert_eq!(tpcs_before_init(&volta.chip), None);
 }
+
+#[test]
+fn gm10x_programming_fits_the_allocated_buffers() {
+    // `gr_golden::program_global_ctx_buffers_gm107` programs the page pool as GRinfo+40
+    // pages of 256 bytes and lays the beta parts, then the alpha parts, of every TPC out
+    // in the attribute CB. Both must stay inside what these rules allocate.
+    let family = GM10X_FAMILY;
+    let pagepool = pagepool(&family, false).unwrap();
+    assert_eq!(family.buffers.grinfo_40 * 0x100, pagepool.bytes);
+    let allocated = attribute_cb(&family, tpcs_before_init(&family.chip).unwrap(), 1).unwrap();
+    for tpcs in 1..=tpcs_before_init(&family.chip).unwrap() {
+        let end = tpcs * (family.buffers.grinfo_c + family.buffers.grinfo_18) * 0x20;
+        assert!(end <= allocated.bytes, "{tpcs} TPCs end at {end:#x}");
+    }
+}
