@@ -118,6 +118,18 @@ impl Default for Io {
     }
 }
 
+impl Io {
+    /// The low byte follows the live N (SAFry76, #245 7567213117; stock captures): the default
+    /// completion echoes whatever N the update applied; any other value models a stuck one.
+    fn echo(&self) -> u32 {
+        if self.completion == LIVE_COMPLETION {
+            (LIVE_COMPLETION & !0xff) | ((self.regs[&GPC_COEFF] >> 8) & 0xff)
+        } else {
+            self.completion
+        }
+    }
+}
+
 impl RegisterIo for Io {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let mut value = self.regs[&offset];
@@ -128,13 +140,9 @@ impl RegisterIo for Io {
             value |= PLL_LOCKED;
         }
         if offset == GPC_COMPLETION && self.regs[&GPC_UPDATE] & UPDATE_TRIGGER != 0 {
-            // The low byte follows the live N (SAFry76, #245 7567213117; stock captures):
-            // the default completion echoes whatever N the update applied.
-            value = if self.completion == LIVE_COMPLETION {
-                (LIVE_COMPLETION & !0xff) | ((self.regs[&GPC_COEFF] >> 8) & 0xff)
-            } else {
-                self.completion
-            };
+            value = self.echo();
+            // The echo persists after the trigger clears (bit 24 stays set; SAFry76).
+            self.regs.insert(GPC_COMPLETION, value);
         }
         self.events.push(Event::Read(offset, value));
         Ok(value)
@@ -306,8 +314,10 @@ fn a_restored_gpu_boosts_again_with_a_fresh_completion() {
 fn a_down_slide_without_completion_keeps_the_pll_selected_and_the_state_saved() {
     let mut io = Io::default();
     let saved = run(&mut io).unwrap();
-    // Stock's `native_expired`: no completion, status 0x65, no P = 2 write.
+    // Stock's `native_expired`: the same writes as the completed slide without the P = 2
+    // write, status 0x65.
     io.completion = 0x0101_0024;
+    io.events.clear();
     let failed = restore_gm107_p0(&mut io, saved, |_| {}).unwrap_err();
     assert_eq!(
         failed.cause,
@@ -315,9 +325,50 @@ fn a_down_slide_without_completion_keeps_the_pll_selected_and_the_state_saved() 
             offset: GPC_COMPLETION
         }
     );
+    assert_eq!(failed.saved.slide, Slide::Unconfirmed);
+    let all = writes(&io);
+    let start = all.iter().position(|&w| w == STOCK_DOWN_WRITES[0]).unwrap();
+    let expired = &STOCK_DOWN_WRITES[..STOCK_DOWN_WRITES.len() - 1];
+    assert_eq!(&all[start..], expired);
     assert_eq!(io.regs[&GPC_COEFF], 0x11208);
+    assert_eq!(io.regs[&GPC_UPDATE] & (UPDATE_SETUP | UPDATE_TRIGGER), 0);
     assert_eq!(io.regs[&MUX] & GPC_MUX_BIT, GPC_MUX_BIT);
     assert_eq!(io.regs[&PWM_DUTY], BOOST_DUTY);
+
+    // A retry with still no echo runs the update again and fails again: the coefficient
+    // register already holding the entry N is not taken as a completed slide.
+    io.events.clear();
+    let failed = restore_gm107_p0(&mut io, failed.saved, |_| {}).unwrap_err();
+    assert_eq!(
+        failed.cause,
+        ClockError::Timeout {
+            offset: GPC_COMPLETION
+        }
+    );
+    assert_eq!(failed.saved.slide, Slide::Unconfirmed);
+    assert!(io.events.contains(&Event::Write(GPC_UPDATE, 0xc140_1f12)));
+    assert_eq!(io.regs[&MUX] & GPC_MUX_BIT, GPC_MUX_BIT);
+
+    // With the completion now echoing the entry N, the retry finishes the restore.
+    io.completion = LIVE_COMPLETION;
+    restore_gm107_p0(&mut io, failed.saved, |_| {}).unwrap();
+    assert_fallback(&io);
+    assert_eq!(io.regs[&GPC_COEFF], 0x21208);
+}
+
+#[test]
+fn a_late_completion_is_confirmed_without_a_second_update() {
+    let mut io = Io::default();
+    let saved = run(&mut io).unwrap();
+    io.completion = 0x0101_0024;
+    let failed = restore_gm107_p0(&mut io, saved, |_| {}).unwrap_err();
+    // The update completes after the poll gave up: the echo now shows the entry N.
+    io.regs.insert(GPC_COMPLETION, 0x0108_0f12);
+    io.completion = LIVE_COMPLETION;
+    io.events.clear();
+    restore_gm107_p0(&mut io, failed.saved, |_| {}).unwrap();
+    assert!(!io.events.contains(&Event::Write(GPC_UPDATE, 0xc140_1f12)));
+    assert_eq!(io.regs[&GPC_COEFF], 0x21208);
 }
 
 #[test]

@@ -103,7 +103,18 @@ pub struct SavedGraphicsClock {
     /// path returns to.
     entry_coeff: u32,
     entry_scale: u32,
+    /// Whether the down slide's coefficient update has been confirmed by its completion echo.
+    /// `Unconfirmed` after a timeout: the coefficient register already holds the entry N, so a
+    /// retry must see the echo (or re-run the update) before it leaves the PLL.
+    slide: Slide,
     stage: Stage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slide {
+    NotStarted,
+    Unconfirmed,
+    Confirmed,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -251,6 +262,7 @@ fn capture(
         hubk06_divider,
         entry_coeff,
         entry_scale,
+        slide: Slide::NotStarted,
         stage: Stage::Voltage,
     })
 }
@@ -462,10 +474,10 @@ pub fn boost_gm107_p0(
 /// The inactive PLL coefficients retain their programmed values.
 pub fn restore_gm107_p0(
     io: &mut impl RegisterIo,
-    saved: SavedGraphicsClock,
+    mut saved: SavedGraphicsClock,
     mut delay_us: impl FnMut(u32),
 ) -> Result<(), RestoreError> {
-    restore_routes_and_voltage(io, &saved, &mut delay_us)
+    restore_routes_and_voltage(io, &mut saved, &mut delay_us)
         .map_err(|cause| RestoreError { cause, saved })
 }
 
@@ -477,32 +489,44 @@ pub fn restore_gm107_p0(
 /// the target. A missing completion stops here, still on the PLL, as stock does (`0x65`).
 fn slide_gpc_to_entry(
     io: &mut impl RegisterIo,
-    saved: &SavedGraphicsClock,
+    saved: &mut SavedGraphicsClock,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), ClockError> {
-    let selected = read(io, MUX)? & GPC_MUX_BIT != 0;
-    let active = read(io, GPC_PLL)? & PLL_ACTIVE == PLL_ACTIVE;
-    let entry_n = (saved.entry_coeff >> 8) & 0xff;
-    let coeff = read(io, GPC_COEFF)?;
-    if !selected || !active {
+    if saved.slide == Slide::Confirmed {
         return Ok(());
     }
-    if (coeff >> 8) & 0xff != entry_n {
+    let selected = read(io, MUX)? & GPC_MUX_BIT != 0;
+    let active = read(io, GPC_PLL)? & PLL_ACTIVE == PLL_ACTIVE;
+    if !selected || !active {
+        // Nothing to slide: the GPC already left the PLL.
+        saved.slide = Slide::Confirmed;
+        return Ok(());
+    }
+    let entry_n = (saved.entry_coeff >> 8) & 0xff;
+    let coeff = read(io, GPC_COEFF)?;
+    let echoed = |value: u32| value & (UPDATE_DONE | 0xff) == UPDATE_DONE | entry_n;
+    // A retry after a timeout counts the slide only if the echo now shows the entry N.
+    let late = saved.slide == Slide::Unconfirmed && echoed(read(io, GPC_COMPLETION)?);
+    let mut result = Ok(());
+    if !late && ((coeff >> 8) & 0xff != entry_n || saved.slide == Slide::Unconfirmed) {
         let limits = read(io, GPC_UPDATE)? & !(UPDATE_SETUP | UPDATE_TRIGGER);
         let sdm = read(io, GPC_SDM)?;
         write(io, GPC_UPDATE, limits | UPDATE_SETUP)?;
         write(io, GPC_SDM, sdm & !0xff00)?;
         write(io, GPC_COEFF, (coeff & !0xff00) | (entry_n << 8))?;
+        saved.slide = Slide::Unconfirmed;
         write(io, GPC_UPDATE, limits | UPDATE_SETUP | UPDATE_TRIGGER)?;
         delay_us(1);
-        poll(
+        result = poll(
             io,
             GPC_COMPLETION,
             UPDATE_DONE | 0xff,
             UPDATE_DONE | entry_n,
             GPC_UPDATE_WAIT_US,
             delay_us,
-        )?;
+        );
+        // Stock clears the update and restores the detector even when the completion
+        // expires (`native_expired`); only the P = 2 write is skipped.
         write(io, GPC_SDM, sdm & !0xffff)?;
         write(io, GPC_UPDATE, limits | UPDATE_SETUP)?;
         write(io, GPC_UPDATE, limits)?;
@@ -511,6 +535,8 @@ fn slide_gpc_to_entry(
     write(io, GPC_DETECTOR_CONTROL, detector | DETECTOR_WRITE_ENABLE)?;
     write(io, GPC_DETECTOR_SCALE, 0xe00 | (saved.entry_scale & 0x7f))?;
     write(io, GPC_DETECTOR_CONTROL, detector)?;
+    result?;
+    saved.slide = Slide::Confirmed;
     let coeff = read(io, GPC_COEFF)?;
     write(
         io,
@@ -521,7 +547,7 @@ fn slide_gpc_to_entry(
 
 fn restore_routes_and_voltage(
     io: &mut impl RegisterIo,
-    saved: &SavedGraphicsClock,
+    saved: &mut SavedGraphicsClock,
     mut delay_us: impl FnMut(u32),
 ) -> Result<(), ClockError> {
     if saved.stage >= Stage::HubK06 {
