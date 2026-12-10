@@ -102,6 +102,9 @@ struct Io {
     drop_write: Option<(u32, u32)>,
     fail_after_write: Option<usize>,
     write_count: usize,
+    /// Fail this read (numbered from 1) without returning a value.
+    fail_read: Option<usize>,
+    read_count: usize,
 }
 
 impl Default for Io {
@@ -114,6 +117,8 @@ impl Default for Io {
             drop_write: None,
             fail_after_write: None,
             write_count: 0,
+            fail_read: None,
+            read_count: 0,
         }
     }
 }
@@ -132,6 +137,10 @@ impl Io {
 
 impl RegisterIo for Io {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.read_count += 1;
+        if self.fail_read == Some(self.read_count) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         let mut value = self.regs[&offset];
         if matches!(offset, GPC_PLL | HUBK07_PLL | HUBK06_PLL)
             && value & PLL_ENABLE != 0
@@ -677,4 +686,124 @@ fn latched_target_n_and_other_m_are_refused_before_any_write() {
             .iter()
             .any(|event| matches!(event, Event::Write(..))));
     }
+}
+
+// Restoration contract under uncertain write outcomes (#1201 review). A restore that reports
+// success must leave every register as an uninterrupted restore does, whichever single write
+// failed first and whether that write reached the device.
+
+fn boosted() -> (Io, SavedGraphicsClock) {
+    let mut io = Io::default();
+    let saved = run(&mut io).unwrap();
+    (io, saved)
+}
+
+/// The writes of an uninterrupted restore, numbered as the mock numbers them, and the
+/// registers it leaves.
+fn clean_restore() -> (Vec<(usize, (u32, u32))>, BTreeMap<u32, u32>) {
+    let (mut io, saved) = boosted();
+    let first = io.write_count;
+    io.events.clear();
+    restore_gm107_p0(&mut io, saved, |_| {}).unwrap();
+    let numbered = writes(&io)
+        .into_iter()
+        .enumerate()
+        .map(|(index, write)| (first + index + 1, write))
+        .collect();
+    (numbered, io.regs)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    /// The write reached the device and then reported an error.
+    AppliedThenError,
+    /// The write reported an error and did not reach the device.
+    ErrorNotApplied,
+}
+
+/// Restore with one write failing, then retry without failures until restore succeeds.
+fn restore_after(number: usize, write: (u32, u32), failure: Failure) -> (Io, usize) {
+    let (mut io, saved) = boosted();
+    io.fail_after_write = Some(number);
+    if let Failure::ErrorNotApplied = failure {
+        io.drop_write = Some(write);
+    }
+    let mut pending = restore_gm107_p0(&mut io, saved, |_| {})
+        .expect_err("the injected write error must be reported")
+        .saved;
+    io.fail_after_write = None;
+    io.drop_write = None;
+    for attempt in 1..=3 {
+        match restore_gm107_p0(&mut io, pending, |_| {}) {
+            Ok(()) => return (io, attempt),
+            Err(error) => pending = error.saved,
+        }
+    }
+    panic!("restore never completed after a failure at write {number} {write:x?} ({failure:?})");
+}
+
+#[test]
+fn a_restore_that_reports_success_after_a_write_failure_is_complete() {
+    let (writes, clean) = clean_restore();
+    let mut incomplete = Vec::new();
+    for &(number, write) in &writes {
+        for failure in [Failure::AppliedThenError, Failure::ErrorNotApplied] {
+            let (io, _) = restore_after(number, write, failure);
+            let differing: Vec<(u32, u32, u32)> = clean
+                .iter()
+                .filter(|(offset, value)| io.regs[offset] != **value)
+                .map(|(&offset, &value)| (offset, io.regs[&offset], value))
+                .collect();
+            if !differing.is_empty() {
+                incomplete.push((write, failure, differing));
+            }
+        }
+    }
+    assert!(
+        incomplete.is_empty(),
+        "restore reported success with registers differing from a clean restore \
+         ((register, got, expected)): {incomplete:#x?}"
+    );
+}
+
+#[test]
+fn a_restore_that_reports_success_after_a_read_failure_is_complete() {
+    let (_, clean) = clean_restore();
+    let (mut io, saved) = boosted();
+    let first = io.read_count;
+    restore_gm107_p0(&mut io, saved, |_| {}).unwrap();
+    let reads = io.read_count - first;
+    let mut incomplete = Vec::new();
+    for number in first + 1..=first + reads {
+        let (mut io, saved) = boosted();
+        io.fail_read = Some(number);
+        let mut pending = match restore_gm107_p0(&mut io, saved, |_| {}) {
+            Ok(()) => panic!("read {number} failed but restore reported success"),
+            Err(error) => error.saved,
+        };
+        io.fail_read = None;
+        let mut done = false;
+        for _ in 0..3 {
+            match restore_gm107_p0(&mut io, pending, |_| {}) {
+                Ok(()) => {
+                    done = true;
+                    break;
+                }
+                Err(error) => pending = error.saved,
+            }
+        }
+        assert!(done, "restore never completed after read {number} failed");
+        let differing: Vec<(u32, u32, u32)> = clean
+            .iter()
+            .filter(|(offset, value)| io.regs[offset] != **value)
+            .map(|(&offset, &value)| (offset, io.regs[&offset], value))
+            .collect();
+        if !differing.is_empty() {
+            incomplete.push((number - first, differing));
+        }
+    }
+    assert!(
+        incomplete.is_empty(),
+        "after a failed read (restore read number, diffs): {incomplete:#x?}"
+    );
 }
