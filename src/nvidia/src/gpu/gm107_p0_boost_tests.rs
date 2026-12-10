@@ -239,6 +239,8 @@ fn first_point_matches_stock_order_and_restores_fallback_before_voltage() {
 
 // Stock down path from the native 405 MHz entry: `_nv020801rm` replay `offline_fallback_retune`
 // (`native_complete` writer and divider writes), the same sequence both QEMU captures show.
+// Oracle: check-stock-clock-entry-states.py, h4rm0n1c/nvdriver@0c2173f81a7b (needs the
+// board's VBIOS, which is not in this tree).
 const STOCK_DOWN_WRITES: &[(u32, u32)] = &[
     (0x13701c, 0x41401f12),
     (0x13700c, 0x02000008),
@@ -591,8 +593,9 @@ fn bus_error_and_unrecognized_baseline_fail_closed() {
     assert_eq!(io.write_count, 0);
 }
 
-// Stock `_nv020801rm` Unicorn replay (check-stock-clock.py with extra entry states)
-// from native entry states with different latched N, limits and detector scale.
+// Stock `_nv020801rm` Unicorn replay (check-stock-clock-entry-states.py,
+// h4rm0n1c/nvdriver@0c2173f81a7b) from native entry states with different latched N, limits
+// and detector scale.
 // Only the GPC writes that differ from INITIAL_WRITES are listed, by index.
 const ENTRY_LATCHED_21408: (&[(u32, u32)], &[(usize, u32, u32)]) = (
     &[
