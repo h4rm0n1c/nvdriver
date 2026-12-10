@@ -3,8 +3,9 @@
 Status: **observed on physical silicon, 2026-12-10.** This is a controlled comparison of two nvdriver builds that
 differ in one change. It is **not** a comparison with the stock NVIDIA driver: both arms run `nvidia_rs`.
 
-- **Result:** with 128 KiB big pages, sparse reads (one read per 4 KiB or 128 KiB step) are about 96× to 154×
-  faster. Contiguous reads and compute are unchanged.
+- **Result:** with 128 KiB big pages, sparse reads at 4 KiB stride are about 96× to 154× faster. At 128 KiB
+  stride the gain is about 148× over 1 GiB but only about 1.6× over 64 MiB (see the table). Contiguous reads and
+  compute are unchanged.
 - **llama.cpp:** token generation is about 15% faster, prompt processing about 0.7%. These are single runs (see
   Limitations). The greedy output text is identical in both arms.
 - **Safety:** no Xid, DMAR fault or oops in either arm. Both unloaded cleanly.

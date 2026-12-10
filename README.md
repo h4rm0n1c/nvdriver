@@ -401,8 +401,9 @@ configuration, VDPAU and one Vulkan client (`libplacebo`).
 ### GeForce GTX 750 Ti (GM107), Debian kernel 6.12 — [full report](docs/FIELD-REPORT-gm107-750ti-big-pages.md)
 
 A controlled A/B of two nvdriver builds that differ only in SAFry76's 128 KiB big-page commit (`44b9f43b`), on one
-GTX 750 Ti at its boot clock. This is not a comparison with the stock driver. Sparse reads are about 96× to 154×
-faster with big pages (medians of 5 samples), and contiguous reads and compute are unchanged. llama.cpp generation is
+GTX 750 Ti at its boot clock. This is not a comparison with the stock driver. With big pages, sparse reads at 4 KiB
+stride are about 96× to 154× faster (medians of 5 samples). At 128 KiB stride the gain is about 148× over 1 GiB but
+only about 1.6× over 64 MiB. Contiguous reads and compute are unchanged. llama.cpp generation is
 about 15% faster in single runs, with identical greedy output. There were no faults in either arm.
 
 ---
