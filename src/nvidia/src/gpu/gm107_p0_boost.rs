@@ -192,16 +192,27 @@ fn capture(
         return Err(ClockError::UnsupportedBoard);
     }
     check(io, BOOT0, 0xfff0_0000, 0x1170_0000)?;
+    // A latched N equal to the target leaves a stale completion echo that the update
+    // poll could accept. Re-entry stays refused until that is established on hardware.
+    let latched = read(io, GPC_COEFF)?;
+    if (latched >> 8) & 0xff == GPC_N {
+        return Err(ClockError::Readback {
+            offset: GPC_COEFF,
+            value: latched,
+        });
+    }
     for (offset, mask, value) in [
         (PWM_PERIOD, u32::MAX, PERIOD),
         (PWM_DUTY, u32::MAX, BOOT_DUTY),
         (MUX, GPC_MUX_BIT | HUBK07_MUX_BIT, 0),
         (GPC_PLL, u32::MAX, PLL_IDLE),
-        (GPC_COEFF, u32::MAX, 0x21208),
-        (GPC_SDM, u32::MAX, 0x0200_0000),
-        (GPC_DETECTOR_SCALE, u32::MAX, 0x1910),
+        // The stock transition (`_nv020801rm`) accepts any latched N and P, detector
+        // scale, detector limits and SDM low byte: it rewrites or carries them. M is
+        // carried into the final coefficient, so it must already be 8.
+        (GPC_COEFF, 0xff, 0x08),
+        (GPC_SDM, 0xffff_0000, 0x0200_0000),
         (GPC_DETECTOR_CONTROL, u32::MAX, 0xe600_1e00),
-        (GPC_UPDATE, u32::MAX, 0x4100_1f12),
+        (GPC_UPDATE, 0xffff_0000, 0x4100_0000),
         (GPC_REF_SOURCE, u32::MAX, 3),
         (GPC_REF_DIVIDER, u32::MAX, 0x8710_0606),
         (GPC_SOURCE, u32::MAX, 3),
@@ -245,18 +256,21 @@ fn set_detector_scale(io: &mut impl RegisterIo, scale: u32) -> Result<(), ClockE
 }
 
 fn enable_gpc(io: &mut impl RegisterIo, delay_us: &mut impl FnMut(u32)) -> Result<(), ClockError> {
-    // The adaptive PLL starts with retained N=18 at P=2. The
-    // post-mux divider write changes P to 1 before the N/SDM update.
+    // The adaptive PLL starts from the latched N at P=2 (`_nv020801rm` writes P=2
+    // whatever the latched P). The post-mux divider write changes P to 1 before the
+    // N/SDM update.
     write(io, GPC_REF_DIVIDER, 0x8710_0606)?;
     write(io, GPC_REF_SOURCE, 3)?;
     let retained = read(io, GPC_COEFF)?;
-    write(io, GPC_COEFF, retained)?;
+    write(io, GPC_COEFF, (retained & !(0x3f << 16)) | (2 << 16))?;
     let limits = read(io, GPC_UPDATE)?;
     write(io, GPC_UPDATE, limits)?;
 
+    // The first scale keeps the latched low seven bits under a fixed 0xe00.
+    let scale = read(io, GPC_DETECTOR_SCALE)?;
     let detector = read(io, GPC_DETECTOR_CONTROL)?;
     write(io, GPC_DETECTOR_CONTROL, detector | DETECTOR_WRITE_ENABLE)?;
-    write(io, GPC_DETECTOR_SCALE, 0xe10)?;
+    write(io, GPC_DETECTOR_SCALE, 0xe00 | (scale & 0x7f))?;
     write(io, GPC_DETECTOR_CONTROL, detector)?;
     set_detector_scale(io, 25)?;
     write(io, GPC_DETECTOR_CONTROL, detector)?;
