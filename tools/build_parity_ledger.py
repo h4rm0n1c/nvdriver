@@ -1385,7 +1385,9 @@ def semantic_diff(old: dict, new: dict) -> dict:
     """Compare two ledger reports and separate source-location drift from semantic changes.
 
     Rows are matched on (domain, id with source line numbers masked). Rows that share a
-    masked key inside one domain are paired in file order. A row whose only differences are
+    masked key inside one domain are paired in file order; when such a group changes size, the
+    added or removed rows are marked "ambiguous", because which row of the group was added or
+    removed cannot be told from the ledger alone. A row whose only differences are
     line numbers in its location fields is location drift. Added or removed rows are inventory
     changes; any other field difference (status, verification, evidence, note, ...) is a
     verification change, whether or not the lines also moved.
@@ -1419,13 +1421,18 @@ def semantic_diff(old: dict, new: dict) -> dict:
             else:
                 location_drift.append({"domain": key[0], "old_id": a.get("id"),
                                        "new_id": b.get("id")})
-        removed += [{"domain": key[0], "id": e.get("id"), "status": e.get("status")}
+        # A group of rows that differ only by source line cannot be matched row by row when
+        # its size changes: say so instead of naming one row as the added or removed one.
+        ambiguous = len(before) != len(after) and max(len(before), len(after)) > 1
+        removed += [{"domain": key[0], "id": e.get("id"), "status": e.get("status"),
+                     **({"ambiguous": True} if ambiguous else {})}
                     for e in before[len(after):]]
-        added += [{"domain": key[0], "id": e.get("id"), "status": e.get("status")}
+        added += [{"domain": key[0], "id": e.get("id"), "status": e.get("status"),
+                   **({"ambiguous": True} if ambiguous else {})}
                   for e in after[len(before):]]
     summary_changed = {
         field: {"old": old.get(field), "new": new.get(field)}
-        for field in ("reference_driver", "summary", "totals")
+        for field in ("reference_driver", "subsystem_owners", "summary", "totals")
         if old.get(field) != new.get(field)
     }
     semantic = bool(added or removed or changed or summary_changed)
@@ -1451,6 +1458,8 @@ def _ledger_shape_error(report) -> str | None:
     for index, entry in enumerate(report["entries"]):
         if not isinstance(entry, dict) or "domain" not in entry or "id" not in entry:
             return f"entry {index} is not an object with domain and id"
+        if not isinstance(entry["domain"], str):
+            return f"entry {index} has a domain that is not a string"
     return None
 
 
@@ -1566,7 +1575,10 @@ def parse_args() -> argparse.Namespace:
         help="Compare two ledger JSON files without the stock inputs: report source-line drift "
         "separately from inventory and verification changes (exit 5 if the meaning changed)",
     )
-    return ap.parse_args()
+    args = ap.parse_args()
+    if args.semantic_diff and (args.check or args.strict):
+        ap.error("--semantic-diff compares two files and cannot be combined with --check or --strict")
+    return args
 
 
 def main() -> int:

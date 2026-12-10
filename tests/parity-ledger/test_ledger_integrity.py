@@ -20,6 +20,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -311,7 +312,9 @@ class SemanticDiffTest(unittest.TestCase):
     def test_inputs_that_are_not_ledger_reports_exit_2(self) -> None:
         valid = self.report([self.guard(10)])
         cases = {"empty object": {}, "top-level array": [], "null entry": dict(valid, entries=[None]),
-                 "entry without id": dict(valid, entries=[{"domain": "mmio_bus_loss_guards"}])}
+                 "entry without id": dict(valid, entries=[{"domain": "mmio_bus_loss_guards"}]),
+                 "list domain": dict(valid, entries=[{"domain": [], "id": "x"}]),
+                 "object domain": dict(valid, entries=[{"domain": {}, "id": "x"}])}
         with tempfile.TemporaryDirectory() as tmp:
             good = pathlib.Path(tmp) / "good.json"
             good.write_text(json.dumps(valid))
@@ -322,6 +325,38 @@ class SemanticDiffTest(unittest.TestCase):
                     for old, new in ((path, good), (good, path)):
                         self.assertEqual(self.mod.run_semantic_diff(old, new), 2)
             self.assertEqual(self.mod.run_semantic_diff(good, good), 0)
+
+    def test_subsystem_owner_change_is_semantic(self) -> None:
+        old = dict(self.report([self.guard(10)]), subsystem_owners={"mmio_bus_loss_guards": "a"})
+        new = dict(old, subsystem_owners={"mmio_bus_loss_guards": "b"})
+        result = self.mod.semantic_diff(old, new)
+        self.assertEqual(result["verdict"], "semantic")
+        self.assertEqual(list(result["summary_changed"]), ["subsystem_owners"])
+
+    def test_rows_of_a_resized_same_file_group_are_marked_ambiguous(self) -> None:
+        two = self.report([self.guard(10), self.guard(20)])
+        three = self.report([self.guard(10), self.guard(15), self.guard(20)])
+        added = self.mod.semantic_diff(two, three)["inventory_added"]
+        self.assertEqual(len(added), 1)
+        self.assertTrue(added[0]["ambiguous"])
+        removed = self.mod.semantic_diff(three, two)["inventory_removed"]
+        self.assertTrue(removed[0]["ambiguous"])
+        # A single row that is added or removed is not ambiguous.
+        single = self.mod.semantic_diff(self.report([]), self.report([self.guard(10)]))
+        self.assertNotIn("ambiguous", single["inventory_added"][0])
+
+    def test_semantic_diff_refuses_check_and_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "ledger.json"
+            path.write_text(json.dumps(self.report([self.guard(10)])))
+            for flag in ("--check", "--strict"):
+                with self.subTest(flag):
+                    run = subprocess.run(
+                        [sys.executable, str(ROOT / "tools/build_parity_ledger.py"),
+                         "--semantic-diff", str(path), str(path), flag],
+                        capture_output=True, text=True)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertIn("cannot be combined", run.stderr)
 
     def test_moved_source_lines_are_location_drift_only(self) -> None:
         old = self.report([self.control(0x20800101), self.guard(100), self.guard(250)])
