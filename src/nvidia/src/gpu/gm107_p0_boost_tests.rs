@@ -105,6 +105,9 @@ struct Io {
     /// Fail this read (numbered from 1) without returning a value.
     fail_read: Option<usize>,
     read_count: usize,
+    /// On the nth read (from 1) of a register, return this value instead (not stored).
+    read_once: Option<(u32, usize, u32)>,
+    reads_of: BTreeMap<u32, usize>,
 }
 
 impl Default for Io {
@@ -119,6 +122,8 @@ impl Default for Io {
             write_count: 0,
             fail_read: None,
             read_count: 0,
+            read_once: None,
+            reads_of: BTreeMap::new(),
         }
     }
 }
@@ -142,6 +147,13 @@ impl RegisterIo for Io {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let mut value = self.regs[&offset];
+        let nth = self.reads_of.entry(offset).or_insert(0);
+        *nth += 1;
+        if let Some((register, n, once)) = self.read_once {
+            if register == offset && n == *nth {
+                value = once;
+            }
+        }
         if matches!(offset, GPC_PLL | HUBK07_PLL | HUBK06_PLL)
             && value & PLL_ENABLE != 0
             && self.unlocked != Some(offset)
@@ -843,5 +855,78 @@ fn only_the_qualified_entry_states_are_admitted() {
         let saved = run(&mut io).unwrap();
         restore_gm107_p0(&mut io, saved, |_| {}).unwrap();
         assert_eq!(io.regs[&GPC_COEFF], coeff);
+    }
+}
+
+fn refused_before_any_write(coeff: u32) -> bool {
+    let mut io = Io::default();
+    io.regs.insert(GPC_COEFF, coeff);
+    let refused = matches!(
+        run(&mut io),
+        Err(BoostError::Preflight(ClockError::Readback {
+            offset: GPC_COEFF,
+            ..
+        }))
+    );
+    refused && io.write_count == 0
+}
+
+// Exhaustive over latched N (8 bits) x P (6 bits) with M = 8; exhaustive over M at both
+// qualified N/P; every single bit outside the N, M and P fields on both qualified coefficients.
+// Not exhaustive over all 2^32 values: the admission predicate is an exact match against two
+// coefficients, so these sweeps cover each field independently.
+#[test]
+fn admission_is_exactly_the_two_qualified_coefficients() {
+    let mut admitted = Vec::new();
+    for n in 0..=0xffu32 {
+        for p in 0..=0x3fu32 {
+            let coeff = (p << 16) | (n << 8) | 0x08;
+            if !refused_before_any_write(coeff) {
+                admitted.push(coeff);
+            }
+        }
+    }
+    assert_eq!(admitted, [0x21208, 0x21408]);
+    for qualified in [0x21208u32, 0x21408] {
+        for m in (0..=0xffu32).filter(|&m| m != 8) {
+            assert!(
+                refused_before_any_write((qualified & !0xff) | m),
+                "M {m:#x}"
+            );
+        }
+        for bit in 22..32 {
+            assert!(
+                refused_before_any_write(qualified | (1 << bit)),
+                "bit {bit} on {qualified:#x}"
+            );
+        }
+    }
+}
+
+// Admission and the saved restore target must be the same validated coefficient: if the
+// coefficient read for the saved state differs from the one admitted, preflight refuses.
+#[test]
+fn the_saved_entry_is_the_admitted_coefficient() {
+    // GPC_COEFF reads in capture: admission, the field check, the saved state.
+    for (admitted, saved) in [
+        (0x21208u32, 0x21408u32),
+        (0x21408, 0x21208),
+        (0x21208, 0x22408),
+    ] {
+        let mut io = Io::default();
+        io.regs.insert(GPC_COEFF, admitted);
+        io.read_once = Some((GPC_COEFF, 3, saved));
+        let result = run(&mut io);
+        assert!(
+            matches!(
+                result,
+                Err(BoostError::Preflight(ClockError::Readback {
+                    offset: GPC_COEFF,
+                    ..
+                }))
+            ),
+            "admitted {admitted:#x}, saved read {saved:#x}"
+        );
+        assert_eq!(io.write_count, 0);
     }
 }
