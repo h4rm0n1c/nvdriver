@@ -564,8 +564,20 @@ fn slide_gpc_to_entry(
         GPC_COEFF,
         (coeff & !(0x3f << 16)) | (saved.entry_coeff & (0x3f << 16)),
     )?;
-    // Confirmed only once P is back: a retry after a failed read or write here repeats the
-    // detector and P writes through the late-completion path.
+    // A write can be acknowledged and never reach the device. Read back what the slide wrote and
+    // the completion poll does not cover before the retry state is released. A mismatch leaves
+    // the slide unconfirmed; a retry repeats the SDM cleanup, the detector and P writes through
+    // the late-completion path.
+    check(io, GPC_SDM, 0xffff, 0)?;
+    check(
+        io,
+        GPC_DETECTOR_SCALE,
+        u32::MAX,
+        0xe00 | (saved.entry_scale & 0x7f),
+    )?;
+    check(io, GPC_COEFF, u32::MAX, saved.entry_coeff)?;
+    // Confirmed only once P is back and verified: a retry after a failed read or write here
+    // repeats the detector and P writes through the late-completion path.
     saved.slide = Slide::Confirmed;
     Ok(())
 }
