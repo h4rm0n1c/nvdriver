@@ -511,10 +511,13 @@ fn slide_gpc_to_entry(
     if !late && ((coeff >> 8) & 0xff != entry_n || saved.slide == Slide::Unconfirmed) {
         let limits = read(io, GPC_UPDATE)? & !(UPDATE_SETUP | UPDATE_TRIGGER);
         let sdm = read(io, GPC_SDM)?;
+        // From the first write on, the slide may be under way even if a write reports an
+        // error (it may still have reached the device): a retry must see the echo or repeat
+        // the update.
+        saved.slide = Slide::Unconfirmed;
         write(io, GPC_UPDATE, limits | UPDATE_SETUP)?;
         write(io, GPC_SDM, sdm & !0xff00)?;
         write(io, GPC_COEFF, (coeff & !0xff00) | (entry_n << 8))?;
-        saved.slide = Slide::Unconfirmed;
         write(io, GPC_UPDATE, limits | UPDATE_SETUP | UPDATE_TRIGGER)?;
         delay_us(1);
         result = poll(
@@ -530,19 +533,27 @@ fn slide_gpc_to_entry(
         write(io, GPC_SDM, sdm & !0xffff)?;
         write(io, GPC_UPDATE, limits | UPDATE_SETUP)?;
         write(io, GPC_UPDATE, limits)?;
+    } else if late {
+        // An earlier attempt may have stopped after its update and before its SDM cleanup
+        // completed. Finish it without a second update; nothing changes if it completed. The
+        // route restore clears and checks the update bits.
+        change(io, GPC_SDM, 0xffff, 0)?;
     }
     let detector = read(io, GPC_DETECTOR_CONTROL)? & !DETECTOR_WRITE_ENABLE;
     write(io, GPC_DETECTOR_CONTROL, detector | DETECTOR_WRITE_ENABLE)?;
     write(io, GPC_DETECTOR_SCALE, 0xe00 | (saved.entry_scale & 0x7f))?;
     write(io, GPC_DETECTOR_CONTROL, detector)?;
     result?;
-    saved.slide = Slide::Confirmed;
     let coeff = read(io, GPC_COEFF)?;
     write(
         io,
         GPC_COEFF,
         (coeff & !(0x3f << 16)) | (saved.entry_coeff & (0x3f << 16)),
-    )
+    )?;
+    // Confirmed only once P is back: a retry after a failed read or write here repeats the
+    // detector and P writes through the late-completion path.
+    saved.slide = Slide::Confirmed;
+    Ok(())
 }
 
 fn restore_routes_and_voltage(
