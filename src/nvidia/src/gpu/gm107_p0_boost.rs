@@ -34,8 +34,9 @@ const UPDATE_SETUP: u32 = 1 << 22;
 const UPDATE_TRIGGER: u32 = 1 << 31;
 const UPDATE_DONE: u32 = 1 << 24;
 const GPC_N: u32 = 36;
-/// Latched N of the entry states seen and qualified on this board (#1183, #1201), both at P = 2.
-const QUALIFIED_ENTRY_N: [u32; 2] = [0x12, 0x14];
+/// The entry coefficients (`0x137004`) seen and qualified on this board (#1183, #1201): latched
+/// N 0x12 or 0x14, M = 8, P = 2, nothing else set.
+const QUALIFIED_ENTRY_COEFF: [u32; 2] = [0x21208, 0x21408];
 const DETECTOR_WRITE_ENABLE: u32 = 1 << 7;
 const GPC_REF_SOURCE: u32 = 0x137120;
 const GPC_REF_DIVIDER: u32 = 0x137140;
@@ -211,11 +212,12 @@ fn capture(
     check(io, BOOT0, 0xfff0_0000, 0x1170_0000)?;
     // Admission (our policy; stock's transition accepts any latched N and P). Both paths run
     // the latched N at P = 1 with the GPC on the PLL at the raised voltage, and restore writes
-    // the latched P back while the PLL is still selected. Only the entry states seen and
-    // qualified on this board are admitted. This also refuses re-entry (N = the target), whose
-    // stale completion echo the update poll could accept.
+    // the latched P back while the PLL is still selected; the other bits are carried into those
+    // writes. Only the whole coefficients seen and qualified on this board are admitted. This
+    // also refuses re-entry (N = the target), whose stale completion echo the update poll
+    // could accept.
     let latched = read(io, GPC_COEFF)?;
-    if !QUALIFIED_ENTRY_N.contains(&((latched >> 8) & 0xff)) || (latched >> 16) & 0x3f != 2 {
+    if !QUALIFIED_ENTRY_COEFF.contains(&latched) {
         return Err(ClockError::Readback {
             offset: GPC_COEFF,
             value: latched,
@@ -260,7 +262,14 @@ fn capture(
         }
     };
     check(io, HUBK06_DIVIDER, u32::MAX, hubk06_divider)?;
+    // The restore target is the admitted coefficient: refuse if a later read disagrees.
     let entry_coeff = read(io, GPC_COEFF)?;
+    if entry_coeff != latched {
+        return Err(ClockError::Readback {
+            offset: GPC_COEFF,
+            value: entry_coeff,
+        });
+    }
     let entry_scale = read(io, GPC_DETECTOR_SCALE)?;
     Ok(SavedGraphicsClock {
         hubk06_source,
