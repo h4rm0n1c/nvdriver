@@ -333,6 +333,38 @@ fn runlist_wait_loop(
     Err(status::TIMEOUT)
 }
 """,
+        "match_on_variable_bound_from_read": """
+fn drain(&self) {
+    for _ in 0..50_000 {
+        let r = self.pci_read32_checked(0x2638);
+        match r {
+            Err(_) => return,
+            Ok(v) if v != u32::MAX => {
+                if v == 0 { break; }
+            }
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "closure_poll_after_an_ended_helper_fn": """
+fn runlist_wait_loop(
+    mut read_eng_rl: impl FnMut() -> Result<u32, NvStatus>,
+    mut delay_1us: impl FnMut(),
+) -> Result<(), NvStatus> {
+    fn helper() {}
+    for _ in 0..50_000 {
+        let v = read_eng_rl()?;
+        if v == u32::MAX {
+            break;
+        }
+        if (v & (1 << 20)) == 0 { return Ok(()); }
+        delay_1us();
+    }
+    Err(status::TIMEOUT)
+}
+""",
     }
 
     # Polls the scanner must report as MISSING: the checked read's error is not an exit
@@ -391,6 +423,56 @@ fn runlist_wait_loop(
     }
 
     # Loops that are not MMIO polls and must not be inventoried at all.
+    # Match forms that look guarded but let 0xffff_ffff keep polling (review of #1289).
+    MATCH_NOT_GUARDED = {
+        "match_on_unrelated_result": """
+fn drain(&self, other: Result<u32, NvStatus>) {
+    for _ in 0..50_000 {
+        let v = self.pci_read32_checked(0x2638);
+        match other {
+            Ok(x) if x != u32::MAX => {}
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "guard_with_or": """
+fn drain(&self) {
+    for _ in 0..50_000 {
+        match self.pci_read32_checked(0x2638) {
+            Ok(v) if v != u32::MAX || v & 1 != 0 => {}
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "wildcard_only_nested": """
+fn drain(&self, retry_mode: bool) {
+    for _ in 0..50_000 {
+        match self.pci_read32_checked(0x2638) {
+            Ok(v) if v != u32::MAX => {}
+            _ => match retry_mode { true => {}, _ => break },
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "earlier_ok_arm_takes_max": """
+fn drain(&self) {
+    for _ in 0..50_000 {
+        match self.pci_read32_checked(0x2638) {
+            Ok(v) if v != u32::MAX => {}
+            Ok(_) => {}
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+    }
+
     NOT_POLLS = {
         "let_underscore_write_loop": """
 fn fill(&self) {
@@ -435,6 +517,11 @@ fn other(&self) {
 
     def test_checked_reads_without_exit_are_missing(self):
         for name, source in self.UNGUARDED.items():
+            with self.subTest(name):
+                self.assertEqual([guarded for _line, guarded in self.scan(source)], [False])
+
+    def test_match_forms_that_let_max_keep_polling_are_missing(self):
+        for name, source in self.MATCH_NOT_GUARDED.items():
             with self.subTest(name):
                 self.assertEqual([guarded for _line, guarded in self.scan(source)], [False])
 
