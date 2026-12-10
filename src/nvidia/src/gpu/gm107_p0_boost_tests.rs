@@ -807,3 +807,41 @@ fn a_restore_that_reports_success_after_a_read_failure_is_complete() {
         "after a failed read (restore read number, diffs): {incomplete:#x?}"
     );
 }
+
+// Admission (#1201 review of addc8d4f). Both paths program the latched N at P = 1 while the GPC
+// is on the PLL at the raised voltage, and restore writes the latched P back while it is still
+// selected. Only the entry states observed and qualified on this board are admitted: latched N
+// 0x12 or 0x14, P = 2. Everything else is refused before any write.
+#[test]
+fn only_the_qualified_entry_states_are_admitted() {
+    let refused = [
+        0x20808u32, 0x21108, 0x21308, 0x21508, 0x22308, 0x22408, 0x22508, 0x23008, 0x2ff08,
+        0x01208, 0x11208, 0x31208, 0x3f1208, 0x01408, 0x11408,
+    ];
+    for coeff in refused {
+        let mut io = Io::default();
+        io.regs.insert(GPC_COEFF, coeff);
+        let result = run(&mut io);
+        assert!(
+            matches!(
+                result,
+                Err(BoostError::Preflight(ClockError::Readback {
+                    offset: GPC_COEFF,
+                    ..
+                }))
+            ),
+            "entry {coeff:#x} must be refused in preflight"
+        );
+        assert_eq!(
+            io.write_count, 0,
+            "entry {coeff:#x}: no write before the refusal"
+        );
+    }
+    for coeff in [0x21208u32, 0x21408] {
+        let mut io = Io::default();
+        io.regs.insert(GPC_COEFF, coeff);
+        let saved = run(&mut io).unwrap();
+        restore_gm107_p0(&mut io, saved, |_| {}).unwrap();
+        assert_eq!(io.regs[&GPC_COEFF], coeff);
+    }
+}
