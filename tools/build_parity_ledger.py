@@ -841,7 +841,87 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
     return bool(body and re.search(r"!=\s*(?:u32::MAX|0x[fF]{4}_?[fF]{4})\b", body))
 
 
-def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
+_MAX_LITERAL = r"(?:u32::MAX|0x[fF]{4}_?[fF]{4})"
+
+
+def _is_mmio_read_subject(subject: str, before: str, read_calls: tuple[str, ...]) -> bool:
+    """True when a match subject is an MMIO read, or a variable last bound from one."""
+    subject = subject.strip()
+    calls = MMIO_READ_HINTS + tuple(f"{name}(" for name in read_calls)
+    if any(call in subject for call in calls):
+        return True
+    if not re.fullmatch(r"\w+", subject):
+        return False
+    bindings = list(re.finditer(rf"\blet\s+(?:mut\s+)?{subject}\b[^=;]*=\s*([^;]*);", before))
+    return bool(bindings) and any(call in bindings[-1].group(1) for call in calls)
+
+
+def _split_match_arms(arms: str) -> list[tuple[str, str]] | None:
+    """(pattern, body) for each direct arm of a match body; None if it cannot be parsed."""
+    result, depth, i, start = [], 0, 0, 0
+    while i < len(arms):
+        ch = arms[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and arms.startswith("=>", i):
+            pattern = arms[start:i].strip()
+            j = i + 2
+            while j < len(arms) and arms[j].isspace():
+                j += 1
+            if j < len(arms) and arms[j] == "{":
+                block = _extract_balanced_brace_body(arms, j)
+                if block is None:
+                    return None
+                end = j + len(block) + 2
+            else:
+                end, d = j, 0
+                while end < len(arms) and not (d == 0 and arms[end] == ","):
+                    d += arms[end] in "([{"
+                    d -= arms[end] in ")]}"
+                    end += 1
+            result.append((pattern, arms[j:end].strip()))
+            i = end
+            while i < len(arms) and (arms[i].isspace() or arms[i] == ","):
+                i += 1
+            start = i
+            continue
+        i += 1
+    return result if arms[start:].strip() == "" else None
+
+
+def _guard_excludes_max(var: str, guard: str) -> bool:
+    """True when a guard is a pure && conjunction that includes `var != u32::MAX`."""
+    if "||" in guard:
+        return False
+    return any(
+        re.fullmatch(rf"\(?\s*{re.escape(var)}\s*!=\s*{_MAX_LITERAL}\s*\)?", part.strip())
+        for part in guard.split("&&")
+    )
+
+
+def _match_arms_exit_on_bus_loss(arms_text: str) -> bool:
+    """True when Ok(0xffff_ffff) reaches an exiting `_` arm before any arm that keeps polling."""
+    arms = _split_match_arms(arms_text)
+    if not arms:
+        return False
+    guarded = False
+    for pattern, body in arms:
+        if re.match(r"Err\b", pattern):
+            continue  # never receives an Ok value
+        ok = re.fullmatch(r"Ok\((\w+)\)\s+if\s+(.+)", pattern, re.S)
+        if ok and _guard_excludes_max(ok.group(1), ok.group(2)):
+            guarded = True
+            continue  # never receives Ok(0xffff_ffff)
+        # Any other arm may receive Ok(0xffff_ffff): it must be the exiting wildcard.
+        return guarded and pattern == "_" and bool(
+            re.match(r"(?:\{\s*)?(?:break|return)\b", body))
+    return False
+
+
+def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool,
+                                read_calls: tuple[str, ...] = ()) -> bool:
     """Verify the comment-stripped loop body checks an MMIO read against u32::MAX / 0xffff_ffff and exits."""
     # 1. Explicit comparison against u32::MAX / 0xffff_ffff / 0xffffffff inside an `if`
     #    whose consequent exits via `return` or `break` (not `unwrap_or(u32::MAX)` or comments).
@@ -852,15 +932,17 @@ def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
         then_body = _extract_balanced_brace_body(loop_body, m.end() - 1)
         if then_body and re.search(r"\b(?:return|break)\b", then_body):
             return True
-    # 2. A `match` on a read whose Ok arm admits only values != u32::MAX / 0xffff_ffff and
-    #    whose catch-all `_` arm exits via `break` or `return`, so 0xffff_ffff takes the exit.
+    # 2. A `match` whose subject is the MMIO read (or a variable bound from it), whose direct
+    #    arms admit Ok values only under a guard that excludes u32::MAX / 0xffff_ffff, and whose
+    #    first arm able to receive Ok(0xffff_ffff) is a `_` arm that exits.
     for match_kw in re.finditer(r"\bmatch\b", loop_body):
+        brace = loop_body.find("{", match_kw.end())
         arms = _extract_balanced_brace_body(loop_body, match_kw.end())
-        if arms is None or not re.search(
-            r"\bOk\((\w+)\)\s+if\s+\1\s*!=\s*(?:u32::MAX|0x[fF]{4}_?[fF]{4})\b", arms
-        ):
+        if brace == -1 or arms is None:
             continue
-        if re.search(r"(?:^|[,}])\s*_\s*=>\s*(?:\{\s*)?(?:break|return)\b", arms):
+        subject = loop_body[match_kw.end():brace]
+        if _is_mmio_read_subject(subject, loop_body[:match_kw.start()], read_calls) and \
+                _match_arms_exit_on_bus_loss(arms):
             return True
     # 3. Checked helper read_pri_register() that filters u32::MAX -> None, with
     #    immediate early exit on None (`let Some(...) = ... else { return ... }` or `.ok_or(...)?`).
@@ -898,13 +980,17 @@ _CLOSURE_DELAY_PARAM = re.compile(r"\b(\w+)\s*:\s*impl\s+FnMut\(\)\s*[,)]")
 
 
 def _enclosing_fn_signature(clean: str, pos: int) -> str:
-    """Signature text (`fn` up to its opening brace) of the last function starting before pos."""
-    starts = [m for m in re.finditer(r"\bfn\s+\w+", clean[:pos])]
-    if not starts:
-        return ""
-    start = starts[-1].start()
-    brace = clean.find("{", start)
-    return clean[start:brace] if brace != -1 else ""
+    """Signature text (`fn` up to its opening brace) of the innermost function whose body
+    contains pos; an earlier function that has already ended is not selected."""
+    found = ""
+    for m in re.finditer(r"\bfn\s+\w+", clean[:pos]):
+        brace = clean.find("{", m.start())
+        if brace == -1 or brace > pos:
+            continue
+        body = _extract_balanced_brace_body(clean, brace)
+        if body is not None and pos <= brace + len(body) + 1:
+            found = clean[m.start():brace]
+    return found
 
 
 def scan_mmio_poll_loops(clean: str) -> list[tuple[int, bool]]:
@@ -938,7 +1024,7 @@ def scan_mmio_poll_loops(clean: str) -> list[tuple[int, bool]]:
         if not polls:
             continue
         line_no = clean.count("\n", 0, m.start()) + 1
-        loops.append((line_no, _has_verified_bus_loss_exit(body, pri_helper_ok)))
+        loops.append((line_no, _has_verified_bus_loss_exit(body, pri_helper_ok, tuple(closure_reads))))
     return loops
 
 
