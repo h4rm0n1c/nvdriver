@@ -930,3 +930,53 @@ fn the_saved_entry_is_the_admitted_coefficient() {
         assert_eq!(io.write_count, 0);
     }
 }
+
+// A write the register access acknowledges but that never reaches the device (silently
+// dropped). Restore must not report success unless every register matches an uninterrupted
+// restore; if it reports failure, retries without the fault must complete it.
+#[test]
+fn a_restore_that_reports_success_after_a_silently_dropped_write_is_complete() {
+    let (writes, clean) = clean_restore();
+    let mut incomplete = Vec::new();
+    for &(_, write) in &writes {
+        let (mut io, saved) = boosted();
+        io.drop_write = Some(write);
+        let first = restore_gm107_p0(&mut io, saved, |_| {});
+        io.drop_write = None;
+        let reported = first.is_ok();
+        if let Err(error) = first {
+            let mut pending = error.saved;
+            let mut done = false;
+            for _ in 0..3 {
+                match restore_gm107_p0(&mut io, pending, |_| {}) {
+                    Ok(()) => {
+                        done = true;
+                        break;
+                    }
+                    Err(error) => pending = error.saved,
+                }
+            }
+            assert!(done, "restore never completed after dropping {write:x?}");
+        }
+        let differing: Vec<(u32, u32, u32)> = clean
+            .iter()
+            .filter(|(offset, value)| io.regs[offset] != **value)
+            .map(|(&offset, &value)| (offset, io.regs[&offset], value))
+            .collect();
+        if !differing.is_empty() {
+            incomplete.push((
+                write,
+                if reported {
+                    "reported success at once"
+                } else {
+                    "after retry"
+                },
+                differing,
+            ));
+        }
+    }
+    assert!(
+        incomplete.is_empty(),
+        "silently dropped write, restore incomplete ((register, got, expected)): {incomplete:#x?}"
+    );
+}
