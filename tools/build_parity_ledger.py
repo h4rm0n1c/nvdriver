@@ -852,7 +852,17 @@ def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
         then_body = _extract_balanced_brace_body(loop_body, m.end() - 1)
         if then_body and re.search(r"\b(?:return|break)\b", then_body):
             return True
-    # 2. Checked helper read_pri_register() that filters u32::MAX -> None, with
+    # 2. A `match` on a read whose Ok arm admits only values != u32::MAX / 0xffff_ffff and
+    #    whose catch-all `_` arm exits via `break` or `return`, so 0xffff_ffff takes the exit.
+    for match_kw in re.finditer(r"\bmatch\b", loop_body):
+        arms = _extract_balanced_brace_body(loop_body, match_kw.end())
+        if arms is None or not re.search(
+            r"\bOk\((\w+)\)\s+if\s+\1\s*!=\s*(?:u32::MAX|0x[fF]{4}_?[fF]{4})\b", arms
+        ):
+            continue
+        if re.search(r"(?:^|[,}])\s*_\s*=>\s*(?:\{\s*)?(?:break|return)\b", arms):
+            return True
+    # 3. Checked helper read_pri_register() that filters u32::MAX -> None, with
     #    immediate early exit on None (`let Some(...) = ... else { return ... }` or `.ok_or(...)?`).
     if pri_helper_ok and "read_pri_register(" in loop_body:
         if re.search(
@@ -868,33 +878,76 @@ def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
     return False
 
 
+MMIO_POLL_HINTS = (
+    "0..10_000",
+    "0..100_000",
+    "0..1_000_000",
+    "nv_rs_os_busy_us",
+    "udelay",
+)
+# `pci_read32_checked` (rmapi_engine.rs) returns Err only when the device is removed or the
+# offset is out of range (kernel-open/nvidia/pci_adapter.c nv_rs_pci_access: -ENODEV /
+# -ERANGE). A read from a GPU that has fallen off the bus still returns Ok(0xffff_ffff), so
+# a `?` on it is not a bus-loss guard: the loop still needs the u32::MAX comparison and exit
+# that _has_verified_bus_loss_exit checks.
+MMIO_READ_HINTS = ("read32(", "rd32(", "bar0_read(", "read_pri_register(", "pci_read32_checked(")
+_CLOSURE_READ_PARAM = re.compile(
+    r"\b(\w+)\s*:\s*impl\s+FnMut\(\)\s*->\s*(?:Result<\s*u32\s*,\s*NvStatus\s*>|u32)"
+)
+_CLOSURE_DELAY_PARAM = re.compile(r"\b(\w+)\s*:\s*impl\s+FnMut\(\)\s*[,)]")
+
+
+def _enclosing_fn_signature(clean: str, pos: int) -> str:
+    """Signature text (`fn` up to its opening brace) of the last function starting before pos."""
+    starts = [m for m in re.finditer(r"\bfn\s+\w+", clean[:pos])]
+    if not starts:
+        return ""
+    start = starts[-1].start()
+    brace = clean.find("{", start)
+    return clean[start:brace] if brace != -1 else ""
+
+
+def scan_mmio_poll_loops(clean: str) -> list[tuple[int, bool]]:
+    """(line, guarded) for each `for _ in 0..N` MMIO poll loop in comment-stripped source.
+
+    A loop counts when its body reads MMIO and it polls (a known bound or a delay). Reads
+    and delays may also be closure parameters of the enclosing function (`read_x:
+    impl FnMut() -> Result<u32, NvStatus>` or `-> u32`; `delay_x: impl FnMut()`), the form
+    #811 used for runlist_wait_loop.
+    """
+    pri_helper_ok = _pri_helper_guards_bus_loss(clean)
+    loops = []
+    for m in re.finditer(r"\bfor\s+_\s+in\s+0\.\.[^\n{]*\{", clean):
+        body = _extract_balanced_brace_body(clean, m.end() - 1)
+        if body is None:
+            continue
+        full_loop = m.group(0) + body
+        signature = _enclosing_fn_signature(clean, m.start())
+        closure_reads = _CLOSURE_READ_PARAM.findall(signature)
+        closure_delays = [
+            d for d in _CLOSURE_DELAY_PARAM.findall(signature) if d not in closure_reads
+        ]
+        reads = any(r in body for r in MMIO_READ_HINTS) or any(
+            re.search(rf"\b{re.escape(c)}\(\)", body) for c in closure_reads
+        )
+        if not reads:
+            continue
+        polls = any(h in full_loop for h in MMIO_POLL_HINTS) or any(
+            re.search(rf"\b{re.escape(d)}\(\)", body) for d in closure_delays
+        )
+        if not polls:
+            continue
+        line_no = clean.count("\n", 0, m.start()) + 1
+        loops.append((line_no, _has_verified_bus_loss_exit(body, pri_helper_ok)))
+    return loops
+
+
 def audit_mmio_bus_loss_guards() -> list[dict]:
     """Audit MMIO polling loops in src/nvidia/kernel/ for 0xffff_ffff bus-loss guards."""
     entries = []
-    poll_hints = (
-        "0..10_000",
-        "0..100_000",
-        "0..1_000_000",
-        "nv_rs_os_busy_us",
-        "udelay",
-    )
-    read_hints = ("read32(", "rd32(", "bar0_read(", "read_pri_register(")
     for p in sorted((ROOT / "src" / "nvidia" / "kernel").glob("*.rs")):
-        raw = p.read_text()
-        clean = strip_rust_comments(raw)
-        pri_helper_ok = _pri_helper_guards_bus_loss(clean)
-        for m in re.finditer(r"\bfor\s+_\s+in\s+0\.\.[^\n{]*\{", clean):
-            line_no = clean.count("\n", 0, m.start()) + 1
-            loop_header = m.group(0)
-            body = _extract_balanced_brace_body(clean, m.end() - 1)
-            if body is None:
-                continue
-            full_loop = loop_header + body
-            if not any(r in body for r in read_hints):
-                continue
-            if not any(h in full_loop for h in poll_hints):
-                continue
-            guarded = _has_verified_bus_loss_exit(body, pri_helper_ok)
+        clean = strip_rust_comments(p.read_text())
+        for line_no, guarded in scan_mmio_poll_loops(clean):
             entries.append(
                 {
                     "id": f"{p.name}:L{line_no}",

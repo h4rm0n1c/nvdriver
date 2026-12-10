@@ -278,5 +278,171 @@ class ParityLedgerIntegrityTest(unittest.TestCase):
         self.assertIn("## Open PR Mapping Table", text)
 
 
+def _ledger_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ledger_scan", ROOT / "tools/build_parity_ledger.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class MmioCheckedReadGuardTest(unittest.TestCase):
+    """The bus-loss audit recognises the checked-read poll forms from #811 and still
+    requires a 0xffff_ffff exit: `pci_read32_checked` returns Ok(0xffff_ffff) on bus loss
+    and Err only when the device is removed, so `?` alone is not a guard."""
+
+    POSITIVE = {
+        "question_mark_then_max_exit": """
+fn wait(&self) -> Result<(), NvStatus> {
+    for _ in 0..10_000 {
+        let v = self.pci_read32_checked(0x10_0c80)?;
+        if v == u32::MAX || v >> 20 == 0xbad {
+            return Err(status::INVALID_STATE);
+        }
+        if v & 1 != 0 { return Ok(()); }
+    }
+    Err(status::TIMEOUT)
+}
+""",
+        "match_guarded_ok_and_catch_all_break": """
+fn drain(&self) {
+    for _ in 0..50_000 {
+        match self.pci_read32_checked(0x2638) {
+            Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => {
+                if v == 0 { break; }
+            }
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "closure_read_and_closure_delay": """
+fn runlist_wait_loop(
+    mut read_eng_rl: impl FnMut() -> Result<u32, NvStatus>,
+    mut delay_1us: impl FnMut(),
+) -> Result<(), NvStatus> {
+    for _ in 0..50_000 {
+        let v = read_eng_rl()?;
+        if v == u32::MAX {
+            break;
+        }
+        if (v & (1 << 20)) == 0 { return Ok(()); }
+        delay_1us();
+    }
+    Err(status::TIMEOUT)
+}
+""",
+    }
+
+    # Polls the scanner must report as MISSING: the checked read's error is not an exit
+    # for 0xffff_ffff, or the value is never compared with it.
+    UNGUARDED = {
+        "question_mark_only": """
+fn wait(&self) -> Result<(), NvStatus> {
+    for _ in 0..10_000 {
+        let v = self.pci_read32_checked(0x10_0c80)?;
+        if v & 1 != 0 { return Ok(()); }
+    }
+    Err(status::TIMEOUT)
+}
+""",
+        "unwrap_or_zero": """
+fn wait(&self) {
+    for _ in 0..10_000 {
+        let v = self.pci_read32_checked(0x10_0c80).unwrap_or(0);
+        if v & 1 != 0 { break; }
+    }
+}
+""",
+        "if_let_ok_without_exit": """
+fn wait(&self) {
+    for _ in 0..10_000 {
+        if let Ok(v) = self.pci_read32_checked(0x10_0c80) {
+            if v & 1 != 0 { break; }
+        }
+    }
+}
+""",
+        "match_guard_without_catch_all_exit": """
+fn drain(&self) {
+    for _ in 0..50_000 {
+        match self.pci_read32_checked(0x2638) {
+            Ok(v) if v != u32::MAX => { if v == 0 { break; } }
+            _ => {}
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "closure_read_without_max_check": """
+fn runlist_wait_loop(
+    mut read_eng_rl: impl FnMut() -> Result<u32, NvStatus>,
+    mut delay_1us: impl FnMut(),
+) -> Result<(), NvStatus> {
+    for _ in 0..50_000 {
+        let v = read_eng_rl()?;
+        if (v & (1 << 20)) == 0 { return Ok(()); }
+        delay_1us();
+    }
+    Err(status::TIMEOUT)
+}
+""",
+    }
+
+    # Loops that are not MMIO polls and must not be inventoried at all.
+    NOT_POLLS = {
+        "let_underscore_write_loop": """
+fn fill(&self) {
+    for _ in 0..10_000 {
+        let _ = self.pci_write32_checked(0x1700, 0);
+    }
+}
+""",
+        "no_read": """
+fn spin(&self) {
+    for _ in 0..10_000 {
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "read_without_poll_bound_or_delay": """
+fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
+    for _ in 0..64 {
+        out[0] = self.pci_read32_checked(0x70_0000)?;
+    }
+    Ok(())
+}
+""",
+        "closure_named_like_a_reader_in_another_fn": """
+fn helper(mut read_x: impl FnMut() -> u32) -> u32 { read_x() }
+fn other(&self) {
+    for _ in 0..64 {
+        let v = read_x();
+    }
+}
+""",
+    }
+
+    def scan(self, source):
+        module = _ledger_module()
+        return module.scan_mmio_poll_loops(module.strip_rust_comments(source))
+
+    def test_checked_read_forms_with_exit_are_guarded(self):
+        for name, source in self.POSITIVE.items():
+            with self.subTest(name):
+                self.assertEqual([guarded for _line, guarded in self.scan(source)], [True])
+
+    def test_checked_reads_without_exit_are_missing(self):
+        for name, source in self.UNGUARDED.items():
+            with self.subTest(name):
+                self.assertEqual([guarded for _line, guarded in self.scan(source)], [False])
+
+    def test_non_poll_loops_are_not_inventoried(self):
+        for name, source in self.NOT_POLLS.items():
+            with self.subTest(name):
+                self.assertEqual(self.scan(source), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
