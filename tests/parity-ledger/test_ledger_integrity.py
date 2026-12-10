@@ -308,6 +308,21 @@ class SemanticDiffTest(unittest.TestCase):
         return {"reference_driver": "580.178.04", "summary": {"all": totals}, "totals": totals,
                 "entries": entries}
 
+    def test_inputs_that_are_not_ledger_reports_exit_2(self) -> None:
+        valid = self.report([self.guard(10)])
+        cases = {"empty object": {}, "top-level array": [], "null entry": dict(valid, entries=[None]),
+                 "entry without id": dict(valid, entries=[{"domain": "mmio_bus_loss_guards"}])}
+        with tempfile.TemporaryDirectory() as tmp:
+            good = pathlib.Path(tmp) / "good.json"
+            good.write_text(json.dumps(valid))
+            for name, bad in cases.items():
+                with self.subTest(name):
+                    path = pathlib.Path(tmp) / "bad.json"
+                    path.write_text(json.dumps(bad))
+                    for old, new in ((path, good), (good, path)):
+                        self.assertEqual(self.mod.run_semantic_diff(old, new), 2)
+            self.assertEqual(self.mod.run_semantic_diff(good, good), 0)
+
     def test_moved_source_lines_are_location_drift_only(self) -> None:
         old = self.report([self.control(0x20800101), self.guard(100), self.guard(250)])
         new = self.report([self.control(0x20800101), self.guard(112), self.guard(262)])

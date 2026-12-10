@@ -1439,13 +1439,36 @@ def semantic_diff(old: dict, new: dict) -> dict:
     }
 
 
+def _ledger_shape_error(report) -> str | None:
+    """Why a decoded JSON value is not a ledger report, or None when it has the report shape."""
+    if not isinstance(report, dict):
+        return "the top level is not an object"
+    missing = [field for field in ("summary", "totals", "entries") if field not in report]
+    if missing:
+        return "missing " + ", ".join(missing)
+    if not isinstance(report["entries"], list):
+        return "entries is not a list"
+    for index, entry in enumerate(report["entries"]):
+        if not isinstance(entry, dict) or "domain" not in entry or "id" not in entry:
+            return f"entry {index} is not an object with domain and id"
+    return None
+
+
 def run_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> int:
-    """`--semantic-diff OLD NEW`: print the comparison; exit 0 unless the meaning changed (5)."""
+    """`--semantic-diff OLD NEW`: print the comparison; exit 0 unless the meaning changed (5).
+
+    Exit 2 when a file cannot be read or is not a ledger report.
+    """
     try:
         old, new = (json.loads(path.read_text()) for path in (old_path, new_path))
     except (OSError, ValueError) as error:
         print(f"ERROR: cannot read ledger: {error}", file=sys.stderr)
         return 2
+    for path, report in ((old_path, old), (new_path, new)):
+        problem = _ledger_shape_error(report)
+        if problem:
+            print(f"ERROR: {path} is not a parity ledger report: {problem}", file=sys.stderr)
+            return 2
     result = semantic_diff(old, new)
     print(json.dumps(result, indent=2))
     return 5 if result["verdict"] == "semantic" else 0
