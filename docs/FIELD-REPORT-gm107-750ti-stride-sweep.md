@@ -9,8 +9,11 @@ This report continues [the big-page report](FIELD-REPORT-gm107-750ti-big-pages.m
 points. It measures 139 points and corrects one statement of that report (see "Correction to the big-page report").
 
 - **Result (controlled pair):** without big pages, 55 of the 139 (span, stride) pairs read at 1.7 to 4.4 million
-  reads/s; the other 84 read at 281 or more. With 128 KiB big pages no pair is slow, and those 55 pairs are 64× to
+  reads/s; the other 84 read at 281 or more. With 128 KiB big pages no pair is slow, and those 55 pairs read 64× to
   232× faster.
+- **What that gain is:** sparse-read throughput inside that region of the matrix. It is not a general gain in GPU
+  memory performance: outside the region the two builds read alike from 32 MiB up, and in the big-page report
+  contiguous reads and compute did not change.
 - **Where the slow pairs are:** in this matrix, exactly the pairs with a span of 64 MiB or more **and** 1,024 or
   more distinct addresses read per launch. Neither condition alone is enough.
 - **Stock** has no slow pair either.
@@ -117,7 +120,8 @@ Vector versions of the four maps are beside the PNG files in `docs/assets/` (`.s
   boundaries lie somewhere between 32 and 64 MiB and between 512 and 1,024 addresses. They are not exact thresholds.
 
 **2. No collapse with big pages, and none under stock.**
-- On BP+ the same 55 pairs read at 279 to 412, which is 64× to 232× BP−.
+- On BP+ the same 55 pairs read at 279 to 412, which is 64× to 232× BP−. This ratio is for sparse reads in these
+  pairs only.
 - Stock reads those pairs at 822 to 1,170.
 
 **3. Where the two builds agree and where they do not.**
