@@ -253,6 +253,57 @@ class StrideSweepTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue(done.stdout.splitlines()[-1].startswith("# complete=1 "))
 
+    SMALL = ("--max-span", "1M", "--loads", "65536", "--no-legacy")
+    ACQUIRE = ["ctx_create 0 0", "module_load 0 0", "mem_alloc 32768 0", f"mem_alloc {MIB} 0"]
+    RELEASE = ["mem_free 0 0", "mem_free 0 0", "module_unload 0 0", "ctx_destroy 0 0"]
+
+    def traced(self, *args, env=None, **kwargs):
+        trace = self.dir / "resources.trace"
+        trace.unlink(missing_ok=True)
+        done = self.run_tool(*args, env=dict(env or {}, FAKE_TRACE=str(trace)), **kwargs)
+        return done, trace.read_text().splitlines()
+
+    def test_successful_run_releases_in_the_same_order_as_before(self):
+        done, trace = self.traced(*self.SMALL)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(trace, self.ACQUIRE + self.RELEASE)
+
+    def test_fatal_exits_release_what_the_run_holds(self):
+        cases = (
+            # A read launch fails in the middle of the sweep.
+            ("launch", self.SMALL, {"FAKE_FAIL_READ_AT": "3"}, None, self.ACQUIRE + self.RELEASE),
+            # The same in the legacy section, which holds its own allocation at that time.
+            ("legacy launch", ("--max-span", "64M", "--loads", "65536"), {"FAKE_FAIL_READ_AT": "1"}, None,
+             self.ACQUIRE[:3] + [f"mem_alloc {64 * MIB} 0"] + self.RELEASE),
+            # The CSV cannot be written.
+            ("csv", self.SMALL + ("--csv", "/dev/full"), {}, None, self.ACQUIRE + self.RELEASE),
+            # Partial initialisation: the module does not load, so only the context is held.
+            ("module load", self.SMALL, {"FAKE_FAIL_MODULE_LOAD": "1"}, None,
+             ["ctx_create 0 0", "module_load 0 218", "ctx_destroy 0 0"]),
+        )
+        for name, args, env, _unused, expected in cases:
+            with self.subTest(name):
+                done, trace = self.traced(*args, env=env)
+                self.assertEqual(done.returncode, 1)
+                self.assertNotIn("complete=", done.stdout)
+                self.assertEqual(trace, expected)
+
+    def test_a_failing_release_is_tried_once_and_the_rest_still_run(self):
+        failed = ["mem_free 0 1", "mem_free 0 1", "module_unload 0 1", "ctx_destroy 0 0"]
+        # Releases fail on the fatal path: each is tried once, none is repeated.
+        done, trace = self.traced(*self.SMALL, env={"FAKE_FAIL_READ_AT": "3", "FAKE_FAIL_FREE": "1"})
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(trace, self.ACQUIRE + failed)
+        # The first release of the normal teardown fails: it is not tried again, the others are.
+        done, trace = self.traced(*self.SMALL, env={"FAKE_FAIL_FREE": "1"})
+        self.assertEqual(done.returncode, 1)
+        self.assertNotIn("complete=", done.stdout)
+        self.assertEqual(trace, self.ACQUIRE + failed)
+        # The last release fails: nothing is left to release, and it is not tried again.
+        done, trace = self.traced(*self.SMALL, env={"FAKE_FAIL_DESTROY": "1"})
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(trace, self.ACQUIRE + self.RELEASE[:3] + ["ctx_destroy 0 1"])
+
     def test_csv_write_failure_is_an_error(self):
         args = ("--max-span", "1M", "--loads", "65536", "--no-legacy")
         done = self.run_tool(*args, "--csv", "/dev/full")

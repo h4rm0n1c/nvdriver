@@ -6,7 +6,9 @@
  * fail), FAKE_CORRUPT_WORD (index of a filled word to flip, to test the checksum),
  * FAKE_LOG (file that records every sweep_read launch as "loads mask stride"; a launch fails
  * when the file cannot be written), FAKE_FAIL_DESTROY (cuCtxDestroy fails), FAKE_TRACE (file
- * that records every context, module and memory call with its status).
+ * that records every context, module and memory call with its status), FAKE_FAIL_MODULE_LOAD
+ * (cuModuleLoadData fails), FAKE_FAIL_READ_AT (the sweep_read launch with this number, from 1,
+ * fails), FAKE_FAIL_FREE (cuMemFree and cuModuleUnload fail).
  *
  * FAKE_VIRTUAL_MS_STEP gives the tool a clock that does not depend on the machine. The test
  * loads this library with LD_PRELOAD as well, so the tool's clock_gettime is the one below.
@@ -100,13 +102,19 @@ int cuMemAlloc_v2(uint64_t *pointer, size_t bytes) {
     *pointer = (uint64_t)(uintptr_t)memory;
     return trace("mem_alloc", bytes, 0);
 }
-int cuMemFree_v2(uint64_t pointer) { free((void *)(uintptr_t)pointer); allocated--; return trace("mem_free", 0, 0); }
+int cuMemFree_v2(uint64_t pointer) {
+    free((void *)(uintptr_t)pointer);
+    allocated--;
+    return trace("mem_free", 0, getenv("FAKE_FAIL_FREE") ? 1 : 0);
+}
 int cuMemcpyDtoH_v2(void *host, uint64_t device, size_t bytes) { memcpy(host, (void *)(uintptr_t)device, bytes); return 0; }
 
 /* The module must be the tool's PTX, retargeted to this device (sm_70 stays for Volta and up). */
 int cuModuleLoadData(void **module, const void *image) {
     char want[32];
     int major = cc_major(), minor = cc_minor();
+    if (getenv("FAKE_FAIL_MODULE_LOAD"))
+        return trace("module_load", 0, 218);
     snprintf(want, sizeof want, ".target sm_%d%d\n", major >= 7 ? 7 : major, major >= 7 ? 0 : minor);
     if (!strstr(image, want) || !strstr(image, "sweep_fill") || !strstr(image, "sweep_read") ||
         !strstr(image, "sweep_clock") || !strstr(image, "ld.global.cg.u32"))
@@ -115,7 +123,7 @@ int cuModuleLoadData(void **module, const void *image) {
     *module = &modules;
     return trace("module_load", 0, 0);
 }
-int cuModuleUnload(void *module) { (void)module; modules--; return trace("module_unload", 0, 0); }
+int cuModuleUnload(void *module) { (void)module; modules--; return trace("module_unload", 0, getenv("FAKE_FAIL_FREE") ? 1 : 0); }
 int cuModuleGetFunction(void **function, void *module, const char *name) {
     static const char *names[] = {"sweep_fill", "sweep_read", "sweep_clock"};
     (void)module;
@@ -157,6 +165,8 @@ int cuLaunchKernel(void *function, unsigned gx, unsigned gy, unsigned gz, unsign
             }
         }
         virtual_ns += env_long("FAKE_VIRTUAL_MS_STEP", 0) * 1000000ll * ++read_launches;
+        if (read_launches == env_long("FAKE_FAIL_READ_AT", 0))
+            return 700; /* CUDA_ERROR_LAUNCH_FAILED */
         for (unsigned lane = 0; lane < lanes; lane++) {
             uint32_t sum = 0;
             for (uint64_t i = lane; i < loads; i += lanes)

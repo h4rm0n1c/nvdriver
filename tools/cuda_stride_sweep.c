@@ -209,12 +209,40 @@ static struct cuda cu;
 static FILE *csv;
 static double started, deadline;
 
+/* What the run holds on the device. main() sets a flag when it acquires a resource and
+ * clears it just before it releases that resource itself. */
+static struct {
+    CUcontext context;
+    CUmodule module;
+    CUdeviceptr out, words;
+    int has_context, has_module, has_out, has_words;
+} held;
+
+/* Every exit after an error goes through here. What is still held is released in the order of
+ * the normal teardown. Each release is tried once and its result is ignored, and nothing
+ * here can call fatal() again, so a failing release cannot loop. The CSV stream is flushed
+ * and closed by exit(). */
+static void fatal(void) {
+    static int entered;
+    if (!entered++) {
+        if (held.has_words)
+            cu.mem_free(held.words);
+        if (held.has_out)
+            cu.mem_free(held.out);
+        if (held.has_module)
+            cu.module_unload(held.module);
+        if (held.has_context)
+            cu.ctx_destroy(held.context);
+    }
+    exit(1);
+}
+
 static void die(const char *what, CUresult status) {
     const char *name = NULL;
     if (cu.error_name)
         cu.error_name(status, &name);
     fprintf(stderr, "error: %s: %s (%d)\n", what, name ? name : "CUDA error", status);
-    exit(1);
+    fatal();
 }
 #define CU(call) do { CUresult status_ = (call); if (status_) die(#call, status_); } while (0)
 
@@ -222,7 +250,7 @@ static double now(void) {
     struct timespec stamp;
     if (clock_gettime(CLOCK_MONOTONIC_RAW, &stamp)) {
         perror("clock_gettime");
-        exit(1);
+        fatal();
     }
     return stamp.tv_sec + stamp.tv_nsec * 1e-9;
 }
@@ -243,7 +271,7 @@ static int past_deadline(void) { return now() > deadline; }
 static void csv_check(void) {
     if (fflush(csv) || ferror(csv)) {
         fprintf(stderr, "error: cannot write the CSV output\n");
-        exit(1);
+        fatal();
     }
 }
 
@@ -597,16 +625,24 @@ int main(int argc, char **argv) {
     CU(cu.device_attr(&cc_minor, 76, dev));
     print_identity(&o, dev, cc_major, cc_minor);
     CU(cu.ctx_create(&context, 0, dev));
+    held.context = context;
+    held.has_context = 1;
     char *ptx = strdup(PTX_KERNELS);
-    if (!ptx)
-        return 1;
+    if (!ptx) {
+        perror("strdup");
+        fatal();
+    }
     ptx_retarget(ptx, cc_major, cc_minor);
     CU(cu.module_load(&module, ptx));
+    held.module = module;
+    held.has_module = 1;
     free(ptx);
     CU(cu.module_function(&fill, module, "sweep_fill"));
     CU(cu.module_function(&read, module, "sweep_read"));
     CU(cu.module_function(&clock, module, "sweep_clock"));
     CU(cu.mem_alloc(&out, LANES * sizeof(uint32_t)));
+    held.out = out;
+    held.has_out = 1;
     CU(cu.mem_info(&free_bytes, &total_bytes));
     fprintf(csv, "# memory_free_bytes=%llu memory_total_bytes=%llu\n", (unsigned long long)free_bytes,
             (unsigned long long)total_bytes);
@@ -630,6 +666,8 @@ int main(int argc, char **argv) {
                     (unsigned long long)span);
             continue;
         }
+        held.words = words;
+        held.has_words = 1;
         fprintf(csv, "# legacy allocation span=%llu va=0x%llx\n", (unsigned long long)span,
                 (unsigned long long)words);
         launch(fill, BLOCKS, BLOCK_SIZE, fill_args);
@@ -643,6 +681,7 @@ int main(int argc, char **argv) {
             else
                 legacy_result[s][t] = result;
         }
+        held.has_words = 0;
         CU(cu.mem_free(words));
     }
 
@@ -661,7 +700,12 @@ int main(int argc, char **argv) {
         }
     }
     static double median[SPANS][STRIDES];
+    if (!failed && !stopped) { /* the loop above ended with an allocation */
+        held.words = words;
+        held.has_words = 1;
+    }
     if (!failed && !stopped && past_deadline()) {
+        held.has_words = 0;
         CU(cu.mem_free(words));
         stopped = 1;
     }
@@ -689,14 +733,18 @@ int main(int argc, char **argv) {
                     median[si][ti] = result;
             }
         }
+        held.has_words = 0;
         CU(cu.mem_free(words));
         /* The last measurement can itself run past the deadline: that run is not complete. */
         if (!failed && !stopped && past_deadline())
             stopped = 1;
     }
     fprintf(csv, "# sm_mhz_after=%.4f\n", sm_mhz(clock, out));
+    held.has_out = 0;
     CU(cu.mem_free(out));
+    held.has_module = 0;
     CU(cu.module_unload(module));
+    held.has_context = 0;
     CU(cu.ctx_destroy(context));
     /* Last line, after the teardown: a failed teardown leaves no completion record. */
     fprintf(csv, "# complete=%d elapsed_seconds=%.1f\n", !failed && !stopped, now() - started);
