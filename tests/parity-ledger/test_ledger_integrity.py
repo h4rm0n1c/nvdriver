@@ -333,19 +333,45 @@ fn runlist_wait_loop(
     Err(status::TIMEOUT)
 }
 """,
-        "match_on_variable_bound_from_read": """
-fn drain(&self) {
+        "match_with_error_arm_and_plain_return": """
+fn drain(&self, enabled: bool) {
+    let mut n = 0;
     for _ in 0..50_000 {
-        let r = self.pci_read32_checked(0x2638);
-        match r {
+        match self.pci_read32_checked(0x2638) {
             Err(_) => return,
-            Ok(v) if v != u32::MAX => {
-                if v == 0 { break; }
-            }
+            Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => { n += 1; }
+            _ => return,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "match_after_a_block_comment": """
+fn drain(&self, enabled: bool) {
+    let mut n = 0;
+    for _ in 0..50_000 {
+        match/*read*/self.pci_read32_checked(0x2638) {
+            Ok(v) if v != u32::MAX => {},
             _ => break,
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
+}
+""",
+        "closure_poll_with_a_brace_in_a_parameter_type": """
+fn runlist_wait_loop(
+    _pad: [u8; { 1 }],
+    mut read_eng_rl: impl FnMut() -> Result<u32, NvStatus>,
+    mut delay_1us: impl FnMut(),
+) -> Result<(), NvStatus> {
+    for _ in 0..50_000 {
+        let v = read_eng_rl()?;
+        if v == u32::MAX {
+            break;
+        }
+        delay_1us();
+    }
+    Err(status::TIMEOUT)
 }
 """,
         "closure_poll_with_a_brace_in_a_string": """
@@ -548,6 +574,160 @@ fn drain(&self) {
     }
 }
 """,
+        "match_on_a_binding_of_the_read": """
+fn drain(&self) {
+    for _ in 0..50_000 {
+        let r = self.pci_read32_checked(0x2638);
+        match r {
+            Err(_) => return,
+            Ok(v) if v != u32::MAX => {
+                if v == 0 { break; }
+            }
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "inner_while_with_block_condition": """
+fn drain(&self, enabled: bool) {
+    let mut n = 0;
+    for _ in 0..50_000 {
+        while { enabled } {
+        match self.pci_read32_checked(0x2638) {
+            Ok(v) if v != u32::MAX => {},
+            _ => break,
+        }
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "return_inside_an_invoked_closure": """
+fn drain(&self, enabled: bool) {
+    let mut n = 0;
+    for _ in 0..50_000 {
+        (|| match self.pci_read32_checked(0x2638) {
+            Ok(v) if v != u32::MAX => {},
+            _ => return,
+        })();
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "return_inside_a_let_closure": """
+fn drain(&self, enabled: bool) {
+    let mut n = 0;
+    for _ in 0..50_000 {
+        let f = || match self.pci_read32_checked(0x2638) {
+            Ok(v) if v != u32::MAX => {},
+            _ => return,
+        };
+        f();
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "return_operand_that_continues": """
+fn drain(&self, enabled: bool) {
+    let mut n = 0;
+    for _ in 0..50_000 {
+        match self.pci_read32_checked(0x2638) {
+            Ok(v) if v != u32::MAX => {},
+            _ => return { n += 1; continue; },
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "guard_runs_code_before_the_comparison": """
+fn drain(&self, enabled: bool) {
+    let mut n = 0;
+    for _ in 0..50_000 {
+        match self.pci_read32_checked(0x2638) {
+            Ok(v) if { n += 1; continue; } && v != u32::MAX => {},
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "guard_rebinds_the_value": """
+fn drain(&self, enabled: bool) {
+    let mut n = 0;
+    for _ in 0..50_000 {
+        match self.pci_read32_checked(0x2638) {
+            Ok(v) if let Some(v) = Some(0u32) && v != u32::MAX => {},
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "match_inside_a_condition": """
+fn drain(&self, enabled: bool) {
+    let mut n = 0;
+    for _ in 0..50_000 {
+        if enabled {
+        match self.pci_read32_checked(0x2638) {
+            Ok(v) if v != u32::MAX => {},
+            _ => break,
+        }
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "continue_before_the_match": """
+fn drain(&self, enabled: bool) {
+    let mut n = 0;
+    for _ in 0..50_000 {
+        if enabled { continue; }
+        match self.pci_read32_checked(0x2638) {
+            Ok(v) if v != u32::MAX => {},
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "closure_call_as_subject": """
+fn drain(mut read_x: impl FnMut() -> Result<u32, NvStatus>, enabled: bool) {
+    let mut n = 0;
+    for _ in 0..50_000 {
+        match read_x() {
+            Ok(v) if v != u32::MAX => {},
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "qualified_call_as_subject": """
+fn drain(&self, enabled: bool) {
+    let mut n = 0;
+    for _ in 0..50_000 {
+        match diagnostics::pci_read32_checked(0x2638) {
+            Ok(v) if v != u32::MAX => {},
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "scoped_binding_then_match_on_a_parameter": """
+fn drain(&self, enabled: bool) {
+    let mut n = 0;
+    for _ in 0..50_000 {
+        { let r = self.pci_read32_checked(0x2638); }
+        match r {
+            Ok(v) if v != u32::MAX => {},
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
         "earlier_ok_arm_takes_max": """
 fn drain(&self) {
     for _ in 0..50_000 {
@@ -561,6 +741,20 @@ fn drain(&self) {
 }
 """,
     }
+
+    PRI_HELPER_COMPARES_ONLY_IN_A_STRING = """
+fn read_pri_register(&self, reg: u64) -> Option<u32> {
+    log("v != u32::MAX");
+    Some(self.rd32(reg))
+}
+fn wait(&self, mut delay_1us: impl FnMut()) {
+    for _ in 0..50_000 {
+        let Some(v) = self.read_pri_register(0x2638) else { break; };
+        if v == 0 { return; }
+        delay_1us();
+    }
+}
+"""
 
     NOT_POLLS = {
         "let_underscore_write_loop": """
@@ -613,6 +807,10 @@ fn other(&self) {
         for name, source in self.MATCH_NOT_GUARDED.items():
             with self.subTest(name):
                 self.assertEqual([guarded for _line, guarded in self.scan(source)], [False])
+
+    def test_pri_helper_comparison_inside_a_string_does_not_count(self):
+        scanned = self.scan(self.PRI_HELPER_COMPARES_ONLY_IN_A_STRING)
+        self.assertEqual([guarded for _line, guarded in scanned], [False])
 
     def test_non_poll_loops_are_not_inventoried(self):
         for name, source in self.NOT_POLLS.items():

@@ -104,6 +104,7 @@ def strip_rust_comments(text: str, *, mask_literals: bool = False) -> str:
             i = nl + 1
             continue
         if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            out.append(" ")  # keep the tokens on either side of the comment apart
             depth = 1
             i += 2
             while i < n and depth > 0:
@@ -844,42 +845,6 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 _MAX_LITERAL = r"(?:u32::MAX|0x[fF]{4}_?[fF]{4})"
 
 
-def _is_mmio_read_subject(subject: str, before: str, read_calls: tuple[str, ...]) -> bool:
-    """True when a match subject is exactly an MMIO read call, or an immutable variable bound
-    from exactly such a call and not reassigned. A transformed read (`read(..).map(..)`,
-    `read(..)?`, ...) or a `let mut` binding is not accepted: its value may no longer be
-    the read result."""
-    calls = MMIO_READ_HINTS + tuple(f"{name}(" for name in read_calls)
-
-    def is_bare_read(expr: str) -> bool:
-        expr = expr.strip()
-        for call in calls:
-            at = expr.find(call)
-            if at == -1 or not re.fullmatch(r"(?:self\s*\.\s*|[\w:]+\s*::\s*|\w+\s*\.\s*)*",
-                                            expr[:at]):
-                continue
-            depth = 0
-            for i in range(at + len(call) - 1, len(expr)):
-                depth += expr[i] == "("
-                depth -= expr[i] == ")"
-                if depth == 0:
-                    return expr[i + 1:].strip() == ""
-        return False
-
-    subject = subject.strip()
-    if is_bare_read(subject):
-        return True
-    if not re.fullmatch(r"\w+", subject):
-        return False
-    bindings = list(re.finditer(rf"\blet\s+(mut\s+)?{subject}\b\s*(?::[^=;]*)?=\s*([^;]*);", before))
-    if not bindings or bindings[-1].group(1):
-        return False
-    after = before[bindings[-1].end():]
-    if re.search(rf"(?<![\w.]){subject}\s*(?:[-+*/|&^%]|<<|>>)?=(?!=)", after):
-        return False
-    return is_bare_read(bindings[-1].group(2))
-
-
 def _split_match_arms(arms: str) -> list[tuple[str, str]] | None:
     """(pattern, body) for each direct arm of a match body; None if it cannot be parsed."""
     result, depth, i, start = [], 0, 0, 0
@@ -934,16 +899,30 @@ def _split_top_level(text: str, sep: str) -> list[str]:
     return parts
 
 
-def _guard_excludes_max(var: str, guard: str) -> bool:
-    """True when a guard is a top-level && conjunction one of whose complete conjuncts is
-    `var != u32::MAX` (optionally parenthesised). Any `||`, and any comparison that is only
-    reachable inside a negation or a nested group, is not accepted."""
-    if "||" in guard:
-        return False
-    return any(
-        re.fullmatch(rf"\(?\s*{re.escape(var)}\s*!=\s*{_MAX_LITERAL}\s*\)?", part.strip())
-        for part in _split_top_level(guard, "&&")
-    )
+# The one match shape the audit certifies. Anything else is reported MISSING, not certified:
+#
+#     for _ in 0..N {
+#         ...                                   // no `continue` before the match
+#         match self.pci_read32_checked(ARGS) { // a statement of the loop body itself
+#             Err(..) => ..,                    // optional arms that take only errors
+#             Ok(v) if v != u32::MAX && .. => { .. }
+#             _ => break,                       // or a plain `return` / `return SIMPLE`
+#         }
+#     }
+#
+# Why this is enough for Ok(0xffff_ffff) to leave the poll:
+# - The subject is the read call itself, so no binding, shadowing or reassignment is involved.
+# - The match is a statement directly in the loop body (not in an inner block, loop, closure
+#   or condition) and no `continue` comes before it, so every iteration reaches it and a plain
+#   `break` leaves the audited loop.
+# - The sentinel comparison is the first conjunct of the guard, so nothing in the guard runs
+#   before it, and a false comparison sends the value on to the next arm.
+# - The first arm that can take an Ok value after the guarded arms is `_`, and its body is
+#   only a plain break or return.
+_CANONICAL_READ_SUBJECT = re.compile(r"\s*self\s*\.\s*pci_read32_checked\s*\([^(){}\[\];|]*\)\s*")
+_PLAIN_EXIT = re.compile(
+    r"(?:\{\s*)?(?:break|return(?:\s+[\w:]+(?:\([\w:,\s]*\))?)?)\s*;?\s*\}?"
+)
 
 
 def _is_error_only_pattern(pattern: str) -> bool:
@@ -952,47 +931,40 @@ def _is_error_only_pattern(pattern: str) -> bool:
                for alt in _split_top_level(pattern, "|"))
 
 
-def _inside_inner_loop_or_label(body: str, pos: int) -> bool:
-    """True when pos lies inside a loop or labelled block nested in the audited loop body,
-    where a plain `break` would not leave the audited loop."""
-    headers, start = [], 0
-    for i in range(pos):
-        ch = body[i]
-        if ch == "{":
-            headers.append(body[start:i])
-            start = i + 1
-        elif ch == "}":
-            if headers:
-                headers.pop()
-            start = i + 1
-        elif ch == ";":
-            start = i + 1
-    return any(re.search(r"(?:\b(?:loop|while|for)\b|'\w+\s*:)", h) for h in headers)
-
-
-def _match_arms_exit_on_bus_loss(arms_text: str) -> bool:
-    """True when Ok(0xffff_ffff) reaches an exiting `_` arm before any arm that keeps polling."""
+def _canonical_arms_exit_on_bus_loss(arms_text: str) -> bool:
     arms = _split_match_arms(arms_text)
     if not arms:
         return False
     guarded = False
     for pattern, body in arms:
         if _is_error_only_pattern(pattern):
-            continue  # never receives an Ok value
+            continue
         ok = re.fullmatch(r"Ok\((\w+)\)\s+if\s+(.+)", pattern, re.S)
-        if ok and _guard_excludes_max(ok.group(1), ok.group(2)):
+        if ok and "||" not in ok.group(2) and re.match(
+                rf"{re.escape(ok.group(1))}\s*!=\s*{_MAX_LITERAL}\s*(?:&&|$)", ok.group(2)):
             guarded = True
-            continue  # never receives Ok(0xffff_ffff)
-        # Any other arm may receive Ok(0xffff_ffff): it must be the exiting wildcard.
-        # A labelled break may only leave an inner block, so only a plain `break` (checked by
-        # the caller to belong to the audited loop) or a `return` counts as the exit.
-        return guarded and pattern == "_" and bool(
-            re.match(r"(?:\{\s*)?(?:return\b|break\b(?!\s*'))", body))
+            continue
+        return guarded and pattern == "_" and bool(_PLAIN_EXIT.fullmatch(body))
     return False
 
 
-def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool,
-                                read_calls: tuple[str, ...] = ()) -> bool:
+def _canonical_checked_match_exits(loop_body: str, match_start: int, match_end: int) -> bool:
+    """True when the match at match_start is the certified shape described above."""
+    before = loop_body[:match_start]
+    depth = sum(before.count(c) for c in "([{") - sum(before.count(c) for c in ")]}")
+    if depth != 0 or before.rstrip()[-1:] not in ("", ";", "}"):
+        return False
+    if re.search(r"\bcontinue\b", before):
+        return False
+    brace = loop_body.find("{", match_end)
+    arms = _extract_balanced_brace_body(loop_body, match_end)
+    if brace == -1 or arms is None:
+        return False
+    return bool(_CANONICAL_READ_SUBJECT.fullmatch(loop_body[match_end:brace])) and \
+        _canonical_arms_exit_on_bus_loss(arms)
+
+
+def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
     """Verify the comment-stripped loop body checks an MMIO read against u32::MAX / 0xffff_ffff and exits."""
     # 1. Explicit comparison against u32::MAX / 0xffff_ffff / 0xffffffff inside an `if`
     #    whose consequent exits via `return` or `break` (not `unwrap_or(u32::MAX)` or comments).
@@ -1003,18 +975,9 @@ def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool,
         then_body = _extract_balanced_brace_body(loop_body, m.end() - 1)
         if then_body and re.search(r"\b(?:return|break)\b", then_body):
             return True
-    # 2. A `match` whose subject is the MMIO read (or a variable bound from it), whose direct
-    #    arms admit Ok values only under a guard that excludes u32::MAX / 0xffff_ffff, and whose
-    #    first arm able to receive Ok(0xffff_ffff) is a `_` arm that exits.
+    # 2. The canonical checked-read match (see _CANONICAL_READ_SUBJECT above).
     for match_kw in re.finditer(r"\bmatch\b", loop_body):
-        brace = loop_body.find("{", match_kw.end())
-        arms = _extract_balanced_brace_body(loop_body, match_kw.end())
-        if brace == -1 or arms is None:
-            continue
-        subject = loop_body[match_kw.end():brace]
-        if not _inside_inner_loop_or_label(loop_body, match_kw.start()) and \
-                _is_mmio_read_subject(subject, loop_body[:match_kw.start()], read_calls) and \
-                _match_arms_exit_on_bus_loss(arms):
+        if _canonical_checked_match_exits(loop_body, match_kw.start(), match_kw.end()):
             return True
     # 3. Checked helper read_pri_register() that filters u32::MAX -> None, with
     #    immediate early exit on None (`let Some(...) = ... else { return ... }` or `.ok_or(...)?`).
@@ -1053,10 +1016,19 @@ _CLOSURE_DELAY_PARAM = re.compile(r"\b(\w+)\s*:\s*impl\s+FnMut\(\)\s*[,)]")
 
 def _enclosing_fn_signature(clean: str, pos: int) -> str:
     """Signature text (`fn` up to its opening brace) of the innermost function whose body
-    contains pos; an earlier function that has already ended is not selected."""
+    contains pos; an earlier function that has already ended is not selected. The body is
+    the first brace after the parameter list, so a brace in a parameter type is skipped."""
     found = ""
     for m in re.finditer(r"\bfn\s+\w+", clean[:pos]):
-        brace = clean.find("{", m.start())
+        paren = clean.find("(", m.end())
+        depth, i = 0, paren
+        while paren != -1 and i < len(clean):
+            depth += clean[i] == "("
+            depth -= clean[i] == ")"
+            if depth == 0:
+                break
+            i += 1
+        brace = clean.find("{", i) if paren != -1 else -1
         if brace == -1 or brace > pos:
             continue
         body = _extract_balanced_brace_body(clean, brace)
@@ -1073,10 +1045,10 @@ def scan_mmio_poll_loops(clean: str) -> list[tuple[int, bool]]:
     impl FnMut() -> Result<u32, NvStatus>` or `-> u32`; `delay_x: impl FnMut()`), the form
     #811 used for runlist_wait_loop.
     """
-    pri_helper_ok = _pri_helper_guards_bus_loss(clean)
-    # Braces and keywords inside string or char literals must not shape the structure: scan a
+    # Braces, keywords and comparisons inside string or char literals must not count: scan a
     # literal-masked view, which keeps every offset (and so every line number) unchanged.
     clean = strip_rust_comments(clean, mask_literals=True)
+    pri_helper_ok = _pri_helper_guards_bus_loss(clean)
     loops = []
     for m in re.finditer(r"\bfor\s+_\s+in\s+0\.\.[^\n{]*\{", clean):
         body = _extract_balanced_brace_body(clean, m.end() - 1)
@@ -1099,7 +1071,7 @@ def scan_mmio_poll_loops(clean: str) -> list[tuple[int, bool]]:
         if not polls:
             continue
         line_no = clean.count("\n", 0, m.start()) + 1
-        loops.append((line_no, _has_verified_bus_loss_exit(body, pri_helper_ok, tuple(closure_reads))))
+        loops.append((line_no, _has_verified_bus_loss_exit(body, pri_helper_ok)))
     return loops
 
 
