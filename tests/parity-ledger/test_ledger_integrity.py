@@ -21,7 +21,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 LEDGER_JSON = ROOT / "reports" / "parity_ledger_580.json"
@@ -618,6 +620,103 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
         strip = self.module.strip_rust_comments
         self.assertEqual(strip("self.rd32/* gap */(REG)"), "self.rd32(REG)")
         self.assertEqual(strip("let mut/**/x", block_comment_gap=" "), "let mut x")
+
+    def test_comment_stripping_reports_where_each_character_came_from(self):
+        strip = self.module.strip_rust_comments
+        source = 'a /* x\ny */ b // z\n"s/*t*/" c\n'
+        for options in ({}, {"mask_literals": True, "block_comment_gap": " "}):
+            with self.subTest(options):
+                offsets = []
+                text = strip(source, offsets=offsets, **options)
+                self.assertEqual(text, strip(source, **options))       # the result does not change
+                self.assertEqual(len(offsets), len(text))
+                self.assertEqual(offsets, sorted(offsets))
+                for name in "abc":
+                    self.assertEqual(offsets[text.index(name)], source.index(name))
+
+    CANONICAL_BODY = """
+        let v = self.pci_read32_checked(REG)?;
+        if v == u32::MAX { break; }
+        unsafe { nv_rs_os_busy_us(1) };"""
+
+    def test_loop_bound_is_one_integer_literal_in_any_rust_spelling(self):
+        literals = ("10_000", "10_000u32", "10_000usize", "1_0i64", "0x2710", "0x_27_10u32", "0xFFFF",
+                    "0o23420", "0b1010_1010u8")
+        others = ("LIMIT", "10_000 + 1", "(10_000)", "1e3", "10.0", "0x", "0xg", "0o8", "0b2", "10_000u7",
+                  "10_000f32", "10_000 u32", "limit()", "u32::MAX")
+        for bound, guarded in [(b, True) for b in literals] + [(b, False) for b in others]:
+            with self.subTest(bound):
+                source = _poll_fixture(self.CANONICAL_BODY).replace("0..10_000 {", f"0..{bound} {{")
+                self.assertEqual(self.scan(source), [guarded])
+
+    def test_loops_that_start_on_one_line_are_separate_loops(self):
+        inherited = "for _ in 0..10_000 { let v = self.rd32(REG); if v == u32::MAX { break; } }"
+        checked = "for _ in 0..10_000 { let v = self.pci_read32_checked(REG)?; if v == u32::MAX { break; } }"
+        polling = "for _ in 0..10_000 { let v = self.pci_read32_checked(REG)?; if v & 1 == 0 { break; } }"
+        cases = (
+            # The inherited loop used to hide the checked-read loop after it.
+            (f"{inherited} {polling}", [(2, True), (2, False)]),
+            (f"{polling} {inherited}", [(2, False), (2, True)]),
+            (f"{checked} {polling}", [(2, True), (2, False)]),
+            (f"{inherited}\n {polling}", [(2, True), (3, False)]),
+            # One loop is still one row when both views find it, also when comments before it
+            # on the line move it by different amounts in the two views.
+            ("for _ in 0..10_000 { let v = self.rd32(self.pci_read32_checked(A)?); if v == u32::MAX { break; } }",
+             [(2, True)]),
+            (f"/* a */ let x = \"for _ in 0..\"; /* b */ {inherited.replace('rd32(REG)', 'rd32(self.pci_read32_checked(A)?)')} "
+             f"/* c */ {polling}", [(2, True), (2, False)]),
+        )
+        for line, expected in cases:
+            with self.subTest(line):
+                source = f"fn poll(&self) -> Result<(), NvStatus> {{\n    {line}\n    Ok(())\n}}\n"
+                self.assertEqual(self.module.scan_mmio_poll_loops(source), expected)
+
+    def test_loops_on_one_line_get_different_row_ids(self):
+        ids = self.module._poll_row_ids
+        self.assertEqual(ids([3, 7, 9]), ["L3", "L7", "L9"])              # the usual case is unchanged
+        self.assertEqual(ids([3, 7, 7, 7, 9]), ["L3", "L7", "L7#2", "L7#3", "L9"])
+
+    def test_same_line_loops_have_their_own_ledger_rows(self):
+        source = ("fn poll(&self) -> Result<(), NvStatus> {\n"
+                  "    for _ in 0..10_000 { let v = self.rd32(REG); if v == u32::MAX { break; } } "
+                  "for _ in 0..10_000 { let v = self.pci_read32_checked(REG)?; if v & 1 == 0 { break; } }\n"
+                  "    Ok(())\n}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            kernel = pathlib.Path(tmp) / "src" / "nvidia" / "kernel"
+            kernel.mkdir(parents=True)
+            (kernel / "poll.rs").write_text(source)
+            with mock.patch.object(self.module, "ROOT", pathlib.Path(tmp)):
+                rows = self.module.audit_mmio_bus_loss_guards()
+        self.assertEqual([(row["id"], row["status"], row["rust_location"]) for row in rows],
+                         [("poll.rs:L2", "PORTED", "src/nvidia/kernel/poll.rs:L2"),
+                          ("poll.rs:L2#2", "MISSING", "src/nvidia/kernel/poll.rs:L2")])
+
+    def test_a_body_that_does_not_match_is_rejected_in_linear_time(self):
+        # Each case put a long run of whitespace where two `\s*` used to share it; rejecting
+        # took time in proportion to the square of the run (about 17 s each at this size).
+        gap = " \n" * 50_000
+        bodies = (
+            "match self.pci_read32_checked(REG) {\n Ok(v) if v != u32::MAX => {}" + gap + "Ok(_) => {}\n _ => break,\n }",
+            "match self.pci_read32_checked(REG) {\n Ok(v) if v != u32::MAX => {}\n _ => break" + gap + "+ }",
+            "match self.pci_read32_checked(REG) {\n Ok(v) if v != u32::MAX => {}\n _ => { break" + gap + "+ } }",
+            "let v = self.pci_read32_checked(REG)?;\n if v == u32::MAX { break" + gap + "+ }",
+        )
+        for body in bodies:
+            with self.subTest(body[:60]):
+                started = time.monotonic()
+                self.assertEqual(self.scan(_poll_fixture(body + "\n udelay(1);")), [False])
+                self.assertLess(time.monotonic() - started, 5.0)
+
+    def test_documented_limits_of_the_text_scan(self):
+        # These are not certified behaviour. They record what the comment in
+        # tools/build_parity_ledger.py says the audit does not do, so a change shows up here.
+        brace_in_bound = _poll_fixture(self.CANONICAL_BODY).replace(
+            "0..10_000 {", "0..core::convert::identity({ let limit = 2; limit }) {")
+        self.assertEqual(self.scan(brace_in_bound), [])                   # not found: no row
+        inherited = brace_in_bound.replace("self.pci_read32_checked(REG)?", "self.rd32(REG)")
+        self.assertEqual(self.scan(inherited), [])                        # the inherited rule, same limit
+        renamed_u32 = "use crate::Marker as u32;\n" + _poll_fixture(self.CANONICAL_BODY)
+        self.assertEqual(self.scan(renamed_u32), [True])                  # names are not resolved
 
 
 if __name__ == "__main__":
