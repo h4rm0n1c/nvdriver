@@ -12,7 +12,7 @@ points. It measures 139 points and corrects one statement of that report (see "C
   reads/s; the other 84 read at 281 or more. With 128 KiB big pages no pair is slow, and those 55 pairs read 64× to
   232× faster.
 - **What that gain is:** sparse-read throughput inside that region of the matrix. It is not a general gain in GPU
-  memory performance: outside the region the two builds read alike from 32 MiB up, and in the big-page report
+  memory performance: outside the region the two builds agree within 4.5 % from 32 MiB up, and in the big-page report
   contiguous reads and compute did not change.
 - **Where the slow pairs are:** in this matrix, exactly the pairs with a span of 64 MiB or more **and** 1,024 or
   more distinct addresses read per launch. Neither condition alone is enough.
@@ -66,13 +66,16 @@ Tags: `[O]` observed on the card. Host identifiers are reduced to what identifie
 | Sweep time | 23.6 s | 188.5 s | 60.1 s |
 | Measured SM clock, before → after | 1028.7 → 1151.1 MHz | 404.5 → 404.6 MHz | 404.5 → 404.6 MHz |
 | CUDA `CLOCK_RATE` / `MEMORY_CLOCK_RATE` attribute | 1084500 / 2700000 kHz | 1215000 / 1752000 kHz | 1215000 / 1752000 kHz |
-| Largest spread of three repetitions (max − min, of the median) | 26.5 % | 8.9 % | 1.0 % |
+| Largest spread of three repetitions (max − min, of the median) | 26.53 % | 8.87 % | 1.03 % |
 | Pairs with a spread above 5 % | 2 | 10 | 0 |
 | Smoke test before and after, clean unload, kernel fault scan | n/a (stock unloaded normally) | pass | pass |
 
 - The nvdriver clock attributes are the defaults this 9 December base reports, not measurements. The measured SM
   clock is.
 - **Stock's SM clock rose during its run** (1029 → 1151 MHz). Stock's numbers are therefore not at one clock.
+- The spread row is repetition-to-repetition variability inside one run. It is a different thing from the clock
+  conditions: the nvdriver builds had a steady clock and still show up to 8.87 % spread (in the collapsed region),
+  and stock's 26.53 % may or may not come from its moving clock; this run cannot tell.
 
 ## Results
 
@@ -125,7 +128,8 @@ Vector versions of the four maps are beside the PNG files in `docs/assets/` (`.s
 - Stock reads those pairs at 822 to 1,170.
 
 **3. Where the two builds agree and where they do not.**
-- Outside the 55 pairs, for spans of 32 MiB and more, BP+ / BP− is between 1.00 and 1.04.
+- Outside the 55 pairs, for spans of 32 MiB and more, the two builds agree within 4.5 % (BP+ / BP− between 0.995
+  and 1.045 over 29 pairs).
 - At 16 MiB it is 1.00 to 1.17, at 8 MiB up to 1.45, at 4 MiB 1.24 to 1.60, and at 1 and 2 MiB 2.3 to 4.1
   (when at least 32 addresses are read).
 
