@@ -29,8 +29,10 @@ This report compares two data sets made with the same tool, `tools/cuda_stride_s
 
 ## How the rates are scaled
 
-Where a rate is given in "reads per SM clock cycle", it is million reads/s divided by the SM clock in MHz that the
-tool measured in the same run. The CUDA `CLOCK_RATE` attribute is not used: on this `nvidia_rs` base it is a default
+Where a rate is given in "aggregate reads per SM-clock tick", it is the throughput of the whole GPU in million
+reads/s, divided by the SM clock in MHz that the tool measured in the same run. It is an aggregate over all the
+multiprocessors and all 8,192 threads of a launch. It is not the rate of one multiprocessor, and it is not divided by
+the number of multiprocessors. The CUDA `CLOCK_RATE` attribute is not used: on this `nvidia_rs` base it is a default
 (1215000 kHz on both boards), not a measurement.
 
 | | Tesla M10 | GTX 750 Ti |
@@ -55,17 +57,17 @@ not scaled.
 
 **The same boundaries.**
 - The lower plateau is the same 36 pairs on both boards: exactly the pairs with 32,768 or more distinct addresses
-  (outlined in the figure). In those pairs each board does about 0.69 to 0.70 reads per SM cycle at large spans.
-- The upper plateau, 31 pairs with fewer addresses over large spans, is 0.998 reads per SM cycle on both boards.
+  (outlined in the figure). In those pairs each board does about 0.69 to 0.70 aggregate reads per SM-clock tick at large spans.
+- The upper plateau, 31 pairs with fewer addresses over large spans, is 0.998 aggregate reads per SM-clock tick on both boards.
   The M10 is +0.05 % to +0.15 % there; the clock ratio alone is +0.05 %.
 - The 55 pairs that collapse to 1.7 to 4.4 million reads/s without big pages on the 750 Ti read at 280 to 412 on
   the M10 and at 279 to 412 on the 750 Ti with big pages. No pair on the M10 is below 280.
 
-| Regime (from the 750 Ti map) | Pairs | Reads per SM cycle, 750 Ti / M10 | M10 relative to 750 Ti |
+| Regime (from the 750 Ti map) | Pairs | Aggregate reads per SM-clock tick, 750 Ti / M10 | M10 relative to 750 Ti |
 |---|---|---|---|
 | Plateau | 31 | 0.998 / 0.998 | +0.05 % to +0.15 % |
 | Many addresses (32,768 or more) | 35 | 0.693 / 0.698 | +0.4 % to +10.9 % |
-| Small and fast (more than 1.5 reads per cycle) | 34 | 4.83 / 4.86 | median +0.65 %; one pair +29.9 % |
+| Small and fast (more than 1.5 aggregate reads per tick) | 34 | 4.83 / 4.86 | median +0.65 %; one pair +29.9 % |
 | Transitions | 39 | | 37 of 39 within 1 % |
 
 **The small, fast pairs are 0.65 % faster on the M10.** A likely reason is the host, not the GPU: the fixed cost of
@@ -90,20 +92,23 @@ becomes 0.998. This is a model that fits the numbers. It was not tested by chang
 
 ## Result 3: stock, and the limits of scaling by clock
 
-The tool reads the SM clock before and after a run. Stock's clock rose during its run on both boards, so the clock at
-the time of a given pair is not known, and a stock rate can be scaled only to a range.
+The tool reads the SM clock twice: before the run and after it. Under stock the two readings differ on both boards.
+The clock at the time of a given pair is not known. The two readings are not a minimum and a maximum for the run: the
+clock may have been outside them at times. So each stock rate below is given at both readings, as two conditional
+values: "if the clock was the first reading" and "if the clock was the second reading".
 
-![Reads per SM clock cycle in the two flat regimes, four configurations; stock shown as a range](assets/gm107-m10-vs-750ti-reads-per-cycle.png)
+![Aggregate reads per SM-clock tick in the two flat regimes, four configurations; stock shown at both clock readings](assets/gm107-m10-vs-750ti-reads-per-cycle.png)
 
-| Regime | 750 Ti stock | M10 stock | `nvidia_rs`, 750 Ti / M10 |
+| Regime | 750 Ti stock, at the reading after / before | M10 stock, at the reading after / before | `nvidia_rs`, 750 Ti / M10 |
 |---|---|---|---|
-| Plateau, reads per SM cycle | 0.99 to 1.11 | 1.00 to 1.16 | 0.998 / 0.998 |
-| Many addresses, reads per SM cycle | 0.72 to 0.80 | 0.63 to 0.73 | 0.693 / 0.698 |
+| Plateau, aggregate reads per SM-clock tick | 0.99 / 1.11 | 1.00 / 1.16 | 0.998 / 0.998 |
+| Many addresses, aggregate reads per SM-clock tick | 0.72 / 0.80 | 0.63 / 0.73 | 0.693 / 0.698 |
 
-- **Plateau.** The ranges include 1.0. If stock ran these pairs at its final clock, all four configurations do about
-  one read per SM cycle. The data is consistent with that and does not show it.
+- **Plateau.** If stock ran these pairs at the clock of its second reading, all four configurations do about one
+  aggregate read per SM-clock tick (0.994 to 0.998). The data is consistent with that. It does not show it, because
+  the clock at the time of these pairs was not measured.
 - **Raw `nvidia_rs` / stock** is 0.32 to 0.46 on the M10 (median 0.351) and 0.27 to 0.48 on the 750 Ti (median
-  0.353). The ratio of the measured clocks, with stock at its final clock, is 0.348 and 0.351.
+  0.353). The ratio of the measured clocks, with stock at its second reading, is 0.348 and 0.351.
 - **One observation needs no scaling.** In the 36 pairs with 32,768 or more addresses, M10 stock is 0.881 to 0.888
   of 750 Ti stock. In the plateau it is 1.013 of it. Under `nvidia_rs` the two boards are equal in both regimes. So
   stock's rate with many addresses, relative to its own plateau, is about 13 % lower on the M10 than on the 750 Ti.
@@ -125,7 +130,7 @@ the time of a given pair is not known, and a stock rate can be scaled only to a 
   with the hashes of the M10 files as retrieved.
 - 750 Ti raw files: [`reports/gm107-750ti-stride-sweep/`](../reports/gm107-750ti-stride-sweep/).
 - Each cell is the median of three repetitions. A ratio is the ratio of two medians.
-- Regimes are defined on the 750 Ti map with big pages, in reads per SM cycle: plateau 0.99 to 1.01, many addresses
+- Regimes are defined on the 750 Ti map with big pages, in aggregate reads per SM-clock tick: plateau 0.99 to 1.01, many addresses
   0.68 to 0.71, small and fast above 1.5, transition otherwise. One of the 36 pairs with 32,768 or more addresses
   (8 MiB at 256 B) is 0.72 on the 750 Ti and is counted as a transition; it is the +14.6 % pair.
 - Figures: SVG versions are beside the PNG files in `docs/assets/`.
