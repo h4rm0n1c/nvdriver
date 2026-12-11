@@ -996,12 +996,19 @@ INHERITED_READ_HINTS = ("read32(", "rd32(", "bar0_read(", "read_pri_register(")
 _CHECKED_READ_CALL = re.compile(r"\bpci_read32_checked\s*\(")
 
 
-def _poll_loops(clean: str):
+def _poll_loops(clean: str, *, bound_may_follow_a_gap: bool = False):
     """(start, brace, header, body) for each `for _ in 0..N` loop with a poll hint; start and
-    brace are the positions of its `for` and of the `{` that opens its body."""
+    brace are the positions of its `for` and of the `{` that opens its body.
+
+    The bound hints are written without a space (`0..10_000`). In the checked-read view a block
+    comment between `0..` and the bound leaves a space there, so that view asks for the hints to
+    be matched with that whitespace removed. The inherited view does not."""
     for m in re.finditer(r"\bfor\s+_\s+in\s+0\.\.[^\n{]*\{", clean):
         body = _extract_balanced_brace_body(clean, m.end() - 1)
-        if body is not None and any(h in m.group(0) + body for h in MMIO_POLL_HINTS):
+        hinted = m.group(0)
+        if bound_may_follow_a_gap:
+            hinted = re.sub(r"0\.\.\s+", "0..", hinted, count=1)
+        if body is not None and any(h in hinted + body for h in MMIO_POLL_HINTS):
             yield m.start(), m.end() - 1, m.group(0), body
 
 
@@ -1029,7 +1036,7 @@ def scan_mmio_poll_loops(source: str) -> list[tuple[int, bool]]:
     strict = strip_rust_comments(
         source, mask_literals=True, block_comment_gap=" ", offsets=strict_at
     )
-    for start, brace, header, body in _poll_loops(strict):
+    for start, brace, header, body in _poll_loops(strict, bound_may_follow_a_gap=True):
         start, brace = strict_at[start], strict_at[brace]
         if any(start <= end and begin <= brace for begin, end, _guarded in inherited):
             continue
