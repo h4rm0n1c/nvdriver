@@ -39,11 +39,13 @@
  * Exit: 0 complete, 1 error (CUDA, checksum mismatch, CSV output), 2 usage, 3 stopped by
  * --max-seconds (the rows already written are valid).
  *
- * --max-seconds is a cooperative deadline. The tool checks it before each legacy span, before
- * the sweep allocation and fill, before each pair, before each repetition and once more when
- * the last measurement returns. It does not interrupt a CUDA call that is already running, so
- * the run can end later than the deadline by the length of one such call. A run that crossed
- * the deadline is never reported as complete.
+ * --max-seconds is a cooperative measurement budget. The tool checks it at these execution
+ * boundaries: before each legacy span, before the sweep allocation and fill, before each
+ * pair, before each repetition, and once more when the last measurement returns. If a check
+ * finds the budget used up, the tool starts no further measurement, exits 3 and reports
+ * `complete=0`. It does not interrupt a CUDA call that is already running, so a measurement
+ * in progress finishes first. The closing SM clock probe, the CUDA teardown and the final
+ * output handling come after the last check and are not counted against the budget.
  *
  * The line `# complete=1` is written last: after the CUDA teardown succeeded. A run is good
  * only when that line is present and the exit status is 0.
