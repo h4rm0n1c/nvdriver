@@ -669,6 +669,10 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
             # checked-read view the real one. It is still one loop, with the inherited verdict.
             ('for _ in 0..limit("{") { let v = self.rd32(REG); if v == u32::MAX { break; } '
              "let _ = self.pci_read32_checked(REG)?; udelay(1); }", [(2, True)]),
+            # Both at once: loop text in a string before the loop and a brace in a string in
+            # its bound. Neither position agrees between the views; the headers still overlap.
+            ('let s = "for _ in 0.."; for _ in 0..limit("{") { let v = self.rd32(REG); '
+             "if v == u32::MAX { break; } let _ = self.pci_read32_checked(REG)?; udelay(1); }", [(2, True)]),
         )
         for line, expected in cases:
             with self.subTest(line):

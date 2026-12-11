@@ -910,8 +910,8 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 #     audit does not check what `u32` is bound to in the file, so a file in which `u32`
 #     names something else (`use Marker as u32;`, a local type or module of that name) is
 #     audited as if it named the primitive. The same holds for the inherited verifier.
-#   - A loop is identified by where its `for` starts and where its body opens, not by its
-#     line, so two loops on one line are two loops. The second and later ones get `#2`, `#3`, .. after the line in the row id.
+#   - A loop is identified by its header, the span from its `for` to the `{` that opens its
+#     body, not by its line, so two loops on one line are two loops. The second and later ones get `#2`, `#3`, .. after the line in the row id.
 _MAX_LITERAL = r"(?:u32::MAX|0x[fF]{4}_?[fF]{4})"
 _NAME = r"(?!(?:break|continue|return)\b)[\w:]+"
 _CHECKED_READ = rf"self\s*\.\s*pci_read32_checked\s*\(\s*{_NAME}(?:\s*\(\s*{_NAME}\s*\))?\s*\)"
@@ -1004,32 +1004,34 @@ def _poll_loops(clean: str):
 def scan_mmio_poll_loops(source: str) -> list[tuple[int, bool]]:
     """(line, guarded) for each MMIO poll loop in Rust source, in source order (see the
     comment above). Two loops that start on one line give two entries with that line."""
-    # A loop is the same loop in both views when its `for` or the `{` that opens its body is
-    # at the same place in source. Either can differ alone, because the inherited view does
-    # not mask literals: a `{` in a string in the bound moves its brace, and `for _ in 0..`
-    # in a string before the loop moves its start.
+    # The two views can place one loop differently, because the inherited view does not mask
+    # literals: loop text in a string can move the `for` it finds, the `{` it finds, or both.
+    # So a loop is not matched by a position. Its header is the span from its `for` to the
+    # `{` taken as the start of its body, and a checked-read-view loop is an inherited loop
+    # when the two header spans overlap in source. The headers of two different loops cannot
+    # overlap: a loop's body brace comes before the `for` of any loop after it or inside it.
     clean_at: list[int] = []
     clean = strip_rust_comments(source, offsets=clean_at)
     pri_helper_ok = _pri_helper_guards_bus_loss(clean)
-    loops = {
-        clean_at[brace]: (clean_at[start], _has_verified_bus_loss_exit(body, pri_helper_ok))
+    inherited = [
+        (clean_at[start], clean_at[brace], _has_verified_bus_loss_exit(body, pri_helper_ok))
         for start, brace, _header, body in _poll_loops(clean)
         if any(r in body for r in INHERITED_READ_HINTS)
-    }
+    ]
+    loops = [(start, guarded) for start, _brace, guarded in inherited]
     # The certified forms are matched token by token, so this view keeps the tokens on either
     # side of a block comment apart and hides literal contents.
     strict_at: list[int] = []
     strict = strip_rust_comments(
         source, mask_literals=True, block_comment_gap=" ", offsets=strict_at
     )
-    inherited_starts = {start for start, _guarded in loops.values()}
     for start, brace, header, body in _poll_loops(strict):
-        if strict_at[brace] in loops or strict_at[start] in inherited_starts:
+        start, brace = strict_at[start], strict_at[brace]
+        if any(start <= end and begin <= brace for begin, end, _guarded in inherited):
             continue
         if _CHECKED_READ_CALL.search(body):
-            guarded = _has_canonical_checked_read_exit(header, body)
-            loops[strict_at[brace]] = (strict_at[start], guarded)
-    return [(source.count("\n", 0, at) + 1, guarded) for at, guarded in sorted(loops.values())]
+            loops.append((start, _has_canonical_checked_read_exit(header, body)))
+    return [(source.count("\n", 0, at) + 1, guarded) for at, guarded in sorted(loops)]
 
 
 def _poll_row_ids(lines: list[int]) -> list[str]:
