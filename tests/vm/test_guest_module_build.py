@@ -183,7 +183,10 @@ class GuestModuleBuildTests(unittest.TestCase):
                 'if [ "${1:-}" = "--version" ]; then echo "GNU objcopy (stub) 2.42"; exit 0; fi\n'
                 'exit 0\n',
             )
-            write_stub("python3", "exit 0\n")
+            py_args = scratch / "python3_args.log"
+            write_stub("python3", f'echo "$*" >> "{py_args}"\nexit 0\n')
+            for tool in ("ar", "nm", "llvm-ar-stub", "llvm-nm-stub"):
+                write_stub(tool, f'if [ "${{1:-}}" = "--version" ]; then echo "{tool} (stub) 1.0"; fi\nexit 0\n')
             write_stub("make", "exit 0\n")
 
             env = dict(
@@ -205,6 +208,15 @@ class GuestModuleBuildTests(unittest.TestCase):
                 run_once(),
                 ["gcc", "rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
             )
+            # The archive step gets the default ar and nm when AR and NM are not set.
+            def archive_tools():
+                calls = [
+                    line for line in py_args.read_text(encoding="utf-8").splitlines()
+                    if "prepare_kernel_archive.py" in line
+                ]
+                return calls[-1].split(" --ar ", 1)[1]
+
+            self.assertEqual(archive_tools(), "ar --nm nm")
             # 2. Unchanged warm rebuild skips all cached Rust stages (gcc always rebuilds rmapi_user_test).
             self.assertEqual(run_once(), ["gcc"])
             # 3. Editing kernel-only Rust rebuilds only vm_rust_backing + ld.
@@ -221,6 +233,14 @@ class GuestModuleBuildTests(unittest.TestCase):
             self.assertEqual(run_once(), ["gcc", "rustc:vm_rust_backing", "ld"])
             # 6. Upgrading ld invalidates rust_backing.o_binary even when sources are unchanged.
             ld_ver_file.write_text("GNU ld (stub) 2.43\n", encoding="utf-8")
+            self.assertEqual(run_once(), ["gcc", "rustc:vm_rust_backing", "ld"])
+            # 6b. AR and NM select the archive tools, and a different tool invalidates the receipt.
+            py_args.write_text("", encoding="utf-8")
+            env.update(AR="llvm-ar-stub", NM="llvm-nm-stub")
+            self.assertEqual(run_once(), ["gcc", "rustc:vm_rust_backing", "ld"])
+            self.assertEqual(archive_tools(), "llvm-ar-stub --nm llvm-nm-stub")
+            self.assertEqual(run_once(), ["gcc"])
+            del env["AR"], env["NM"]
             self.assertEqual(run_once(), ["gcc", "rustc:vm_rust_backing", "ld"])
             # 7. Without flock, receipts are not reused (all Rust stages rebuild cleanly).
             no_flock_bin = scratch / "no_flock_bin"
