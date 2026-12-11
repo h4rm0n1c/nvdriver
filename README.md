@@ -409,6 +409,19 @@ card.) Contiguous reads and compute are unchanged. A stock run at stock's own (h
 an unmatched reference: its sparse-read rates are in the big-page regime. llama.cpp generation is
 about 15% faster in single runs, with identical greedy output. There were no faults in either arm.
 
+### GeForce GTX 750 Ti (GM107), 128 KiB big pages: sparse-read sweep — [full report](docs/FIELD-REPORT-gm107-750ti-stride-sweep.md)
+
+**64× to 232× higher sparse-read throughput in 55 of 139 tested span and stride combinations, with matched measured
+SM clocks.**
+
+[![Speedup of the build with 128 KiB big pages over the build without, by allocation span and access stride, GTX 750 Ti](docs/assets/gm107-750ti-stride-sweep-speedup.png)](docs/FIELD-REPORT-gm107-750ti-stride-sweep.md)
+
+Two nvdriver builds that differ only in SAFry76's 128 KiB big-page commit (`44b9f43b`), on one GTX 750 Ti, both at
+a measured SM clock of 404.5 MHz. The 55 combinations are those with a span of 64 MiB or more and 1,024 or more
+distinct addresses per launch. Outside them, from 32 MiB up, the two builds agree within 4.5 %. Every repetition
+is checksum-verified. This is sparse-read throughput in that region; it is not a general memory-performance figure
+and not a comparison with the stock driver.
+
 ### GeForce RTX 4090 (AD102, 24 GB), Linux 7.3.6 (`620.85.02` Parity & Ada `D2b-v5`) — [full report](docs/FIELD-REPORT-rtx-4090-ad102-620-parity.md)
 
 Single card, bare metal (`AMD Ryzen 7 5800X`), on the stacked Wave 13 integration branch (`feat/wave13-full-parity` @ `0f8fbb32`: `master` plus the open Wave 13, Ada Display, and Stage 3/4 PRs listed in the report, not bare `master` alone), paired against True Locked-Stock `620.85.02` (`ss0=0x0`, symmetric
