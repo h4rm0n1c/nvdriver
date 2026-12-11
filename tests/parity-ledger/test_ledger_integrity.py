@@ -649,6 +649,27 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
                 source = _poll_fixture(self.CANONICAL_BODY).replace("0..10_000 {", f"0..{bound} {{")
                 self.assertEqual(self.scan(source), [guarded])
 
+    def test_a_gap_before_the_bound_keeps_a_checked_read_poll_in_the_inventory(self):
+        # No delay call in these bodies: the bound is the only poll hint.
+        polling = """
+        let v = self.pci_read32_checked(REG)?;
+        if v & 1 == 0 { break; }"""
+        canonical = """
+        let v = self.pci_read32_checked(REG)?;
+        if v == u32::MAX { break; }"""
+        for bound in ("0..10_000", "0../*x*/10_000", "0.. 10_000", "0..  /* a */ /* b */ 10_000"):
+            with self.subTest(bound):
+                fixture = lambda body: _poll_fixture(body).replace("0..10_000 {", f"{bound} {{")
+                self.assertEqual(self.scan(fixture(polling)), [False])
+                self.assertEqual(self.scan(fixture(canonical)), [True])
+        # A bound that is not a poll hint is still outside the inventory, gap or not.
+        self.assertEqual(self.scan(_poll_fixture(polling).replace("0..10_000 {", "0../*x*/64 {")), [])
+        # The inherited view is not changed: it joins the tokens around a comment, and a
+        # real space before the bound still hides an inherited poll, as on master.
+        inherited = polling.replace("self.pci_read32_checked(REG)?", "self.rd32(REG)")
+        self.assertEqual(self.scan(_poll_fixture(inherited).replace("0..10_000 {", "0../*x*/10_000 {")), [False])
+        self.assertEqual(self.scan(_poll_fixture(inherited).replace("0..10_000 {", "0.. 10_000 {")), [])
+
     def test_loops_that_start_on_one_line_are_separate_loops(self):
         inherited = "for _ in 0..10_000 { let v = self.rd32(REG); if v == u32::MAX { break; } }"
         checked = "for _ in 0..10_000 { let v = self.pci_read32_checked(REG)?; if v == u32::MAX { break; } }"
