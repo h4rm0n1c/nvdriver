@@ -125,8 +125,11 @@ class StrideSweepTests(unittest.TestCase):
         self.assertIn((512, 511, 32768), launches)         # legacy 64 MiB at 128 KiB
         self.assertIn((65536, 4095, 64), launches)         # sweep 1 MiB at 256 B
         # Human summary on stderr.
-        self.assertIn("sweep, median Mreads/s", done.stderr)
-        self.assertIn("legacy points", done.stderr)
+        self.assertIn("summary of the sweep: median Mreads/s", done.stderr)
+        self.assertIn("summary of the legacy points", done.stderr)
+        # No line of the summary can be taken for a CSV row when stdout and stderr share a log.
+        for line in done.stderr.splitlines():
+            self.assertFalse(line.startswith(("sweep,", "legacy,", "section,", "# ")), line)
 
     def test_one_allocation_and_one_context_serve_the_whole_sweep(self):
         done = self.run_tool("--max-span", "16M", "--loads", "65536", "--no-legacy")

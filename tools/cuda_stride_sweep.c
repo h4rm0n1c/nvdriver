@@ -585,7 +585,7 @@ int main(int argc, char **argv) {
     /* Human-readable summary: median million reads per second. */
     if (!failed) {
         if (o.legacy) {
-            fprintf(stderr, "\nlegacy points (every slot once per launch; small slot counts include launch overhead)\n");
+            fprintf(stderr, "\nsummary of the legacy points (every slot once per launch; small slot counts include launch overhead)\n");
             for (unsigned s = 0; s < 2; s++)
                 for (unsigned t = 0; t < 2; t++)
                     if (legacy_result[s][t] > 0)
@@ -593,7 +593,7 @@ int main(int argc, char **argv) {
                                 (unsigned long long)(legacy_spans[s] >> 20),
                                 (unsigned long long)(legacy_strides[t] >> 10), legacy_result[s][t]);
         }
-        fprintf(stderr, "\nsweep, median Mreads/s (rows: span, columns: stride in bytes; '-' = not measured)\n%10s",
+        fprintf(stderr, "\nsummary of the sweep: median Mreads/s (rows: span, columns: stride in bytes; '-' = not measured)\n%10s",
                 "span");
         for (uint64_t stride = o.min_stride; stride <= o.max_stride; stride <<= 1)
             fprintf(stderr, "%9llu", (unsigned long long)stride);
