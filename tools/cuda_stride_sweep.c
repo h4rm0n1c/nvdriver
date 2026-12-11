@@ -8,8 +8,12 @@
  * threads, slot = (i * 0x9e3779b1) & (slots - 1), one `ld.global.cg.u32` per slot.
  *
  * Two sections:
- *   legacy  the four points of that report, measured the way it measured them: its own
- *           allocation of the span, every slot read once per launch, 64 launches per sample.
+ *   legacy  the four (span, stride) points of that report: for each span its own allocation,
+ *           every slot read once per launch, 64 launches per sample, timed on the host clock
+ *           around the launches and one context synchronise. These are measurements at the
+ *           same points, not a reproduction of the report's method: its benchmark program is
+ *           not in this repository, so its launch count and timing boundary are not confirmed,
+ *           and it took the median of five samples where this section takes --reps (default 3).
  *           With few slots (a large stride in a small span) a launch does almost no reads, so
  *           these values include launch overhead. They are kept only for comparison.
  *   sweep   the matrix. Each launch does at least --loads reads whatever the slot count, so
@@ -27,15 +31,28 @@
  * be removed.
  *
  * Build (no CUDA toolkit needed; the kernels are inline PTX):
+ *   mkdir -p target/hardware-hello
  *   cc -O2 -Wall -Wextra tools/cuda_stride_sweep.c -ldl -lm -o target/hardware-hello/cuda-stride-sweep
  * Run:
  *   target/hardware-hello/cuda-stride-sweep --label stock-580.178.04 --csv sweep-stock.csv
  *   target/hardware-hello/cuda-stride-sweep --print-matrix      (no GPU: lists the pairs)
- * Exit: 0 complete, 1 error or checksum mismatch, 2 usage, 3 stopped by --max-seconds
- * (the rows already written are valid).
+ * Exit: 0 complete, 1 error (CUDA, checksum mismatch, CSV output), 2 usage, 3 stopped by
+ * --max-seconds (the rows already written are valid).
+ *
+ * --max-seconds is a cooperative deadline. The tool checks it before each legacy span, before
+ * the sweep allocation and fill, before each pair, before each repetition and once more when
+ * the last measurement returns. It does not interrupt a CUDA call that is already running, so
+ * the run can end later than the deadline by the length of one such call. A run that crossed
+ * the deadline is never reported as complete.
+ *
+ * The line `# complete=1` is written last: after the CUDA teardown succeeded. A run is good
+ * only when that line is present and the exit status is 0.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -57,6 +74,10 @@ enum { BLOCKS = 64, BLOCK_SIZE = 128, LANES = BLOCKS * BLOCK_SIZE };
 #define PATTERN_OFFSET 1013904223u
 #define CLOCK_CYCLES 20000000u
 #define MAX_SPAN (8ull << 30)
+/* Rows and columns of the summary. Spans and strides are powers of two up to MAX_SPAN (2^33),
+ * so a range has at most 34 values; main() rejects anything larger before any loop runs. */
+enum { SPANS = 40, STRIDES = 40 };
+#define STOPPED (-2.0)
 
 /* The three kernels. `.target sm_70` is lowered for older GPUs by cuda_ptx_target.h. */
 static const char PTX_KERNELS[] =
@@ -184,7 +205,7 @@ struct cuda {
 
 static struct cuda cu;
 static FILE *csv;
-static double started;
+static double started, deadline;
 
 static void die(const char *what, CUresult status) {
     const char *name = NULL;
@@ -213,13 +234,48 @@ static void *must_sym(void *lib, const char *name) {
     return symbol;
 }
 
+static int past_deadline(void) { return now() > deadline; }
+
+/* Every CSV write goes through stdio; its error flag is sticky, so one check after a flush
+ * covers the writes before it. */
+static void csv_check(void) {
+    if (fflush(csv) || ferror(csv)) {
+        fprintf(stderr, "error: cannot write the CSV output\n");
+        exit(1);
+    }
+}
+
 static int power_of_two(uint64_t value) { return value && !(value & (value - 1)); }
+
+/* A whole decimal number from 0 to `max`, nothing before or after it. */
+static int parse_count(const char *text, unsigned long max, unsigned long *out) {
+    char *end;
+    if (!isdigit((unsigned char)text[0]))
+        return 0;
+    errno = 0;
+    unsigned long value = strtoul(text, &end, 10);
+    if (errno || *end || value > max)
+        return 0;
+    *out = value;
+    return 1;
+}
+
+/* A finite number of seconds above zero, nothing after it. */
+static int parse_seconds(const char *text, double *out) {
+    char *end;
+    errno = 0;
+    double value = strtod(text, &end);
+    if (end == text || *end || errno || !isfinite(value) || value <= 0)
+        return 0;
+    *out = value;
+    return 1;
+}
 
 static int parse_size(const char *text, uint64_t *out) {
     char *end;
     double value = strtod(text, &end);
     uint64_t scale = 1;
-    if (end == text || value <= 0)
+    if (end == text || !isfinite(value) || value <= 0)
         return 0;
     switch (*end) {
     case 'k': case 'K': scale = 1ull << 10; end++; break;
@@ -230,14 +286,37 @@ static int parse_size(const char *text, uint64_t *out) {
     if (*end == 'B' || *end == 'b') end++;
     if (*end)
         return 0;
-    *out = (uint64_t)(value * (double)scale);
+    /* A whole number of bytes that fits: 0.5M is 524288, 256.5 and 1e30 are refused. */
+    double bytes = value * (double)scale;
+    if (bytes < 1 || bytes > 9223372036854775808.0 || bytes != floor(bytes))
+        return 0;
+    *out = (uint64_t)bytes;
     return 1;
+}
+
+static int compare_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
 }
 
 /* A pair is measured when the span holds at least min_slots strides. Fewer slots than that
  * is a degenerate case: nearly every read hits the same few words. */
 static int pair_valid(const struct options *o, uint64_t span, uint64_t stride) {
     return stride >= 4 && stride <= span && span / stride >= o->min_slots;
+}
+
+/* How many pairs the matrix has when its largest span is `top`. */
+static unsigned count_pairs(const struct options *o, uint64_t top) {
+    unsigned pairs = 0;
+    for (uint64_t span = o->min_span; span <= top; span <<= 1)
+        for (uint64_t stride = o->min_stride; stride <= o->max_stride; stride <<= 1)
+            pairs += pair_valid(o, span, stride);
+    return pairs;
+}
+
+static double median_of(double *samples, unsigned count) {
+    qsort(samples, count, sizeof samples[0], compare_double);
+    return count % 2 ? samples[count / 2] : (samples[count / 2 - 1] + samples[count / 2]) / 2;
 }
 
 static uint64_t regions(uint64_t span, uint64_t stride, uint64_t region) {
@@ -301,13 +380,10 @@ static void row(const char *section, uint64_t span, uint64_t stride, uint64_t sl
             seconds, (double)loads / seconds / 1e6);
 }
 
-static int compare_double(const void *a, const void *b) {
-    double x = *(const double *)a, y = *(const double *)b;
-    return (x > y) - (x < y);
-}
-
-/* Measures one pair. Returns the median million reads per second, or a negative value on a
- * checksum mismatch. `legacy` reads every slot once per launch, 64 launches per sample. */
+/* Measures one pair. Returns the median million reads per second, -1 on a checksum mismatch,
+ * or STOPPED when the deadline passed before the warm-up or before a repetition (the rows of
+ * the repetitions already done stay in the CSV). `legacy` reads every slot once per launch,
+ * 64 launches per sample. */
 static double measure(const char *section, CUfunction read, CUdeviceptr words, CUdeviceptr out,
                       uint64_t span, uint64_t stride, const struct options *o, int legacy) {
     uint64_t slots = span / stride;
@@ -318,6 +394,8 @@ static double measure(const char *section, CUfunction read, CUdeviceptr words, C
     double samples[64];
     unsigned reps = o->reps > 64 ? 64 : o->reps;
 
+    if (past_deadline())
+        return STOPPED;
     /* Warm-up, also used to size a repetition to about 0.2 s (1 to 64 launches). */
     double warm = timed_reads(read, args, 1);
     if (!checksum_ok(out, expected))
@@ -328,15 +406,18 @@ static double measure(const char *section, CUfunction read, CUdeviceptr words, C
         launches = wanted < 1 ? 1 : wanted > 64 ? 64 : (unsigned)wanted;
     }
     for (unsigned rep = 0; rep < reps; rep++) {
+        if (past_deadline()) {
+            csv_check();
+            return STOPPED;
+        }
         double seconds = timed_reads(read, args, launches);
         if (!checksum_ok(out, expected))
             return -1;
         row(section, span, stride, slots, per_launch, launches, rep, seconds);
         samples[rep] = (double)per_launch / seconds / 1e6;
     }
-    fflush(csv);
-    qsort(samples, reps, sizeof samples[0], compare_double);
-    return samples[reps / 2];
+    csv_check();
+    return median_of(samples, reps);
 }
 
 static void usage(const char *program) {
@@ -346,7 +427,9 @@ static void usage(const char *program) {
             "          [--loads N] [--min-slots N] [--reps N] [--max-seconds S] [--no-legacy]\n"
             "          [--libcuda PATH] [--print-matrix]\n"
             "Sizes are powers of two and take K, M or G. Defaults: spans 1M to 1G, strides 256 to 2M,\n"
-            "--loads 1048576, --min-slots 16, --reps 3, --max-seconds 900.\n", program);
+            "--loads 1048576, --min-slots 16, --reps 3, --max-seconds 900.\n"
+            "--max-seconds is checked between CUDA operations; one that is running is not interrupted.\n",
+            program);
 }
 
 static void print_identity(const struct options *o, CUdevice dev, int cc_major, int cc_minor) {
@@ -406,8 +489,17 @@ int main(int argc, char **argv) {
             o.legacy = 0;
         } else if (!strcmp(a, "--print-matrix")) {
             o.print_matrix = 1;
-        } else if (v && !strcmp(a, "--device")) {
-            o.device = atoi(v); i++;
+        } else if (v && (!strcmp(a, "--device") || !strcmp(a, "--reps"))) {
+            unsigned long count;
+            if (!parse_count(v, a[2] == 'd' ? INT_MAX : 64, &count)) {
+                fprintf(stderr, "error: %s needs a whole number%s\n", a, a[2] == 'd' ? "" : " from 1 to 64");
+                return 2;
+            }
+            if (a[2] == 'd')
+                o.device = (int)count;
+            else
+                o.reps = (unsigned)count;
+            i++;
         } else if (v && !strcmp(a, "--bdf")) {
             o.bdf = v; i++;
         } else if (v && !strcmp(a, "--label")) {
@@ -416,26 +508,27 @@ int main(int argc, char **argv) {
             o.csv = v; i++;
         } else if (v && !strcmp(a, "--libcuda")) {
             o.libcuda = v; i++;
-        } else if (v && !strcmp(a, "--reps")) {
-            o.reps = (unsigned)atoi(v); i++;
         } else if (v && !strcmp(a, "--max-seconds")) {
-            o.max_seconds = atof(v); i++;
+            if (!parse_seconds(v, &o.max_seconds)) {
+                fprintf(stderr, "error: --max-seconds needs a finite number above zero\n");
+                return 2;
+            }
+            i++;
         } else {
             usage(argv[0]);
             return 2;
         }
     }
+    /* max_stride <= MAX_SPAN keeps `stride <<= 1` from wrapping to zero and the summary inside
+     * its STRIDES columns; a stride above the largest span has no valid pair anyway. */
     if (o.min_span > o.max_span || o.min_stride > o.max_stride || o.min_stride < 4 || o.max_span > MAX_SPAN ||
-        o.reps < 1 || o.reps > 64 || o.loads < LANES || o.loads > (1ull << 30) || o.min_slots < 1 ||
-        o.max_seconds <= 0 || strpbrk(o.label, ",\n")) {
+        o.max_stride > MAX_SPAN || o.reps < 1 || o.reps > 64 || o.loads < LANES || o.loads > (1ull << 30) ||
+        o.min_slots < 1 || o.max_seconds <= 0 || strpbrk(o.label, ",\n")) {
         fprintf(stderr, "error: invalid range, repetition count, load count or label\n");
         return 2;
     }
 
-    unsigned pairs = 0;
-    for (uint64_t span = o.min_span; span <= o.max_span; span <<= 1)
-        for (uint64_t stride = o.min_stride; stride <= o.max_stride; stride <<= 1)
-            pairs += pair_valid(&o, span, stride);
+    unsigned pairs = count_pairs(&o, o.max_span);
     if (o.print_matrix) {
         puts("span_bytes,stride_bytes,slots,distinct_addresses,pages_4k,pages_128k");
         for (uint64_t span = o.min_span; span <= o.max_span; span <<= 1)
@@ -484,6 +577,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     started = now();
+    deadline = started + o.max_seconds;
     CUdevice dev;
     CUcontext context;
     CUmodule module;
@@ -521,8 +615,12 @@ int main(int argc, char **argv) {
     /* The four points of the GM107 big-page report, each span with its own allocation. */
     static const uint64_t legacy_spans[] = {64ull << 20, 1ull << 30}, legacy_strides[] = {4096, 131072};
     double legacy_result[2][2] = {{0}};
-    for (unsigned s = 0; o.legacy && s < 2 && !failed; s++) {
+    for (unsigned s = 0; o.legacy && s < 2 && !failed && !stopped; s++) {
         uint64_t span = legacy_spans[s];
+        if (past_deadline()) {
+            stopped = 1;
+            break;
+        }
         unsigned count = (unsigned)(span / 4);
         void *fill_args[] = {&words, &count};
         if (span > o.max_span || cu.mem_alloc(&words, span)) {
@@ -534,24 +632,38 @@ int main(int argc, char **argv) {
                 (unsigned long long)words);
         launch(fill, BLOCKS, BLOCK_SIZE, fill_args);
         CU(cu.ctx_sync());
-        for (unsigned t = 0; t < 2 && !failed; t++) {
-            legacy_result[s][t] = measure("legacy", read, words, out, span, legacy_strides[t], &o, 1);
-            failed = legacy_result[s][t] < 0;
+        for (unsigned t = 0; t < 2 && !failed && !stopped; t++) {
+            double result = measure("legacy", read, words, out, span, legacy_strides[t], &o, 1);
+            if (result == STOPPED)
+                stopped = 1;
+            else if (result < 0)
+                failed = 1;
+            else
+                legacy_result[s][t] = result;
         }
         CU(cu.mem_free(words));
     }
 
     /* The sweep: one allocation of the largest span that fits, every span a prefix of it. */
     uint64_t top = o.max_span;
-    while (!failed && cu.mem_alloc(&words, top)) {
-        if (top <= o.min_span)
-            die("cuMemAlloc of the smallest span", 2);
+    if (!failed && !stopped && past_deadline())
+        stopped = 1;
+    while (!failed && !stopped && cu.mem_alloc(&words, top)) {
         fprintf(csv, "# allocation of %llu bytes failed; largest span halved\n", (unsigned long long)top);
         top >>= 1;
+        /* The smaller matrix must still have a pair: an empty sweep is an error, not a result. */
+        if (top < o.min_span || !count_pairs(&o, top)) {
+            fprintf(stderr, "error: no device allocation fits a span that has a valid (span, stride) pair\n");
+            csv_check();
+            return 1;
+        }
     }
-    enum { SPANS = 40, STRIDES = 40 };
     static double median[SPANS][STRIDES];
-    if (!failed) {
+    if (!failed && !stopped && past_deadline()) {
+        CU(cu.mem_free(words));
+        stopped = 1;
+    }
+    if (!failed && !stopped) {
         unsigned count = (unsigned)(top / 4);
         void *fill_args[] = {&words, &count};
         fprintf(csv, "# sweep allocation span=%llu va=0x%llx\n", (unsigned long long)top,
@@ -564,23 +676,33 @@ int main(int argc, char **argv) {
             for (uint64_t stride = o.min_stride; stride <= o.max_stride && !failed; stride <<= 1, ti++) {
                 if (!pair_valid(&o, span, stride))
                     continue;
-                if (now() - started > o.max_seconds) {
+                double result = measure("sweep", read, words, out, span, stride, &o, 0);
+                if (result == STOPPED) {
                     stopped = 1;
                     break;
                 }
-                median[si][ti] = measure("sweep", read, words, out, span, stride, &o, 0);
-                failed = median[si][ti] < 0;
+                if (result < 0)
+                    failed = 1;
+                else
+                    median[si][ti] = result;
             }
         }
         CU(cu.mem_free(words));
+        /* The last measurement can itself run past the deadline: that run is not complete. */
+        if (!failed && !stopped && past_deadline())
+            stopped = 1;
     }
     fprintf(csv, "# sm_mhz_after=%.4f\n", sm_mhz(clock, out));
-    fprintf(csv, "# complete=%d elapsed_seconds=%.1f\n", !failed && !stopped, now() - started);
     CU(cu.mem_free(out));
     CU(cu.module_unload(module));
     CU(cu.ctx_destroy(context));
-    if (csv != stdout)
-        fclose(csv);
+    /* Last line, after the teardown: a failed teardown leaves no completion record. */
+    fprintf(csv, "# complete=%d elapsed_seconds=%.1f\n", !failed && !stopped, now() - started);
+    csv_check();
+    if (csv != stdout && fclose(csv)) {
+        perror(o.csv);
+        return 1;
+    }
 
     /* Human-readable summary: median million reads per second. */
     if (!failed) {

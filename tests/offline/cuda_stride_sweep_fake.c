@@ -4,14 +4,17 @@
  *
  * Environment: FAKE_CC=MAJOR.MINOR (default 5.0), FAKE_FREE_BYTES (allocations above it
  * fail), FAKE_CORRUPT_WORD (index of a filled word to flip, to test the checksum),
- * FAKE_LOG (file that records every sweep_read launch as "loads mask stride"). */
+ * FAKE_LOG (file that records every sweep_read launch as "loads mask stride"; a launch fails
+ * when the file cannot be written), FAKE_FAIL_DESTROY (cuCtxDestroy fails),
+ * FAKE_DELAY_MS_STEP (sweep_read launch number n, from 1, sleeps n times this many ms). */
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-static int contexts, modules;
+static int contexts, modules, read_launches;
 static size_t allocated;
 
 static long env_long(const char *name, long fallback) {
@@ -48,7 +51,7 @@ int cuCtxCreate_v2(void **context, unsigned flags, int device) {
     *context = &contexts;
     return 0;
 }
-int cuCtxDestroy_v2(void *context) { (void)context; contexts--; return allocated || modules ? 1 : 0; }
+int cuCtxDestroy_v2(void *context) { (void)context; contexts--; return allocated || modules || getenv("FAKE_FAIL_DESTROY") ? 1 : 0; }
 int cuCtxSynchronize(void) { return contexts == 1 ? 0 : 1; }
 int cuMemGetInfo_v2(size_t *free_bytes, size_t *total) {
     *total = 2ull << 30;
@@ -113,8 +116,18 @@ int cuLaunchKernel(void *function, unsigned gx, unsigned gy, unsigned gz, unsign
         const char *log = getenv("FAKE_LOG");
         if (log) {
             FILE *file = fopen(log, "a");
-            fprintf(file, "%u %u %u\n", loads, mask, stride);
-            fclose(file);
+            int bad = !file || fprintf(file, "%u %u %u\n", loads, mask, stride) < 0;
+            if (file && fclose(file))
+                bad = 1;
+            if (bad) {
+                fprintf(stderr, "fake libcuda: cannot write FAKE_LOG %s\n", log);
+                return 999; /* CUDA_ERROR_UNKNOWN */
+            }
+        }
+        long delay_ms = env_long("FAKE_DELAY_MS_STEP", 0) * ++read_launches;
+        if (delay_ms > 0) {
+            struct timespec delay = {delay_ms / 1000, delay_ms % 1000 * 1000000L};
+            nanosleep(&delay, NULL);
         }
         for (unsigned lane = 0; lane < lanes; lane++) {
             uint32_t sum = 0;
