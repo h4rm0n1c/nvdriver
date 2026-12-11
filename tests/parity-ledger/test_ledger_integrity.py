@@ -348,6 +348,22 @@ fn drain(&self) {
     }
 }
 """,
+        "closure_poll_with_a_brace_in_a_string": """
+fn runlist_wait_loop(
+    mut read_eng_rl: impl FnMut() -> Result<u32, NvStatus>,
+    mut delay_1us: impl FnMut(),
+) -> Result<(), NvStatus> {
+    let _tag = "}";
+    for _ in 0..50_000 {
+        let v = read_eng_rl()?;
+        if v == u32::MAX {
+            break;
+        }
+        delay_1us();
+    }
+    Err(status::TIMEOUT)
+}
+""",
         "closure_poll_after_an_ended_helper_fn": """
 fn runlist_wait_loop(
     mut read_eng_rl: impl FnMut() -> Result<u32, NvStatus>,
@@ -454,6 +470,79 @@ fn drain(&self, retry_mode: bool) {
         match self.pci_read32_checked(0x2638) {
             Ok(v) if v != u32::MAX => {}
             _ => match retry_mode { true => {}, _ => break },
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "labelled_break_leaves_only_a_block": """
+fn drain(&self) {
+    for _ in 0..50_000 {
+        'retry: {
+            match self.pci_read32_checked(0x2638) {
+                Ok(v) if v != u32::MAX => {},
+                _ => break 'retry,
+            }
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "plain_break_inside_an_inner_loop": """
+fn drain(&self) {
+    for _ in 0..50_000 {
+        loop {
+            match self.pci_read32_checked(0x2638) {
+                Ok(v) if v != u32::MAX => {},
+                _ => break,
+            }
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "transformed_read_subject": """
+fn drain(&self) {
+    for _ in 0..50_000 {
+        match self.pci_read32_checked(0x2638).map(|_| 0) {
+            Ok(v) if v != u32::MAX => {},
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "reassigned_mutable_binding": """
+fn drain(&self) {
+    for _ in 0..50_000 {
+        let mut r = self.pci_read32_checked(0x2638);
+        r = Ok(0);
+        match r {
+            Ok(v) if v != u32::MAX => {},
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "comparison_inside_negated_group": """
+fn drain(&self) {
+    for _ in 0..50_000 {
+        match self.pci_read32_checked(0x2638) {
+            Ok(v) if !(false && v != u32::MAX) => {},
+            _ => break,
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+}
+""",
+        "or_pattern_with_ok_max": """
+fn drain(&self) {
+    for _ in 0..50_000 {
+        match self.pci_read32_checked(0x2638) {
+            Err(_) | Ok(u32::MAX) => {},
+            Ok(v) if v != u32::MAX => {},
+            _ => break,
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
