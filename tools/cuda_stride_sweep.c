@@ -651,11 +651,11 @@ int main(int argc, char **argv) {
     while (!failed && !stopped && cu.mem_alloc(&words, top)) {
         fprintf(csv, "# allocation of %llu bytes failed; largest span halved\n", (unsigned long long)top);
         top >>= 1;
-        /* The smaller matrix must still have a pair: an empty sweep is an error, not a result. */
+        /* The smaller matrix must still have a pair: an empty sweep is an error, not a result.
+         * `failed` ends this loop and skips the sweep; the teardown below still runs. */
         if (top < o.min_span || !count_pairs(&o, top)) {
             fprintf(stderr, "error: no device allocation fits a span that has a valid (span, stride) pair\n");
-            csv_check();
-            return 1;
+            failed = 1;
         }
     }
     static double median[SPANS][STRIDES];

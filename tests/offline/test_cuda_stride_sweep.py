@@ -40,6 +40,8 @@ class StrideSweepTests(unittest.TestCase):
         # The fake's settings come from the test only, never from the caller's shell.
         clean = {key: value for key, value in os.environ.items() if not key.startswith("FAKE_")}
         clean.update(env or {})
+        if "FAKE_VIRTUAL_MS_STEP" in clean:
+            clean["LD_PRELOAD"] = str(self.fake)     # the fake's clock_gettime replaces the tool's
         kwargs.setdefault("stdout", subprocess.PIPE)
         return subprocess.run(command, stderr=subprocess.PIPE, text=True, timeout=timeout, env=clean, **kwargs)
 
@@ -267,14 +269,16 @@ class StrideSweepTests(unittest.TestCase):
         self.assertEqual(self.parse(path.read_text())[0]["complete"], "1")
 
     def test_even_repetition_count_takes_the_mean_of_the_two_middle_samples(self):
-        # The fake makes each launch slower than the one before, so the two samples differ.
+        # Virtual clock: each launch takes longer than the one before, so the two samples differ.
+        # Warm-up 60 ms gives 4 launches; they take 840 ms in repetition 0 and 1,800 ms in 1.
         done = self.run_tool("--min-span", "1M", "--max-span", "1M", "--min-stride", "256", "--max-stride", "256",
-                             "--reps", "2", "--no-legacy", env={"FAKE_DELAY_MS_STEP": "50"})
+                             "--reps", "2", "--no-legacy", env={"FAKE_VIRTUAL_MS_STEP": "60"})
         self.assertEqual(done.returncode, 0, done.stderr)
         _, rows = self.parse(done.stdout)
+        self.assertEqual([row["launches"] for row in rows], ["4", "4"])
         rates = sorted(float(row["mreads_per_s"]) for row in rows)
-        self.assertEqual(len(rates), 2)
-        self.assertGreater(rates[1] - rates[0], 0.5)
+        self.assertAlmostEqual(rates[0], 1048576 / 0.45 / 1e6, places=3)
+        self.assertAlmostEqual(rates[1], 1048576 / 0.21 / 1e6, places=3)
         shown = float(re.search(r"^\s*1MiB\s+([0-9.]+)\s*$", done.stderr, re.M).group(1))
         self.assertAlmostEqual(shown, (rates[0] + rates[1]) / 2, delta=0.051)
         self.assertGreater(abs(shown - rates[1]), 0.2)
@@ -282,11 +286,21 @@ class StrideSweepTests(unittest.TestCase):
     def test_allocation_fallback_without_a_valid_pair_is_an_error(self):
         # Stride 2 MiB and 16 slots need a span of 32 MiB; only 16 MiB can be allocated.
         args = ("--max-span", "64M", "--min-stride", "2M", "--loads", "65536", "--no-legacy")
-        done = self.run_tool(*args, env={"FAKE_FREE_BYTES": str(20 * MIB)})
+        trace = self.dir / "fallback.trace"
+        trace.unlink(missing_ok=True)
+        done = self.run_tool(*args, env={"FAKE_FREE_BYTES": str(20 * MIB), "FAKE_TRACE": str(trace)})
         self.assertEqual(done.returncode, 1)
         self.assertIn("no device allocation fits", done.stderr)
-        self.assertNotIn("complete=", done.stdout)
         self.assertNotIn("sweep,", done.stdout)
+        self.assertEqual(self.parse(done.stdout)[0]["complete"], "0")
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("# complete=0 "))
+        # The error path releases what the run acquired, in the normal order: the 64 and 32 MiB
+        # allocations failed, the 16 MiB one was not tried (no pair fits it), and the output
+        # buffer, the module and the context were released, each with status 0.
+        self.assertEqual(trace.read_text().splitlines(), [
+            "ctx_create 0 0", "module_load 0 0", "mem_alloc 32768 0",
+            f"mem_alloc {64 * MIB} 2", f"mem_alloc {32 * MIB} 2",
+            "mem_free 0 0", "module_unload 0 0", "ctx_destroy 0 0"])
         # The fallback still works when a pair remains: 32 MiB fits.
         done = self.run_tool(*args, env={"FAKE_FREE_BYTES": str(40 * MIB)})
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -298,7 +312,7 @@ class StrideSweepTests(unittest.TestCase):
         log = self.dir / "deadline-setup.log"
         log.unlink(missing_ok=True)
         done = self.run_tool("--max-span", "64M", "--loads", "65536", "--max-seconds", "1e-9",
-                             env={"FAKE_LOG": str(log)})
+                             env={"FAKE_LOG": str(log), "FAKE_VIRTUAL_MS_STEP": "60"})
         self.assertEqual(done.returncode, 3)
         header, rows = self.parse(done.stdout)
         self.assertEqual(header["complete"], "0")
@@ -307,24 +321,27 @@ class StrideSweepTests(unittest.TestCase):
         self.assertFalse(log.exists())                        # no read kernel was launched
 
     def test_deadline_is_checked_before_each_repetition(self):
-        # Sweep: warm-up 50 ms, first repetition about 700 ms. Legacy: 64 launches, about 2 s.
-        # Either way the 0.5 s deadline passes inside the first repetition.
+        # Virtual clock, so the timeline is exact and does not depend on scheduling.
+        # Sweep: warm-up 60 ms, so 4 launches; repetition 0 runs from 0.06 s to 0.90 s.
+        # Legacy: warm-up 1 ms, 64 launches; repetition 0 runs from 0.001 s to 2.145 s.
+        # Either way repetition 0 starts before the 0.5 s deadline and ends after it.
         args = ("--min-span", "1M", "--max-span", "1M", "--min-stride", "256", "--max-stride", "256",
                 "--max-seconds", "0.5")
         for section in ("sweep", "legacy"):
             with self.subTest(section=section):
                 extra = ("--no-legacy",) if section == "sweep" else ("--max-span", "64M", "--max-stride", "256")
                 done = self.run_tool(*args, *extra, "--reps", "3",
-                                     env={"FAKE_DELAY_MS_STEP": "50" if section == "sweep" else "1"})
+                                     env={"FAKE_VIRTUAL_MS_STEP": "60" if section == "sweep" else "1"})
                 self.assertEqual(done.returncode, 3)
                 header, rows = self.parse(done.stdout)
                 self.assertEqual(header["complete"], "0")
                 self.assertEqual([(row["section"], row["rep"]) for row in rows], [(section, "0")])
+                self.assertEqual(rows[0]["launches"], "4" if section == "sweep" else "64")
 
     def test_run_that_ends_past_the_deadline_is_not_complete(self):
         # One pair, one repetition: nothing is left to skip, but the run crossed the deadline.
         done = self.run_tool("--min-span", "1M", "--max-span", "1M", "--min-stride", "256", "--max-stride", "256",
-                             "--reps", "1", "--no-legacy", "--max-seconds", "0.5", env={"FAKE_DELAY_MS_STEP": "50"})
+                             "--reps", "1", "--no-legacy", "--max-seconds", "0.5", env={"FAKE_VIRTUAL_MS_STEP": "60"})
         self.assertEqual(done.returncode, 3)
         header, rows = self.parse(done.stdout)
         self.assertEqual(header["complete"], "0")
@@ -332,13 +349,16 @@ class StrideSweepTests(unittest.TestCase):
         self.assertIn("stopped by --max-seconds", done.stderr)
 
     def test_time_budget_stops_cleanly_with_valid_rows(self):
-        done = self.run_tool("--max-span", "64M", "--loads", "1048576", "--no-legacy", "--max-seconds", "0.05")
+        # Virtual clock: the first pair takes 60 + 840 + 1,800 + 2,760 ms, which passes the 5 s
+        # deadline, so the second pair is not started.
+        done = self.run_tool("--max-span", "64M", "--loads", "1048576", "--no-legacy", "--max-seconds", "5",
+                             env={"FAKE_VIRTUAL_MS_STEP": "60"})
         self.assertEqual(done.returncode, 3)
         header, rows = self.parse(done.stdout)
         self.assertEqual(header["complete"], "0")
         self.assertIn("stopped by --max-seconds", done.stderr)
-        for row in rows:
-            self.assertEqual(row["section"], "sweep")
+        self.assertEqual([(row["section"], row["span_bytes"], row["stride_bytes"], row["rep"]) for row in rows],
+                         [("sweep", "1048576", "256", str(rep)) for rep in range(3)])
 
 
 if __name__ == "__main__":
