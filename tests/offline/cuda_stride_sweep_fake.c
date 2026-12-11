@@ -1,0 +1,129 @@
+/* Fake libcuda for tests/offline/test_cuda_stride_sweep.py: the driver calls that
+ * tools/cuda_stride_sweep.c makes, with the three kernels run on the CPU. "Device" memory is
+ * host memory and a device pointer is its address.
+ *
+ * Environment: FAKE_CC=MAJOR.MINOR (default 5.0), FAKE_FREE_BYTES (allocations above it
+ * fail), FAKE_CORRUPT_WORD (index of a filled word to flip, to test the checksum),
+ * FAKE_LOG (file that records every sweep_read launch as "loads mask stride"). */
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int contexts, modules;
+static size_t allocated;
+
+static long env_long(const char *name, long fallback) {
+    const char *value = getenv(name);
+    return value ? atol(value) : fallback;
+}
+static int cc_major(void) { const char *v = getenv("FAKE_CC"); return v ? atoi(v) : 5; }
+static int cc_minor(void) { const char *v = getenv("FAKE_CC"); const char *dot = v ? strchr(v, '.') : NULL; return dot ? atoi(dot + 1) : 0; }
+
+int cuInit(unsigned flags) { return flags ? 1 : 0; }
+int cuDeviceGet(int *device, int ordinal) { *device = ordinal; return ordinal ? 101 : 0; }
+int cuDeviceGetByPCIBusId(int *device, const char *bdf) { *device = 0; return strcmp(bdf, "0000:0a:00.0") ? 101 : 0; }
+int cuDeviceGetName(char *name, int len, int device) { (void)device; snprintf(name, (size_t)len, "Fake GPU"); return 0; }
+int cuDeviceTotalMem_v2(size_t *bytes, int device) { (void)device; *bytes = 2ull << 30; return 0; }
+int cuDriverGetVersion(int *version) { *version = 12080; return 0; }
+int cuGetErrorName(int status, const char **name) { (void)status; *name = "FAKE_ERROR"; return 0; }
+int cuDeviceGetAttribute(int *value, int attribute, int device) {
+    (void)device;
+    switch (attribute) {
+    case 75: *value = cc_major(); return 0;
+    case 76: *value = cc_minor(); return 0;
+    case 13: *value = 1084500; return 0;
+    case 36: *value = 2700000; return 0;
+    case 33: *value = 0x0a; return 0;
+    case 34: *value = 0; return 0;
+    case 50: *value = 0; return 0;
+    }
+    return 1;
+}
+int cuCtxCreate_v2(void **context, unsigned flags, int device) {
+    if (flags || device || contexts)
+        return 1;
+    contexts++;
+    *context = &contexts;
+    return 0;
+}
+int cuCtxDestroy_v2(void *context) { (void)context; contexts--; return allocated || modules ? 1 : 0; }
+int cuCtxSynchronize(void) { return contexts == 1 ? 0 : 1; }
+int cuMemGetInfo_v2(size_t *free_bytes, size_t *total) {
+    *total = 2ull << 30;
+    *free_bytes = (size_t)env_long("FAKE_FREE_BYTES", 2147483647L);
+    return 0;
+}
+int cuMemAlloc_v2(uint64_t *pointer, size_t bytes) {
+    if (bytes > (size_t)env_long("FAKE_FREE_BYTES", 2147483647L))
+        return 2;
+    void *memory = malloc(bytes);
+    if (!memory)
+        return 2;
+    allocated++;
+    *pointer = (uint64_t)(uintptr_t)memory;
+    return 0;
+}
+int cuMemFree_v2(uint64_t pointer) { free((void *)(uintptr_t)pointer); allocated--; return 0; }
+int cuMemcpyDtoH_v2(void *host, uint64_t device, size_t bytes) { memcpy(host, (void *)(uintptr_t)device, bytes); return 0; }
+
+/* The module must be the tool's PTX, retargeted to this device (sm_70 stays for Volta and up). */
+int cuModuleLoadData(void **module, const void *image) {
+    char want[32];
+    int major = cc_major(), minor = cc_minor();
+    snprintf(want, sizeof want, ".target sm_%d%d\n", major >= 7 ? 7 : major, major >= 7 ? 0 : minor);
+    if (!strstr(image, want) || !strstr(image, "sweep_fill") || !strstr(image, "sweep_read") ||
+        !strstr(image, "sweep_clock") || !strstr(image, "ld.global.cg.u32"))
+        return 218; /* CUDA_ERROR_INVALID_PTX */
+    modules++;
+    *module = &modules;
+    return 0;
+}
+int cuModuleUnload(void *module) { (void)module; modules--; return 0; }
+int cuModuleGetFunction(void **function, void *module, const char *name) {
+    static const char *names[] = {"sweep_fill", "sweep_read", "sweep_clock"};
+    (void)module;
+    for (size_t i = 0; i < 3; i++)
+        if (!strcmp(name, names[i])) {
+            *function = (void *)names[i];
+            return 0;
+        }
+    return 500;
+}
+
+int cuLaunchKernel(void *function, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,
+                   unsigned shared, void *stream, void **params, void **extra) {
+    const char *name = function;
+    unsigned lanes = gx * bx;
+    if (gy != 1 || gz != 1 || by != 1 || bz != 1 || shared || stream || extra || contexts != 1)
+        return 1;
+    if (!strcmp(name, "sweep_fill")) {
+        uint32_t *words = (uint32_t *)(uintptr_t)*(uint64_t *)params[0];
+        unsigned count = *(unsigned *)params[1];
+        for (unsigned i = 0; i < count; i++)
+            words[i] = i * 1664525u + 1013904223u;
+        long corrupt = env_long("FAKE_CORRUPT_WORD", -1);
+        if (corrupt >= 0 && (unsigned long)corrupt < count)
+            words[corrupt] ^= 1;
+    } else if (!strcmp(name, "sweep_read")) {
+        const uint32_t *words = (const uint32_t *)(uintptr_t)*(uint64_t *)params[0];
+        unsigned loads = *(unsigned *)params[1], mask = *(unsigned *)params[2], stride = *(unsigned *)params[3];
+        uint32_t *out = (uint32_t *)(uintptr_t)*(uint64_t *)params[4];
+        const char *log = getenv("FAKE_LOG");
+        if (log) {
+            FILE *file = fopen(log, "a");
+            fprintf(file, "%u %u %u\n", loads, mask, stride);
+            fclose(file);
+        }
+        for (unsigned lane = 0; lane < lanes; lane++) {
+            uint32_t sum = 0;
+            for (uint64_t i = lane; i < loads; i += lanes)
+                sum += words[(((uint32_t)i * 0x9e3779b1u) & mask) * stride];
+            out[lane] = sum;
+        }
+    } else {
+        *(uint64_t *)(uintptr_t)*(uint64_t *)params[0] = *(unsigned *)params[1];
+    }
+    return 0;
+}
