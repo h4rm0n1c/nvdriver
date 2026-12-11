@@ -98,7 +98,6 @@ def strip_rust_comments(
     When offsets is a list, it receives one entry for each character of the result: the
     index in text that the character came from. The result itself does not change."""
     out: list[str] = []
-    at = offsets if offsets is not None else []
     i = 0
     n = len(text)
     while i < n:
@@ -107,7 +106,8 @@ def strip_rust_comments(
             literal = _RUST_LITERAL.match(text, i)
             if literal:
                 out.append(re.sub(r"[^\n]", " ", literal[0]) if mask_literals else literal[0])
-                at.extend(range(i, literal.end()))
+                if offsets is not None:
+                    offsets.extend(range(i, literal.end()))
                 i = literal.end()
                 continue
         if ch == "/" and i + 1 < n and text[i + 1] == "/":
@@ -115,12 +115,14 @@ def strip_rust_comments(
             if nl < 0:
                 break
             out.append("\n")
-            at.append(nl)
+            if offsets is not None:
+                offsets.append(nl)
             i = nl + 1
             continue
         if ch == "/" and i + 1 < n and text[i + 1] == "*":
             out.append(block_comment_gap)
-            at.extend([i] * len(block_comment_gap))
+            if offsets is not None:
+                offsets.extend([i] * len(block_comment_gap))
             depth = 1
             i += 2
             while i < n and depth > 0:
@@ -133,11 +135,13 @@ def strip_rust_comments(
                 else:
                     if text[i] == "\n":
                         out.append("\n")
-                        at.append(i)
+                        if offsets is not None:
+                            offsets.append(i)
                     i += 1
             continue
         out.append(ch)
-        at.append(i)
+        if offsets is not None:
+            offsets.append(i)
         i += 1
     return "".join(out)
 
