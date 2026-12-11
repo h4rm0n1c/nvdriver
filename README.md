@@ -403,7 +403,8 @@ configuration, VDPAU and one Vulkan client (`libplacebo`).
 A controlled A/B of two nvdriver builds that differ only in SAFry76's 128 KiB big-page commit (`44b9f43b`), on one
 GTX 750 Ti at its boot clock. This is not a comparison with the stock driver. With big pages, sparse reads at 4 KiB
 stride are about 96× to 154× faster (medians of 5 samples). At 128 KiB stride the gain is about 148× over 1 GiB.
-(The report's "about 1.6×" over 64 MiB was launch overhead, not a big-page effect: see the
+(The report's "about 1.6×" over 64 MiB is not established as a big-page effect: that measurement was dominated
+by per-launch overhead, and why the two values differed is not known. See the
 [stride-sweep report](docs/FIELD-REPORT-gm107-750ti-stride-sweep.md), which maps 139 span and stride pairs on the same
 card.) Contiguous reads and compute are unchanged. A stock run at stock's own (higher) clocks is included as
 an unmatched reference: its sparse-read rates are in the big-page regime. llama.cpp generation is

@@ -55,7 +55,10 @@ Tags: `[O]` observed on the card. Host identifiers are reduced to what identifie
 - The sweep is one process and one CUDA context: one 1 GiB device allocation, filled once by the GPU; every span is
   a prefix of it. For each pair the kernel reads one 32-bit word per slot, in a pseudo-random order over
   `span / stride` slots, from 8,192 threads. A launch does at least 2^20 reads; each pair gets one warm-up and three
-  repetitions of about 0.2 s. Spans 1 MiB to 1 GiB, strides 256 B to 2 MiB, powers of two, at least 16 slots.
+  repetitions. A repetition is 1 to 64 launches, sized from the warm-up with a target of about 0.2 s. The target
+  is not a fixed duration: with the 64-launch limit the fastest pairs ran for as little as 6 ms per repetition,
+  and in the slowest BP− pairs a single launch took up to 2.4 s. Spans 1 MiB to 1 GiB, strides 256 B to 2 MiB,
+  powers of two, at least 16 slots.
 - "Distinct addresses" is the number of different words a launch reads (= slots). The **span is not the working
   set**: 1 GiB at a 2 MiB stride touches 512 words.
 
@@ -130,8 +133,9 @@ Vector versions of the four maps are beside the PNG files in `docs/assets/` (`.s
 **3. Where the two builds agree and where they do not.**
 - Outside the 55 pairs, for spans of 32 MiB and more, the two builds agree within 4.5 % (BP+ / BP− between 0.995
   and 1.045 over 29 pairs).
-- At 16 MiB it is 1.00 to 1.17, at 8 MiB up to 1.45, at 4 MiB 1.24 to 1.60, and at 1 and 2 MiB 2.3 to 4.1
-  (when at least 32 addresses are read).
+- At 16 MiB it is 1.00 to 1.17 and at 8 MiB 1.00 to 1.45.
+- At 4 MiB it is 1.24 to 1.60 when at least 64 addresses are read, and 1.00 at 32 and at 16 addresses.
+- At 1 and 2 MiB it is 2.3 to 4.1 when at least 32 addresses are read, and 1.00 at 16 addresses.
 
 **4. A step that all three configurations share.**
 - With 32,768 or more distinct addresses per launch, both nvdriver builds read at 279 to 292 and stock at 822 to
@@ -209,7 +213,11 @@ not exclusive to big-page mappings; the excess is in BP+ only. `[O]`
 
 ## Reproducing
 
+The tool is `tools/cuda_stride_sweep.c` from #1350. It is not in the tree until that pull request is merged; take
+the file and `tools/cuda_ptx_target.h` from there. These measurements used its first commit, `fdf2f99a`.
+
 ```sh
+mkdir -p target/hardware-hello
 cc -O2 -Wall -Wextra tools/cuda_stride_sweep.c -ldl -lm -o target/hardware-hello/cuda-stride-sweep
 target/hardware-hello/cuda-stride-sweep --label <driver-or-build> --csv sweep-<label>.csv
 ```
