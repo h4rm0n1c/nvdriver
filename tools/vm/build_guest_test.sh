@@ -126,7 +126,9 @@ NM=${NM:-nm}
 BINUTILS_VER=""
 for _tool in "$AR" "$NM" ld objcopy; do
     _tpath=$(command -v "$_tool" 2>/dev/null || true)
-    _tver=$("$_tool" --version 2>&1 | head -n 1 || true)
+    # The whole output: llvm tools print the same banner line for every release and the
+    # version below it.
+    _tver=$("$_tool" --version 2>&1 || true)
     BINUTILS_VER="${BINUTILS_VER}${_tool}=${_tpath}|${_tver}
 "
 done

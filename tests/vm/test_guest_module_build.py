@@ -185,8 +185,18 @@ class GuestModuleBuildTests(unittest.TestCase):
             )
             py_args = scratch / "python3_args.log"
             write_stub("python3", f'echo "$*" >> "{py_args}"\nexit 0\n')
-            for tool in ("ar", "nm", "llvm-ar-stub", "llvm-nm-stub"):
+            for tool in ("ar", "nm", "llvm-ar-stub"):
                 write_stub(tool, f'if [ "${{1:-}}" = "--version" ]; then echo "{tool} (stub) 1.0"; fi\nexit 0\n')
+            # Like llvm-nm: the first line is the same for every release, the version follows it.
+            nm_ver_file = scratch / "llvm_nm_ver.txt"
+            nm_ver_file.write_text("  LLVM version 18.1.8\n", encoding="utf-8")
+            write_stub(
+                "llvm-nm-stub",
+                'if [ "${1:-}" = "--version" ]; then\n'
+                '    echo "llvm-nm, compatible with GNU nm"\n'
+                f'    cat "{nm_ver_file}"\n'
+                'fi\nexit 0\n',
+            )
             write_stub("make", "exit 0\n")
 
             env = dict(
@@ -196,6 +206,9 @@ class GuestModuleBuildTests(unittest.TestCase):
                 NV_RS_KBUILD_JOBS="2",
                 PATH=f"{bin_dir}:{os.environ['PATH']}",
             )
+            # The defaults are under test first: a developer's own AR or NM must not reach it.
+            env.pop("AR", None)
+            env.pop("NM", None)
 
             def run_once():
                 log_file.write_text("", encoding="utf-8")
@@ -239,6 +252,10 @@ class GuestModuleBuildTests(unittest.TestCase):
             env.update(AR="llvm-ar-stub", NM="llvm-nm-stub")
             self.assertEqual(run_once(), ["gcc", "rustc:vm_rust_backing", "ld"])
             self.assertEqual(archive_tools(), "llvm-ar-stub --nm llvm-nm-stub")
+            self.assertEqual(run_once(), ["gcc"])
+            # A new release of the selected nm behind the same first line invalidates the receipt.
+            nm_ver_file.write_text("  LLVM version 19.1.7\n", encoding="utf-8")
+            self.assertEqual(run_once(), ["gcc", "rustc:vm_rust_backing", "ld"])
             self.assertEqual(run_once(), ["gcc"])
             del env["AR"], env["NM"]
             self.assertEqual(run_once(), ["gcc", "rustc:vm_rust_backing", "ld"])
