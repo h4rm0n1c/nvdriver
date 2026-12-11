@@ -141,14 +141,14 @@
       "INTENTIONALLY_EXCLUDED": 0
     },
     "mmio_bus_loss_guards": {
-      "PORTED": 30,
+      "PORTED": 29,
       "PARTIAL": 0,
       "MISSING": 0,
       "INTENTIONALLY_EXCLUDED": 0
     }
   },
   "totals": {
-    "PORTED": 3110,
+    "PORTED": 3109,
     "PARTIAL": 0,
     "MISSING": 0,
     "INTENTIONALLY_EXCLUDED": 0
@@ -50957,22 +50957,6 @@
       "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
       "port_status": "ported",
       "rust_impl": "src/nvidia/kernel/rmapi_engine.rs:L7345",
-      "oracle_test": "comment-stripped balanced-brace bus-loss condition+exit audit"
-    },
-    {
-      "id": "rmapi_engine.rs:L7495",
-      "domain": "mmio_bus_loss_guards",
-      "status": "PORTED",
-      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/rmapi_engine.rs:L7495",
-      "verification": "comment-stripped balanced-brace bus-loss condition+exit audit",
-      "note": "Verified comment-stripped loop-body bus-loss comparison (u32::MAX / 0xffff_ffff or checked helper) with break/return exit",
-      "op_id": "rmapi_engine.rs:L7495",
-      "name": "L7495",
-      "subsystem": "mmio_bus_loss_guards",
-      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "port_status": "ported",
-      "rust_impl": "src/nvidia/kernel/rmapi_engine.rs:L7495",
       "oracle_test": "comment-stripped balanced-brace bus-loss condition+exit audit"
     },
     {
