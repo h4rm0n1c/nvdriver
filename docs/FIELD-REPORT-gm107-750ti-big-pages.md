@@ -2,6 +2,7 @@
 
 Status: **observed on physical silicon, 2026-12-10.** This is a controlled comparison of two nvdriver builds that
 differ in one change. It is **not** a comparison with the stock NVIDIA driver: both arms run `nvidia_rs`.
+A separate stock run at stock's own clocks is added below as a reference; the clocks do not match the arms.
 
 - **Result:** with 128 KiB big pages, sparse reads at 4 KiB stride are about 96× to 154× faster. At 128 KiB
   stride the gain is about 148× over 1 GiB but only about 1.6× over 64 MiB (see the table). Contiguous reads and
@@ -109,6 +110,34 @@ All five-sample series had a spread (max − min) under 1% of the median.
 - The greedy completion text is byte-identical in both arms.
 - The two generation measurements agree: about 15% in both.
 
+## Stock reference at stock's own clocks (unmatched, 2026-12-11)
+
+A later session ran the same benchmark binary under stock 580.178.04 on the same card, on its own fresh boot.
+nvdriver was not loaded. Stock runs the card at its P0 point: `nvidia-smi` reported SM 1019 MHz and memory 2700 MHz,
+and the benchmark measured about 1029 MHz. The arms above ran at the boot clock (SM 404.8 MHz). **The clocks do not
+match, so this is a reference, not a like-for-like comparison.** Values are medians of 5 samples.
+
+| Workload | BP− | BP+ | Stock (P0) | Stock / BP+ | Stock / BP− |
+|---|---:|---:|---:|---:|---:|
+| Compute, GFLOP/s | 457.65 | 457.67 | 1159.5 | 2.5 | 2.5 |
+| Contiguous read, 64 MiB, GB/s | 9.20 | 9.19 | 78.79 | 8.6 | 8.6 |
+| Contiguous read, 1 GiB, GB/s | 9.22 | 9.20 | 79.59 | 8.7 | 8.6 |
+| Sparse read, 64 MiB at 4 KiB stride, million reads/s | 3.18 | 305.1 | 694.1 | 2.3 | 218 |
+| Sparse read, 64 MiB at 128 KiB stride, million reads/s | 24.52 | 39.85 | 66.73 | 1.7 | 2.7 |
+| Sparse read, 1 GiB at 4 KiB stride, million reads/s | 1.772 | 273.6 | 805.2 | 2.9 | 454 |
+| Sparse read, 1 GiB at 128 KiB stride, million reads/s | 1.753 | 259.3 | 591.5 | 2.3 | 337 |
+
+- Stock compute is about 2.5 times the arms, which is the ratio of the SM clocks.
+- On sparse reads, stock is 1.7 to 2.9 times the big-page arm, a ratio of the same size as the clock ratio. Stock
+  is 218 to 454 times the 4 KiB arm on the three rows where big pages matter.
+- So stock's sparse-read behaviour is in the same regime as the big-page arm, not the 4 KiB arm. This does not show
+  which page size stock uses, and it is not a result at equal clocks.
+- The contiguous rows differ by more than the SM clock ratio. The memory clock under nvdriver at boot was not
+  measured, so this report does not explain that difference.
+- The session's runner exited with status 1 after all measurements had completed, because of a wrong check in the
+  runner (it expected the kernel taint value not to change when the stock module loaded). The card was unbound and
+  no module was loaded afterwards, and the kernel log has no fault. The evidence directory records this.
+
 ## Reading
 
 - On this card at its boot clock, 128 KiB pages remove most of the address-translation cost that limits sparse
@@ -118,8 +147,8 @@ All five-sample series had a spread (max − min) under 1% of the median.
 
 ## Limitations
 
-- **Not a stock comparison.** Both arms are nvdriver. The stock numbers in step 2 are at stock P0 and only prepare
-  the card; they are not comparable with the boot-clock arms.
+- **No comparison with stock at equal clocks.** Both arms are nvdriver at the boot clock. The stock reference
+  section is at stock P0 and is not like-for-like. The stock numbers in step 2 only prepare the card.
 - **One card, one boot per arm.** The llama.cpp numbers are single runs (`-r 1`) with no spread. Treat the 15% as
   indicative.
 - **Boot clock only.** The result at P0 clocks was not measured. The relative gain may differ when the memory and
@@ -137,6 +166,7 @@ All five-sample series had a spread (max − min) under 1% of the median.
 | BP− stage / run | stage `nvdriver-commit.h1PC22eB`, boot `4a707376-8158-4aef-83cb-660e04f02d96` |
 | BP+ stage / run | stage `nvdriver-commit.eIkmccBD`, boot `151327be-79d3-47e7-8c3a-d97d8751532e` |
 | Harness | `bp-qual.sh` sha256 `3348dc8a69864966…` (the same in both runs) |
+| Stock reference run | `stock-clock.20261211T092627`, boot `c690256f-a86c-47f2-9ca0-17b52bc492a8`, stock `nvidia.ko` `52c1f6c1…`, `libcuda.so.1` `dcdf334a…`, the same `gm107-perf` binary (`a4534818…`) |
 | Run directories | `bp-qual.log`, `kernel-after.log`, `after-status.txt` and `SHA256SUMS` per arm; the invalid first attempt is kept with `INVALID.txt` and the runner as run |
 
 The run directories are held by the experimenter and are available on request.
