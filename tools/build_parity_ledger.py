@@ -910,8 +910,8 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 #     audit does not check what `u32` is bound to in the file, so a file in which `u32`
 #     names something else (`use Marker as u32;`, a local type or module of that name) is
 #     audited as if it named the primitive. The same holds for the inherited verifier.
-#   - A loop is identified by the `{` that opens its body, so two loops on one line are two
-#     loops. The second and later ones get `#2`, `#3`, .. after the line in the row id.
+#   - A loop is identified by where its `for` starts and where its body opens, not by its
+#     line, so two loops on one line are two loops. The second and later ones get `#2`, `#3`, .. after the line in the row id.
 _MAX_LITERAL = r"(?:u32::MAX|0x[fF]{4}_?[fF]{4})"
 _NAME = r"(?!(?:break|continue|return)\b)[\w:]+"
 _CHECKED_READ = rf"self\s*\.\s*pci_read32_checked\s*\(\s*{_NAME}(?:\s*\(\s*{_NAME}\s*\))?\s*\)"
@@ -1004,7 +1004,10 @@ def _poll_loops(clean: str):
 def scan_mmio_poll_loops(source: str) -> list[tuple[int, bool]]:
     """(line, guarded) for each MMIO poll loop in Rust source, in source order (see the
     comment above). Two loops that start on one line give two entries with that line."""
-    # A loop is the same loop in both views when its body opens at the same `{` of source.
+    # A loop is the same loop in both views when its `for` or the `{` that opens its body is
+    # at the same place in source. Either can differ alone, because the inherited view does
+    # not mask literals: a `{` in a string in the bound moves its brace, and `for _ in 0..`
+    # in a string before the loop moves its start.
     clean_at: list[int] = []
     clean = strip_rust_comments(source, offsets=clean_at)
     pri_helper_ok = _pri_helper_guards_bus_loss(clean)
@@ -1019,8 +1022,11 @@ def scan_mmio_poll_loops(source: str) -> list[tuple[int, bool]]:
     strict = strip_rust_comments(
         source, mask_literals=True, block_comment_gap=" ", offsets=strict_at
     )
+    inherited_starts = {start for start, _guarded in loops.values()}
     for start, brace, header, body in _poll_loops(strict):
-        if strict_at[brace] not in loops and _CHECKED_READ_CALL.search(body):
+        if strict_at[brace] in loops or strict_at[start] in inherited_starts:
+            continue
+        if _CHECKED_READ_CALL.search(body):
             guarded = _has_canonical_checked_read_exit(header, body)
             loops[strict_at[brace]] = (strict_at[start], guarded)
     return [(source.count("\n", 0, at) + 1, guarded) for at, guarded in sorted(loops.values())]

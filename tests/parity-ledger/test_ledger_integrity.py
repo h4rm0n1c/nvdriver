@@ -665,6 +665,10 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
              [(2, True)]),
             (f"/* a */ let x = \"for _ in 0..\"; /* b */ {inherited.replace('rd32(REG)', 'rd32(self.pci_read32_checked(A)?)')} "
              f"/* c */ {polling}", [(2, True), (2, False)]),
+            # A brace in a string in the bound: the inherited view takes that brace, the
+            # checked-read view the real one. It is still one loop, with the inherited verdict.
+            ('for _ in 0..limit("{") { let v = self.rd32(REG); if v == u32::MAX { break; } '
+             "let _ = self.pci_read32_checked(REG)?; udelay(1); }", [(2, True)]),
         )
         for line, expected in cases:
             with self.subTest(line):
