@@ -423,6 +423,19 @@ distinct addresses per launch. Outside them, from 32 MiB up, the two builds agre
 is checksum-verified. This is sparse-read throughput in that region; it is not a general memory-performance figure
 and not a comparison with the stock driver.
 
+### Tesla M10 and GTX 750 Ti (GM107): one sparse-read map on two boards — [full report](docs/FIELD-REPORT-gm107-m10-750ti-stride-sweep-comparison.md)
+
+**118 of 139 span and stride combinations agree within 1 % between the two boards, at the same measured SM clock,
+with the same performance boundaries.**
+
+[![Tesla M10 relative to GTX 750 Ti, per span and stride pair, under nvidia_rs with 128 KiB big pages](docs/assets/gm107-m10-vs-750ti-stride-sweep-difference.png)](docs/FIELD-REPORT-gm107-m10-750ti-stride-sweep-comparison.md)
+
+The sweep above, run by SAFry76 on a Tesla M10 and compared with the GTX 750 Ti, both under `nvidia_rs` with
+128 KiB big pages at a measured SM clock of 404.7 and 404.5 MHz. The M10 measurements are SAFry76's. The two boards
+differ by up to 15 % in a band of dense pairs with 32,768 or more addresses, and by 30 % in one pair; the causes are
+not known. The build without big pages was run on the 750 Ti only, and the comparison with stock is limited by a
+clock that moved during the stock runs.
+
 ### GeForce RTX 4090 (AD102, 24 GB), Linux 7.3.6 (`620.85.02` Parity & Ada `D2b-v5`) — [full report](docs/FIELD-REPORT-rtx-4090-ad102-620-parity.md)
 
 Single card, bare metal (`AMD Ryzen 7 5800X`), on the stacked Wave 13 integration branch (`feat/wave13-full-parity` @ `0f8fbb32`: `master` plus the open Wave 13, Ada Display, and Stage 3/4 PRs listed in the report, not bare `master` alone), paired against True Locked-Stock `620.85.02` (`ss0=0x0`, symmetric
