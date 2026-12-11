@@ -84,13 +84,21 @@ _TEST_MODULE = re.compile(
 
 
 def strip_rust_comments(
-    text: str, *, mask_literals: bool = False, block_comment_gap: str = ""
+    text: str,
+    *,
+    mask_literals: bool = False,
+    block_comment_gap: str = "",
+    offsets: list[int] | None = None,
 ) -> str:
     """Remove Rust comments; optionally hide string and character literal contents.
 
     A block comment is replaced by block_comment_gap. The default joins the tokens on
-    either side of it, which every caller but the checked-read poll audit relies on."""
+    either side of it, which every caller but the checked-read poll audit relies on.
+
+    When offsets is a list, it receives one entry for each character of the result: the
+    index in text that the character came from. The result itself does not change."""
     out: list[str] = []
+    at = offsets if offsets is not None else []
     i = 0
     n = len(text)
     while i < n:
@@ -99,6 +107,7 @@ def strip_rust_comments(
             literal = _RUST_LITERAL.match(text, i)
             if literal:
                 out.append(re.sub(r"[^\n]", " ", literal[0]) if mask_literals else literal[0])
+                at.extend(range(i, literal.end()))
                 i = literal.end()
                 continue
         if ch == "/" and i + 1 < n and text[i + 1] == "/":
@@ -106,10 +115,12 @@ def strip_rust_comments(
             if nl < 0:
                 break
             out.append("\n")
+            at.append(nl)
             i = nl + 1
             continue
         if ch == "/" and i + 1 < n and text[i + 1] == "*":
             out.append(block_comment_gap)
+            at.extend([i] * len(block_comment_gap))
             depth = 1
             i += 2
             while i < n and depth > 0:
@@ -122,9 +133,11 @@ def strip_rust_comments(
                 else:
                     if text[i] == "\n":
                         out.append("\n")
+                        at.append(i)
                     i += 1
             continue
         out.append(ch)
+        at.append(i)
         i += 1
     return "".join(out)
 
@@ -865,7 +878,7 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 # propagates Err but does not reject Ok(u32::MAX). These loops are certified only by the two
 # forms below; the inherited verifier never sees them. Anything else is reported MISSING.
 #
-#     for _ in 0..<integer literal> {             for _ in 0..<integer literal> {
+#     for _ in 0..N {                             for _ in 0..N {
 #         let v = self.pci_read32_checked(A)?;        match self.pci_read32_checked(A) {
 #         if v == u32::MAX [|| v >> 20 == 0xbad] {        Ok(v) if v != u32::MAX [&& (v >> 20) != 0xbad] => { .. }
 #             EXIT                                        _ => EXIT,
@@ -873,6 +886,8 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 #         ..                                          ..
 #     }                                           }
 #
+# N is one Rust integer literal: decimal, 0x, 0o or 0b digits with `_`, and optionally an
+# integer type suffix (`10_000`, `10_000u32`, `0x2710`). A name or an expression is not.
 # A is a path or integer, or one call of a path on a path or integer (`u64::from(REG)`).
 # EXIT is `break`, `return`, or `return` with a path or one call of a path on a path. No
 # `break`, `continue` or `return` may appear inside A or the return operand.
@@ -882,6 +897,16 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 # the compared name is bound by that statement; the sentinel test is the first operand of
 # `||` (or of `&&` in the guard, whose failure falls to the `_` arm that directly follows);
 # and the exit is a plain break or return in the loop body itself, so it leaves this loop.
+#
+# Limits. The audit reads text; it does not parse Rust or resolve names. It is a check of
+# this tree's own reviewed code, not of code written to mislead it.
+#   - Discovery is the inherited rule for both kinds of loop: `for _ in 0..` and then the
+#     first `{` on that line starts the body. A bound that itself contains a brace
+#     (`0..f({ 2 })`) is outside that rule: such a loop is not found and gets no row.
+#   - `u32::MAX` is read as the primitive's constant. A file that gives the name `u32`
+#     another meaning (`use Marker as u32;`) is not detected.
+#   - A loop is identified by the `{` that opens its body, so two loops on one line are two
+#     loops. The second and later ones get `#2`, `#3`, .. after the line in the row id.
 _MAX_LITERAL = r"(?:u32::MAX|0x[fF]{4}_?[fF]{4})"
 _NAME = r"(?!(?:break|continue|return)\b)[\w:]+"
 _CHECKED_READ = rf"self\s*\.\s*pci_read32_checked\s*\(\s*{_NAME}(?:\s*\(\s*{_NAME}\s*\))?\s*\)"
@@ -890,7 +915,7 @@ _PRI_ERROR = r"(?:\(\s*(?P=v)\s*>>\s*20\s*\)|(?P=v)\s*>>\s*20)\s*{op}\s*0xbad"
 _CANONICAL_LET = re.compile(
     rf"\s*let\s+(?P<v>\w+)\s*=\s*{_CHECKED_READ}\s*\?\s*;"
     rf"\s*if\s+(?P=v)\s*==\s*{_MAX_LITERAL}(?:\s*\|\|\s*{_PRI_ERROR.format(op='==')})?"
-    rf"\s*\{{\s*{_PLAIN_EXIT}\s*;?\s*\}}"
+    rf"\s*\{{\s*{_PLAIN_EXIT}\s*(?:;\s*)?\}}"
 )
 _CANONICAL_MATCH_HEAD = re.compile(
     rf"\s*match\s+{_CHECKED_READ}\s*\{{"
@@ -898,9 +923,15 @@ _CANONICAL_MATCH_HEAD = re.compile(
     rf"(?:\s*&&\s*{_PRI_ERROR.format(op='!=')})?\s*=>\s*(?=\{{)"
 )
 _CANONICAL_MATCH_TAIL = re.compile(
-    rf"\s*,?\s*_\s*=>\s*(?:{_PLAIN_EXIT}|\{{\s*{_PLAIN_EXIT}\s*;?\s*\}})\s*,?\s*\}}"
+    rf"\s*(?:,\s*)?_\s*=>\s*(?:{_PLAIN_EXIT}|\{{\s*{_PLAIN_EXIT}\s*(?:;\s*)?\}})\s*(?:,\s*)?\}}"
 )
-_LITERAL_BOUND_LOOP = re.compile(r"for\s+_\s+in\s+0\.\.\s*[0-9][0-9_]*\s*\{")
+# Each pattern above has one way to consume a run of whitespace (an optional `,` or `;` takes
+# the whitespace after it with it), so a body that does not match is rejected in linear time.
+_INTEGER_LITERAL = (
+    r"(?:0x_*[0-9a-fA-F][0-9a-fA-F_]*|0o_*[0-7][0-7_]*|0b_*[01][01_]*|[0-9][0-9_]*)"
+    r"(?:[iu](?:8|16|32|64|128|size))?"
+)
+_LITERAL_BOUND_LOOP = re.compile(rf"for\s+_\s+in\s+0\.\.\s*{_INTEGER_LITERAL}\s*\{{")
 
 
 def _has_canonical_checked_read_exit(loop_header: str, loop_body: str) -> bool:
@@ -957,40 +988,59 @@ _CHECKED_READ_CALL = re.compile(r"\bpci_read32_checked\s*\(")
 
 
 def _poll_loops(clean: str):
-    """(line, header, body) for each `for _ in 0..N` loop with a poll hint."""
+    """(start, brace, header, body) for each `for _ in 0..N` loop with a poll hint; start and
+    brace are the positions of its `for` and of the `{` that opens its body."""
     for m in re.finditer(r"\bfor\s+_\s+in\s+0\.\.[^\n{]*\{", clean):
         body = _extract_balanced_brace_body(clean, m.end() - 1)
         if body is not None and any(h in m.group(0) + body for h in MMIO_POLL_HINTS):
-            yield clean.count("\n", 0, m.start()) + 1, m.group(0), body
+            yield m.start(), m.end() - 1, m.group(0), body
 
 
 def scan_mmio_poll_loops(source: str) -> list[tuple[int, bool]]:
-    """(line, guarded) for each MMIO poll loop in Rust source (see the comment above)."""
-    clean = strip_rust_comments(source)
+    """(line, guarded) for each MMIO poll loop in Rust source, in source order (see the
+    comment above). Two loops that start on one line give two entries with that line."""
+    # A loop is the same loop in both views when its body opens at the same `{` of source.
+    clean_at: list[int] = []
+    clean = strip_rust_comments(source, offsets=clean_at)
     pri_helper_ok = _pri_helper_guards_bus_loss(clean)
-    loops = [
-        (line, _has_verified_bus_loss_exit(body, pri_helper_ok))
-        for line, _header, body in _poll_loops(clean)
+    loops = {
+        clean_at[brace]: (clean_at[start], _has_verified_bus_loss_exit(body, pri_helper_ok))
+        for start, brace, _header, body in _poll_loops(clean)
         if any(r in body for r in INHERITED_READ_HINTS)
-    ]
-    inherited_lines = {line for line, _guarded in loops}
+    }
     # The certified forms are matched token by token, so this view keeps the tokens on either
     # side of a block comment apart and hides literal contents.
-    strict = strip_rust_comments(source, mask_literals=True, block_comment_gap=" ")
-    for line, header, body in _poll_loops(strict):
-        if line not in inherited_lines and _CHECKED_READ_CALL.search(body):
-            loops.append((line, _has_canonical_checked_read_exit(header, body)))
-    return sorted(loops)
+    strict_at: list[int] = []
+    strict = strip_rust_comments(
+        source, mask_literals=True, block_comment_gap=" ", offsets=strict_at
+    )
+    for start, brace, header, body in _poll_loops(strict):
+        if strict_at[brace] not in loops and _CHECKED_READ_CALL.search(body):
+            guarded = _has_canonical_checked_read_exit(header, body)
+            loops[strict_at[brace]] = (strict_at[start], guarded)
+    return [(source.count("\n", 0, at) + 1, guarded) for at, guarded in sorted(loops.values())]
+
+
+def _poll_row_ids(lines: list[int]) -> list[str]:
+    """`L<line>` for the first loop on a line, `L<line>#2`, `#3`, .. for the others."""
+    seen: dict[int, int] = {}
+    ids = []
+    for line in lines:
+        seen[line] = seen.get(line, 0) + 1
+        ids.append(f"L{line}" if seen[line] == 1 else f"L{line}#{seen[line]}")
+    return ids
 
 
 def audit_mmio_bus_loss_guards() -> list[dict]:
     """Audit MMIO polling loops in src/nvidia/kernel/ for 0xffff_ffff bus-loss guards."""
     entries = []
     for p in sorted((ROOT / "src" / "nvidia" / "kernel").glob("*.rs")):
-        for line_no, guarded in scan_mmio_poll_loops(p.read_text()):
+        loops = scan_mmio_poll_loops(p.read_text())
+        row_ids = _poll_row_ids([line_no for line_no, _guarded in loops])
+        for (line_no, guarded), row_id in zip(loops, row_ids):
             entries.append(
                 {
-                    "id": f"{p.name}:L{line_no}",
+                    "id": f"{p.name}:{row_id}",
                     "domain": "mmio_bus_loss_guards",
                     "status": "PORTED" if guarded else "MISSING",
                     "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
