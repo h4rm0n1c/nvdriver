@@ -712,11 +712,13 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
         # tools/build_parity_ledger.py says the audit does not do, so a change shows up here.
         brace_in_bound = _poll_fixture(self.CANONICAL_BODY).replace(
             "0..10_000 {", "0..core::convert::identity({ let limit = 2; limit }) {")
-        self.assertEqual(self.scan(brace_in_bound), [])                   # not found: no row
+        # The block inside the bound is taken as the body; the real body is not examined.
+        self.assertEqual(self.scan(brace_in_bound), [])
         inherited = brace_in_bound.replace("self.pci_read32_checked(REG)?", "self.rd32(REG)")
         self.assertEqual(self.scan(inherited), [])                        # the inherited rule, same limit
+        # Binding assumption: `u32` is taken to name the primitive type.
         renamed_u32 = "use crate::Marker as u32;\n" + _poll_fixture(self.CANONICAL_BODY)
-        self.assertEqual(self.scan(renamed_u32), [True])                  # names are not resolved
+        self.assertEqual(self.scan(renamed_u32), [True])
 
 
 if __name__ == "__main__":

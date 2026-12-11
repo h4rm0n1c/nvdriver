@@ -898,13 +898,18 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 # `||` (or of `&&` in the guard, whose failure falls to the `_` arm that directly follows);
 # and the exit is a plain break or return in the loop body itself, so it leaves this loop.
 #
-# Limits. The audit reads text; it does not parse Rust or resolve names. It is a check of
-# this tree's own reviewed code, not of code written to mislead it.
-#   - Discovery is the inherited rule for both kinds of loop: `for _ in 0..` and then the
-#     first `{` on that line starts the body. A bound that itself contains a brace
-#     (`0..f({ 2 })`) is outside that rule: such a loop is not found and gets no row.
-#   - `u32::MAX` is read as the primitive's constant. A file that gives the name `u32`
-#     another meaning (`use Marker as u32;`) is not detected.
+# Limits. The audit is a source-pattern heuristic. It reads text; it does not parse Rust and
+# it does not resolve names.
+#   - Loop discovery is the inherited rule, for both kinds of loop: after `for _ in 0..`, the
+#     first `{` on the same line is taken as the start of the loop body. When the bound
+#     itself contains a brace (`0..f({ 2 })`), that brace is taken, so the block inside the
+#     bound is examined in place of the real body. The real body is not examined, and the
+#     loop gets a row only if the block inside the bound has the read and the poll hint
+#     itself. In practice such a loop has no row. The bound must be on the `for` line.
+#   - Binding assumption: `u32::MAX` is taken to be the constant of the primitive type. The
+#     audit does not check what `u32` is bound to in the file, so a file in which `u32`
+#     names something else (`use Marker as u32;`, a local type or module of that name) is
+#     audited as if it named the primitive. The same holds for the inherited verifier.
 #   - A loop is identified by the `{` that opens its body, so two loops on one line are two
 #     loops. The second and later ones get `#2`, `#3`, .. after the line in the row id.
 _MAX_LITERAL = r"(?:u32::MAX|0x[fF]{4}_?[fF]{4})"
