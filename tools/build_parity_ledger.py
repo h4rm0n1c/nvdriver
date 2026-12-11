@@ -845,15 +845,39 @@ _MAX_LITERAL = r"(?:u32::MAX|0x[fF]{4}_?[fF]{4})"
 
 
 def _is_mmio_read_subject(subject: str, before: str, read_calls: tuple[str, ...]) -> bool:
-    """True when a match subject is an MMIO read, or a variable last bound from one."""
-    subject = subject.strip()
+    """True when a match subject is exactly an MMIO read call, or an immutable variable bound
+    from exactly such a call and not reassigned. A transformed read (`read(..).map(..)`,
+    `read(..)?`, ...) or a `let mut` binding is not accepted: its value may no longer be
+    the read result."""
     calls = MMIO_READ_HINTS + tuple(f"{name}(" for name in read_calls)
-    if any(call in subject for call in calls):
+
+    def is_bare_read(expr: str) -> bool:
+        expr = expr.strip()
+        for call in calls:
+            at = expr.find(call)
+            if at == -1 or not re.fullmatch(r"(?:self\s*\.\s*|[\w:]+\s*::\s*|\w+\s*\.\s*)*",
+                                            expr[:at]):
+                continue
+            depth = 0
+            for i in range(at + len(call) - 1, len(expr)):
+                depth += expr[i] == "("
+                depth -= expr[i] == ")"
+                if depth == 0:
+                    return expr[i + 1:].strip() == ""
+        return False
+
+    subject = subject.strip()
+    if is_bare_read(subject):
         return True
     if not re.fullmatch(r"\w+", subject):
         return False
-    bindings = list(re.finditer(rf"\blet\s+(?:mut\s+)?{subject}\b[^=;]*=\s*([^;]*);", before))
-    return bool(bindings) and any(call in bindings[-1].group(1) for call in calls)
+    bindings = list(re.finditer(rf"\blet\s+(mut\s+)?{subject}\b\s*(?::[^=;]*)?=\s*([^;]*);", before))
+    if not bindings or bindings[-1].group(1):
+        return False
+    after = before[bindings[-1].end():]
+    if re.search(rf"(?<![\w.]){subject}\s*(?:[-+*/|&^%]|<<|>>)?=(?!=)", after):
+        return False
+    return is_bare_read(bindings[-1].group(2))
 
 
 def _split_match_arms(arms: str) -> list[tuple[str, str]] | None:
@@ -891,14 +915,59 @@ def _split_match_arms(arms: str) -> list[tuple[str, str]] | None:
     return result if arms[start:].strip() == "" else None
 
 
+def _split_top_level(text: str, sep: str) -> list[str]:
+    """Split text on sep outside (), [] and {}."""
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(text):
+        ch = text[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and text.startswith(sep, i):
+            parts.append(text[start:i])
+            i += len(sep)
+            start = i
+            continue
+        i += 1
+    parts.append(text[start:])
+    return parts
+
+
 def _guard_excludes_max(var: str, guard: str) -> bool:
-    """True when a guard is a pure && conjunction that includes `var != u32::MAX`."""
+    """True when a guard is a top-level && conjunction one of whose complete conjuncts is
+    `var != u32::MAX` (optionally parenthesised). Any `||`, and any comparison that is only
+    reachable inside a negation or a nested group, is not accepted."""
     if "||" in guard:
         return False
     return any(
         re.fullmatch(rf"\(?\s*{re.escape(var)}\s*!=\s*{_MAX_LITERAL}\s*\)?", part.strip())
-        for part in guard.split("&&")
+        for part in _split_top_level(guard, "&&")
     )
+
+
+def _is_error_only_pattern(pattern: str) -> bool:
+    """True when every top-level alternative of a match pattern is an `Err(..)` pattern."""
+    return all(re.fullmatch(r"\s*Err\s*\(.*\)\s*", alt, re.S)
+               for alt in _split_top_level(pattern, "|"))
+
+
+def _inside_inner_loop_or_label(body: str, pos: int) -> bool:
+    """True when pos lies inside a loop or labelled block nested in the audited loop body,
+    where a plain `break` would not leave the audited loop."""
+    headers, start = [], 0
+    for i in range(pos):
+        ch = body[i]
+        if ch == "{":
+            headers.append(body[start:i])
+            start = i + 1
+        elif ch == "}":
+            if headers:
+                headers.pop()
+            start = i + 1
+        elif ch == ";":
+            start = i + 1
+    return any(re.search(r"(?:\b(?:loop|while|for)\b|'\w+\s*:)", h) for h in headers)
 
 
 def _match_arms_exit_on_bus_loss(arms_text: str) -> bool:
@@ -908,15 +977,17 @@ def _match_arms_exit_on_bus_loss(arms_text: str) -> bool:
         return False
     guarded = False
     for pattern, body in arms:
-        if re.match(r"Err\b", pattern):
+        if _is_error_only_pattern(pattern):
             continue  # never receives an Ok value
         ok = re.fullmatch(r"Ok\((\w+)\)\s+if\s+(.+)", pattern, re.S)
         if ok and _guard_excludes_max(ok.group(1), ok.group(2)):
             guarded = True
             continue  # never receives Ok(0xffff_ffff)
         # Any other arm may receive Ok(0xffff_ffff): it must be the exiting wildcard.
+        # A labelled break may only leave an inner block, so only a plain `break` (checked by
+        # the caller to belong to the audited loop) or a `return` counts as the exit.
         return guarded and pattern == "_" and bool(
-            re.match(r"(?:\{\s*)?(?:break|return)\b", body))
+            re.match(r"(?:\{\s*)?(?:return\b|break\b(?!\s*'))", body))
     return False
 
 
@@ -941,7 +1012,8 @@ def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool,
         if brace == -1 or arms is None:
             continue
         subject = loop_body[match_kw.end():brace]
-        if _is_mmio_read_subject(subject, loop_body[:match_kw.start()], read_calls) and \
+        if not _inside_inner_loop_or_label(loop_body, match_kw.start()) and \
+                _is_mmio_read_subject(subject, loop_body[:match_kw.start()], read_calls) and \
                 _match_arms_exit_on_bus_loss(arms):
             return True
     # 3. Checked helper read_pri_register() that filters u32::MAX -> None, with
@@ -1002,6 +1074,9 @@ def scan_mmio_poll_loops(clean: str) -> list[tuple[int, bool]]:
     #811 used for runlist_wait_loop.
     """
     pri_helper_ok = _pri_helper_guards_bus_loss(clean)
+    # Braces and keywords inside string or char literals must not shape the structure: scan a
+    # literal-masked view, which keeps every offset (and so every line number) unchanged.
+    clean = strip_rust_comments(clean, mask_literals=True)
     loops = []
     for m in re.finditer(r"\bfor\s+_\s+in\s+0\.\.[^\n{]*\{", clean):
         body = _extract_balanced_brace_body(clean, m.end() - 1)
