@@ -88,6 +88,51 @@ class CompareTests(unittest.TestCase):
                 self.assertIn("error:", done.stderr)
                 self.assertNotIn("Traceback", done.stderr)
 
+    def test_a_ratio_on_the_tolerance_limit_is_inside_it(self):
+        # 101 / 100 - 1 is 0.010000000000000009 as a binary float.
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "a.csv").write_text(sweep("a", 400, 400, [100, 100, 100, 100]))
+            (tmp / "b.csv").write_text(sweep("b", 400, 400, [101, 99, 102, 101.01]))
+            done = self.run_tool(tmp / "a.csv", tmp / "b.csv", "--within", "1,2", "--expect-within", "1:2")
+            self.assertEqual(done.returncode, 0, done.stdout)
+            self.assertIn("within 1 %: 2 of 4", done.stdout)
+            self.assertIn("within 2 %: 4 of 4", done.stdout)
+            # 101.01 is outside 1 %: three pairs within 1 % is not met.
+            self.assertEqual(self.run_tool(tmp / "a.csv", tmp / "b.csv", "--expect-within", "1:3").returncode, 1)
+
+    def test_rows_that_cannot_be_a_measurement_are_an_input_error(self):
+        good = sweep("a", 400, 400, [100, 200, 400])
+        row = [line for line in good.splitlines() if line.startswith("sweep,")][-1]
+        fields = row.split(",")
+        names = [line for line in good.splitlines() if line.startswith("section,")][0].split(",")
+        def changed(name, value):
+            copy = list(fields)
+            copy[names.index(name)] = value
+            return good.replace(row, ",".join(copy))
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "a.csv").write_text(good)
+            for name, value in (("stride_bytes", "0"), ("stride_bytes", "-4096"), ("mreads_per_s", "0"),
+                                ("mreads_per_s", "-1"), ("mreads_per_s", "nan"), ("mreads_per_s", "inf")):
+                (tmp / "bad.csv").write_text(changed(name, value))
+                for order in ((tmp / "a.csv", tmp / "bad.csv"), (tmp / "bad.csv", tmp / "bad.csv")):
+                    done = self.run_tool(*order, "--expect-min-ratio", "0.9")
+                    self.assertEqual(done.returncode, 2, (name, value, done.stdout))
+                    self.assertIn("error:", done.stderr)
+                    self.assertNotIn("Traceback", done.stderr)
+
+    def test_a_clock_reading_that_is_not_positive_is_no_reading(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "a.csv").write_text(sweep("a", 400, 400, [100, 200, 400]))
+            for before, after in ((0, 400), (400, 0), (-1, 400), ("nan", 400)):
+                (tmp / "b.csv").write_text(sweep("b", before, after, [100, 200, 400]))
+                for order in ((tmp / "a.csv", tmp / "b.csv"), (tmp / "b.csv", tmp / "a.csv")):
+                    done = self.run_tool(*order)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertIn("not available: a file has no SM clock readings", done.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

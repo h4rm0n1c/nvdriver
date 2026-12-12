@@ -17,6 +17,7 @@ Exit status: 0 done, 1 an --expect check failed, 2 the files cannot be compared.
 """
 import argparse
 import csv
+import math
 import statistics
 import sys
 
@@ -42,7 +43,11 @@ def load(path):
         if row.get("section") != "sweep" or not (row.get("span_bytes") or "").isdigit():
             continue
         key = (int(row["span_bytes"]), int(row["stride_bytes"]))
-        samples.setdefault(key, []).append(float(row["mreads_per_s"]))
+        rate = float(row["mreads_per_s"])
+        # A zero stride or rate would divide by zero later; NaN would pass every --expect check.
+        if key[0] <= 0 or key[1] <= 0 or not math.isfinite(rate) or rate <= 0:
+            raise ValueError(f"{path}: span {key[0]}, stride {key[1]}, rate {row['mreads_per_s']} is not a sweep row")
+        samples.setdefault(key, []).append(rate)
     if not samples:
         raise ValueError(f"{path} has no sweep rows")
     medians = {key: statistics.median(values) for key, values in samples.items()}
@@ -51,14 +56,16 @@ def load(path):
 
 
 def clocks(header):
+    """(before, after) in MHz, or None when a reading is absent or is not a positive number."""
     try:
-        return float(header["sm_mhz_before"]), float(header["sm_mhz_after"])
+        pair = float(header["sm_mhz_before"]), float(header["sm_mhz_after"])
     except (KeyError, ValueError):
         return None
+    return pair if all(math.isfinite(value) and value > 0 for value in pair) else None
 
 
 def steady(pair):
-    return pair is not None and min(pair) > 0 and abs(pair[1] - pair[0]) / pair[0] <= STEADY
+    return pair is not None and abs(pair[1] - pair[0]) / pair[0] <= STEADY
 
 
 def size(n):
@@ -68,12 +75,22 @@ def size(n):
     return f"{n} B"
 
 
+def within(ratio, pct):
+    """True when the ratio is inside 1 +/- pct percent, limits included.
+
+    101 / 100 - 1 is 0.010000000000000009 in binary floating point, so a plain <= puts a
+    ratio that is exactly on the limit outside it. The allowance is far below one part
+    in the 4 or 5 decimal places the report and the CSV carry.
+    """
+    return abs(ratio - 1) <= pct / 100 + 1e-12
+
+
 def summary(ratios, tolerances):
     values = sorted(ratios.values())
     lines = [f"pairs {len(values)}; B/A median {statistics.median(values):.4f}, "
              f"range {values[0]:.4f} to {values[-1]:.4f}"]
     for pct in tolerances:
-        count = sum(abs(v - 1) <= pct / 100 for v in values)
+        count = sum(within(v, pct) for v in values)
         lines.append(f"  within {pct:g} %: {count} of {len(values)}")
     return lines
 
@@ -159,7 +176,7 @@ def main(argv=None):
         failed.append(f"B/A {ratios[worst]:.4f} at span {size(worst[0])}, stride {size(worst[1])} "
                       f"is below {args.expect_min_ratio}")
     if expect_within:
-        count = sum(abs(v - 1) <= expect_within[0] / 100 for v in ratios.values())
+        count = sum(within(v, expect_within[0]) for v in ratios.values())
         if count < expect_within[1]:
             failed.append(f"{count} pairs within {expect_within[0]:g} %, expected at least {expect_within[1]}")
     for line in failed:
