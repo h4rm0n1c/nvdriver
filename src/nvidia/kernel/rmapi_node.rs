@@ -2649,6 +2649,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.vram_total_bytes = total_vram;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
+            // A record from an earlier activation must not survive a failed read below.
+            facts.perf_test_spec = None;
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;

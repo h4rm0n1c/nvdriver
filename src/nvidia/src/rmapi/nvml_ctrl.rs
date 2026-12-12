@@ -516,8 +516,11 @@ struct PromPerfTables {
     clocks_table_raw: u32,
     perf_table_raw: u32,
     vpstate_raw: u32,
-    /// BIT `'P'` version 2 data dword 17 (token offset `0x44`), 0 when the token is shorter.
-    perf_test_spec_raw: u32,
+    /// PROM offset and size of the BIT `'P'` version 2 data (0 when absent). Only the PERF
+    /// TEST SPEC reader reads past what the clock decoders read, so a failed extra page fetch
+    /// cannot affect them.
+    perf_data: u32,
+    perf_size: u32,
     image0_end: u32,
     expansion_delta: u32,
 }
@@ -533,7 +536,8 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
     let mut clocks_table_raw = 0u32;
     let mut perf_table_raw = 0u32;
     let mut vpstate_raw = 0u32;
-    let mut perf_test_spec_raw = 0u32;
+    let mut perf_data = 0u32;
+    let mut perf_size = 0u32;
 
     let mut i = 0u32;
     while i < tok_cnt {
@@ -559,9 +563,8 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
             if tsize >= 0x3c {
                 vpstate_raw = prom_u32(rd32, dptr + 0x38);
             }
-            if tsize >= 0x48 {
-                perf_test_spec_raw = prom_u32(rd32, dptr + 0x44);
-            }
+            perf_data = dptr;
+            perf_size = tsize;
         }
     }
 
@@ -569,7 +572,8 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
         clocks_table_raw,
         perf_table_raw,
         vpstate_raw,
-        perf_test_spec_raw,
+        perf_data,
+        perf_size,
         image0_end,
         expansion_delta,
     })
@@ -597,11 +601,11 @@ pub struct PerfTestSpec {
 #[inline(never)]
 pub fn read_prom_perf_test_spec(mut rd32: impl FnMut(u64) -> u32) -> Option<PerfTestSpec> {
     let tables = prom_perf_tables(&mut rd32)?;
-    let ptr = adjust_prom_ptr(
-        tables.perf_test_spec_raw,
-        tables.image0_end,
-        tables.expansion_delta,
-    )?;
+    if tables.perf_size < 0x48 {
+        return None;
+    }
+    let raw = prom_u32(&mut rd32, tables.perf_data + 0x44);
+    let ptr = adjust_prom_ptr(raw, tables.image0_end, tables.expansion_delta)?;
     let size = if ptr.checked_add(2)? <= PROM_BYTES {
         prom_u8(&mut rd32, ptr + 1)
     } else {
