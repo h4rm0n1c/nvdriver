@@ -319,20 +319,42 @@ pub struct BitClockPtrs {
     pub clock_programming_ptr: u32,
 }
 
-/// Decoded BIT `'M'` (`0x4d`) MEMORY table pointers.
+/// Decoded BIT `'M'` (`0x4d`) MEMORY token, data version 2.
+///
+/// The fields are the ones stock 580.178.04 (`_nv037435rm`) reads and keeps
+/// (`reports/bit-memory-display-tokens-rea/tokens.md`). The first three names are those of
+/// NVIDIA's public BIOS Information Table document; the others are positional, because that
+/// document calls bytes 5 to 12 reserved while stock keeps them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BitMemoryPtrs {
-    pub mem_strap_data_ptr: u32,
-    pub mem_strap_xlat_ptr: u32,
-    pub mem_info_table_ptr: u32,
-    pub mem_training_table_ptr: u32,
+    /// Byte 0 (public name: memory strap data count).
+    pub strap_data_count: u8,
+    /// Bytes 1-2 (public name: memory strap translation table pointer).
+    pub strap_xlat_table_ptr: u16,
+    /// Bytes 3-4 (public name: memory information table pointer).
+    pub mem_info_table_ptr: u16,
+    /// Bytes 5-8.
+    pub dword5: u32,
+    /// Bytes 9-12.
+    pub dword9: u32,
+    /// The field at byte 13: absent in a token of 13 or 14 bytes, 16 bits wide in a token of
+    /// 15 to 28 bytes, 32 bits wide in a token of 29 bytes or more.
+    pub field13: Option<u32>,
+    /// Bytes 25-28, in a token of 29 bytes or more.
+    pub dword25: Option<u32>,
 }
 
-/// Decoded BIT `'U'` (`0x55`) DISPLAY / DP table pointers.
+/// Decoded BIT `'U'` (`0x55`) DISPLAY token, as NVIDIA's public BIOS Information Table
+/// document describes it. Stock's BIT parser `_nv037435rm` has no case for this token, so
+/// this layout is public-document evidence and not a stock derivation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BitDisplayPtrs {
-    pub dp_info_table_ptr: u32,
-    pub tmds_info_table_ptr: u32,
+    /// Bytes 0-1: display scripting table pointer.
+    pub display_scripting_table_ptr: u16,
+    /// Byte 2: display control flags.
+    pub display_control_flags: u8,
+    /// Bytes 3-4: SLI table header pointer, in a token of 5 bytes or more.
+    pub sli_table_header_ptr: Option<u16>,
 }
 
 /// Parses the 12-byte BIT header at `offset` (`_nv037435rm`).
@@ -482,14 +504,7 @@ pub fn parse_bit_clock_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitClock
 /// must be that kind (`0x40` otherwise) and its record inside `data` (`0x37` otherwise); a pointer past the
 /// record's end reads as zero.
 fn bit_four_ptrs(data: &[u8], tok: &BitTokenEntry, id: BitTokenId) -> Result<[u32; 4], NvStatus> {
-    if tok.id != id as u8 {
-        return Err(NvStatus(0x40));
-    }
-    let off = tok.data_ptr as usize;
-    let sz = tok.data_size as usize;
-    let rec = data
-        .get(off..off.saturating_add(sz))
-        .ok_or(NvStatus(0x37))?;
+    let rec = bit_token_data(data, tok, id)?;
     let rd_u32 = |pos: usize| -> u32 {
         rec.get(pos..pos + 4)
             .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
@@ -498,39 +513,71 @@ fn bit_four_ptrs(data: &[u8], tok: &BitTokenEntry, id: BitTokenId) -> Result<[u3
     Ok([rd_u32(0), rd_u32(4), rd_u32(8), rd_u32(12)])
 }
 
-/// Decodes BIT `'M'` (`0x4d`) MEMORY table pointers.
+/// The data bytes of `tok`, when the token has the expected id and lies inside `data`.
+fn bit_token_data<'a>(
+    data: &'a [u8],
+    tok: &BitTokenEntry,
+    id: BitTokenId,
+) -> Result<&'a [u8], NvStatus> {
+    if tok.id != id as u8 {
+        return Err(NvStatus(0x40));
+    }
+    let off = tok.data_ptr as usize;
+    data.get(off..off.saturating_add(tok.data_size as usize))
+        .ok_or(NvStatus(0x37))
+}
+
+/// Decodes a BIT `'M'` (`0x4d`) MEMORY token of data version 2.
+///
+/// Stock reads one of three formats, chosen by the token size: 13 or 14 bytes (a byte, two
+/// words, two dwords), 15 to 28 bytes (the same and one word), 29 bytes or more (a byte, two
+/// words, six dwords, of which it keeps the first three and the last).
+///
+/// Errors: `0x40` for another token, `0x37` when the token is not inside `data`, `0x56` for a
+/// data version other than 2 (versions 1 and 3 have other layouts and are not decoded here)
+/// and for a version 2 token of fewer than 13 bytes, which stock does not read either.
 pub fn parse_bit_memory_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitMemoryPtrs, NvStatus> {
-    let [mem_strap_data_ptr, mem_strap_xlat_ptr, mem_info_table_ptr, mem_training_table_ptr] =
-        bit_four_ptrs(data, tok, BitTokenId::Memory)?;
+    let rec = bit_token_data(data, tok, BitTokenId::Memory)?;
+    if tok.data_version != 2 || rec.len() < 13 {
+        return Err(NvStatus(0x56));
+    }
+    let word = |pos: usize| crate::le::idx::u16(rec, pos);
+    let dword = |pos: usize| crate::le::idx::u32(rec, pos);
+    let (field13, dword25) = if rec.len() >= 29 {
+        (Some(dword(13)), Some(dword(25)))
+    } else if rec.len() >= 15 {
+        (Some(u32::from(word(13))), None)
+    } else {
+        (None, None)
+    };
     Ok(BitMemoryPtrs {
-        mem_strap_data_ptr,
-        mem_strap_xlat_ptr,
-        mem_info_table_ptr,
-        mem_training_table_ptr,
+        strap_data_count: rec[0],
+        strap_xlat_table_ptr: word(1),
+        mem_info_table_ptr: word(3),
+        dword5: dword(5),
+        dword9: dword(9),
+        field13,
+        dword25,
     })
 }
 
-/// Decodes BIT `'U'` (`0x55`) DISPLAY / DP table pointers.
+/// Decodes a BIT `'U'` (`0x55`) DISPLAY token of data version 1 by the public layout (see
+/// [`BitDisplayPtrs`]).
+///
+/// Errors: `0x40` for another token, `0x37` when the token is not inside `data`, `0x56` for
+/// another data version or a token of fewer than 3 bytes.
 pub fn parse_bit_display_ptrs(
     data: &[u8],
     tok: &BitTokenEntry,
 ) -> Result<BitDisplayPtrs, NvStatus> {
-    if tok.id != BitTokenId::Display as u8 {
-        return Err(NvStatus(0x40));
+    let rec = bit_token_data(data, tok, BitTokenId::Display)?;
+    if tok.data_version != 1 || rec.len() < 3 {
+        return Err(NvStatus(0x56));
     }
-    let off = tok.data_ptr as usize;
-    let sz = tok.data_size as usize;
-    let rec = data
-        .get(off..off.saturating_add(sz))
-        .ok_or(NvStatus(0x37))?;
-    let rd_u32 = |pos: usize| -> u32 {
-        rec.get(pos..pos + 4)
-            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-            .unwrap_or(0)
-    };
     Ok(BitDisplayPtrs {
-        dp_info_table_ptr: rd_u32(0),
-        tmds_info_table_ptr: rd_u32(4),
+        display_scripting_table_ptr: crate::le::idx::u16(rec, 0),
+        display_control_flags: rec[2],
+        sli_table_header_ptr: (rec.len() >= 5).then(|| crate::le::idx::u16(rec, 3)),
     })
 }
 
@@ -823,13 +870,13 @@ mod tests {
         rom[0xa0..0xa4].copy_from_slice(&0x1000u32.to_le_bytes());
         rom[0xa8..0xac].copy_from_slice(&0x2000u32.to_le_bytes());
         // 'M' MEMORY at 0xc0
-        rom[0xc8..0xcc].copy_from_slice(&0x3000u32.to_le_bytes());
+        rom[0xc3..0xc5].copy_from_slice(&0x3000u16.to_le_bytes());
         // 'P' PERF v2 at 0xe0
         rom[0xe0..0xe4].copy_from_slice(&0x4000u32.to_le_bytes());
         rom[0xfc..0x100].copy_from_slice(&0x5000u32.to_le_bytes());
         rom[0x108..0x10c].copy_from_slice(&0x6000u32.to_le_bytes());
         // 'U' DISPLAY at 0x120
-        rom[0x120..0x124].copy_from_slice(&0x7000u32.to_le_bytes());
+        rom[0x120..0x122].copy_from_slice(&0x7000u16.to_le_bytes());
 
         let tok_b = find_bit_token(&rom, 0x20, BitTokenId::BiosData)
             .unwrap()
@@ -870,8 +917,154 @@ mod tests {
         assert_eq!(
             parse_bit_display_ptrs(&rom, &tok_u)
                 .unwrap()
-                .dp_info_table_ptr,
+                .display_scripting_table_ptr,
             0x7000
+        );
+    }
+
+    fn token(id: BitTokenId, version: u8, size: u16) -> BitTokenEntry {
+        BitTokenEntry {
+            id: id as u8,
+            data_version: version,
+            data_size: size,
+            data_ptr: 0,
+        }
+    }
+
+    /// The 'M' and 'U' tokens of two real ROMs. The 17- and 3-byte tokens are those of an
+    /// EVGA GTX 750 Ti (GM107, VBIOS `82.07.32.00.50`, image SHA-256 `6c967247...e1733`, token
+    /// data at `0x2b0` and `0x343`). The 29- and 5-byte tokens are read from the TU106 fixture
+    /// through its own BIT header.
+    #[test]
+    fn memory_and_display_tokens_of_real_roms() {
+        let gm107_m = [
+            0x10, 0xf3, 0x4e, 0xa9, 0x4f, 0x99, 0x8d, 0x00, 0x00, 0x18, 0x8e, 0x00, 0x00, 0x5e,
+            0x52, 0x00, 0x00,
+        ];
+        assert_eq!(
+            parse_bit_memory_ptrs(&gm107_m, &token(BitTokenId::Memory, 2, 17)),
+            Ok(BitMemoryPtrs {
+                strap_data_count: 0x10,
+                strap_xlat_table_ptr: 0x4ef3,
+                mem_info_table_ptr: 0x4fa9,
+                dword5: 0x8d99,
+                dword9: 0x8e18,
+                field13: Some(0x525e),
+                dword25: None,
+            })
+        );
+        assert_eq!(
+            parse_bit_display_ptrs(&[0x9f, 0x50, 0x00], &token(BitTokenId::Display, 1, 3)),
+            Ok(BitDisplayPtrs {
+                display_scripting_table_ptr: 0x509f,
+                display_control_flags: 0,
+                sli_table_header_ptr: None,
+            })
+        );
+
+        const TU106: &[u8] = include_bytes!("../../tests/fixtures/tu106-aorus-2060s.rom");
+        let bit = 0x1b0; // the fixture's BIT header
+        parse_bit_header(TU106, bit).unwrap();
+        let m = find_bit_token(TU106, bit, BitTokenId::Memory)
+            .unwrap()
+            .unwrap();
+        assert_eq!((m.data_version, m.data_size), (2, 29));
+        assert_eq!(
+            parse_bit_memory_ptrs(TU106, &m),
+            Ok(BitMemoryPtrs {
+                strap_data_count: 0x0a,
+                strap_xlat_table_ptr: 0x4af4,
+                mem_info_table_ptr: 0x4bca,
+                dword5: 0xedb2,
+                dword9: 0xee07,
+                field13: Some(0x50b7),
+                dword25: Some(0x0001_ebec),
+            })
+        );
+        let u = find_bit_token(TU106, bit, BitTokenId::Display)
+            .unwrap()
+            .unwrap();
+        assert_eq!((u.data_version, u.data_size), (1, 5));
+        assert_eq!(
+            parse_bit_display_ptrs(TU106, &u),
+            Ok(BitDisplayPtrs {
+                display_scripting_table_ptr: 0x4e8f,
+                display_control_flags: 0,
+                sli_table_header_ptr: Some(0),
+            })
+        );
+    }
+
+    /// Invented values. The token size selects what a version 2 'M' token holds at byte 13,
+    /// and other versions and short tokens are refused instead of being read as something else.
+    #[test]
+    fn memory_and_display_token_sizes_and_versions() {
+        let mut data = [0u8; 32];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = 0x40 + index as u8;
+        }
+        let m = |size| parse_bit_memory_ptrs(&data, &token(BitTokenId::Memory, 2, size));
+        for size in [13, 14] {
+            let p = m(size).unwrap();
+            assert_eq!(
+                (
+                    p.strap_data_count,
+                    p.strap_xlat_table_ptr,
+                    p.mem_info_table_ptr
+                ),
+                (0x40, 0x4241, 0x4443)
+            );
+            assert_eq!(
+                (p.dword5, p.dword9, p.field13, p.dword25),
+                (0x4847_4645, 0x4c4b_4a49, None, None)
+            );
+        }
+        for size in [15, 17, 21, 28] {
+            assert_eq!(
+                (m(size).unwrap().field13, m(size).unwrap().dword25),
+                (Some(0x4e4d), None)
+            );
+        }
+        for size in [29, 32] {
+            let p = m(size).unwrap();
+            assert_eq!(
+                (p.field13, p.dword25),
+                (Some(0x504f_4e4d), Some(0x5c5b_5a59))
+            );
+        }
+        assert_eq!(m(12), Err(NvStatus(0x56)));
+        assert_eq!(m(0), Err(NvStatus(0x56)));
+        assert_eq!(m(33), Err(NvStatus(0x37)));
+        for version in [0, 1, 3] {
+            assert_eq!(
+                parse_bit_memory_ptrs(&data, &token(BitTokenId::Memory, version, 17)),
+                Err(NvStatus(0x56))
+            );
+        }
+        assert_eq!(
+            parse_bit_memory_ptrs(&data, &token(BitTokenId::Display, 2, 17)),
+            Err(NvStatus(0x40))
+        );
+
+        let u = |version, size| {
+            parse_bit_display_ptrs(&data, &token(BitTokenId::Display, version, size))
+        };
+        assert_eq!(
+            u(1, 3),
+            Ok(BitDisplayPtrs {
+                display_scripting_table_ptr: 0x4140,
+                display_control_flags: 0x42,
+                sli_table_header_ptr: None,
+            })
+        );
+        assert_eq!(u(1, 4).unwrap().sli_table_header_ptr, None);
+        assert_eq!(u(1, 5).unwrap().sli_table_header_ptr, Some(0x4443));
+        assert_eq!(u(1, 2), Err(NvStatus(0x56)));
+        assert_eq!(u(2, 3), Err(NvStatus(0x56)));
+        assert_eq!(u(1, 33), Err(NvStatus(0x37)));
+        assert_eq!(
+            parse_bit_display_ptrs(&data, &token(BitTokenId::Memory, 1, 3)),
+            Err(NvStatus(0x40))
         );
     }
 
