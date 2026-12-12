@@ -1,0 +1,55 @@
+cells: 143 {'legacy': 4, 'sweep': 139} reps per cell (bp-minus): [3]
+slow: 58 (sweep 55, legacy 3); max slow ratio 0.0053, min fast ratio 0.0866, gap x16
+BP- slow Mreads/s range 1.74-4.42; fast min 39.8
+all (143 cells): best (misclassified, unit, threshold): [(0, 65536, 640), (0, 65536, 768), (0, 65536, 896), (0, 65536, 1024), (5, 32768, 1536)]
+   unit     4 KiB: min misclassified 23
+   unit     8 KiB: min misclassified 18
+   unit    16 KiB: min misclassified 12
+   unit    32 KiB: min misclassified 5
+   unit    64 KiB: min misclassified 0
+   unit   128 KiB: min misclassified 6
+   unit   256 KiB: min misclassified 10
+   unit   512 KiB: min misclassified 17
+   unit  1024 KiB: min misclassified 25
+sweep (139 cells): best (misclassified, unit, threshold): [(0, 65536, 640), (0, 65536, 768), (0, 65536, 896), (0, 65536, 1024), (5, 32768, 1536)]
+   unit     4 KiB: min misclassified 23
+   unit     8 KiB: min misclassified 18
+   unit    16 KiB: min misclassified 12
+   unit    32 KiB: min misclassified 5
+   unit    64 KiB: min misclassified 0
+   unit   128 KiB: min misclassified 5
+   unit   256 KiB: min misclassified 9
+   unit   512 KiB: min misclassified 16
+   unit  1024 KiB: min misclassified 24
+two-threshold rule misclassified (all): 0
+BP+ min ratio 0.267; max groups(2 MiB) 512
+cells at 512 and 1024 groups (64 KiB):
+  legacy span    64 MiB stride     4 KiB slots   16384 groups  1024 group-stride   1 ratio 0.0045 SLOW
+  legacy span    64 MiB stride   128 KiB slots     512 groups   512 group-stride   2 ratio 0.5938 fast
+  sweep  span    32 MiB stride     0 KiB slots  131072 groups   512 group-stride   1 ratio 0.3375 fast
+  sweep  span    32 MiB stride     0 KiB slots   65536 groups   512 group-stride   1 ratio 0.3377 fast
+  sweep  span    32 MiB stride     1 KiB slots   32768 groups   512 group-stride   1 ratio 0.3383 fast
+  sweep  span    32 MiB stride     2 KiB slots   16384 groups   512 group-stride   1 ratio 0.3363 fast
+  sweep  span    32 MiB stride     4 KiB slots    8192 groups   512 group-stride   1 ratio 0.3463 fast
+  sweep  span    32 MiB stride     8 KiB slots    4096 groups   512 group-stride   1 ratio 0.3489 fast
+  sweep  span    32 MiB stride    16 KiB slots    2048 groups   512 group-stride   1 ratio 0.3491 fast
+  sweep  span    32 MiB stride    32 KiB slots    1024 groups   512 group-stride   1 ratio 0.3452 fast
+  sweep  span    32 MiB stride    64 KiB slots     512 groups   512 group-stride   1 ratio 0.3487 fast
+  sweep  span    64 MiB stride     0 KiB slots  262144 groups  1024 group-stride   1 ratio 0.0042 SLOW
+  sweep  span    64 MiB stride     0 KiB slots  131072 groups  1024 group-stride   1 ratio 0.0053 SLOW
+  sweep  span    64 MiB stride     1 KiB slots   65536 groups  1024 group-stride   1 ratio 0.0044 SLOW
+  sweep  span    64 MiB stride     2 KiB slots   32768 groups  1024 group-stride   1 ratio 0.0039 SLOW
+  sweep  span    64 MiB stride     4 KiB slots   16384 groups  1024 group-stride   1 ratio 0.0030 SLOW
+  sweep  span    64 MiB stride     8 KiB slots    8192 groups  1024 group-stride   1 ratio 0.0032 SLOW
+  sweep  span    64 MiB stride    16 KiB slots    4096 groups  1024 group-stride   1 ratio 0.0034 SLOW
+  sweep  span    64 MiB stride    32 KiB slots    2048 groups  1024 group-stride   1 ratio 0.0027 SLOW
+  sweep  span    64 MiB stride    64 KiB slots    1024 groups  1024 group-stride   1 ratio 0.0025 SLOW
+  sweep  span    64 MiB stride   128 KiB slots     512 groups   512 group-stride   2 ratio 0.3528 fast
+  sweep  span   128 MiB stride   128 KiB slots    1024 groups  1024 group-stride   2 ratio 0.0025 SLOW
+  sweep  span   128 MiB stride   256 KiB slots     512 groups   512 group-stride   4 ratio 0.3528 fast
+  sweep  span   256 MiB stride   256 KiB slots    1024 groups  1024 group-stride   4 ratio 0.0025 SLOW
+  sweep  span   256 MiB stride   512 KiB slots     512 groups   512 group-stride   8 ratio 0.3529 fast
+  sweep  span   512 MiB stride   512 KiB slots    1024 groups  1024 group-stride   8 ratio 0.0024 SLOW
+  sweep  span   512 MiB stride  1024 KiB slots     512 groups   512 group-stride  16 ratio 0.3529 fast
+  sweep  span  1024 MiB stride  1024 KiB slots    1024 groups  1024 group-stride  16 ratio 0.0024 SLOW
+  sweep  span  1024 MiB stride  2048 KiB slots     512 groups   512 group-stride  32 ratio 0.3528 fast
