@@ -38,6 +38,43 @@ This addendum re-analyses data that is already public. There are no new runs.
   - It does not if the unit is the 32-byte sector that Mei & Chu report as the L2 line size (effective capacity 0.5 to 1 MiB).
   - This is not settled.
 
+## Test of prediction 4 (run on 2026-12-13, after this draft was first shared)
+
+One stock-only session on the GTX 750 Ti (stock 580.178.04, no `nvidia_rs`, no clock change):
+- Tool: `tools/cuda_stride_sweep.c` built from master `c1121e07`.
+- Workload: strides of 32, 64, 128 and 256 B over spans from 256 KiB to 16 MiB, with 4,194,304 reads per launch and 5 repetitions. The same sweep ran twice.
+- Quality: both runs completed and every repetition passed its checksum. The allocation was 128-byte aligned (VA `0x501fe0000`). The SM clock was 1,126 to 1,151 MHz, and the two runs differ by at most 2.1 % on any pair.
+- Data and script: `l2-subline/`.
+
+Median Mreads/s, second run (distinct addresses in brackets):
+
+| stride | 1 MiB span | 2 MiB | 4 MiB | 8 MiB |
+|---|---|---|---|---|
+| 32 B | 5,628 (32,768) | 5,409 (65,536) | 1,013 (131,072) | 910 |
+| 64 B | 5,628 (16,384) | 5,414 (32,768) | 1,007 (65,536) | 916 |
+| 128 B | 5,627 (8,192) | 5,298 (16,384) | 995 (32,768) | 899 |
+| 256 B | 5,628 (4,096) | 5,627 (8,192) | 1,825 (16,384) | 900 (32,768) |
+
+- **The pre-registered reading rule does not separate the three units.** That rule looked for one step per stride. An effect that the predictions did not include sits at the same place: above a 2 MiB span the rate falls even when the L2 is not full (finding 3).
+- **Comparing cells at the same span separates them.** This comparison was made after seeing the data, so it is weaker than the pre-registered test. Each reading has to explain all cells with one capacity:
+  - **32-byte sectors:** 32 B stride at 2 MiB is fast with 65,536 sectors (2 MiB), so the capacity would have to be at least 2 MiB. 128 B stride at 4 MiB is slow with 32,768 sectors (1 MiB), so it would have to be less than 1 MiB. No single capacity fits both.
+  - **64-byte units:** fast at 32,768 units (32 B stride, 2 MiB), and slow at 32,768 units (128 B stride, 4 MiB). No single capacity fits.
+  - **128-byte lines:** fast at 16,384 lines in every stride, and slow at 32,768. This fits.
+  - The 4 MiB cells at 256 B and 128 B are in the same translation regime. Only their line count differs (16,384 against 32,768), and their rates differ (1,825 against 995).
+- **The reading that survives** is that the L2 consumes capacity per 128-byte line touched, about 16,384 lines (2 MiB).
+  - Whether the L2 tags whole lines, or allocates 32-byte sectors but fills whole lines, is not separated. Mei & Chu's "32-byte line" may be the transfer size.
+  - This is the remaining reading after a post-hoc comparison. It is not a confirmed prediction.
+
+## Finding 3 (retrospective): a 16-page span effect
+
+- In the published 750 Ti CSV files, the rate drops between a 2 MiB and a 4 MiB span when the number of distinct addresses stays fixed, far below any L2 limit:
+  - stock: 5,457 to 1,501 Mreads/s at 1,024 and at 4,096 addresses alike;
+  - BP+ (128 KiB pages): 1,948 to 534.
+- BP- (4 KiB pages) is already low at 1 MiB (608). The BP+/BP- ratio is 4.1 at 2 MiB, 1.25 at 4 MiB and 1.0 at 32 MiB.
+- 2 MiB is 16 pages of 128 KiB. That matches a 16-entry translation level that holds the allocation page, as Karnagel et al. measured on K80 (L1 TLB of 16 × 128 KB).
+- This is a hypothesis for GM107, not established.
+- It predicts that with 4 KiB pages the same drop happens at a span of 64 KiB. That has not been run.
+
 ## Prior literature
 
 - **Mei & Chu**, "Dissecting GPU Memory Hierarchy through Microbenchmarking", arXiv:1509.02308. GTX 980 under stock:
@@ -80,7 +117,7 @@ This addendum re-analyses data that is already public. There are no new runs.
      - Only reading the page-table entries of the allocation would establish its mapping size.
 2. **Clustered addresses:** 1,024 addresses that fall in 512 groups spread over 1 GiB. The group explanation predicts fast; "spread plus addresses" predicts slow. This needs a new access-pattern option in the tool.
 3. **Finer sampling** of G between 512 and 1,024. A sharp onset near 1,024 points to a fully associative structure. A gradual onset below 1,024 points to non-LRU replacement or associativity. This needs non-power-of-two slot counts in the tool.
-4. **L2 allocation unit**, stock only, strides of 32, 64 and 128 B:
+4. **L2 allocation unit**, stock only, strides of 32, 64 and 128 B (run on 2026-12-13; see "Test of prediction 4"; the text below is unchanged from before the run):
    - A 32-byte allocation unit keeps the step between 16,384 and 32,768 addresses at every stride.
    - 64-byte units move it to 32,768 to 65,536 at 32 B stride.
    - 128-byte lines move it to 32,768 to 65,536 at 64 B stride, and to 65,536 to 131,072 at 32 B stride.
@@ -100,6 +137,7 @@ This addendum re-analyses data that is already public. There are no new runs.
 | `classify-output.txt` | its output |
 | `cells.csv` | the 143 cells: groups of 64 KiB and 2 MiB, stock, BP- and BP+ medians, and the slow flag |
 | `figure.py` | draws `gm107-translation-groups.png` / `.svg` from `cells.csv` (matplotlib) |
+| `l2-subline/` | the two stock-only sub-line-stride sweeps (CSV) and `l2_subline.py`, which prints the tables above |
 
 ```
 cd reports/gm107-translation-groups
