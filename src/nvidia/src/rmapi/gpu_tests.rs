@@ -3371,6 +3371,43 @@ fn nvml_complete_parity_controls() {
     assert_eq!(u32::from_le_bytes(acc[8..12].try_into().unwrap()), 1);
 }
 
+/// `0x2080a709` (`_nv058610rm`) returns GPU+0x6b40 as a u64. Stock's HAL binder sets it to
+/// 8,000,000 on Maxwell and 20,000,000 on Pascal and GV100; other chips keep 0 here.
+#[test]
+fn lpwr_get_feature_a709_reports_the_preinit_value() {
+    use super::ctrl_ext::{lpwr_a709_value, lpwr_get_feature_a709};
+
+    for (architecture, implementation, value) in [
+        (0x110, 7, 8_000_000),
+        (0x110, 8, 8_000_000),
+        (0x120, 0, 8_000_000),
+        (0x120, 4, 8_000_000),
+        (0x120, 6, 8_000_000),
+        (0x130, 0, 20_000_000),
+        (0x130, 8, 20_000_000),
+        (0x140, 0, 20_000_000),
+        (0x120, 0xb, 0),
+        (0x130, 0xb, 0),
+        (0x160, 4, 0),
+        (0x170, 2, 0),
+    ] {
+        assert_eq!(lpwr_a709_value(architecture, implementation), value);
+    }
+
+    let mut params = [0xaau8; 8];
+    assert_eq!(lpwr_get_feature_a709(&mut params, 8_000_000), status::OK);
+    assert_eq!(params, 8_000_000u64.to_le_bytes());
+    let mut params = [0xaau8; 8];
+    assert_eq!(lpwr_get_feature_a709(&mut params, 0), status::OK);
+    assert_eq!(params, [0u8; 8]);
+    let mut short = [0xaau8; 7];
+    assert_eq!(
+        lpwr_get_feature_a709(&mut short, 20_000_000),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(short, [0xaau8; 7]);
+}
+
 #[test]
 fn ctrl_ext_rea_handlers_match_580_oracle() {
     use super::ctrl_ext;

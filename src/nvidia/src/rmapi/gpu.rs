@@ -12875,6 +12875,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
                 status::OK
             }
+            // `_nv058610rm` (`0x2080a709`, 8 bytes): GPU+0x6b40 as the HAL sets it at PreInit.
+            ctrl_ext::CMD_LPWR_GET_FEATURE_A709 => {
+                let [architecture, implementation, _] = gpu.arch();
+                ctrl_ext::lpwr_get_feature_a709(
+                    params,
+                    ctrl_ext::lpwr_a709_value(architecture, implementation),
+                )
+            }
             _ => super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED),
         }
     }
