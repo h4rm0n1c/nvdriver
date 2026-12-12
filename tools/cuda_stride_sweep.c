@@ -817,15 +817,20 @@ int main(int argc, char **argv) {
             void *fill_args[] = {&words, &count};
             held.words = words;
             held.has_words = 1;
-            fprintf(csv, "# launch-count allocation span=%llu va=0x%llx\n", (unsigned long long)o.launch_span,
-                    (unsigned long long)words);
-            launch(fill, BLOCKS, BLOCK_SIZE, fill_args);
-            CU(cu.ctx_sync());
-            double result = measure_launch_counts(read, words, out, &o, launch_total, launch_loop, launch_sync);
-            if (result == STOPPED)
+            /* As in the sweep: an allocation that returns after the deadline starts no fill. */
+            if (past_deadline()) {
                 stopped = 1;
-            else if (result < 0)
-                failed = 1;
+            } else {
+                fprintf(csv, "# launch-count allocation span=%llu va=0x%llx\n", (unsigned long long)o.launch_span,
+                        (unsigned long long)words);
+                launch(fill, BLOCKS, BLOCK_SIZE, fill_args);
+                CU(cu.ctx_sync());
+                double result = measure_launch_counts(read, words, out, &o, launch_total, launch_loop, launch_sync);
+                if (result == STOPPED)
+                    stopped = 1;
+                else if (result < 0)
+                    failed = 1;
+            }
             held.has_words = 0;
             CU(cu.mem_free(words));
             if (!failed && !stopped && past_deadline())

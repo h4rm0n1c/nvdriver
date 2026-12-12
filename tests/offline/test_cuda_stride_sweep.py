@@ -262,6 +262,22 @@ class StrideSweepTests(unittest.TestCase):
         self.assertEqual(header["complete"], "0")
         self.assertTrue(rows)
 
+    def test_launch_count_allocation_that_ends_past_the_deadline_starts_no_fill(self):
+        log, trace = self.dir / "launch-late.log", self.dir / "launch-late.trace"
+        log.unlink(missing_ok=True)
+        trace.unlink(missing_ok=True)
+        done = self.run_tool("--launch-counts", "1", "--launch-span", "1M", "--launch-stride", "4K",
+                             "--max-seconds", "0.5",
+                             env={"FAKE_VIRTUAL_MS_STEP": "1", "FAKE_VIRTUAL_ALLOC_MS": "1000",
+                                  "FAKE_LOG": str(log), "FAKE_TRACE": str(trace)})
+        self.assertEqual(done.returncode, 3, done.stderr)
+        header, rows = self.parse(done.stdout)
+        self.assertEqual((header["complete"], rows), ("0", []))
+        self.assertNotIn("launch-count allocation", done.stdout)      # no fill was started
+        self.assertFalse(log.exists())                                  # no read kernel was launched
+        calls = [line.split()[0] for line in trace.read_text().splitlines()]
+        self.assertEqual(calls.count("mem_alloc"), calls.count("mem_free"))   # the late buffer was released
+
     def test_launch_count_arguments_are_checked(self):
         for args in (["--launch-counts", "0"], ["--launch-counts", "1,,2"], ["--launch-counts", "65537"],
                      ["--launch-counts", ",".join(["1"] * 17)], ["--launch-counts", "1,"], ["--launch-counts", "x"],
