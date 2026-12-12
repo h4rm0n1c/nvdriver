@@ -113,7 +113,9 @@ class CompareTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "a.csv").write_text(good)
-            for name, value in (("stride_bytes", "0"), ("stride_bytes", "-4096"), ("mreads_per_s", "0"),
+            for name, value in (("span_bytes", "0"), ("span_bytes", "-1048576"), ("span_bytes", "+0"),
+                                ("stride_bytes", "0"), ("stride_bytes", "-4096"), ("stride_bytes", "x"),
+                                ("mreads_per_s", "0"),
                                 ("mreads_per_s", "-1"), ("mreads_per_s", "nan"), ("mreads_per_s", "inf")):
                 (tmp / "bad.csv").write_text(changed(name, value))
                 for order in ((tmp / "a.csv", tmp / "bad.csv"), (tmp / "bad.csv", tmp / "bad.csv")):

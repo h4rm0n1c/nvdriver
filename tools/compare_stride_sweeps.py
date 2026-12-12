@@ -39,10 +39,15 @@ def load(path):
                     header.setdefault(key, value)
     data = [line for line in lines if line and not line.startswith("#")]
     for row in csv.DictReader(data):
-        # A log that also caught stderr can hold a summary line; it has no numeric span.
-        if row.get("section") != "sweep" or not (row.get("span_bytes") or "").isdigit():
+        if row.get("section") != "sweep":
             continue
-        key = (int(row["span_bytes"]), int(row["stride_bytes"]))
+        try:
+            span = int(row.get("span_bytes") or "")
+        except ValueError:
+            # A log that also caught stderr can hold a summary line ("sweep, median Mreads/s
+            # ..."); its second field is text. A signed number is a row and is checked below.
+            continue
+        key = (span, int(row["stride_bytes"]))
         rate = float(row["mreads_per_s"])
         # A zero stride or rate would divide by zero later; NaN would pass every --expect check.
         if key[0] <= 0 or key[1] <= 0 or not math.isfinite(rate) or rate <= 0:
