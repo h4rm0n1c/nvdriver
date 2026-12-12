@@ -6,7 +6,8 @@
 //! size, which entry sizes are accepted, the 5-bit mode, the 22-bit signed limits, and which
 //! coefficients each mode takes. A table that fails one of those checks is rejected here.
 //!
-//! Bounds are this module's own: a read that is not inside the given image fails. The rule by
+//! Bounds are this module's own: a read that is not inside the given image fails, and only the
+//! bytes that are read are checked, not the whole span the header declares. The rule by
 //! which stock's format reader refuses a read is not derived, so no equality with stock is
 //! claimed for a table that runs past the end of an image.
 //!
@@ -166,9 +167,13 @@ fn entry_at(
 ///
 /// `None` for a table that fails one of the stock parser's layout checks: a pointer of 0 or
 /// `0xffff_ffff`, a first byte other than `0x20`, a header smaller than 9 bytes, an entry
-/// smaller than `0x22` bytes, or any of the `entry_count` entries with a mode above 3. Also
-/// `None` when the header or an entry is not wholly inside `rom`; that bound is this
-/// function's own (see the module text).
+/// smaller than `0x22` bytes, or any of the `entry_count` entries with a mode above 3.
+///
+/// Also `None` when a byte this function reads is not inside `rom`. It reads the bytes of the
+/// header format for the header size (9, 10, 12, 13 or 15) and, for each entry, the 34 or 38
+/// bytes of the entry format. It does **not** check the rest of a larger header or entry: a
+/// `Some` result does not mean that the whole declared table lies inside `rom`. That bound is
+/// this function's own (see the module text).
 pub fn voltage_map20_header(rom: &[u8], table: u32) -> Option<VoltageMapHeader> {
     if table == 0 || table == u32::MAX {
         return None;
@@ -183,8 +188,12 @@ pub fn voltage_map20_header(rom: &[u8], table: u32) -> Option<VoltageMapHeader> 
     Some(header)
 }
 
-/// Entry `index` of the table whose header [`voltage_map20_header`] returned; `None` for an
-/// index at or above the entry count.
+/// Entry `index` of the table; `None` for an index at or above the entry count.
+///
+/// `header` must be the value [`voltage_map20_header`] returned for the same `rom` contents and
+/// the same `table` offset. The function does not check that, and with another header it reads
+/// at positions that belong to no entry. Like the header function it checks only the 34 or 38
+/// bytes it reads.
 pub fn voltage_map20_entry(
     rom: &[u8],
     table: u32,
