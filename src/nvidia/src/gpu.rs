@@ -212,6 +212,7 @@ pub mod timeout;
 pub mod timer;
 pub mod vbios_devinit;
 pub mod vbios_voltage_map;
+pub mod vbios_voltage_map_eval;
 pub mod video_falcon;
 pub mod vrr_gsync;
 pub mod wpr_blob;
