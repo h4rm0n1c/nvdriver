@@ -516,6 +516,8 @@ struct PromPerfTables {
     clocks_table_raw: u32,
     perf_table_raw: u32,
     vpstate_raw: u32,
+    /// BIT `'P'` version 2 data dword 17 (token offset `0x44`), 0 when the token is shorter.
+    perf_test_spec_raw: u32,
     image0_end: u32,
     expansion_delta: u32,
 }
@@ -531,6 +533,7 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
     let mut clocks_table_raw = 0u32;
     let mut perf_table_raw = 0u32;
     let mut vpstate_raw = 0u32;
+    let mut perf_test_spec_raw = 0u32;
 
     let mut i = 0u32;
     while i < tok_cnt {
@@ -556,6 +559,9 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
             if tsize >= 0x3c {
                 vpstate_raw = prom_u32(rd32, dptr + 0x38);
             }
+            if tsize >= 0x48 {
+                perf_test_spec_raw = prom_u32(rd32, dptr + 0x44);
+            }
         }
     }
 
@@ -563,9 +569,65 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
         clocks_table_raw,
         perf_table_raw,
         vpstate_raw,
+        perf_test_spec_raw,
         image0_end,
         expansion_delta,
     })
+}
+
+/// The PERF TEST SPEC record of the VBIOS as stock 580.178.04 keeps it (perf `+0x88198`) and
+/// returns it through RM control `0x2080a034` (`_nv058407rm`), in reply byte order: bytes 0-5
+/// and 8-19. Bytes 6-7 are never written by stock and stay 0 here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerfTestSpec {
+    pub reply: [u8; 20],
+}
+
+/// Reads the PERF TEST SPEC table (BIT `'P'` version 2 data dword 17) from the PROM.
+///
+/// Stock (`_nv000248rm`, `reports/perf-test-spec-rea/`) reads header bytes 0-1, ignores the
+/// version byte, and unpacks `3b1w1d4b` when the header size is 13 or `3b1w1d5b` when it is 14
+/// or more. It stores `byte2 << 8`, the word at 3, the dword at 5, bytes 9-12 and
+/// `byte13 << 8` (0 in the 13-byte form).
+///
+/// `None`, which keeps the zero reply, when there is no version 2 `'P'` token reaching dword
+/// 17, the pointer is 0, the header size is below 13 (stock: `0xffff`, record not written), or
+/// the table runs past the PROM window (stock: unpack error, record not written). For pointer
+/// 0 this deliberately differs from stock, which reads the image header at offset 0 as a table.
+#[inline(never)]
+pub fn read_prom_perf_test_spec(mut rd32: impl FnMut(u64) -> u32) -> Option<PerfTestSpec> {
+    let tables = prom_perf_tables(&mut rd32)?;
+    let ptr = adjust_prom_ptr(
+        tables.perf_test_spec_raw,
+        tables.image0_end,
+        tables.expansion_delta,
+    )?;
+    let size = if ptr.checked_add(2)? <= PROM_BYTES {
+        prom_u8(&mut rd32, ptr + 1)
+    } else {
+        return None;
+    };
+    let long = match size {
+        0..=12 => return None,
+        13 => false,
+        _ => true,
+    };
+    if ptr.checked_add(if long { 14 } else { 13 })? > PROM_BYTES {
+        return None;
+    }
+    let mut reply = [0u8; 20];
+    put(&mut reply, 0, u32::from(prom_u8(&mut rd32, ptr + 2)) << 8);
+    crate::le::idx::put_u16(&mut reply, 4, prom_u16(&mut rd32, ptr + 3));
+    put(&mut reply, 8, prom_u32(&mut rd32, ptr + 5));
+    let mut k = 0u32;
+    while k < 4 {
+        reply[12 + k as usize] = prom_u8(&mut rd32, ptr + 9 + k);
+        k += 1;
+    }
+    if long {
+        put(&mut reply, 16, u32::from(prom_u8(&mut rd32, ptr + 13)) << 8);
+    }
+    Some(PerfTestSpec { reply })
 }
 
 /// Reads per-board `(base_gpc_khz, boost_gpc_khz, p0_mclk_khz)` from PROM VBIOS tables
@@ -581,6 +643,7 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
         vpstate_raw,
         image0_end,
         expansion_delta,
+        ..
     } = prom_perf_tables(&mut rd32)?;
 
     // Maxwell (P-state Table 4.0): only the P0 memory clock is taken. The graphics clocks of
@@ -2783,6 +2846,122 @@ mod tests {
         prom[0x1bc..0x1c2].copy_from_slice(&[id, version, s[0], s[1], 0x00, 0x04]);
         prom[0x400 + 0x43] = flags;
         prom
+    }
+
+    /// PROM with a checksummed BIT header, one `'P'` token (`version`, `size`) at 0x400 whose
+    /// dword 17 is `table`, and `bytes` written at `table` when it falls inside the array.
+    fn prom_with_perf_test_spec(version: u8, size: u16, table: u32, bytes: &[u8]) -> [u8; 0x600] {
+        let mut prom = [0u8; 0x600];
+        bit_header_at(&mut prom, 0x1b0, 12, 6, 1, true);
+        let s = size.to_le_bytes();
+        prom[0x1bc..0x1c2].copy_from_slice(&[b'P', version, s[0], s[1], 0x00, 0x04]);
+        prom[0x444..0x448].copy_from_slice(&table.to_le_bytes());
+        let at = table as usize;
+        if at != 0 && at + bytes.len() <= prom.len() {
+            prom[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        prom
+    }
+
+    /// The reply bytes for a PERF TEST SPEC table, or `None`.
+    fn perf_test_spec_of(prom: &[u8]) -> Option<[u8; 20]> {
+        read_prom_perf_test_spec(prom_reader(prom)).map(|spec| spec.reply)
+    }
+
+    fn hex20(text: &str) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        for (index, byte) in text.split_whitespace().enumerate() {
+            out[index] = u8::from_str_radix(byte, 16).unwrap();
+        }
+        out
+    }
+
+    /// Stock replies with the 2-byte padding shown as `00`: the Quadro K1200 and Tesla M10
+    /// replies captured under stock by SAFry76 (#1382), and the GTX 750 Ti reply of stock's
+    /// own instructions under Unicorn. The tables are rebuilt from those replies.
+    #[test]
+    fn perf_test_spec_matches_the_qualified_stock_replies() {
+        let cases: [(&[u8], &str); 3] = [
+            (
+                &[
+                    0x10, 0x0e, 0x4c, 0x00, 0x00, 0x3f, 0x42, 0x0f, 0x00, 0x01, 0x82, 0x00, 0x1e,
+                    0x51,
+                ],
+                "00 4c 00 00 00 00 00 00 3f 42 0f 00 01 82 00 1e 00 51 00 00",
+            ),
+            (
+                &[0x10, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+            ),
+            (
+                &[
+                    0x10, 0x0e, 0x45, 0x00, 0x00, 0x3f, 0x42, 0x0f, 0x00, 0x02, 0x82, 0x00, 0x1e,
+                    0x47,
+                ],
+                "00 45 00 00 00 00 00 00 3f 42 0f 00 02 82 00 1e 00 47 00 00",
+            ),
+        ];
+        for (table, reply) in cases {
+            let prom = prom_with_perf_test_spec(2, 0x68, 0x500, table);
+            assert_eq!(perf_test_spec_of(&prom), Some(hex20(reply)));
+        }
+    }
+
+    /// Stock (`_nv000248rm`) ignores the version byte, takes size 13 as the short form (no byte
+    /// 13) and any size from 14 up as the long form.
+    #[test]
+    fn perf_test_spec_header_size_selects_the_form_and_the_version_is_ignored() {
+        let long = [
+            0x10, 0x0e, 0x45, 0x00, 0x00, 0x3f, 0x42, 0x0f, 0x00, 0x02, 0x82, 0x00, 0x1e, 0x47,
+        ];
+        let expected = hex20("00 45 00 00 00 00 00 00 3f 42 0f 00 02 82 00 1e 00 47 00 00");
+        let mut short = long;
+        short[1] = 0x0d;
+        let mut short_reply = expected;
+        short_reply[17] = 0;
+        let prom = prom_with_perf_test_spec(2, 0x68, 0x500, &short);
+        assert_eq!(perf_test_spec_of(&prom), Some(short_reply));
+        let mut version = long;
+        version[0] = 0x20;
+        let prom = prom_with_perf_test_spec(2, 0x68, 0x500, &version);
+        assert_eq!(perf_test_spec_of(&prom), Some(expected));
+        let mut wide = long;
+        wide[1] = 0x40;
+        let prom = prom_with_perf_test_spec(2, 0x68, 0x500, &wide);
+        assert_eq!(perf_test_spec_of(&prom), Some(expected));
+    }
+
+    /// No record, so the reply keeps zero fields: a header size below 13 (stock returns 0xffff
+    /// and writes nothing), a table past the PROM window (stock's unpack fails), pointer 0
+    /// (stock reads the image header at offset 0; not reproduced), a `'P'` token too short for
+    /// dword 17, and a version 1 token.
+    #[test]
+    fn perf_test_spec_is_absent_for_unusable_tables() {
+        let mut small = [0u8; 14];
+        small[0] = 0x10;
+        small[1] = 0x0c;
+        assert_eq!(
+            perf_test_spec_of(&prom_with_perf_test_spec(2, 0x68, 0x500, &small)),
+            None
+        );
+        assert_eq!(
+            perf_test_spec_of(&prom_with_perf_test_spec(2, 0x68, 0, &[])),
+            None
+        );
+        assert_eq!(
+            perf_test_spec_of(&prom_with_perf_test_spec(2, 0x68, PROM_BYTES - 10, &[])),
+            None
+        );
+        let table = [0x10, 0x0e, 0x45, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x47];
+        assert_eq!(
+            perf_test_spec_of(&prom_with_perf_test_spec(2, 0x44, 0x500, &table)),
+            None
+        );
+        assert_eq!(
+            perf_test_spec_of(&prom_with_perf_test_spec(1, 0x68, 0x500, &table)),
+            None
+        );
+        assert_eq!(read_prom_perf_test_spec(|_| 0), None);
     }
 
     fn prom_reader(prom: &[u8]) -> impl FnMut(u64) -> u32 + '_ {

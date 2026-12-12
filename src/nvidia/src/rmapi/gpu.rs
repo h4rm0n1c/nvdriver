@@ -2729,6 +2729,9 @@ pub struct GpuFacts {
     pub bios_oem_version: u8,
     /// Per-board P0 / Boost clock ratings parsed from PROM VBIOS (`BIT 'C'` + `BIT 'P'`).
     pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
+    /// The VBIOS PERF TEST SPEC record (`nvml_ctrl::read_prom_perf_test_spec`) that
+    /// `0x2080a034` returns; `None` keeps the zero fields.
+    pub perf_test_spec: Option<crate::rmapi::nvml_ctrl::PerfTestSpec>,
     /// The VBIOS ECC gate (OBJVBIOS+0x2c2 / +0x53c bit 0 in 580.178.04): `Some(bit)` from
     /// PROM BIT `'i'` v2 data byte `0x43` (`nvml_ctrl::read_prom_vbios_ecc_capable`), `None`
     /// where stock leaves the gate unset or it was not read. `Some(false)` makes
@@ -3028,6 +3031,7 @@ impl GpuFacts {
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
             vbios_clocks: None,
+            perf_test_spec: None,
             vbios_ecc_capable: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
@@ -12580,6 +12584,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED);
         };
         match method_id {
+            // `_nv058407rm` (`0x2080a034`, 20 bytes): the VBIOS PERF TEST SPEC record.
+            ctrl_ext::CMD_PERF_GET_INFO_A034 => {
+                ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())
+            }
             // `_nv057886rm` (`0x20808163`, 4 bytes) / `_nv057887rm` (`0x20808164`, 4 bytes):
             // resource lock acquire/release (`kind <= 2`, else 0x1f).
             CMD_GPU_ACQUIRE_RESOURCE_LOCK => resource_lock_control(
