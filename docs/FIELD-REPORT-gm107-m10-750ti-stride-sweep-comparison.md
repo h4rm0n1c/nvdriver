@@ -1,6 +1,6 @@
 # Field report: one sparse-read map on two GM107 boards (Tesla M10 and GTX 750 Ti)
 
-**Draft for review by SAFry76. Not yet proposed for merge.**
+**Authors: SAFry76 (Tesla M10 measurements, big-page implementation) and h4rm0n1c (GTX 750 Ti measurements, analysis).** SAFry76 reviewed the description and the numbers before publication (#1337).
 
 **118 of 139 span and stride pairs agree within 1 % between a Tesla M10 and a GTX 750 Ti**, both under `nvidia_rs`
 with 128 KiB big pages, at the same measured SM clock. The two boards also have the same performance boundaries, in
@@ -19,6 +19,23 @@ This report compares two data sets made with the same tool, `tools/cuda_stride_s
 - The two tool revisions run the same default workload: the same kernels, access order, launch geometry and timing.
 - Each configuration is one run. Every repetition in every run passed its checksum.
 - The 128 KiB big-page implementation is SAFry76's.
+- The two M10 CSV files are included with SAFry76's permission (see Data and method).
+
+## Big-page geometry and stock preparation
+
+Both boards were prepared by stock 580.178.04 earlier in the same boot, then `nvidia_rs` was loaded. Neither run
+starts from a card that stock had not initialised, and nothing here says anything about cold start.
+
+- **GTX 750 Ti.** The sweep with big pages linked its big page tables under directory entries `0xa0` to `0xa8` for
+  the allocation at `0x501ce0000`, which is the 128 KiB geometry (128 MiB per directory entry). In separate
+  captures of the same card, `0x100c80` read `0x00208001` before stock's first write and `0x00208000` after it
+  (#1370).
+- **Tesla M10.** After stock's initialisation, `0x100c80` read `0x00208000` on dies 2 and 3 (SAFry76, 6 December).
+  The sweep's logs do not record the bit, so the 128 KiB geometry **during the M10 sweep is an inference** from the
+  same preparation, not an observation.
+- **No stock-free comparison exists.** On a 7 December M10 cold boot with stock kept off, the dies were un-POSTed
+  (`0x100c80` read `0xbadf1201`) and `nvidia_rs` stopped at `cuCtxCreate` 999, because it needs devinit (#693). A
+  sweep cannot run in such a boot.
 
 ## What this report does not show
 
@@ -128,6 +145,11 @@ values: "if the clock was the first reading" and "if the clock was the second re
 
 - Per-pair medians and ratios: [`reports/gm107-m10-750ti-stride-sweep/cells.csv`](../reports/gm107-m10-750ti-stride-sweep/cells.csv),
   with the hashes of the M10 files as retrieved.
+- The two M10 sweep files, measured by SAFry76 and included with his permission:
+  [`reports/gm107-m10-750ti-stride-sweep/m10/`](../reports/gm107-m10-750ti-stride-sweep/m10/) (`sweep-rs.csv`,
+  `sweep-stock.csv`; SHA-256 as listed in the data README).
+- To reproduce the comparison: `python3 tools/compare_stride_sweeps.py` (#1363) on an M10 file and the matching
+  750 Ti file, or the per-pair table directly.
 - 750 Ti raw files: [`reports/gm107-750ti-stride-sweep/`](../reports/gm107-750ti-stride-sweep/).
 - Each cell is the median of three repetitions. A ratio is the ratio of two medians.
 - Regimes are defined on the 750 Ti map with big pages, in aggregate reads per SM-clock tick: plateau 0.99 to 1.01, many addresses

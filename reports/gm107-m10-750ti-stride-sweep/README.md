@@ -19,4 +19,5 @@ eae5af1e7e000252b189d249bfb35928e17ed5b34e2e34547b311a0a37212a69  sweep-rs.txt
 2e9bce6647237de424910db234ae443145024eabed100bd309bd890ed47e6342  run.log
 ```
 
-The raw M10 files are not copied here. They are SAFry76's.
+`m10/sweep-rs.csv` and `m10/sweep-stock.csv` are copies of the two M10 CSV files above (same SHA-256), included with
+SAFry76's permission (#1337). They remain his measurements. The text logs and `run.log` are in the gist only.
