@@ -310,13 +310,41 @@ pub struct BitPerfPtrs {
     pub power_capping_ptr: u32,
 }
 
-/// Decoded BIT `'C'` (`0x43`) CLOCK table pointers.
+/// Decoded BIT `'C'` (`0x43`) CLOCK token. The layout depends on the data version
+/// (`reports/bit-clock-token-rea/versions.md`). Field names are those of NVIDIA's public
+/// BIOS Information Table document; which fields exist, and where, is what stock 580.178.04
+/// (`_nv037435rm`) reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BitClockPtrs {
-    pub pll_info_ptr: u32,
-    pub vbe_mode_pclk_ptr: u32,
-    pub clocks_table_ptr: u32,
-    pub clock_programming_ptr: u32,
+pub enum BitClockPtrs {
+    /// Data version 1, 14 or 16 bytes: two dwords, then 16-bit fields. Used up to Maxwell.
+    V1 {
+        /// Bytes 0-3.
+        pll_register_table_ptr: u32,
+        /// Bytes 4-7.
+        clock_script_ptr: u32,
+        /// Bytes 8-9.
+        pll_info_ptr: u16,
+        /// Bytes 14-15, in a 16-byte token.
+        fifo_table_ptr: Option<u16>,
+    },
+    /// Data version 2, 24 bytes or more, all fields 32 bits wide.
+    V2 {
+        pll_info_ptr: u32,
+        vbe_mode_pclk_ptr: u32,
+        clocks_table_ptr: u32,
+        clock_programming_ptr: u32,
+    },
+}
+
+impl BitClockPtrs {
+    /// The PLL information table pointer of either version. Stock stores version 1 bytes 8-9 and
+    /// version 2 bytes 0-3 in the same VBIOS object word (`+0x36c`).
+    pub const fn pll_info_ptr(&self) -> u32 {
+        match *self {
+            Self::V1 { pll_info_ptr, .. } => pll_info_ptr as u32,
+            Self::V2 { pll_info_ptr, .. } => pll_info_ptr,
+        }
+    }
 }
 
 /// Decoded BIT `'M'` (`0x4d`) MEMORY table pointers.
@@ -466,21 +494,33 @@ pub fn parse_bit_perf_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitPerfPt
     }
 }
 
-/// Decodes BIT `'C'` (`0x43`) CLOCK table pointers.
+/// Decodes a BIT `'C'` (`0x43`) CLOCK token of data version 1 or 2.
+///
+/// Stock reads version 1 as `2d3w` (14 bytes) or `2d4w` (16 bytes or more), and version 2 as
+/// six to twelve dwords by the token size, refusing a version 2 token of fewer than 24 bytes.
+///
+/// Errors: `0x40` for another token, `0x37` when the token is not inside `data`, `0x56` for
+/// another data version, a version 1 token of fewer than 14 bytes (this function's own bound:
+/// stock's rule for it is not derived) and a version 2 token of fewer than 24 bytes.
 pub fn parse_bit_clock_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitClockPtrs, NvStatus> {
-    let [pll_info_ptr, vbe_mode_pclk_ptr, clocks_table_ptr, clock_programming_ptr] =
-        bit_four_ptrs(data, tok, BitTokenId::Clock)?;
-    Ok(BitClockPtrs {
-        pll_info_ptr,
-        vbe_mode_pclk_ptr,
-        clocks_table_ptr,
-        clock_programming_ptr,
-    })
+    let [d0, d4, d8, d12] = bit_four_ptrs(data, tok, BitTokenId::Clock)?;
+    match (tok.data_version, tok.data_size) {
+        (1, 14..) => Ok(BitClockPtrs::V1 {
+            pll_register_table_ptr: d0,
+            clock_script_ptr: d4,
+            pll_info_ptr: d8 as u16,
+            fifo_table_ptr: (tok.data_size >= 16).then_some((d12 >> 16) as u16),
+        }),
+        (2, 24..) => Ok(BitClockPtrs::V2 {
+            pll_info_ptr: d0,
+            vbe_mode_pclk_ptr: d4,
+            clocks_table_ptr: d8,
+            clock_programming_ptr: d12,
+        }),
+        _ => Err(NvStatus(0x56)),
+    }
 }
 
-/// The first four little-endian `u32` pointers of the record a `BIT` token of kind `id` points at: the token
-/// must be that kind (`0x40` otherwise) and its record inside `data` (`0x37` otherwise); a pointer past the
-/// record's end reads as zero.
 fn bit_four_ptrs(data: &[u8], tok: &BitTokenEntry, id: BitTokenId) -> Result<[u32; 4], NvStatus> {
     if tok.id != id as u8 {
         return Err(NvStatus(0x40));
@@ -802,7 +842,7 @@ mod tests {
         // Tokens: 'B' (0x42), 'C' (0x43), 'M' (0x4d), 'P' (0x50), 'U' (0x55)
         let tokens: [(u8, u8, u16, u16); 5] = [
             (0x42, 1, 22, 0x80),
-            (0x43, 2, 16, 0xa0),
+            (0x43, 2, 28, 0xa0),
             (0x4d, 2, 16, 0xc0),
             (0x50, 2, 44, 0xe0),
             (0x55, 1, 8, 0x120),
@@ -843,8 +883,14 @@ mod tests {
             .unwrap()
             .unwrap();
         let c = parse_bit_clock_ptrs(&rom, &tok_c).unwrap();
-        assert_eq!(c.pll_info_ptr, 0x1000);
-        assert_eq!(c.clocks_table_ptr, 0x2000);
+        assert!(matches!(
+            c,
+            BitClockPtrs::V2 {
+                pll_info_ptr: 0x1000,
+                clocks_table_ptr: 0x2000,
+                ..
+            }
+        ));
 
         let tok_m = find_bit_token(&rom, 0x20, BitTokenId::Memory)
             .unwrap()
@@ -949,6 +995,104 @@ mod tests {
         assert_eq!(s[43], 59);
         assert!(table_slice(&rom[..59], 16, 12, 8, 4).is_none());
         assert!(table_slice(&rom, usize::MAX, 12, 8, 1).is_none());
+    }
+
+    fn clock_token(version: u8, size: u16) -> BitTokenEntry {
+        BitTokenEntry {
+            id: BitTokenId::Clock as u8,
+            data_version: version,
+            data_size: size,
+            data_ptr: 0,
+        }
+    }
+
+    /// The 16-byte version 1 token of an EVGA GTX 750 Ti (GM107, VBIOS `82.07.32.00.50`, image
+    /// SHA-256 `6c967247...e1733`, token data at `0x27b`) and the 28-byte version 2 token of the
+    /// TU106 fixture.
+    #[test]
+    fn clock_tokens_of_real_roms() {
+        let gm107 = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x39, 0x51, 0x4e, 0x9c, 0x00, 0x00,
+            0x3d, 0x91,
+        ];
+        let c = parse_bit_clock_ptrs(&gm107, &clock_token(1, 16)).unwrap();
+        assert_eq!(
+            c,
+            BitClockPtrs::V1 {
+                pll_register_table_ptr: 0,
+                clock_script_ptr: 0,
+                pll_info_ptr: 0x5139,
+                fifo_table_ptr: Some(0x913d),
+            }
+        );
+        assert_eq!(c.pll_info_ptr(), 0x5139);
+
+        const TU106: &[u8] = include_bytes!("../../tests/fixtures/tu106-aorus-2060s.rom");
+        let tok = find_bit_token(TU106, 0x1b0, BitTokenId::Clock)
+            .unwrap()
+            .unwrap();
+        assert_eq!((tok.data_version, tok.data_size), (2, 28));
+        let c = parse_bit_clock_ptrs(TU106, &tok).unwrap();
+        assert_eq!(
+            c,
+            BitClockPtrs::V2 {
+                pll_info_ptr: 0x4fa9,
+                vbe_mode_pclk_ptr: 0,
+                clocks_table_ptr: 0x7490,
+                clock_programming_ptr: 0xf12c,
+            }
+        );
+        assert_eq!(c.pll_info_ptr(), 0x4fa9);
+    }
+
+    /// Invented values: the size limits of each version, and refusal of the rest.
+    #[test]
+    fn clock_token_versions_and_sizes() {
+        let mut data = [0u8; 48];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = 0x10 + index as u8;
+        }
+        let parse = |version, size| parse_bit_clock_ptrs(&data, &clock_token(version, size));
+        assert_eq!(
+            parse(1, 14),
+            Ok(BitClockPtrs::V1 {
+                pll_register_table_ptr: 0x1312_1110,
+                clock_script_ptr: 0x1716_1514,
+                pll_info_ptr: 0x1918,
+                fifo_table_ptr: None,
+            })
+        );
+        assert_eq!(
+            parse(1, 16).map(|c| match c {
+                BitClockPtrs::V1 { fifo_table_ptr, .. } => fifo_table_ptr,
+                BitClockPtrs::V2 { .. } => None,
+            }),
+            Ok(Some(0x1f1e))
+        );
+        for size in [24, 28, 44, 48] {
+            assert_eq!(
+                parse(2, size),
+                Ok(BitClockPtrs::V2 {
+                    pll_info_ptr: 0x1312_1110,
+                    vbe_mode_pclk_ptr: 0x1716_1514,
+                    clocks_table_ptr: 0x1b1a_1918,
+                    clock_programming_ptr: 0x1f1e_1d1c,
+                })
+            );
+        }
+        for (version, size) in [(1, 13), (1, 0), (2, 23), (2, 16), (0, 16), (3, 28)] {
+            assert_eq!(
+                parse(version, size),
+                Err(NvStatus(0x56)),
+                "v{version} {size}"
+            );
+        }
+        assert_eq!(parse(2, 49), Err(NvStatus(0x37)));
+        let other = BitTokenEntry {
+            id: BitTokenId::Memory as u8,
+            ..clock_token(2, 28)
+        };
+        assert_eq!(parse_bit_clock_ptrs(&data, &other), Err(NvStatus(0x40)));
     }
 
     #[test]
