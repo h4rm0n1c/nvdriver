@@ -41,6 +41,37 @@ The control was issued under stock 580.178.04 on kernel 7.0.0-44 from a userspac
 
 The status was 0 on all five. The oracle above gives the same 20 bytes on both ROMs, apart from its own fill.
 
+## Qualification of this implementation on hardware `[O]`, by SAFry76 (#1415, comment 7656168470)
+
+SAFry76 ran **PR head `f6229bbd`** (on master `c1121e07`) on the machine of the #1382 capture, after the module check. Each GPU had one boot: stock first, then `nvidia_rs` from this PR. The probe fills the params with `00`, then with `a5`.
+
+| GPU | stock 580.178.04 | `nvidia_rs` at `f6229bbd` |
+|---|---|---|
+| Quadro K1200 (`0000:0a:00.0`) | `00 4c 00 00 00 00 a5 a5 3f 42 0f 00 01 82 00 1e 00 51 00 00` | identical, both fills |
+| Tesla M10, die 3 (`0000:08:00.0`) | zero fields, bytes 6-7 kept | identical, both fills |
+
+Status was 0 throughout, with no Xid and no DMAR fault, and stock was restored after each run. Only the K1200 distinguishes the PR from master, which already returns zeros on the M10.
+
+**The later head `9f7e7ff5` has not been run on hardware.** Its only change from `f6229bbd` addresses two review findings:
+- the legacy activation clears the record before its PROM reads;
+- the dword 17 read moves out of the token walk shared with the clock readers.
+
+The read and decode of the table are unchanged, but no physical test covers that head.
+
+### Supplied artifacts (`safry76-qualification/`)
+
+SAFry76 supplied these through gist `8f15f5e6f57ac5e5f237dfde5392906c` (revision `25279fa6`, 2026-12-12) and permitted their inclusion here with attribution. They are copied byte for byte; checksums are in `SHA256SUMS`.
+- `probe_a034.py`:
+  - adapted by SAFry76 from this repository's `tools/probe_fb_stats.py` (same client, device and subdevice sequence), so it is under the repository's MIT licence;
+  - read-only: it issues `0x2080a034` twice and writes nothing to the GPU;
+  - it still contains an unused helper (`stats_entry`) from the FB probe.
+
+  Usage is in its docstring. Under `tools/rmapi_namespace_launcher.py` it needs `NV_DEVICE_MINOR=0`.
+- `stock-580.178.04-*.json`: stock replies on the K1200 and the four M10 dies.
+- `nvidia_rs-pr1415-f6229bbd-*.json`: replies from this PR at `f6229bbd`.
+
+Checked before inclusion: no host names, user names, paths, serial numbers or credentials. The records hold the PCI address, device minor, instance numbers, the driver version line and the reply bytes. The microbenchmark in the same gist belongs to #1381 and is not included here.
+
 ## Implementation and its differences from stock
 
 - `nvml_ctrl::read_prom_perf_test_spec` reads the table once at activation from the PROM. It follows stock's form selection and also ignores the version byte. The record goes into the GPU facts.
