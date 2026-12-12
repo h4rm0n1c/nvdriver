@@ -286,17 +286,25 @@ pub struct BitTokenEntry {
     pub data_ptr: u32,
 }
 
-/// Decoded BIT `'B'` (`0x42`) BIOSDATA record.
+/// Decoded BIT `'B'` (`0x42`) BIOSDATA record, data version 0, 1 or 2
+/// (`reports/bit-biosdata-token-rea/versions.md`). The first five fields are at the same
+/// place in both layouts; the frame count moves, and the board id and date exist in the
+/// version 0/1 layout only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BitBiosData {
+    /// The token's data version.
+    pub data_version: u8,
     pub bios_version: u32,
     pub oem_version: u8,
     pub bios_checksum: u8,
     pub int15_callbacks_post: u16,
     pub int15_callbacks_system: u16,
-    pub board_id: u16,
+    /// Bytes 12-13 in version 0/1, bytes 10-11 in version 2.
     pub frame_count: u16,
-    pub build_date: [u8; 8],
+    /// Bytes 10-11, version 0/1 only.
+    pub board_id: Option<u16>,
+    /// Bytes 14-21, version 0/1 only.
+    pub build_date: Option<[u8; 8]>,
 }
 
 /// Decoded BIT `'P'` (`0x50`) PERF / THERM / POWER table pointers (v1/v2).
@@ -412,21 +420,36 @@ pub fn parse_bit_bios_data(data: &[u8], tok: &BitTokenEntry) -> Result<BitBiosDa
     if tok.id != BitTokenId::BiosData as u8 {
         return Err(NvStatus(0x40));
     }
+    // Stock reads version 0 and 1 as `1d2b4w8b` (22 bytes) and version 2 as
+    // `1d2b3w1d4b...` (21 bytes or more, by the token size). A shorter token, which stock's
+    // reader would refuse or read past, is refused here.
+    let (v1, min_size) = match tok.data_version {
+        0 | 1 => (true, 22),
+        2 => (false, 21),
+        _ => return Err(NvStatus(0x56)),
+    };
+    if usize::from(tok.data_size) < min_size {
+        return Err(NvStatus(0x56));
+    }
     let off = tok.data_ptr as usize;
     let rec = data
-        .get(off..off.saturating_add(22))
+        .get(off..off.saturating_add(usize::from(tok.data_size)))
         .ok_or(NvStatus(0x37))?;
-    let mut build_date = [0u8; 8];
-    build_date.copy_from_slice(&rec[14..22]);
+    let word = |pos: usize| crate::le::idx::u16(rec, pos);
     Ok(BitBiosData {
-        bios_version: u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]),
+        data_version: tok.data_version,
+        bios_version: crate::le::idx::u32(rec, 0),
         oem_version: rec[4],
         bios_checksum: rec[5],
-        int15_callbacks_post: u16::from_le_bytes([rec[6], rec[7]]),
-        int15_callbacks_system: u16::from_le_bytes([rec[8], rec[9]]),
-        board_id: u16::from_le_bytes([rec[10], rec[11]]),
-        frame_count: u16::from_le_bytes([rec[12], rec[13]]),
-        build_date,
+        int15_callbacks_post: word(6),
+        int15_callbacks_system: word(8),
+        frame_count: if v1 { word(12) } else { word(10) },
+        board_id: v1.then(|| word(10)),
+        build_date: if v1 {
+            crate::le::get::array(rec, 14)
+        } else {
+            None
+        },
     })
 }
 
@@ -836,8 +859,8 @@ mod tests {
             .unwrap();
         let b = parse_bit_bios_data(&rom, &tok_b).unwrap();
         assert_eq!(b.bios_version, 0x8800_1234);
-        assert_eq!(b.board_id, 0x0503);
-        assert_eq!(&b.build_date, b"04/12/18");
+        assert_eq!(b.board_id, Some(0x0503));
+        assert_eq!(b.build_date, Some(*b"04/12/18"));
 
         let tok_c = find_bit_token(&rom, 0x20, BitTokenId::Clock)
             .unwrap()
@@ -1005,6 +1028,91 @@ mod tests {
         rom[0x1420 + 14] ^= 0x01;
         assert!(!is_valid_bit_header_at(&rom, 0x1420));
         assert_eq!(locate_validated(&rom), None);
+    }
+
+    fn bios_token(version: u8, size: u16) -> BitTokenEntry {
+        BitTokenEntry {
+            id: BitTokenId::BiosData as u8,
+            data_version: version,
+            data_size: size,
+            data_ptr: 0,
+        }
+    }
+
+    /// The 33-byte version 2 BIOSDATA token of an EVGA GTX 750 Ti (GM107, VBIOS
+    /// `82.07.32.00.50`, image SHA-256 `6c967247...e1733`, token data at `0x25a`), and the
+    /// 37-byte one of the TU106 fixture.
+    #[test]
+    fn biosdata_version_2_of_real_roms() {
+        let gm107 = [
+            0x00, 0x32, 0x07, 0x82, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa8, 0x07, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x0a, 0x5c, 0x5c, 0x3e, 0x02, 0x00, 0x00,
+            0x52, 0x02, 0x04, 0x00, 0x00,
+        ];
+        let b = parse_bit_bios_data(&gm107, &bios_token(2, 33)).unwrap();
+        assert_eq!(
+            (b.data_version, b.bios_version, b.oem_version, b.frame_count),
+            (2, 0x8207_3200, 0x50, 0x07a8)
+        );
+        assert_eq!((b.board_id, b.build_date), (None, None));
+
+        const TU106: &[u8] = include_bytes!("../../tests/fixtures/tu106-aorus-2060s.rom");
+        let tok = find_bit_token(TU106, 0x1b0, BitTokenId::BiosData)
+            .unwrap()
+            .unwrap();
+        assert_eq!((tok.data_version, tok.data_size), (2, 37));
+        let b = parse_bit_bios_data(TU106, &tok).unwrap();
+        assert_eq!((b.bios_version, b.oem_version), (0x9006_4440, 0x9f));
+        assert_eq!((b.board_id, b.build_date), (None, None));
+    }
+
+    /// Invented values: where each version puts its fields, and the refused cases.
+    #[test]
+    fn biosdata_versions_and_sizes() {
+        let mut data = [0u8; 40];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = 0x20 + index as u8;
+        }
+        for version in [0, 1] {
+            let b = parse_bit_bios_data(&data, &bios_token(version, 22)).unwrap();
+            assert_eq!(
+                (
+                    b.int15_callbacks_post,
+                    b.int15_callbacks_system,
+                    b.board_id,
+                    b.frame_count
+                ),
+                (0x2726, 0x2928, Some(0x2b2a), 0x2d2c)
+            );
+            assert_eq!(
+                b.build_date,
+                Some([0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35])
+            );
+        }
+        for size in [21, 28, 33, 37] {
+            let b = parse_bit_bios_data(&data, &bios_token(2, size)).unwrap();
+            assert_eq!(
+                (
+                    b.bios_version,
+                    b.oem_version,
+                    b.bios_checksum,
+                    b.frame_count,
+                    b.board_id
+                ),
+                (0x2322_2120, 0x24, 0x25, 0x2b2a, None)
+            );
+        }
+        for (version, size) in [(0, 21), (1, 0), (2, 20), (3, 33)] {
+            assert_eq!(
+                parse_bit_bios_data(&data, &bios_token(version, size)),
+                Err(NvStatus(0x56)),
+                "v{version} {size}"
+            );
+        }
+        assert_eq!(
+            parse_bit_bios_data(&data, &bios_token(2, 41)),
+            Err(NvStatus(0x37))
+        );
     }
 
     #[test]
