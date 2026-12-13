@@ -771,12 +771,13 @@ class SemanticDiffTest(unittest.TestCase):
         self.mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.mod)
 
-    def guard(self, line: int, status: str = "PORTED", same_line: str = "") -> dict:
+    def guard(self, line: int, status: str = "PORTED", same_line: str = "",
+              file: str = "rmapi_engine.rs") -> dict:
         # The row shape audit_mmio_bus_loss_guards() emits, normalised as main() does.
         return self.mod.normalize_entry({
-            "id": f"rmapi_engine.rs:L{line}{same_line}", "domain": "mmio_bus_loss_guards", "status": status,
+            "id": f"{file}:L{line}{same_line}", "domain": "mmio_bus_loss_guards", "status": status,
             "stock_evidence": "nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-            "rust_location": f"src/nvidia/kernel/rmapi_engine.rs:L{line}",
+            "rust_location": f"src/nvidia/kernel/{file}:L{line}",
             "verification": "audit" if status == "PORTED" else None, "note": "loop",
         })
 
@@ -842,24 +843,41 @@ class SemanticDiffTest(unittest.TestCase):
                     self.assertIn("cannot be combined", run.stderr)
 
     def test_moved_source_lines_are_location_drift_only(self) -> None:
-        old = self.report([self.control(0x20800101), self.guard(100), self.guard(250)])
-        new = self.report([self.control(0x20800101), self.guard(112), self.guard(262)])
+        # One loop per file: the masked id names that loop, so a line-only change is drift.
+        old = self.report([self.control(0x20800101), self.guard(100), self.guard(250, file="pmu_bringup.rs")])
+        new = self.report([self.control(0x20800101), self.guard(112), self.guard(262, file="pmu_bringup.rs")])
         result = self.mod.semantic_diff(old, new)
         self.assertEqual(result["verdict"], "location_drift")
         self.assertEqual(len(result["location_drift"]), 2)
-        for key in ("inventory_added", "inventory_removed", "verification_changed", "summary_changed"):
+        for key in ("uncertain_correspondence", "inventory_added", "inventory_removed",
+                    "verification_changed", "summary_changed"):
             self.assertFalse(result[key], key)
         self.assertEqual(self.mod.semantic_diff(old, old)["verdict"], "identical")
 
-    def test_a_line_break_between_two_loops_on_one_line_is_location_drift(self) -> None:
-        # `poll.rs:L2` and `poll.rs:L2#2` become `L2` and `L3` when a newline goes between them.
-        old = self.report([self.guard(2), self.guard(2, "MISSING", "#2")])
-        new = self.report([self.guard(2), self.guard(3, "MISSING")])
-        result = self.mod.semantic_diff(old, new)
-        self.assertEqual(result["verdict"], "location_drift")
+    def test_rows_of_one_file_are_not_called_drift_when_their_identity_is_unknown(self) -> None:
+        # Two loops in one file. In `new` the loop at 250 was replaced by another loop at 400
+        # with the same status: file order pairs them, but nothing shows that they are one loop.
+        old = self.report([self.guard(100), self.guard(250)])
+        replaced = self.report([self.guard(100), self.guard(400)])
+        result = self.mod.semantic_diff(old, replaced)
+        self.assertEqual(result["verdict"], "uncertain")
+        self.assertFalse(result["location_drift"])
+        self.assertEqual([(r["old_id"], r["new_id"]) for r in result["uncertain_correspondence"]],
+                         [("rmapi_engine.rs:L250", "rmapi_engine.rs:L400")])
         for key in ("inventory_added", "inventory_removed", "verification_changed"):
             self.assertFalse(result[key], key)
-        self.assertEqual(self.mod.semantic_diff(new, old)["verdict"], "location_drift")
+
+    def test_a_line_break_between_two_loops_on_one_line_is_not_an_inventory_change(self) -> None:
+        # `poll.rs:L2` and `poll.rs:L2#2` become `L2` and `L3` when a newline goes between them:
+        # no row is added or removed, and the moved pair is uncertain, not certain drift.
+        old = self.report([self.guard(2), self.guard(2, "MISSING", "#2")])
+        new = self.report([self.guard(2), self.guard(3, "MISSING")])
+        for a, b in ((old, new), (new, old)):
+            result = self.mod.semantic_diff(a, b)
+            self.assertEqual(result["verdict"], "uncertain")
+            self.assertEqual(len(result["uncertain_correspondence"]), 1)
+            for key in ("inventory_added", "inventory_removed", "verification_changed"):
+                self.assertFalse(result[key], key)
 
     def test_added_and_removed_rows_are_inventory_changes(self) -> None:
         old = self.report([self.control(0x20800101), self.guard(100)])
@@ -869,16 +887,22 @@ class SemanticDiffTest(unittest.TestCase):
         self.assertEqual([r["id"] for r in result["inventory_removed"]], ["0x20800101"])
         self.assertEqual(sorted(r["id"] for r in result["inventory_added"]),
                          ["0x20800202", "rmapi_engine.rs:L300"])
-        self.assertEqual(len(result["location_drift"]), 1)
+        # One loop became two in that file: which one is the old loop is not known.
+        self.assertFalse(result["location_drift"])
+        self.assertEqual(len(result["uncertain_correspondence"]), 1)
 
     def test_status_change_is_semantic_even_when_lines_moved(self) -> None:
         old = self.report([self.guard(100), self.guard(250)])
         new = self.report([self.guard(108), self.guard(258, status="MISSING")])
         result = self.mod.semantic_diff(old, new)
         self.assertEqual(result["verdict"], "semantic")
-        self.assertEqual(len(result["location_drift"]), 1)
+        self.assertEqual(len(result["uncertain_correspondence"]), 1)
         (changed,) = result["verification_changed"]
         self.assertEqual(changed["new_id"], "rmapi_engine.rs:L258")
+        self.assertTrue(changed["uncertain_pairing"])                # two loops in that file
+        single = self.mod.semantic_diff(self.report([self.guard(100)]),
+                                        self.report([self.guard(108, status="MISSING")]))
+        self.assertNotIn("uncertain_pairing", single["verification_changed"][0])
         for field in ("status", "verification", "port_status", "oracle_test"):
             self.assertIn(field, changed["fields"])
         self.assertIn("totals", result["summary_changed"])
@@ -891,15 +915,19 @@ class SemanticDiffTest(unittest.TestCase):
                 "old": self.report([self.guard(100)]),
                 "moved": self.report([self.guard(130)]),
                 "missing": self.report([self.guard(130, status="MISSING")]),
+                "two": self.report([self.guard(100), self.guard(200)]),
+                "two_moved": self.report([self.guard(100), self.guard(300)]),
             }
             for name, report in reports.items():
                 paths[name] = root / f"{name}.json"
                 paths[name].write_text(json.dumps(report))
             env = dict(os.environ, NV_RS_STOCK_KMODS_DIR=str(root / "absent"))
-            for new, code, verdict in (("moved", 0, "location_drift"), ("missing", 5, "semantic")):
+            for old, new, code, verdict in (("old", "moved", 0, "location_drift"),
+                                            ("old", "missing", 5, "semantic"),
+                                            ("two", "two_moved", 6, "uncertain")):
                 result = subprocess.run(
                     ["python3", str(ROOT / "tools/build_parity_ledger.py"), "--semantic-diff",
-                     str(paths["old"]), str(paths[new])],
+                     str(paths[old]), str(paths[new])],
                     env=env, text=True, capture_output=True,
                 )
                 self.assertEqual(result.returncode, code, result.stderr)
