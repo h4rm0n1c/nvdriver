@@ -507,7 +507,7 @@ def compare(c, p, v, rec, t, frame, ed, eb, spec):
 #    the group kill (C1) or the directory removal (C2) short at any point. It records the first
 #    signal and kills every live cargo group. The run leaves at fixed points (check_cancelled):
 #    before it starts cargo, after it has reaped cargo, and after the staging cleanup, with
-#    SystemExit(128 + signal).
+#    SystemExit(128 + signal); after the cleanup this also replaces an exception the run raised.
 # C5 manifest. The harness reads its lists one view per line ("key path"), so a staging root that
 #    contains a line break is refused before anything is staged.
 # The pid in a run directory's name is a label for a person; no decision uses it.
@@ -690,7 +690,7 @@ def staging():
         finally:
             for s, h in old.items():
                 signal.signal(s, h)
-    check_cancelled()
+            check_cancelled()                          # C4: also when the body raised; else it propagates
 
 
 # ---------------------------------------------------------------- harness

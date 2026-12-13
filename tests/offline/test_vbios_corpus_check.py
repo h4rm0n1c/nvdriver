@@ -662,6 +662,24 @@ class CorpusCheckTests(unittest.TestCase):
         self.assertEqual(seen, [True, True])
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
+    def test_a_cancellation_wins_over_an_error_raised_after_it(self):
+        # C4. SIGTERM, then the body fails (as a view write with ENOSPC would): exit 143, not the error.
+        # Without a cancellation the error propagates unchanged.
+        before = signal.getsignal(signal.SIGTERM)
+        with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
+            with self.assertRaises(SystemExit) as stop:
+                with vcc.staging() as (d, _):
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    time.sleep(0.05)
+                    raise OSError(errno.ENOSPC, "No space left on device")
+            self.assertEqual(stop.exception.code, 128 + signal.SIGTERM)
+            self.assertFalse(d.exists())
+            with self.assertRaises(OSError):
+                with vcc.staging() as (d, _):
+                    raise OSError(errno.ENOSPC, "No space left on device")
+            self.assertFalse(d.exists())
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
     def test_the_cancel_handler_never_raises(self):
         # C4. It only records the first signal and kills the live groups.
         saved = dict(vcc._cancel)
