@@ -658,7 +658,8 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
         canonical = """
         let v = self.pci_read32_checked(REG)?;
         if v == u32::MAX { break; }"""
-        for bound in ("0..10_000", "0../*x*/10_000", "0.. 10_000", "0..  /* a */ /* b */ 10_000"):
+        for bound in ("0..10_000", "0../*x*/10_000", "0.. 10_000", "0..  /* a */ /* b */ 10_000",
+                      "0..10000", "0..10_000u32", "0..0x2710", "0..100000", "0..1_000_000usize"):
             with self.subTest(bound):
                 fixture = lambda body: _poll_fixture(body).replace("0..10_000 {", f"{bound} {{")
                 self.assertEqual(self.scan(fixture(polling)), [False])
@@ -670,6 +671,9 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
         inherited = polling.replace("self.pci_read32_checked(REG)?", "self.rd32(REG)")
         self.assertEqual(self.scan(_poll_fixture(inherited).replace("0..10_000 {", "0../*x*/10_000 {")), [False])
         self.assertEqual(self.scan(_poll_fixture(inherited).replace("0..10_000 {", "0.. 10_000 {")), [])
+        # Bound by value applies to the checked-read view only; a short copy loop stays out.
+        self.assertEqual(self.scan(_poll_fixture(inherited).replace("0..10_000 {", "0..10000 {")), [])
+        self.assertEqual(self.scan(_poll_fixture(polling).replace("0..10_000 {", "0..0x40 {")), [])
 
     def test_loops_that_start_on_one_line_are_separate_loops(self):
         inherited = "for _ in 0..10_000 { let v = self.rd32(REG); if v == u32::MAX { break; } }"
@@ -760,10 +764,10 @@ class SemanticDiffTest(unittest.TestCase):
         self.mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.mod)
 
-    def guard(self, line: int, status: str = "PORTED") -> dict:
+    def guard(self, line: int, status: str = "PORTED", same_line: str = "") -> dict:
         # The row shape audit_mmio_bus_loss_guards() emits, normalised as main() does.
         return self.mod.normalize_entry({
-            "id": f"rmapi_engine.rs:L{line}", "domain": "mmio_bus_loss_guards", "status": status,
+            "id": f"rmapi_engine.rs:L{line}{same_line}", "domain": "mmio_bus_loss_guards", "status": status,
             "stock_evidence": "nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
             "rust_location": f"src/nvidia/kernel/rmapi_engine.rs:L{line}",
             "verification": "audit" if status == "PORTED" else None, "note": "loop",
@@ -839,6 +843,16 @@ class SemanticDiffTest(unittest.TestCase):
         for key in ("inventory_added", "inventory_removed", "verification_changed", "summary_changed"):
             self.assertFalse(result[key], key)
         self.assertEqual(self.mod.semantic_diff(old, old)["verdict"], "identical")
+
+    def test_a_line_break_between_two_loops_on_one_line_is_location_drift(self) -> None:
+        # `poll.rs:L2` and `poll.rs:L2#2` become `L2` and `L3` when a newline goes between them.
+        old = self.report([self.guard(2), self.guard(2, "MISSING", "#2")])
+        new = self.report([self.guard(2), self.guard(3, "MISSING")])
+        result = self.mod.semantic_diff(old, new)
+        self.assertEqual(result["verdict"], "location_drift")
+        for key in ("inventory_added", "inventory_removed", "verification_changed"):
+            self.assertFalse(result[key], key)
+        self.assertEqual(self.mod.semantic_diff(new, old)["verdict"], "location_drift")
 
     def test_added_and_removed_rows_are_inventory_changes(self) -> None:
         old = self.report([self.control(0x20800101), self.guard(100)])
