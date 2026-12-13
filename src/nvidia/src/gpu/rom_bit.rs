@@ -1548,6 +1548,32 @@ mod tests {
         assert_eq!(p.power_capping_ptr, 0);
     }
 
+    /// The token ends at its declared `data_size`, not at the end of the ROM behind it: with
+    /// dwords 10 and 11 present in a longer ROM, each pointer appears only once the declared
+    /// size covers its dword (case from Solarboaters, #1414).
+    #[test]
+    fn perf_ptrs_v2_power_pointers_bounded_by_declared_size_not_rom() {
+        let mut rom = [0u8; 64];
+        rom[47..51].copy_from_slice(&0x2222u32.to_le_bytes());
+        rom[51..55].copy_from_slice(&0x3333u32.to_le_bytes());
+        for data_size in 39..=48u16 {
+            let tok = BitTokenEntry {
+                id: BitTokenId::Perf as u8,
+                data_version: 2,
+                data_size,
+                data_ptr: 7,
+            };
+            let p = parse_bit_perf_ptrs(&rom, &tok).unwrap();
+            let sensors = if data_size >= 44 { 0x2222 } else { 0 };
+            let capping = if data_size >= 48 { 0x3333 } else { 0 };
+            assert_eq!(
+                (p.power_sensors_ptr, p.power_capping_ptr),
+                (sensors, capping),
+                "data_size {data_size}"
+            );
+        }
+    }
+
     /// Version 1 has the two pointers the other way round: stock stores dword 3 where it
     /// stores version 2 dword 4, and dword 4 where it stores version 2 dword 3.
     #[test]
