@@ -40,13 +40,14 @@ def image(device=0x1380, ccb=CCB40, isbn=b"BV"):
     b[0x380:0x384] = bytes((0x40, 4, len(ccb), 4))
     for i, raw in enumerate(ccb):
         struct.pack_into("<I", b, 0x384 + 4 * i, raw)
-    if isbn:
+    kinds = [isbn] if isinstance(isbn, bytes) else list(isbn or ())
+    for n, kind in enumerate(kinds):
         x = bytearray(0x200)
         x[0:2] = b"\x55\xaa"
         struct.pack_into("<H", x, 0x18, 0x40)
         struct.pack_into("<4sHHHH", x, 0x40, b"PCIR", 0x10de, device, 0, 0x18)
-        struct.pack_into("<HHBB", x, 0x50, 1, 0, 0x70, 0x80)
-        x[0x58:0x64] = b"ISBN\x00\x00\x00\x00\x00\x00" + isbn
+        struct.pack_into("<HHBB", x, 0x50, 1, 0, 0x70, 0x80 if n == len(kinds) - 1 else 0x00)
+        x[0x58:0x64] = b"ISBN\x00\x00\x00\x00\x00\x00" + kind
         b += x
     return bytes(b)
 
@@ -201,6 +202,9 @@ class CorpusCheckTests(unittest.TestCase):
         self.assertEqual(vcc.isbn(image()), "ISBN BV")
         self.assertEqual(vcc.isbn(image(isbn=None)), "no 0x70 image")
         self.assertEqual(vcc.isbn(image(isbn=b"RI")), "ISBN RI")
+        # Stock skips a non-RI 0x70 image and continues (_nv037083rm): BV then RI locates RI.
+        self.assertEqual(vcc.isbn(image(isbn=(b"BV", b"RI"))), "ISBN RI")
+        self.assertEqual(vcc.isbn(image(isbn=(b"BV", b"BV"))), "ISBN BV")
         e = vcc.envy_bit(ENVY)
         self.assertEqual((e["offset"], e["tokens"], e["perf"]["ptrs"][0x28]), (0x100, [(80, 2, 0x200, 0x68)], 0x450))
         d = vcc.envy_dcb(ENVY)
@@ -283,11 +287,13 @@ class CorpusCheckTests(unittest.TestCase):
         struct.pack_into("<4sH", b, 0x1a, b"PCIR", 0x10de)
         self.assertIsNone(vcc.nvidia_image(bytes(b)))
         self.assertEqual(vcc.nvidia_image(b"\x55\xaa" + bytes(0x3e) + image()), (0x40, 0x1380))   # a later one is kept
-        b = bytearray(62)
+        # NPDE sits at the 16-byte aligned absolute position (0x1a + 0x20 + 0xf) & ~0xf = 0x40;
+        # signature and version are present, the header length is cut off.
+        b = bytearray(0x46)
         b[0:2] = b"\x55\xaa"
         struct.pack_into("<H", b, 0x18, 0x1a)
         struct.pack_into("<4sHHHH", b, 0x1a, b"PCIR", 0x10de, 0x1380, 0, 0x20)
-        b[0x3a:0x3e] = b"NPDE"
+        struct.pack_into("<4sH", b, 0x40, b"NPDE", 0x101)
         self.assertEqual(vcc.isbn(bytes(b)), "malformed (NPDE ends in the file)")
         # every truncation and seeded byte changes of both file kinds, through every reader of bytes
         rnd = random.Random(0x1426)

@@ -316,38 +316,52 @@ def envy_bit(t):
 
 
 def isbn(img):
-    """Type of the ISBN record of the 0x70 image (stock locate, see #1454), or why there is none."""
+    """The stock InfoROM locate result (`_nv037083rm`, see #1454): "ISBN RI" when some code-type 0x70
+    image has an ISBN record of type RI. Stock skips a 0x70 image whose record is not RI and goes on
+    to the next image, so a first BV record does not end the walk. Otherwise the first non-RI record
+    type found, or why there is none."""
+    first = None
     off = 0
     for _ in range(16):
         if u16(img, off) not in (0xaa55, 0x4e56, 0xbb77):
-            return "no 0x70 image"
+            return first or "no 0x70 image"
         hr = u16(img, off + 0x18)
         h = off + (hr or 0)
         if hr is None or img[h:h + 4] not in (b"PCIR", b"NPDS", b"RGIS"):
-            return "no 0x70 image"
+            return first or "no 0x70 image"
         if u16(img, h + 0x16) is None:              # the 0x18-byte data structure
             return "malformed (data structure ends in the file)"
         pl, blocks, code, last = u16(img, h + 0xa), u16(img, h + 0x10), img[h + 0x14], img[h + 0x15] >> 7
-        npde = h + ((pl + 0xf) & ~0xf)
-        if img[npde:npde + 4] == b"NPDE":
-            ver, hlen, blocks = u16(img, npde + 4), u8(img, npde + 6), u16(img, npde + 8)
-            if blocks is None:
+        npde = (h + pl + 0xf) & ~0xf                 # 16-byte aligned absolute position (as nouveau)
+        if img[npde:npde + 4] == b"NPDE" and u16(img, npde + 4) in (0x100, 0x101):
+            hlen, nblocks = u8(img, npde + 6), u16(img, npde + 8)
+            if hlen is None or nblocks is None:
                 return "malformed (NPDE ends in the file)"
-            if ver >= 0x101 and hlen >= 0x0b:
+            if hlen < 0x0b:
+                # A short NPDE has no indicator: fewer blocks than the PCIR header means the PCIR
+                # "last" bit marks only the end of the PCI ROM, and NVIDIA's image chain continues.
+                if nblocks < blocks:
+                    last = 0
+            else:
                 ind = u8(img, npde + 0xa)
                 if ind is None:
                     return "malformed (NPDE ends in the file)"
                 last = ind >> 7
+            blocks = nblocks
         if code == 0x70:
+            found = None
             for r in (h + pl, off + (u16(img, off + 0x16) or 0)):
                 if img[r:r + 4] == b"ISBN":
                     kind = img[r + 10:r + 12]
-                    return "ISBN " + kind.decode("latin-1") if len(kind) == 2 else "malformed (ISBN record ends in the file)"
-            return "0x70 image without ISBN"
+                    found = "ISBN " + kind.decode("latin-1") if len(kind) == 2 else "malformed (ISBN record ends in the file)"
+                    break
+            if found == "ISBN RI":
+                return found
+            first = first or found or "0x70 image without ISBN"
         if last or not blocks:
-            return "no 0x70 image"
+            return first or "no 0x70 image"
         off += blocks * 512
-    return "no 0x70 image"
+    return first or "no 0x70 image"
 
 
 # ---------------------------------------------------------------- comparison
