@@ -40,9 +40,10 @@ Steps:
    rom_bit::locate_validated and the BIT token directory, and parse_bit_perf_ptrs.
    --tree selects the source tree (default: this repository).
 4. References, which do not use nv-rs-core:
-   - dcb:  envytools nvbios text (DCB entries and connector table), DIR/<sha256[:16]>.txt.
+   - dcb:  envytools nvbios text (DCB entries and connector table), DIR/<sha256>.txt, named by
+           the full SHA-256 of the file so that a reference can belong to one image only.
            Make it from the PCI image, not from a prefixed file: `nvbios IMAGE > DIR/<sha256
-           of the FILE>[:16].txt`, where IMAGE is the file without its first `prefix` bytes
+           of the FILE>.txt`, where IMAGE is the file without its first `prefix` bytes
            (`tail -c +$((prefix + 1)) FILE`). SOR links are not compared on CRT and WFD
            entries (envytools prints none there).
    - ccb:  this file's decode of the CCB per the public DCB 4.x specification, primary port
@@ -764,7 +765,7 @@ def parse_count(s):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("inputs", nargs="+", help="VBIOS files or directories (searched recursively)")
-    ap.add_argument("--envytools-dir", help="envytools nvbios text per image, <sha256[:16]>.txt")
+    ap.add_argument("--envytools-dir", help="envytools nvbios text per image, <full sha256 of the file>.txt")
     ap.add_argument("--checks", default=",".join(CHECKS), help=f"comma list of {','.join(CHECKS)}")
     ap.add_argument("--tree", default=str(ROOT), help="source tree whose parsers are run (default: this one)")
     ap.add_argument("--parser-jsonl", help="use this harness output instead of running cargo")
@@ -829,7 +830,7 @@ def main(argv=None):
         img = data[sha][rec["prefix"]:]
         t = frame = None
         if a.envytools_dir:
-            ep = Path(a.envytools_dir) / (f"{sha[:16]}.txt")
+            ep = Path(a.envytools_dir) / f"{sha}.txt"        # full digest: one image only
             t = ep.read_text(errors="replace") if ep.exists() else None
         if t is not None:
             frame = envy_frame(t, rec)

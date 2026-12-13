@@ -241,7 +241,7 @@ class CorpusCheckTests(unittest.TestCase):
         envy = Path(tmp) / "envy"
         envy.mkdir()
         for data in files.values():
-            (envy / (hashlib.sha256(data).hexdigest()[:16] + ".txt")).write_text(envy_text(data))
+            (envy / (hashlib.sha256(data).hexdigest() + ".txt")).write_text(envy_text(data))
         return d, envy
 
     def run_tool(self, *args):
@@ -370,11 +370,32 @@ class CorpusCheckTests(unittest.TestCase):
         bad["bit"]["perf"] = {"err": 55}
         self.assertEqual(vcc.cmp_perf(bad, b)[0], "parse-failure")
 
+    def test_a_reference_is_found_by_the_full_digest_only(self):
+        # A reference named by a 16-digit prefix (the old naming) is not used: a prefix does not prove
+        # that the reference was made from this image. Renamed to the full digest, it is used.
+        data = image()
+        with TemporaryDirectory() as tmp:
+            roms, envy = self.corpus(tmp, {"a.rom": data})
+            sha = hashlib.sha256(data).hexdigest()
+            jl = Path(tmp) / "parser.jsonl"
+            jl.write_text(json.dumps({"key": sha[:16] + ".image", **parsed()}) + "\n")
+            dcb = []
+            for name in (sha[:16], sha):
+                for old in envy.iterdir():
+                    old.rename(envy / f"{name}.txt")
+                rep = Path(tmp) / "report.json"
+                rc, _ = self.run_tool(roms, "--envytools-dir", envy, "--parser-jsonl", jl, "--checks", "dcb",
+                                      "--json", rep)
+                self.assertEqual(rc, 0)
+                counts = json.loads(rep.read_text())["summary"]["dcb"]["image/as stored"]
+                dcb.append({k: v for k, v in counts.items() if v})
+        self.assertEqual(dcb, [{"no-reference": 1}, {"agree": 1}])
+
     def test_end_to_end_with_recorded_parser_output(self):
         files = {"lab.rom": image(), "flash.rom": nvflash(image(device=0x1381, isbn=None))}
         with TemporaryDirectory() as tmp:
             roms, envy = self.corpus(tmp, files)
-            (envy / (hashlib.sha256(files["flash.rom"]).hexdigest()[:16] + ".txt")).unlink()
+            (envy / (hashlib.sha256(files["flash.rom"]).hexdigest() + ".txt")).unlink()
             lines = []
             for data in files.values():
                 sha = hashlib.sha256(data).hexdigest()[:16]
