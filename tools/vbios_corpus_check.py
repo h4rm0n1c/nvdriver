@@ -80,15 +80,18 @@ Staging: the views are written to a new run-<pid>-* directory under a private pe
 directory ($XDG_RUNTIME_DIR/vbios-corpus-check, else <tmp>/vbios-corpus-check-<uid>; mode
 0700, owned by the user, or the tool stops). The run holds an exclusive flock on the file
 "lock" in its directory, and cargo and every process it starts inherit that lock, so the
-directory is locked while the tool or any of them runs. The directory is removed on normal
-exit, on an exception, on SIGINT, SIGTERM and SIGHUP. SIGKILL, a crash of the interpreter or a
-power loss leaves the copies on disk. Each run first removes the run directories whose lock it
-can take without waiting: no process holds them. It does not use the pid in the name: a run in
-another PID namespace (a container) that shares the directory is invisible to kill(), but its
-lock is not. A run directory without a lock file (an older version of this tool) or whose lock
-cannot be tested (a filesystem without flock) is kept and named on stderr; remove it by hand.
-A process that inherited the lock and never exits keeps a left-over directory until it exits.
-$XDG_RUNTIME_DIR is also emptied at logout.
+directory is locked while the tool or any of them runs. cargo runs in a process group of its
+own. When cargo exits, and on an exception, SIGINT, SIGTERM or SIGHUP, the tool kills that group
+and removes the directory once no process holds the lock (it waits up to 10 s). A directory
+that is still locked then is left for a later run and named on stderr; so is a directory that
+cannot be removed, with the reason. SIGKILL, a crash of the interpreter or a power loss leaves
+the copies on disk. Each run first removes the run directories whose lock it can take without
+waiting: no process holds them. It does not use the pid in the name: a run in another PID
+namespace (a container) that shares the directory is invisible to kill(), but its lock is not.
+A run directory without a lock file (an older version of this tool), whose lock cannot be
+tested (a filesystem without flock), or that cannot be removed is kept and named on stderr;
+remove it by hand. A process that inherited the lock, left cargo's process group and never
+exits keeps a left-over directory until it exits. $XDG_RUNTIME_DIR is also emptied at logout.
 
 Exit status: 0 done (whatever the findings), 2 bad arguments or the harness failed.
 """
@@ -106,6 +109,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -478,9 +482,21 @@ def compare(c, p, v, rec, t, frame, ed, eb, spec):
 
 # ---------------------------------------------------------------- staging
 
+# Contracts of the staging and harness code (tests/offline/test_vbios_corpus_check.py checks each):
+# C1 ownership. cargo runs in a process group of its own that this tool starts and owns. Whenever
+#    run_harness returns or raises (cargo done or failed, KeyboardInterrupt, SIGTERM or SIGHUP as
+#    SystemExit), it kills that group while the group leader is not yet reaped (so the group id
+#    cannot belong to another group), then reaps the leader, waiting at most STOP_TIMEOUT. Every
+#    process of the group inherits the run's lock, so the run directory is deleted only after no
+#    process holds that lock; if that is not so within STOP_TIMEOUT, the directory is left for
+#    lock-based reclamation by a later run and stderr says so.
+# C2 deletion. A run directory counts as removed only if it no longer exists after the attempt
+#    (remove_run). Each one that is still there is named on stderr with the reason; nothing is
+#    reported as removed that was not.
 # The pid in a run directory's name is a label for a person; no decision uses it.
 RUN_DIR = re.compile(r"run-\d+-[A-Za-z0-9_]+")
 LOCK = "lock"
+STOP_TIMEOUT = 10.0      # seconds: for a killed group's leader to exit, and for the run's lock to be free
 
 
 def staging_root():
@@ -495,8 +511,32 @@ def staging_root():
     return root
 
 
+def remove_run(d):
+    """Removes run directory `d` (C2). None if `d` no longer exists afterwards, else why it is still there.
+
+    The lock file goes last, so a directory that cannot be removed keeps it and stays reclaimable by lock."""
+    why = "still present"
+    try:
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)   # as rmtree: not a link
+        try:
+            with os.scandir(fd) as it:
+                entries = sorted(it, key=lambda e: e.name == LOCK)
+            for e in entries:
+                if e.is_dir(follow_symlinks=False):
+                    shutil.rmtree(e.name, dir_fd=fd)
+                else:
+                    os.unlink(e.name, dir_fd=fd)
+        finally:
+            os.close(fd)
+        os.rmdir(d)
+    except OSError as x:
+        why = str(x)
+    return None if not os.path.lexists(d) else f"not removed ({why})"
+
+
 def reclaim_one(e):
-    """Removes run directory `e` if no process holds its lock. "removed", "held", "gone", or why it is kept."""
+    """Removes run directory `e` if no process holds its lock. "removed" (it is gone now), "held", "gone"
+    (it was gone before), or why it is kept."""
     try:
         st = os.lstat(e)
     except FileNotFoundError:          # a concurrent run removed it first
@@ -526,8 +566,7 @@ def reclaim_one(e):
             return "gone"
         if (now.st_dev, now.st_ino) != (ls.st_dev, ls.st_ino):
             return "held"
-        shutil.rmtree(e, ignore_errors=True)
-        return "removed"
+        return remove_run(e) or "removed"          # while the lock is held
     finally:
         os.close(fd)
 
@@ -535,7 +574,7 @@ def reclaim_one(e):
 def reclaim_stale(root):
     """Removes the run directories of `root` whose lock no process holds.
 
-    Returns the number removed and [(name, reason)] of those kept because their state is unknown."""
+    Returns the number removed and [(name, reason)] of those kept: state unknown, or removal failed."""
     removed, kept = 0, []
     for e in sorted(root.iterdir()):
         if RUN_DIR.fullmatch(e.name):
@@ -545,6 +584,23 @@ def reclaim_stale(root):
             elif r not in ("held", "gone"):
                 kept.append((e.name, r))
     return removed, kept
+
+
+def kept_notice(d, why):
+    return f"kept staging directory {d}: {why}; remove it when no run uses it"
+
+
+def release(d):
+    """Removes this run's directory `d` after the run closed its lock fd, once no process holds the lock
+    (C1), waiting at most STOP_TIMEOUT. None when it is gone, else the line for stderr."""
+    deadline = time.monotonic() + STOP_TIMEOUT
+    while (r := reclaim_one(d)) == "held" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if r in ("removed", "gone"):
+        return None
+    if r == "held":
+        return f"left staging directory {d}: a process still holds its lock; a later run removes it after that"
+    return kept_notice(d, r)
 
 
 def lock_run(d):
@@ -563,13 +619,14 @@ def lock_run(d):
 
 @contextlib.contextmanager
 def staging():
-    """(directory, lock fd) of a new private run, removed on exit, exception, SIGINT, SIGTERM and SIGHUP."""
+    """(directory, lock fd) of a new private run. On exit, exception, SIGINT, SIGTERM and SIGHUP the directory
+    is removed once no process holds its lock (C1, C2); if it cannot be, it is left and named on stderr."""
     root = staging_root()
     removed, kept = reclaim_stale(root)
     if removed:
         print(f"removed {removed} staging directories left by interrupted runs", file=sys.stderr)
     for name, why in kept:
-        print(f"kept staging directory {root / name}: {why}; remove it when no run uses it", file=sys.stderr)
+        print(kept_notice(root / name, why), file=sys.stderr)
     d = Path(tempfile.mkdtemp(prefix=f"run-{os.getpid()}-", dir=root))
 
     def stop(sig, _frame):
@@ -584,27 +641,50 @@ def staging():
     finally:
         for s, h in old.items():
             signal.signal(s, h)
-        shutil.rmtree(d, ignore_errors=True)           # while the lock is held
-        if fd is not None:
+        if fd is None:                                 # never locked: no process was started with it
+            why = remove_run(d)
+            why = why and kept_notice(d, why)
+        else:
             os.close(fd)
+            why = release(d)
+        if why:
+            print(why, file=sys.stderr)
 
 
 # ---------------------------------------------------------------- harness
+
+def stop_group(p):
+    """Kills process group `p.pid` and reaps its leader `p` (C1). `p` must not be reaped yet: a leader that is
+    not reaped keeps its pid, and with it the group id, from being given to another process."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(p.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        p.wait(STOP_TIMEOUT)
+
 
 def run_harness(tree, listfile, outfile, fuzzlist, fuzzout, fuzz, seed, lock):
     """cargo test of the two ignored tests in src/nvidia/tests/vbios_corpus.rs; its output goes to stderr.
 
     cargo and the processes it starts inherit `lock`, the run's locked fd, so the run directory stays
-    locked while any of them runs, also when this process is gone."""
+    locked while any of them runs, also when this process is gone. Each cargo runs in a new process
+    group, killed when cargo exits or this function is left by an exception (C1)."""
     env = dict(os.environ, NV_RS_VBIOS_CORPUS_LIST=str(listfile), NV_RS_VBIOS_CORPUS_OUT=str(outfile))
     cmd = ["cargo", "test", "-q", "-p", "nv-rs-core", "--test", "vbios_corpus", "--", "--ignored", "--test-threads=1"]
+
+    def run(args, env):
+        p = subprocess.Popen(cmd + args, cwd=tree, stdin=subprocess.DEVNULL, stdout=sys.stderr, env=env,
+                             pass_fds=(lock,), process_group=0)
+        try:
+            os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)    # exited, left unreaped for stop_group
+        finally:
+            stop_group(p)
+        if p.returncode != 0:
+            raise subprocess.CalledProcessError(p.returncode, p.args)
     if fuzz:
         env.update(NV_RS_VBIOS_CORPUS_FUZZ_OUT=str(fuzzout), NV_RS_VBIOS_CORPUS_SEED=str(seed),
                    NV_RS_VBIOS_CORPUS_MUTATIONS=str(fuzz))
-        subprocess.run(cmd + ["--exact", "vbios_corpus_mutations"], cwd=tree, check=True, stdout=sys.stderr,
-                       env=dict(env, NV_RS_VBIOS_CORPUS_LIST=str(fuzzlist)), pass_fds=(lock,))
-    subprocess.run(cmd + ["--exact", "vbios_corpus"], cwd=tree, check=True, stdout=sys.stderr, env=env,
-                   pass_fds=(lock,))
+        run(["--exact", "vbios_corpus_mutations"], dict(env, NV_RS_VBIOS_CORPUS_LIST=str(fuzzlist)))
+    run(["--exact", "vbios_corpus"], env)
 
 
 def fuzz_summary(fz, seed, per, images):
