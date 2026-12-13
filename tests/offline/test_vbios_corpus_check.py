@@ -526,6 +526,24 @@ class CorpusCheckTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 vcc.staging_root()
 
+    def test_a_signal_during_cleanup_is_held_until_cleanup_is_done(self):
+        got = []
+        before = signal.signal(signal.SIGTERM, lambda sig, _frame: got.append(sig))
+        try:
+            with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
+                real = vcc.release
+
+                def release(d):
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    self.assertEqual(got, [])                       # held, not delivered
+                    return real(d)
+                with mock.patch.object(vcc, "release", release), vcc.staging() as (d, _):
+                    pass
+                self.assertFalse(d.exists())
+                self.assertEqual(got, [signal.SIGTERM])             # delivered after the cleanup
+        finally:
+            signal.signal(signal.SIGTERM, before)
+
     def test_reclaim_decides_by_lock_not_pid(self):
         with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
             root = vcc.staging_root()

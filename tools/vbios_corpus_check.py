@@ -87,9 +87,9 @@ directory is locked while the tool or any of them runs. cargo runs in a process 
 own. When cargo exits, and on an exception, SIGINT, SIGTERM or SIGHUP, the tool kills that group
 and removes the directory once no process holds the lock (it waits up to 10 s). A directory
 that is still locked then is left for a later run and named on stderr; so is a directory that
-cannot be removed, with the reason. SIGKILL, a crash of the interpreter or a power loss leaves
-the copies on disk. Each run first removes the run directories whose lock it can take without
-waiting: no process holds them. It does not use the pid in the name: a run in another PID
+cannot be removed, with the reason. A signal that arrives during that cleanup is held until it
+is done. SIGKILL, a crash of the interpreter or a power loss leaves the copies on disk. Each run
+first removes the run directories whose lock it can take without waiting: no process holds them. It does not use the pid in the name: a run in another PID
 namespace (a container) that shares the directory is invisible to kill(), but its lock is not.
 A run directory without a lock file (an older version of this tool), whose lock cannot be
 tested (a filesystem without flock), or that cannot be removed is kept and named on stderr;
@@ -646,16 +646,23 @@ def staging():
                 old[s] = signal.signal(s, stop)
         yield d, fd
     finally:
-        for s, h in old.items():
-            signal.signal(s, h)
-        if fd is None:                                 # never locked: no process was started with it
-            why = remove_run(d)
-            why = why and kept_notice(d, why)
-        else:
-            os.close(fd)
-            why = release(d)
-        if why:
-            print(why, file=sys.stderr)
+        # A signal that arrives during the cleanup must not cut it short: SIGINT, SIGTERM and SIGHUP
+        # are held until the directory is removed or named (at most STOP_TIMEOUT), and one that
+        # arrived then goes to the handler that was in place before this run.
+        held = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+        try:
+            if fd is None:                             # never locked: no process was started with it
+                why = remove_run(d)
+                why = why and kept_notice(d, why)
+            else:
+                os.close(fd)
+                why = release(d)
+            if why:
+                print(why, file=sys.stderr)
+        finally:
+            for s, h in old.items():
+                signal.signal(s, h)
+            signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
 # ---------------------------------------------------------------- harness
