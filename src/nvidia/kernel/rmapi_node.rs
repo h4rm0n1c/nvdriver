@@ -4698,6 +4698,137 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_minor(
     }
 }
 
+/// The name stock prints as `Model:` in `/proc/driver/nvidia/gpus/<bdf>/information`
+/// (`rm_get_device_name`, see `nv_rs_core::hardware::device_name`). Returns the start of the
+/// name, which is static and not NUL-terminated, and stores its length in `*out_len`.
+///
+/// # Safety
+/// `out_len` points to a writable `usize`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_device_name(
+    device: u16,
+    subvendor: u16,
+    subdevice: u16,
+    out_len: *mut usize,
+) -> *const u8 {
+    let name = nv_rs_core::hardware::device_name(device, subvendor, subdevice);
+    if !out_len.is_null() {
+        unsafe { ptr::write_volatile(out_len, name.len()) };
+    }
+    name.as_ptr()
+}
+
+/// The two words stock prints as `Video BIOS:` in `/proc/driver/nvidia/gpus/<bdf>/information`.
+/// `rm_get_vbios_version` (580.178.04 `0x06ed4db0`) [D] issues `BIOS_GET_INFO_V2` for
+/// REVISION (0) and OEM_REVISION (1) and formats them only when the control returns `NV_OK`;
+/// this asks `nvml_ctrl::bios_info_v2_entry`, the per-entry rule of the native `0x20800810`
+/// handler, for the same two indices. Only for the native PROM-backed chips (Maxwell, Pascal,
+/// GV100): GSP-RM GPUs route the control to GSP-RM and GV11B has no PROM, so those keep the
+/// unknown string.
+///
+/// Returns 1 with both words stored, 0 when there is nothing to print, or a negative errno.
+///
+/// # Safety
+/// `node` was initialized, the caller holds the node mutex, and `out_revision` / `out_oem`
+/// point to writable `u32`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_vbios_version(
+    node: *mut Node,
+    gpu_id: u32,
+    out_revision: *mut u32,
+    out_oem: *mut u32,
+) -> i32 {
+    unsafe {
+        if !valid(node) || out_revision.is_null() || out_oem.is_null() {
+            return EINVAL;
+        }
+        let Some(facts) = (&*node).gpus.facts(gpu_id) else {
+            return 0;
+        };
+        if !facts.is_pre_gsp() || facts.is_gv11b() {
+            return 0;
+        }
+        let entry = |index| {
+            nv_rs_core::rmapi::nvml_ctrl::bios_info_v2_entry(
+                facts.bios_version,
+                facts.bios_oem_version,
+                index,
+            )
+        };
+        let (Some(revision), None) = entry(0) else {
+            return 0;
+        };
+        let (Some(oem), None) = entry(1) else {
+            return 0;
+        };
+        ptr::write_volatile(out_revision, revision);
+        ptr::write_volatile(out_oem, oem);
+        1
+    }
+}
+
+#[test]
+fn procfs_vbios_words_come_from_native_facts_only() {
+    let _lock = lock_test_engine_pool();
+    let node = test_rmapi_node();
+    let raw = node.node;
+    let add = |bus: u8, device: u16, boot0: u32| {
+        let gpu = RmapiGpu {
+            domain: 0,
+            bus,
+            slot: 0,
+            function: 0,
+            reserved: 0,
+            vendor: 0x10de,
+            device,
+            irq: 0,
+            bar0: 0,
+            bar0_size: 0,
+            bar1: 0,
+            bar1_size: 0,
+            bar2: 0,
+            bar2_size: 0,
+            subsystem_vendor: 0x10de,
+            subsystem: 0,
+            revision: 0xa2,
+            boot0,
+            pci_class: 0x30000,
+        };
+        assert!(unsafe { nv_rs_rmapi_gpu_add(raw, &gpu) } >= 0);
+        u32::from(bus) << 8
+    };
+    let gm107 = add(1, 0x1380, 0x1170_00a2);
+    let tu104 = add(2, 0x1eb1, 0x1640_00a1);
+    for id in [gm107, tu104] {
+        let facts = unsafe { (*raw).gpus.facts_mut(id) }.expect("facts");
+        facts.bios_version = 0x8210_4000;
+        facts.bios_oem_version = 0x7c;
+    }
+    let (mut revision, mut oem) = (0u32, 0u32);
+    assert_eq!(
+        unsafe { nv_rs_rmapi_gpu_vbios_version(raw, gm107, &mut revision, &mut oem) },
+        1
+    );
+    assert_eq!((revision, oem), (0x8210_4000, 0x7c));
+    // GSP-RM GPU and an unknown GPU: nothing to print.
+    assert_eq!(
+        unsafe { nv_rs_rmapi_gpu_vbios_version(raw, tu104, &mut revision, &mut oem) },
+        0
+    );
+    assert_eq!(
+        unsafe { nv_rs_rmapi_gpu_vbios_version(raw, 0x0900, &mut revision, &mut oem) },
+        0
+    );
+    assert_eq!(
+        unsafe { nv_rs_rmapi_gpu_vbios_version(raw, gm107, ptr::null_mut(), &mut oem) },
+        EINVAL
+    );
+    let mut len = 0usize;
+    let name = unsafe { nv_rs_device_name(0x1380, 0x10de, 0x1380, &mut len) };
+    let name = unsafe { core::slice::from_raw_parts(name, len) };
+    assert_eq!(name, b"NVIDIA GeForce GTX 750 Ti");
+}
+
 /// Copy the stored 16-byte GPU UUID into `out_uuid` when present and nonzero.
 /// Returns 1 if a nonzero UUID was copied, 0 if absent or all-zero, or a negative errno.
 ///

@@ -818,14 +818,83 @@ pub fn bios_info_v1_with_version(
     }
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        let val = match idx {
-            0 => bios_version,
-            1 => u32::from(oem_version),
-            _ => return status::INVALID_ARGUMENT,
+        let Some(val) = bios_revision(bios_version, oem_version, idx) else {
+            return status::INVALID_ARGUMENT;
         };
         put(nested, 8 * i + 4, val);
     }
     status::OK
+}
+
+/// `NV2080_CTRL_BIOS_INFO_INDEX_REVISION` (0) and `_OEM_REVISION` (1), the two public BIOS
+/// info indices: OBJVBIOS+`0x3bc` and +`0x3c0`, read by `_nv060100rm` (`0x063cc3e0`) [D]. Here
+/// they come from the PROM BIT `'B'` token (`read_prom_bios_version`).
+fn bios_revision(bios_version: u32, oem_version: u8, index: u32) -> Option<u32> {
+    match index {
+        0 => Some(bios_version),
+        1 => Some(u32::from(oem_version)),
+        _ => None,
+    }
+}
+
+/// One `{ index, data }` entry of `BIOS_GET_INFO_V2` as `_nv057395rm` answers it: the data
+/// stored (`None`: the entry is left as it is) and the status the entry sets (`None`: the
+/// status so far is kept).
+///
+/// Indices 3..=11 are internal (not in `ctrl2080bios.h`): `_nv021824rm` bytes (3, 4),
+/// OBJVBIOS+`0x534` bit 1 (5), +`0xf50` behind GPU+`0x98a` (6), +`0x1254`, +`0xfd8`,
+/// +`0x1258`, +`0x125c` (7..=10) and the PCIR word of `_nv060058rm` (11). nvdriver keeps none
+/// of them, so they answer 0, which is stock's answer for a VBIOS object with those fields
+/// clear and GPU+`0x98a` set. Index 2 and indices above 11 store 0 and set
+/// `INVALID_ARGUMENT`; the walk goes on.
+pub fn bios_info_v2_entry(
+    bios_version: u32,
+    oem_version: u8,
+    index: u32,
+) -> (Option<u32>, Option<NvStatus>) {
+    match bios_revision(bios_version, oem_version, index) {
+        Some(value) => (Some(value), None),
+        None if (3..=11).contains(&index) => (Some(0), None),
+        None => (Some(0), Some(status::INVALID_ARGUMENT)),
+    }
+}
+
+/// 0x20800810 `NV2080_CTRL_CMD_BIOS_GET_INFO_V2` (124 bytes: count, 15 inline
+/// `{ index, data }`) on the native path: the monolithic-RM handler `_nv057395rm`
+/// (`0x0675a3e0`), which `_nv006046rm` binds to subdevice slot `0x178` for RM variant 2,
+/// PF_MONOLITHIC (`gpu::gv100::PF_MONOLITHIC_HAL_INDEX`; `0x06d70280`) [D]. Variant 0 binds
+/// `_nv057396rm` (zeroes every entry) and the other variants a `NOT_SUPPORTED` stub.
+/// - `count` outside 1..=15: `INVALID_ARGUMENT`, list untouched;
+/// - each entry: [`bios_info_v2_entry`]; the reply is the last status an entry set.
+///
+/// Not modelled: OBJVBIOS absent (`INVALID_STATE`) and GPU+`0x9a0` set (`NOT_SUPPORTED`;
+/// 0 on GV100, `analysis/closed-driver-580/first-open-spine.md`). Checked against the
+/// original under Unicorn (`tools/generate_bios_info_v2_oracle.py`).
+#[inline(never)]
+pub fn bios_info_v2_with_version(
+    bios_version: u32,
+    oem_version: u8,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 124 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = get(params, 0);
+    if count.wrapping_sub(1) >= 15 {
+        return status::INVALID_ARGUMENT;
+    }
+    let mut reply = status::OK;
+    for i in 0..count as usize {
+        let (data, entry_status) =
+            bios_info_v2_entry(bios_version, oem_version, get(params, 4 + 8 * i));
+        if let Some(data) = data {
+            put(params, 8 + 8 * i, data);
+        }
+        if let Some(entry_status) = entry_status {
+            reply = entry_status;
+        }
+    }
+    reply
 }
 
 /// 0x20800802 `NV2080_CTRL_CMD_BIOS_GET_INFO` with default GV100 VBIOS fallback.
