@@ -3139,6 +3139,15 @@ impl GpuFacts {
         let revision = (boot0 >> 4 & 0xf) << 4 | boot0 & 0xf;
         [architecture, implementation, revision]
     }
+    /// The stock chip index (`_nv005860rm` and the other property initializers) of a Maxwell or
+    /// Pascal GPU, from its PMC_BOOT_0 architecture and implementation through the chip profiles.
+    /// `None` for every other GPU, Tegra parts and GV100 included.
+    pub fn maxwell_pascal_chip_index(&self) -> Option<u32> {
+        let [architecture, implementation, _] = self.arch();
+        let architecture = u8::try_from(architecture >> 4).ok()?;
+        crate::gpu::legacy_hal::chip::profile_for_arch_impl(architecture, implementation as u8)
+            .map(|profile| profile.hal_index)
+    }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -12807,6 +12816,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 params[0] = 0;
                 status::OK
             }
+            // `_nv022162rm` (`0x0080180d`, 12 bytes): the OBJDMA flags `_nv005860rm` sets for
+            // the chip index.
+            ctrl_ext::CMD_DEV_DMA_GET_CAPS => ctrl_ext::dev_dma_get_caps(
+                params,
+                ctrl_ext::dma_caps(
+                    gpu.maxwell_pascal_chip_index()
+                        .unwrap_or(ctrl_ext::DMA_CAPS_DEFAULT_CHIP_INDEX),
+                ),
+            ),
             // `_nv022221rm` (`0x00800290`, 0 bytes): no display engine on headless GV100 -> OK.
             CMD_GPU_SYNC_DISPLAY_OWNER => status::OK,
             // `_nv022210rm` (`0x00800298`, 8 bytes): non-MIG GV100 writes `params[0] = *(u8*)(gpu+0x96a)` (0).

@@ -3563,6 +3563,75 @@ fn ctrl_ext_rea_handlers_match_580_oracle() {
     assert_eq!(ctrl_ext::dispatch(0xDEAD_BEEF, &mut []), None);
 }
 
+include!("dma_caps_vectors.rs");
+
+/// `0x0080180d` (`_nv022162rm`): the cap byte follows the chip index. The vectors are the 580
+/// instructions of `_nv005860rm` then `_nv022162rm` under Unicorn for chip indices 0..=127
+/// (`tools/generate_dma_caps_oracle.py`).
+#[test]
+fn dma_get_caps_follows_the_chip_index() {
+    use super::ctrl_ext;
+
+    assert_eq!(DMA_CAPS_VECTORS.len(), 0x80);
+    for &(index, original_status, table, flags) in DMA_CAPS_VECTORS {
+        let mut params = [0xaau8; 12];
+        params[..4].copy_from_slice(&8u32.to_le_bytes());
+        let st = ctrl_ext::dev_dma_get_caps(&mut params, ctrl_ext::dma_caps(index));
+        assert_eq!(st.0, original_status, "chip index {index:#x}");
+        assert_eq!(params[4..], table, "chip index {index:#x}");
+        // The handler reads exactly +0x12d, +0x12a, +0x12b and +0x12f.
+        let from_flags = u8::from(flags[5] != 0)
+            | u8::from(flags[2] != 0) << 2
+            | u8::from(flags[3] != 0) << 3
+            | u8::from(flags[7] != 0) << 4;
+        assert_eq!(table[0], from_flags, "chip index {index:#x}");
+    }
+    // The fallback chip index is GV100's, which keeps the earlier reply.
+    assert_eq!(
+        ctrl_ext::dma_caps(ctrl_ext::DMA_CAPS_DEFAULT_CHIP_INDEX),
+        0x19
+    );
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    for (boot0, caps) in [
+        (0x1170_00a2, 0x15), // GM107
+        (0x1180_00a1, 0x15), // GM108
+        (0x1200_00a1, 0x1d), // GM200
+        (0x1240_00a1, 0x1d), // GM204
+        (0x1260_00a1, 0x1d), // GM206
+        (0x1300_00a1, 0x19), // GP100
+        (0x1340_00a1, 0x19), // GP104
+        (0x1380_00a1, 0x19), // GP108
+        (0x1400_00a1, 0x19), // GV100
+        (0x12b0_00a1, 0x19), // GM20B (Tegra): not resolved
+        (0x1640_00a1, 0x19), // TU104: not resolved
+    ] {
+        node.gpus.facts_mut(0xb300).unwrap().boot0 = boot0;
+        let mut params = std::vec![0xaau8; 12];
+        params[..4].copy_from_slice(&8u32.to_le_bytes());
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&device.to_le_bytes());
+        req[8..12].copy_from_slice(&ctrl_ext::CMD_DEV_DMA_GET_CAPS.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&12u32.to_le_bytes());
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!((rc, word(&top, 28)), (0, 0), "boot0 {boot0:#x}");
+        assert_eq!(params[4..], [caps, 0, 0, 0, 0, 0, 0, 0], "boot0 {boot0:#x}");
+    }
+}
+
 #[test]
 fn ctrl_ext2_rea_verified_handlers() {
     use crate::rmapi::ctrl_ext2;
