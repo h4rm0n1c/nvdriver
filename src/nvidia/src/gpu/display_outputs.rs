@@ -1336,12 +1336,43 @@ mod tests {
         let hybrid = info.i2c_ports[8].expect("CCB 8");
         assert_eq!((hybrid.raw, hybrid.speed_khz), (0x0500_0588, 300));
 
-        // A ROM that ends inside the CCB entries fails cleanly and leaves the info empty.
-        for end in [CCB_OFFSET + 2, CCB_OFFSET + 5 + 4 * 8 + 2] {
+        // A failed CCB read fails cleanly and leaves the info empty. Only the first read of the
+        // selected aligned word fails: the CCB header word (version 0x40 at 0x551b) or the word
+        // of CCB entry 8 (0x5540). Every earlier read succeeds, including the connector table at
+        // 0x5631, which the reader parses before the CCB. The reader must stop at that read.
+        // Later reads of the word succeed (0x5518 also holds the last DCB device entry), so a
+        // reader that ignores the CCB error parses on and returns true.
+        const CONN_WORD: usize = 0x5630;
+        let mut whole = rd(&rom, rom.len());
+        for fault in [CCB_OFFSET & !3, CCB_OFFSET + 5 + 4 * 8] {
+            let mut conn_read = false;
+            let mut fault_after_conn = false;
+            let mut faulted = false;
+            let mut last = None;
             assert!(!read_prom_dcb_board_info_checked_into(
                 &mut info,
-                rd(&rom, end)
+                |off: u32| {
+                    let o = off as usize;
+                    last = Some(o);
+                    conn_read |= o == CONN_WORD;
+                    if o == fault && !faulted {
+                        faulted = true;
+                        fault_after_conn = conn_read;
+                        Err(())
+                    } else {
+                        whole(off)
+                    }
+                }
             ));
+            assert!(
+                fault_after_conn,
+                "fault {fault:#x}: connector table not read first"
+            );
+            assert_eq!(
+                last,
+                Some(fault),
+                "fault {fault:#x}: reader went on past the CCB read"
+            );
             assert_eq!(info, BoardDisplayInfo::empty());
         }
     }
