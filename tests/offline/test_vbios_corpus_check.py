@@ -5,6 +5,7 @@ import io
 import json
 import os
 import random
+import shutil
 import signal
 import stat
 import struct
@@ -370,6 +371,38 @@ class CorpusCheckTests(unittest.TestCase):
             os.chmod(root, 0o755)
             with self.assertRaises(OSError):
                 vcc.staging_root()
+
+    def test_concurrent_runs_reclaim(self):
+        with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
+            root = vcc.staging_root()
+            # A live run in another process keeps its directory while this run reclaims.
+            code = ("import sys; sys.path.insert(0, sys.argv[1]); import vbios_corpus_check as v\n"
+                    "with v.staging() as d:\n    print(d, flush=True); sys.stdin.read()\n")
+            live = subprocess.Popen([sys.executable, "-c", code, str(ROOT / "tools")], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, text=True)
+            try:
+                theirs = Path(live.stdout.readline().strip())
+                with vcc.staging():
+                    self.assertTrue(theirs.is_dir())
+                self.assertTrue(theirs.is_dir())
+            finally:
+                live.communicate("", timeout=60)
+            self.assertFalse(theirs.exists())
+            # A stale directory that another run removes after enumeration is skipped; other errors propagate.
+            dead = subprocess.Popen([sys.executable, "-c", "pass"])
+            dead.wait()
+            stale, real = root / f"run-{dead.pid}-stale", vcc.pid_alive
+
+            def removed_by_other_run(pid):
+                shutil.rmtree(stale, ignore_errors=True)
+                return real(pid)
+            stale.mkdir()
+            with mock.patch.object(vcc, "pid_alive", removed_by_other_run):
+                self.assertEqual(vcc.reclaim_stale(root), 0)
+            stale.mkdir()
+            with mock.patch.object(vcc.os, "lstat", side_effect=PermissionError), self.assertRaises(PermissionError):
+                vcc.reclaim_stale(root)
+            self.assertTrue(stale.is_dir())
 
 
 if __name__ == "__main__":

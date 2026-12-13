@@ -502,7 +502,10 @@ def reclaim_stale(root):
         m = RUN_DIR.fullmatch(e.name)
         if not m or pid_alive(int(m.group(1))):
             continue
-        st = os.lstat(e)
+        try:
+            st = os.lstat(e)
+        except FileNotFoundError:      # a concurrent run removed it first
+            continue
         if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid():
             shutil.rmtree(e, ignore_errors=True)
             n += 1
