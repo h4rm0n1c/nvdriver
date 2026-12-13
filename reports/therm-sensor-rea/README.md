@@ -79,8 +79,9 @@ Chip indices are those of `legacy_hal_data.rs` (GM107 `0x18` .. GP108 `0x22`).
   kept: hwmon `temp1_input` and the thermal controls report whole degrees, as before.
 - No reading is unknown everywhere: `GpuFacts::temp_celsius` is 0, which no reading in 1..=125 can be;
   hwmon publishes no temperature for it, and `0x20800513` / `0x2080853b` answer `NOT_SUPPORTED`. The
-  attach snapshot sets 0 too (before, it kept an earlier value). The PMU control tick
-  (`pmu_control_tick`) no longer evaluates an unknown temperature as 45 °C; it leaves its state unchanged.
+  attach snapshot sets 0 too (before, it kept an earlier value). Out of scope here (GV100 paths, separate
+  owners): the PMU control tick (`pmu_control_tick`) still evaluates no reading as 45 °C, and the GV100 P0 boost
+  guard reads `0x20400` bits 8:0 = 0 as 0 °C. Both are reported separately, not changed in this PR.
 - One read, no retry. Stock's retry has no delay and lasts up to the GPU timeout (4 s or 30 s). Both
   nvidia_rs readers hold the RM API lock (`update_live_telemetry`) or `nv_rs_rmapi_lock` (attach), so a
   sensor that stays invalid would block every RM call for that time on each tick. Consequence: a
