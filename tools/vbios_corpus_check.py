@@ -4,15 +4,18 @@
     python3 tools/vbios_corpus_check.py DIR_OR_FILE... --envytools-dir DIR --json report.json
     python3 tools/vbios_corpus_check.py DIR... --checks isbn --no-parser        # bytes only, no cargo
 
-The repository contains no VBIOS image, and this tool writes none: views of an image exist only in
-a private temporary directory while cargo runs. The report holds hashes, offsets, counts and
-decoded fields, never image bytes. Do not commit images or the views.
+The repository contains no VBIOS image, and this tool writes none to the report: the report
+holds hashes, offsets, counts and decoded fields, never image bytes. Do not commit images or
+views. Views are staged on disk only while cargo runs (see "Staging" below).
 
 Steps:
-1. Inventory. Every file up to 64 MiB under the arguments is read. A file is a VBIOS image when it
-   holds a PCI expansion ROM image (55 AA + PCIR) with vendor 10de. Identity is the SHA-256 of the
-   file; the manifest hash is the SHA-256 of the sorted "sha256 size" lines, so it does not depend
-   on paths or on the order of the arguments. Copies of one file count once (all paths are kept).
+1. Inventory. Every regular file up to 64 MiB under the arguments is read once. A file is a
+   VBIOS image when it holds a complete PCI expansion ROM header (55 AA, PCIR, vendor and
+   device words) with vendor 10de. Identity is the SHA-256 of the bytes read; the views and
+   the byte-derived references (CCB, ISBN) are made from those same bytes, never from a second
+   read of the path. The manifest hash is the SHA-256 of the sorted "sha256 size" lines, so it
+   does not depend on paths or on the order of the arguments. Copies of one file count once
+   (all paths are kept).
 2. Representations. A file is "image-at-0" (e.g. a ROM shadow read through BAR0) or has a
    prefix before the PCI image: "raw-ifr" for an nvflash dump with an IFR ("NVGI") at 0, else
    "other-prefix". The parsers read a PROM window from offset 0. Views given to them:
@@ -20,42 +23,77 @@ Steps:
      latter is synthetic: no board is known to show exactly that).
    - "raw-file": a prefixed file as stored, IFR first (seen in PROM 0 by nouveau on some later
      boards, not on GM107).
-   - "prom-rotated": the file padded with FF to 256 KiB, rotated so that the image is at 0, and
-     repeated to 512 KiB, so that the IFR appears at 0x40000 - prefix. Observed on one GM107
-     board (GTX 750 Ti, 3842:3751: PROM 0 = 55 AA, NVGI at 0x3fa00, 0x40000.. repeats 0x0..).
-     Marked "observed" for GM107 images and "synthetic" for every other family; files over
-     256 KiB get no rotated view. The FF padding is an assumption.
+   - "prom-rotated": SYNTHETIC, for files up to 256 KiB. A 512 KiB window modelled on the
+     reads of one GM107 board (EVGA GTX 750 Ti, 3842:3751, mmiotrace, #1426): PROM 0 = 55 AA,
+     NVGI at 0x3fa00, 55 AA again at 0x40000, 0xffffffff at 0x7fa00. This is not a 256 KiB
+     wrap or mirror; it fits a flash of at least 512 KiB that holds the IFR + image twice,
+     read from flash offset `prefix`. The view is built that way: the file, FF-padded to
+     256 KiB, twice, read from `prefix`, FF-padded to 512 KiB. The FF padding, the second
+     copy and the flash size are assumptions; no other board has been checked. One GP102
+     (Tesla P40, #1468) shows 55 AA at 0 and NVGI at 0x7f600 in a 512 KiB window: one board's
+     observation of a different layout, which this view does not model.
 3. Parsers. src/nvidia/tests/vbios_corpus.rs runs, on each view at offset 0: the PROM DCB
    reader (display_outputs::read_prom_dcb_board_info_checked_into), BoardOutputs::enumerate,
    rom_bit::locate_validated and the BIT token directory, and parse_bit_perf_ptrs.
    --tree selects the source tree (default: this repository).
 4. References, which do not use nv-rs-core:
-   - dcb:  envytools nvbios text (DCB entries and connector table), DIR/<sha256[:16]>.txt,
-           made with `nvbios FILE > DIR/<sha256[:16]>.txt`. SOR links are not compared on
-           CRT and WFD entries (envytools prints none there).
+   - dcb:  envytools nvbios text (DCB entries and connector table), DIR/<sha256[:16]>.txt.
+           Make it from the PCI image, not from a prefixed file: `nvbios IMAGE > DIR/<sha256
+           of the FILE>[:16].txt`, where IMAGE is the file without its first `prefix` bytes
+           (`tail -c +$((prefix + 1)) FILE`). SOR links are not compared on CRT and WFD
+           entries (envytools prints none there).
    - ccb:  this file's decode of the CCB per the public DCB 4.x specification, primary port
            field only (CCB 4.0 access 5: I2C port 3:0; access 6: AUX port 3:0; CCB 4.1: I2C 4:0,
            AUX 9:5, 0x1f = none). The hybrid partner port (4.0 bits 12:9) is not compared.
    - bit:  envytools "BIT table" lines (offset, token id, version, pointer, length).
    - perf: envytools BIT 'P' pointer lines, at the offsets that parse_bit_perf_ptrs reads.
    - isbn: observation only, no nv-rs-core parser: the 0x70 PCI image and its ISBN record
-           type, found by walking the image chain of the "image" view (PCIR/NPDS, NPDE length
-           override).
-5. Each (check, image, view) gets one category: agree, semantic-discrepancy, parse-failure,
+           type, found by walking the image chain of the image bytes (PCIR/NPDS, NPDE length
+           override). A header that ends inside the file is reported as malformed.
+5. Coordinate frames. "image": offset from the 55 AA of the PCI image. "file": offset in the
+   file as stored (= image + prefix). "view": offset in one view; a view holds its image at
+   the "image_bases" listed in the report (image: 0; raw-file: prefix; prom-rotated: 0 and
+   0x40000). Rules:
+   - Pointer values stored in the ROM (DCB pointer at 0x36, DCB -> CCB, BIT token pointers,
+     BIT 'P' pointers) are image-frame in every view and are compared as stored.
+   - The CCB and ISBN references are read from the image bytes (image frame); the DCB, CCB,
+     'P' and ISBN comparisons compare decoded values, not offsets.
+   - The BIT offset is the only located offset compared. The parser's offset (view frame) and
+     the envytools offset are both converted to the image frame first.
+   - The frame of an envytools text comes from its "BIOS size ... [orig: N]" line: N = image
+     length -> image frame; N = length of a prefixed file -> file frame. In the file frame
+     nvbios finds no PCI image at 0: its BIT offset is converted (minus prefix), but it reads
+     the DCB pointer at file 0x36 and the 'P' pointers at image-frame token pointers taken as
+     file offsets, so dcb and perf are no-reference for that text. Any other N: no-reference.
+6. Each (check, image, view) gets one category: agree, semantic-discrepancy, parse-failure,
    unsupported-format (no such structure, or a version the check does not compare), or
-   no-reference (no envytools text). Different views of one image are reported separately.
-6. Malformed inputs (--fuzz N, default 3000 per image and region, --seed, default 0x1426): the
-   harness changes 1-4 bytes or truncates after the DCB pointer and after the BIT header of
-   each "image" view, calls every parser and accessor, and counts panics. A run repeats
+   no-reference. Different views of one image are reported separately.
+7. Malformed inputs (--fuzz N, default 3000 attempts per image and region, --seed, default
+   0x1426, non-zero): the harness changes 1-4 bytes or truncates after the DCB pointer and after
+   the BIT header of each "image" view, calls every parser and accessor, and counts panics.
+   The report gives attempts and distinct mutated inputs (attempts that left the input
+   unchanged or repeated an earlier mutant of the same image and region are not counted).
+   No panic is not semantic correctness: mutated inputs have no reference. A run repeats
    exactly for the same corpus, seed and count.
+
+Staging: the views are written to a new run-<pid>-* directory under a private per-user
+directory ($XDG_RUNTIME_DIR/vbios-corpus-check, else <tmp>/vbios-corpus-check-<uid>; mode
+0700, owned by the user, or the tool stops). It is removed on normal exit, on an exception,
+on SIGINT, SIGTERM and SIGHUP. SIGKILL, a crash of the interpreter or a power loss leaves the
+copies on disk; each run first removes run directories in that directory whose process is
+gone. $XDG_RUNTIME_DIR is also emptied at logout.
 
 Exit status: 0 done (whatever the findings), 2 bad arguments or the harness failed.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 import re
+import shutil
+import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -65,7 +103,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FILE = 64 << 20
-FLASH = 0x40000          # the GM107 PROM window wraps here
+FLASH = 0x40000          # one copy of the flash content in the synthetic PROM view
 WINDOW = 0x80000         # GM107 PROM window size
 CATEGORIES = ("agree", "semantic-discrepancy", "parse-failure", "unsupported-format", "no-reference")
 CHECKS = ("dcb", "ccb", "bit", "perf", "isbn")
@@ -74,6 +112,7 @@ PARSER_CHECKS = ("dcb", "ccb", "bit", "perf")
 # reserved bits there, and no consumer reads links for these types. Not compared.
 NO_LINKS = (0, 8)
 CCB_SLOTS = 16           # BoardDisplayInfo::i2c_ports
+PROM_PROV = {True: "synthetic (one GM107 board's layout)", False: "synthetic (GM107 layout, other family)"}
 # PCI device id ranges by public id lists; an inference, reported as such.
 FAMILIES = ((0x0090, 0x009f, "G70"), (0x0290, 0x029f, "G71"), (0x0400, 0x042f, "G84/G86"),
             (0x0600, 0x062f, "G92"), (0x0640, 0x065f, "G96"), (0x05e0, 0x05ff, "GT200"),
@@ -90,6 +129,11 @@ PERF_FIELDS = {2: {"perf": 0x00, "memory_clock": 0x04, "voltage": 0x0c, "thermal
                1: {"perf": 0x00, "memory_clock": 0x04, "voltage": 0x10, "thermal": 0x0c}}
 
 
+# Every read of a field from untrusted bytes goes through these: None when the field does not fit.
+def u8(b, o):
+    return b[o] if 0 <= o < len(b) else None
+
+
 def u16(b, o):
     return struct.unpack_from("<H", b, o)[0] if 0 <= o and o + 2 <= len(b) else None
 
@@ -100,25 +144,39 @@ def u32(b, o):
 
 # ---------------------------------------------------------------- inventory
 
-def nvidia_image_offset(b):
-    """Offset of the first PCI ROM image with vendor 10de, or None."""
-    o = 0
-    while True:
-        o = b.find(b"\x55\xaa", o)
-        if o < 0:
-            return None
+def nvidia_image(b):
+    """(offset, device id) of the first complete PCI ROM header with vendor 10de, or None."""
+    o = b.find(b"\x55\xaa")
+    while o >= 0:
         p = u16(b, o + 0x18)
         if p is not None and b[o + p:o + p + 4] == b"PCIR" and u16(b, o + p + 4) == 0x10de:
-            return o
-        o += 1
+            device = u16(b, o + p + 6)
+            if device is not None:
+                return o, device
+        o = b.find(b"\x55\xaa", o + 1)
+    return None
 
 
 def family(device):
     return next((f for lo, hi, f in FAMILIES if lo <= device <= hi), "unknown")
 
 
+def read_regular(p):
+    """The bytes of regular file `p` from one read, or None (not regular, unreadable, over 64 MiB)."""
+    try:
+        with open(os.open(p, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            b = f.read(MAX_FILE + 1)
+    except OSError:
+        return None
+    return b if len(b) <= MAX_FILE else None
+
+
 def inventory(args):
-    """{sha256: record} for the VBIOS images found under `args`; and the skipped files."""
+    """{sha256: record} for the VBIOS images found under `args`; and the skipped files.
+
+    Each record keeps the bytes that were hashed under "_bytes"; everything later uses them."""
     paths = []
     for a in args:
         if os.path.isdir(a):
@@ -129,23 +187,22 @@ def inventory(args):
             paths.append(a)
     images, skipped = {}, Counter()
     for p in paths:
-        if not os.path.isfile(p) or os.path.getsize(p) > MAX_FILE:
-            skipped["not a file or over 64 MiB"] += 1
+        b = read_regular(p)
+        if b is None:
+            skipped["not a regular file, unreadable or over 64 MiB"] += 1
             continue
-        b = Path(p).read_bytes()
-        base = nvidia_image_offset(b)
-        if base is None:
+        found = nvidia_image(b)
+        if found is None:
             skipped["no PCI ROM image with vendor 10de"] += 1
             continue
         sha = hashlib.sha256(b).hexdigest()
         if sha in images:
             images[sha]["paths"].append(p)
             continue
-        pcir = base + u16(b, base + 0x18)
-        device = u16(b, pcir + 6)
+        base, device = found
         kind = "image-at-0" if base == 0 else ("raw-ifr" if b[:4] == b"NVGI" else "other-prefix")
         images[sha] = {"sha256": sha, "size": len(b), "paths": [p], "prefix": base, "file_kind": kind,
-                       "device": f"10de:{device:04x}", "family_inferred": family(device)}
+                       "device": f"10de:{device:04x}", "family_inferred": family(device), "_bytes": b}
     return images, skipped
 
 
@@ -157,17 +214,36 @@ def manifest_hash(images):
 # ---------------------------------------------------------------- representations
 
 def views(rec, b):
-    """[(name, image_base_in_view, provenance, bytes)] for one file."""
+    """[(name, image_bases_in_view, provenance, bytes)] for one file."""
     pre = rec["prefix"]
     if not pre:
-        return [("image", 0, "as stored", b)]
-    out = [("image", 0, "synthetic (prefix removed)", b[pre:]),
-           ("raw-file", pre, f"as stored ({rec['file_kind']})", b)]
+        return [("image", (0,), "as stored", b)]
+    out = [("image", (0,), "synthetic (prefix removed)", b[pre:]),
+           ("raw-file", (pre,), f"as stored ({rec['file_kind']})", b)]
     if len(b) <= FLASH:
-        flash = b + b"\xff" * (FLASH - len(b))
-        prov = "observed (GM107)" if rec["family_inferred"] == "GM107" else "synthetic"
-        out.append(("prom-rotated", 0, prov, (flash[pre:] + flash[:pre]) * (WINDOW // FLASH)))
+        flash = (b + b"\xff" * (FLASH - len(b))) * (WINDOW // FLASH)
+        out.append(("prom-rotated", (0, FLASH), PROM_PROV[rec["family_inferred"] == "GM107"],
+                    flash[pre:] + b"\xff" * pre))
     return out
+
+
+def to_image(view, off):
+    """Image-frame offset of view-frame offset `off`, or None outside every image copy of the view."""
+    for base in view["image_bases"]:
+        if base <= off < base + view["image_bytes"]:
+            return off - base
+    return None
+
+
+def envy_frame(t, rec):
+    """Frame of the offsets in envytools text `t`: "image", "file" (prefixed file as stored) or None."""
+    m = re.search(r"^BIOS size 0x[0-9a-f]+ \[orig: 0x([0-9a-f]+)\]", t, re.MULTILINE)
+    n = int(m.group(1), 16) if m else None
+    if n == rec["size"] - rec["prefix"]:
+        return "image"
+    if n == rec["size"]:
+        return "file"
+    return None
 
 
 # ---------------------------------------------------------------- references
@@ -177,8 +253,8 @@ def spec_ccb(img):
     dcb = u16(img, 0x36)
     if not dcb or u32(img, dcb + 6) != 0x4edcbdcb:
         return "no DCB 4.x header"
-    dver, ccb = img[dcb], u16(img, dcb + 4)
-    if not ccb or ccb + 4 > len(img):
+    dver, ccb = u8(img, dcb), u16(img, dcb + 4)
+    if not ccb or u32(img, ccb) is None:
         return "no CCB"
     ver, hl, cnt, sz = img[ccb:ccb + 4]
     if ver not in (0x40, 0x41):
@@ -203,8 +279,8 @@ def envy_dcb(t):
     if not m:
         return None
     ev = []
-    for idx, rest in re.findall(r"^DCB (\d+): (.*)$", t, re.MULTILINE):
-        ty = int(re.match(r"type (\d+)", rest).group(1))
+    for idx, ty, rest in re.findall(r"^DCB (\d+): type (\d+)(.*)$", t, re.MULTILINE):
+        ty = int(ty)
         if ty == 14:
             break
         e = {"type": ty}
@@ -247,19 +323,26 @@ def isbn(img):
             return "no 0x70 image"
         hr = u16(img, off + 0x18)
         h = off + (hr or 0)
-        if hr is None or img[h:h + 4] not in (b"PCIR", b"NPDS", b"RGIS") or h + 0x18 > len(img):
+        if hr is None or img[h:h + 4] not in (b"PCIR", b"NPDS", b"RGIS"):
             return "no 0x70 image"
-        blocks, last, code = u16(img, h + 0x10), img[h + 0x15] >> 7, img[h + 0x14]
-        pl = u16(img, h + 0xa)
+        if u16(img, h + 0x16) is None:              # the 0x18-byte data structure
+            return "malformed (data structure ends in the file)"
+        pl, blocks, code, last = u16(img, h + 0xa), u16(img, h + 0x10), img[h + 0x14], img[h + 0x15] >> 7
         npde = h + ((pl + 0xf) & ~0xf)
         if img[npde:npde + 4] == b"NPDE":
-            blocks = u16(img, npde + 8)
-            if u16(img, npde + 4) >= 0x101 and img[npde + 6] >= 0x0b:
-                last = img[npde + 0xa] >> 7
+            ver, hlen, blocks = u16(img, npde + 4), u8(img, npde + 6), u16(img, npde + 8)
+            if blocks is None:
+                return "malformed (NPDE ends in the file)"
+            if ver >= 0x101 and hlen >= 0x0b:
+                ind = u8(img, npde + 0xa)
+                if ind is None:
+                    return "malformed (NPDE ends in the file)"
+                last = ind >> 7
         if code == 0x70:
             for r in (h + pl, off + (u16(img, off + 0x16) or 0)):
                 if img[r:r + 4] == b"ISBN":
-                    return "ISBN " + img[r + 10:r + 12].decode("latin-1")
+                    kind = img[r + 10:r + 12]
+                    return "ISBN " + kind.decode("latin-1") if len(kind) == 2 else "malformed (ISBN record ends in the file)"
             return "0x70 image without ISBN"
         if last or not blocks:
             return "no 0x70 image"
@@ -316,15 +399,18 @@ def cmp_ccb(p, spec):
     return ("semantic-discrepancy" if iss else "agree"), iss
 
 
-def cmp_bit(p, envy, base):
+def cmp_bit(p, envy, view, ref_shift=0):
+    """BIT offsets compared in the image frame; `ref_shift` = image start in the envytools text's frame."""
     if envy is None:
         return "unsupported-format", ["envytools found no BIT"]
     b = p["bit"]
     if b.get("offset") in (None, "PANIC"):
         return "parse-failure", [f"locate_validated returned {b.get('offset')}"]
     iss = []
-    if b["offset"] != base + envy["offset"]:
-        iss.append(f"BIT offset: envytools {envy['offset']:#x} (+{base:#x} in this view), parser {b['offset']:#x}")
+    want, got = envy["offset"] - ref_shift, to_image(view, b["offset"])
+    if got != want:
+        iss.append(f"BIT image offset: envytools {want:#x} (text {envy['offset']:#x}), "
+                   f"parser {'outside the image' if got is None else hex(got)} (view {b['offset']:#x})")
     got = [tuple(t) for t in b["tokens"]]
     want = [(i, v, sz, ptr) for i, v, ptr, sz in envy["tokens"]]
     if got != want:
@@ -348,6 +434,90 @@ def cmp_perf(p, envy):
     return ("semantic-discrepancy" if iss else "agree"), iss
 
 
+def compare(c, p, v, rec, t, frame, ed, eb, spec):
+    """(category, issues) of check `c` on parser output `p` for view `v`."""
+    if p is None:
+        return "no-reference", ["no parser output for this view"]
+    if c == "ccb":
+        return cmp_ccb(p, spec)
+    if t is None:
+        return "no-reference", ["no envytools text"]
+    if frame is None:
+        return "no-reference", [(f"envytools text is of another length than the image "
+                                 f"({rec['size'] - rec['prefix']:#x}) and the file ({rec['size']:#x})")]
+    shift = rec["prefix"] if frame == "file" else 0
+    if c == "bit":
+        return cmp_bit(p, eb, v, shift)
+    if shift:
+        return "no-reference", [("envytools text made on the prefixed file: it reads the DCB pointer and "
+                                 "the 'P' pointers in file coordinates; make it from the image")]
+    return cmp_dcb(p, ed) if c == "dcb" else cmp_perf(p, eb)
+
+
+# ---------------------------------------------------------------- staging
+
+RUN_DIR = re.compile(r"run-(\d+)-[A-Za-z0-9_]+")
+
+
+def staging_root():
+    """The private per-user directory under which views are staged (created 0700 if missing)."""
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    root = Path(xdg, "vbios-corpus-check") if xdg else Path(tempfile.gettempdir(), f"vbios-corpus-check-{os.getuid()}")
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(root, 0o700)
+    st = os.lstat(root)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise OSError(f"{root} is not a directory of this user with mode 0700")
+    return root
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def reclaim_stale(root):
+    """Removes run-<pid>-* directories of `root` owned by this user whose process is gone; their count."""
+    n = 0
+    for e in root.iterdir():
+        m = RUN_DIR.fullmatch(e.name)
+        if not m or pid_alive(int(m.group(1))):
+            continue
+        st = os.lstat(e)
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid():
+            shutil.rmtree(e, ignore_errors=True)
+            n += 1
+    return n
+
+
+@contextlib.contextmanager
+def staging():
+    """A new private run directory, removed on exit, exception, SIGINT, SIGTERM and SIGHUP."""
+    root = staging_root()
+    reclaimed = reclaim_stale(root)
+    if reclaimed:
+        print(f"removed {reclaimed} staging directories left by interrupted runs", file=sys.stderr)
+    d = Path(tempfile.mkdtemp(prefix=f"run-{os.getpid()}-", dir=root))
+
+    def stop(sig, _frame):
+        raise SystemExit(128 + sig)
+    old = {}
+    try:
+        for s in (signal.SIGTERM, signal.SIGHUP):
+            with contextlib.suppress(ValueError):      # not the main thread: no handler
+                old[s] = signal.signal(s, stop)
+        yield d
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+        shutil.rmtree(d, ignore_errors=True)
+
+
 # ---------------------------------------------------------------- harness
 
 def run_harness(tree, listfile, outfile, fuzzlist, fuzzout, fuzz, seed):
@@ -362,6 +532,27 @@ def run_harness(tree, listfile, outfile, fuzzlist, fuzzout, fuzz, seed):
     subprocess.run(cmd + ["--exact", "vbios_corpus"], cwd=tree, check=True, stdout=sys.stderr, env=env)
 
 
+def fuzz_summary(fz, seed, per, images):
+    """The report's "fuzz" object from the harness's mutation output."""
+    return {"seed": f"{seed:#x}", "attempts_per_image_and_region": per, "images": images,
+            "attempts": dict(zip(("dcb", "bit"), fz["attempts"])),
+            "distinct_mutated_inputs": dict(zip(("dcb", "bit"), fz["distinct"])), "panics": fz["panics"]}
+
+
+def parse_seed(s):
+    v = int(s, 0)
+    if not 0 < v < 1 << 64:
+        raise argparse.ArgumentTypeError("the xorshift64 seed must be in 1..2^64-1 (0 never changes state)")
+    return v
+
+
+def parse_count(s):
+    v = int(s, 0)
+    if v < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return v
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("inputs", nargs="+", help="VBIOS files or directories (searched recursively)")
@@ -370,8 +561,8 @@ def main(argv=None):
     ap.add_argument("--tree", default=str(ROOT), help="source tree whose parsers are run (default: this one)")
     ap.add_argument("--parser-jsonl", help="use this harness output instead of running cargo")
     ap.add_argument("--no-parser", action="store_true", help="run no parser (only inventory and isbn)")
-    ap.add_argument("--fuzz", type=int, default=3000, help="mutations per image and region; 0 = none")
-    ap.add_argument("--seed", type=lambda s: int(s, 0), default=0x1426)
+    ap.add_argument("--fuzz", type=parse_count, default=3000, help="mutation attempts per image and region; 0 = none")
+    ap.add_argument("--seed", type=parse_seed, default=0x1426, help="non-zero xorshift64 seed")
     ap.add_argument("--json", help="write the full report here")
     ap.add_argument("--no-paths", action="store_true", help="leave file paths out of the report")
     a = ap.parse_args(argv)
@@ -384,56 +575,54 @@ def main(argv=None):
     if not images:
         ap.error("no VBIOS image found")
     order = sorted(images)
+    data = {sha: images[sha].pop("_bytes") for sha in order}
+    staged = {}
+    for sha in order:
+        rec = images[sha]
+        rec["views"] = []
+        for name, bases, prov, vb in views(rec, data[sha]):
+            key = f"{sha[:16]}.{name}"
+            rec["views"].append({"view": name, "image_bases": list(bases), "image_bytes": rec["size"] - rec["prefix"],
+                                 "provenance": prov, "bytes": len(vb), "key": key})
+            staged[key] = vb
     parser, fuzz = {}, None
-    want_parser = any(c in PARSER_CHECKS for c in checks)
-    with tempfile.TemporaryDirectory(prefix="vbios-views-") as tmp:
-        os.chmod(tmp, 0o700)
-        vlist, flist = [], []
-        for sha in order:
-            rec = images[sha]
-            b = Path(rec["paths"][0]).read_bytes()
-            rec["views"] = []
-            for name, base, prov, data in views(rec, b):
-                key = f"{sha[:16]}.{name}"
-                rec["views"].append({"view": name, "image_base": base, "provenance": prov, "bytes": len(data), "key": key})
-                if want_parser and not a.parser_jsonl:
-                    vp = Path(tmp) / key
-                    vp.write_bytes(data)
-                    vlist.append(f"{key} {vp}\n")
-                    if name == "image":
-                        flist.append(f"{key} {vp}\n")
-            img = b[rec["prefix"]:]
-            rec["_img"] = img
-        if want_parser:
-            if a.parser_jsonl:
-                src = Path(a.parser_jsonl).read_text()
-            else:
-                (Path(tmp) / "list").write_text("".join(vlist))
-                (Path(tmp) / "fuzzlist").write_text("".join(flist))
-                try:
-                    run_harness(a.tree, Path(tmp) / "list", Path(tmp) / "out.jsonl", Path(tmp) / "fuzzlist",
-                                Path(tmp) / "fuzz.json", a.fuzz, a.seed)
-                except (OSError, subprocess.CalledProcessError) as e:
-                    print(f"harness failed: {e}", file=sys.stderr)
-                    return 2
-                src = (Path(tmp) / "out.jsonl").read_text()
-                if a.fuzz:
-                    fz = json.loads((Path(tmp) / "fuzz.json").read_text())
-                    fuzz = {"seed": f"{a.seed:#x}", "per_image_and_region": a.fuzz, "images": len(flist),
-                            "runs_dcb": fz["runs"][0], "runs_bit": fz["runs"][1], "panics": fz["panics"]}
-            for line in src.splitlines():
-                if line.strip():
-                    r = json.loads(line)
-                    parser[r.pop("key")] = r
+    if any(c in PARSER_CHECKS for c in checks):
+        if a.parser_jsonl:
+            src = Path(a.parser_jsonl).read_text()
+        else:
+            try:
+                with staging() as tmp:
+                    for key, vb in staged.items():
+                        (tmp / key).write_bytes(vb)
+                    (tmp / "list").write_text("".join(f"{k} {tmp / k}\n" for k in staged))
+                    image_keys = [k for k in staged if k.endswith(".image")]
+                    (tmp / "fuzzlist").write_text("".join(f"{k} {tmp / k}\n" for k in image_keys))
+                    run_harness(a.tree, tmp / "list", tmp / "out.jsonl", tmp / "fuzzlist", tmp / "fuzz.json",
+                                a.fuzz, a.seed)
+                    src = (tmp / "out.jsonl").read_text()
+                    if a.fuzz:
+                        fuzz = fuzz_summary(json.loads((tmp / "fuzz.json").read_text()), a.seed, a.fuzz,
+                                            len(image_keys))
+            except (OSError, subprocess.CalledProcessError) as e:
+                print(f"harness failed: {e}", file=sys.stderr)
+                return 2
+        for line in src.splitlines():
+            if line.strip():
+                r = json.loads(line)
+                parser[r.pop("key")] = r
+    del staged
     # ---- compare
     summary = {c: {} for c in checks}
     for sha in order:
         rec = images[sha]
-        img = rec.pop("_img")
-        t = None
+        img = data[sha][rec["prefix"]:]
+        t = frame = None
         if a.envytools_dir:
             ep = Path(a.envytools_dir) / (f"{sha[:16]}.txt")
             t = ep.read_text(errors="replace") if ep.exists() else None
+        if t is not None:
+            frame = envy_frame(t, rec)
+            rec["envytools_frame"] = frame
         ed, eb = (envy_dcb(t), envy_bit(t)) if t is not None else (None, None)
         spec = spec_ccb(img) if "ccb" in checks else None
         if isinstance(spec, tuple):
@@ -446,18 +635,7 @@ def main(argv=None):
         for v in rec["views"]:
             p = parser.get(v["key"])
             for c in (c for c in checks if c in PARSER_CHECKS):
-                if p is None:
-                    cat, iss = "no-reference", ["no parser output for this view"]
-                elif c != "ccb" and t is None:
-                    cat, iss = "no-reference", ["no envytools text"]
-                elif c == "dcb":
-                    cat, iss = cmp_dcb(p, ed)
-                elif c == "ccb":
-                    cat, iss = cmp_ccb(p, spec)
-                elif c == "bit":
-                    cat, iss = cmp_bit(p, eb, v["image_base"])
-                else:
-                    cat, iss = cmp_perf(p, eb)
+                cat, iss = compare(c, p, v, rec, t, frame, ed, eb, spec)
                 v.setdefault("results", {})[c] = {"category": cat, "issues": iss}
                 key = f"{v['view']}/{v['provenance']}"
                 if c == "ccb" and isinstance(spec, tuple):
@@ -471,13 +649,14 @@ def main(argv=None):
     # ---- report
     kinds = Counter(images[s]["file_kind"] for s in order)
     fams = Counter(images[s]["family_inferred"] for s in order)
-    report = {"tool": "vbios_corpus_check", "format": 1, "checks": checks,
+    report = {"tool": "vbios_corpus_check", "format": 2, "checks": checks,
               "corpus": {"images": len(order), "manifest_sha256": manifest_hash(images),
                          "file_kinds": dict(sorted(kinds.items())), "families_inferred": dict(sorted(fams.items())),
                          "skipped_files": dict(sorted(skipped.items()))},
               "summary": summary, "fuzz": fuzz, "images": [images[s] for s in order]}
     if a.json:
         Path(a.json).write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
+
     def counts(pairs):
         return ", ".join(f"{k} {n}" for k, n in pairs if n)
 
@@ -487,10 +666,12 @@ def main(argv=None):
         print(f"  skipped: {counts(sorted(skipped.items()))}")
     for c in checks:
         for view, row in sorted(summary[c].items()):
-            print(f"{c:<5} {view:<43} {row if c == 'isbn' else counts(row.items())}")
+            print(f"{c:<5} {view:<52} {row if c == 'isbn' else counts(row.items())}")
     if fuzz:
-        print(f"fuzz: seed {fuzz['seed']}, {fuzz['runs_dcb']}+{fuzz['runs_bit']} mutated inputs (DCB, BIT) "
-              f"over {fuzz['images']} images, {len(fuzz['panics'])} panics")
+        at, di = fuzz["attempts"], fuzz["distinct_mutated_inputs"]
+        print(f"fuzz: seed {fuzz['seed']}, {at['dcb']}+{at['bit']} attempts (DCB, BIT region) over {fuzz['images']} "
+              f"images, {di['dcb']}+{di['bit']} distinct mutated inputs, {len(fuzz['panics'])} panics "
+              f"(no panic is not semantic correctness)")
     return 0
 
 

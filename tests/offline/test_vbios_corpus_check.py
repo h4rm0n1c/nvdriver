@@ -3,11 +3,17 @@ import contextlib
 import hashlib
 import io
 import json
+import os
+import random
+import signal
+import stat
 import struct
+import subprocess
 import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -68,6 +74,12 @@ CONN 0: type 0x30 [DVI_I] tag 0 HPD_0
 """
 
 
+def envy_text(data):
+    """ENVY as `nvbios` prints it for the PCI image of `data` (image frame)."""
+    n = len(data) - vcc.nvidia_image(data)[0]
+    return f"BIOS size 0x{n:x} [orig: 0x{n:x}], 2 valid parts:\n\n" + ENVY
+
+
 def parsed(base=0, ok=True, pmgr0=0, links_crt=0):
     """What the harness prints for `image()` seen with its image at `base`."""
     out = [{"type": 2, "i2c": 0, "heads": 3, "conn": 0, "bus": 0, "loc": 0, "or": 1, "links": 3,
@@ -93,7 +105,7 @@ class CorpusCheckTests(unittest.TestCase):
         envy = Path(tmp) / "envy"
         envy.mkdir()
         for data in files.values():
-            (envy / (hashlib.sha256(data).hexdigest()[:16] + ".txt")).write_text(ENVY)
+            (envy / (hashlib.sha256(data).hexdigest()[:16] + ".txt")).write_text(envy_text(data))
         return d, envy
 
     def run_tool(self, *args):
@@ -126,19 +138,56 @@ class CorpusCheckTests(unittest.TestCase):
         img = image()
         raw = nvflash(img)
         rec = {"prefix": 0x600, "family_inferred": "GM107", "file_kind": "raw-ifr"}
-        v = {n: (base, prov, data) for n, base, prov, data in vcc.views(rec, raw)}
+        v = {n: (bases, prov, data) for n, bases, prov, data in vcc.views(rec, raw)}
         self.assertEqual(set(v), {"image", "raw-file", "prom-rotated"})
         self.assertEqual(v["image"][2], img)
-        self.assertEqual(v["raw-file"][:2], (0x600, "as stored (raw-ifr)"))
-        base, prov, rot = v["prom-rotated"]
-        self.assertEqual((base, prov, len(rot)), (0, "observed (GM107)", 0x80000))
+        self.assertEqual(v["raw-file"][:2], ((0x600,), "as stored (raw-ifr)"))
+        bases, prov, rot = v["prom-rotated"]
+        self.assertEqual((bases, prov, len(rot)), ((0, 0x40000), "synthetic (one GM107 board's layout)", 0x80000))
+        # the reads of the one GM107 board (#1426): 55 AA at 0, NVGI at 0x3fa00, 55 AA at 0x40000,
+        # 0xffffffff at 0x7fa00; not a 256 KiB mirror
         self.assertEqual(rot[:len(img)], img)
-        self.assertEqual(rot[0x3fa00:0x3fa04], b"NVGI")           # the GM107 observation
-        self.assertEqual(rot[0x40000:0x80000], rot[:0x40000])
+        self.assertEqual(rot[0x3fa00:0x3fa04], b"NVGI")
+        self.assertEqual(rot[0x40000:0x40000 + len(img)], img)
+        self.assertEqual(rot[0x7fa00:0x7fa04], b"\xff" * 4)
+        self.assertNotEqual(rot[0x40000:], rot[:0x40000])
         rec["family_inferred"] = "GM206"
-        self.assertEqual({n: p for n, _, p, _ in vcc.views(rec, raw)}["prom-rotated"], "synthetic")
+        self.assertEqual({n: p for n, _, p, _ in vcc.views(rec, raw)}["prom-rotated"],
+                         "synthetic (GM107 layout, other family)")
         self.assertNotIn("prom-rotated", [n for n, *_ in vcc.views(rec, raw + bytes(0x40000))])
         self.assertEqual([n for n, *_ in vcc.views({"prefix": 0}, img)], ["image"])
+
+    def test_coordinate_frames(self):
+        img, raw = image(), nvflash(image())
+        rec = {"prefix": 0x600, "size": len(raw), "family_inferred": "GM107", "file_kind": "raw-ifr"}
+        vs = {n: {"image_bases": list(b), "image_bytes": len(img)} for n, b, _, _ in vcc.views(rec, raw)}
+        self.assertEqual(vcc.to_image(vs["raw-file"], 0x700), 0x100)
+        self.assertIsNone(vcc.to_image(vs["raw-file"], 0x100))                  # inside the IFR
+        self.assertEqual(vcc.to_image(vs["prom-rotated"], 0x40100), 0x100)      # second copy
+        self.assertIsNone(vcc.to_image(vs["prom-rotated"], 0x3fa00))
+        # what envytools nvbios prints for the image and for the prefixed file as stored
+        on_image = ENVY.replace("BIT table at", f"BIOS size 0x{len(img):x} [orig: 0x{len(img):x}], 2 valid parts:\nBIT table at")
+        on_file = (f"BIOS size 0x{len(raw):x} [orig: 0x{len(raw):x}], 0 valid parts:\n"
+                   "BIT table at 0x0700 version 1.0\nBIT table 'P' version 2 at 0x0200 length 0x0068\n")
+        self.assertEqual(vcc.envy_frame(on_image, rec), "image")
+        self.assertEqual(vcc.envy_frame(on_file, rec), "file")
+        self.assertIsNone(vcc.envy_frame("BIOS size 0x10 [orig: 0x10], 0 valid parts:\n", rec))
+        self.assertIsNone(vcc.envy_frame(ENVY, rec))                            # no size line
+        self.assertEqual(vcc.envy_frame(on_image, {"prefix": 0, "size": len(img)}), "image")
+        e_img, e_file = vcc.envy_bit(on_image), vcc.envy_bit(on_file)
+        for name, base in (("image", 0), ("raw-file", 0x600), ("prom-rotated", 0)):
+            p = parsed(base=base)
+            self.assertEqual(vcc.cmp_bit(p, e_img, vs[name])[0], "agree", name)
+            self.assertEqual(vcc.cmp_bit(p, e_file, vs[name], 0x600)[0], "agree", name)
+            self.assertEqual(vcc.cmp_bit(p, e_file, vs[name])[0], "semantic-discrepancy", name)
+        self.assertEqual(vcc.cmp_bit(parsed(base=0x40000), e_img, vs["prom-rotated"])[0], "agree")
+        self.assertEqual(vcc.cmp_bit(parsed(base=-0x100), e_img, vs["raw-file"])[1][0],
+                         "BIT image offset: envytools 0x100 (text 0x100), parser outside the image (view 0x0)")
+        d, b = vcc.envy_dcb(on_file), vcc.envy_bit(on_file)
+        for c in ("dcb", "perf"):
+            self.assertEqual(vcc.compare(c, parsed(), vs["image"], rec, on_file, "file", d, b, None)[0], "no-reference")
+        self.assertEqual(vcc.compare("bit", parsed(), vs["image"], rec, on_file, "file", d, b, None)[0], "agree")
+        self.assertEqual(vcc.compare("bit", parsed(), vs["image"], rec, on_file, None, d, b, None)[0], "no-reference")
 
     def test_references(self):
         dver, ver, ent = vcc.spec_ccb(image())
@@ -171,9 +220,10 @@ class CorpusCheckTests(unittest.TestCase):
         self.assertEqual(vcc.cmp_ccb(good, spec)[0], "agree")
         self.assertEqual(vcc.cmp_ccb(parsed(pmgr0=-1), spec)[0], "semantic-discrepancy")
         self.assertEqual(vcc.cmp_ccb(good, "no CCB")[0], "unsupported-format")
-        self.assertEqual(vcc.cmp_bit(good, b, 0)[0], "agree")
-        self.assertEqual(vcc.cmp_bit(parsed(base=0x600), b, 0x600)[0], "agree")
-        self.assertEqual(vcc.cmp_bit(parsed(base=0x600), b, 0)[0], "semantic-discrepancy")
+        at0, at600 = {"image_bases": [0], "image_bytes": len(img)}, {"image_bases": [0x600], "image_bytes": len(img)}
+        self.assertEqual(vcc.cmp_bit(good, b, at0)[0], "agree")
+        self.assertEqual(vcc.cmp_bit(parsed(base=0x600), b, at600)[0], "agree")
+        self.assertEqual(vcc.cmp_bit(parsed(base=0x600), b, at0)[0], "semantic-discrepancy")
         self.assertEqual(vcc.cmp_perf(good, b)[0], "agree")
         bad = parsed()
         bad["bit"]["perf"]["thermal"] = 0x420
@@ -209,10 +259,14 @@ class CorpusCheckTests(unittest.TestCase):
         self.assertEqual(s["dcb"]["image/as stored"]["agree"], 1)
         self.assertEqual(s["dcb"]["image/synthetic (prefix removed)"]["no-reference"], 1)
         self.assertEqual(s["ccb"]["raw-file/as stored (raw-ifr) CCB 0x40"]["parse-failure"], 1)
-        self.assertEqual(s["ccb"]["prom-rotated/observed (GM107) CCB 0x40"]["agree"], 1)
+        self.assertEqual(s["ccb"]["prom-rotated/synthetic (one GM107 board's layout) CCB 0x40"]["agree"], 1)
         self.assertEqual(s["isbn"], {"ISBN BV": 1, "no 0x70 image": 1})
         self.assertNotIn("paths", r["images"][0])
-        self.assertIn("ccb   prom-rotated/observed (GM107) CCB 0x40", text)
+        self.assertEqual(s["bit"]["image/as stored"]["agree"], 1)
+        self.assertEqual(s["perf"]["image/as stored"]["agree"], 1)
+        self.assertEqual(r["images"][0]["envytools_frame"] if "envytools_frame" in r["images"][0]
+                         else r["images"][1]["envytools_frame"], "image")
+        self.assertIn("ccb   prom-rotated/synthetic (one GM107 board's layout) CCB 0x40", text)
 
     def test_bytes_only_run_needs_no_cargo(self):
         with TemporaryDirectory() as tmp:
@@ -220,6 +274,96 @@ class CorpusCheckTests(unittest.TestCase):
             rc, text = self.run_tool(roms, "--no-parser")
         self.assertEqual(rc, 0)
         self.assertIn("isbn  ISBN BV", text)
+
+    def test_malformed_inputs(self):
+        # the two reported cases: PCIR vendor present but device word cut off; NPDE signature only
+        b = bytearray(32)
+        b[0:2] = b"\x55\xaa"
+        struct.pack_into("<H", b, 0x18, 0x1a)
+        struct.pack_into("<4sH", b, 0x1a, b"PCIR", 0x10de)
+        self.assertIsNone(vcc.nvidia_image(bytes(b)))
+        self.assertEqual(vcc.nvidia_image(b"\x55\xaa" + bytes(0x3e) + image()), (0x40, 0x1380))   # a later one is kept
+        b = bytearray(62)
+        b[0:2] = b"\x55\xaa"
+        struct.pack_into("<H", b, 0x18, 0x1a)
+        struct.pack_into("<4sHHHH", b, 0x1a, b"PCIR", 0x10de, 0x1380, 0, 0x20)
+        b[0x3a:0x3e] = b"NPDE"
+        self.assertEqual(vcc.isbn(bytes(b)), "malformed (NPDE ends in the file)")
+        # every truncation and seeded byte changes of both file kinds, through every reader of bytes
+        rnd = random.Random(0x1426)
+        for whole in (image(), nvflash(image())):
+            mutants = [whole[:n] for n in range(len(whole) + 1)]
+            for _ in range(3000):
+                m = bytearray(whole)
+                for _ in range(rnd.randint(1, 4)):
+                    m[rnd.randrange(len(m))] = rnd.randrange(256)
+                mutants.append(bytes(m))
+            for m in mutants:
+                found = vcc.nvidia_image(m)
+                if found is None:
+                    continue
+                rec = {"prefix": found[0], "size": len(m), "family_inferred": "GM107", "file_kind": "raw-ifr"}
+                img = m[found[0]:]
+                vcc.views(rec, m)
+                vcc.spec_ccb(img)
+                self.assertIsInstance(vcc.isbn(img), str)
+        # envytools text cut at every character
+        t = envy_text(image())
+        for n in range(len(t) + 1):
+            vcc.envy_dcb(t[:n])
+            vcc.envy_bit(t[:n])
+            vcc.envy_frame(t[:n], {"prefix": 0, "size": len(image())})
+        self.assertEqual(vcc.envy_dcb("DCB table at 0x10 version 4.0\nDCB 0: garbage\n")["entries"], [])
+
+    def test_identity_views_and_references_come_from_one_read(self):
+        with TemporaryDirectory() as tmp:
+            roms, _ = self.corpus(tmp, {"a.rom": image(isbn=b"BV")})
+            path, real = roms / "a.rom", vcc.inventory
+
+            def replaced_after_hashing(args):
+                found = real(args)
+                path.write_bytes(image(isbn=b"RI"))
+                return found
+            rep = Path(tmp) / "r.json"
+            with mock.patch.object(vcc, "inventory", replaced_after_hashing):
+                self.assertEqual(self.run_tool(roms, "--no-parser", "--json", rep)[0], 0)
+            r = json.loads(rep.read_text())["images"][0]
+        self.assertEqual((r["sha256"], r["results"]["isbn"]), (hashlib.sha256(image(isbn=b"BV")).hexdigest(), "ISBN BV"))
+
+    def test_seed_and_count_arguments(self):
+        with TemporaryDirectory() as tmp:
+            roms, _ = self.corpus(tmp, {"a.rom": image()})
+            for bad in (["--seed", "0"], ["--seed", hex(1 << 64)], ["--fuzz", "-1"]):
+                with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+                    self.run_tool(roms, "--no-parser", *bad)
+                self.assertEqual(e.exception.code, 2, bad)
+        f = vcc.fuzz_summary({"attempts": [6000, 6000], "distinct": [5100, 4900], "panics": []}, 0x1426, 3000, 2)
+        self.assertEqual((f["attempts"], f["distinct_mutated_inputs"]), ({"dcb": 6000, "bit": 6000}, {"dcb": 5100, "bit": 4900}))
+
+    def test_staging_is_private_cleaned_and_reclaimed(self):
+        with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
+            root = vcc.staging_root()
+            self.assertEqual(stat.S_IMODE(os.lstat(root).st_mode), 0o700)
+            dead = subprocess.Popen([sys.executable, "-c", "pass"])
+            dead.wait()
+            for name in (f"run-{dead.pid}-stale", f"run-{os.getpid()}-live", "other"):
+                (root / name).mkdir()
+                (root / name / "view").write_bytes(b"x")
+            with self.assertRaises(RuntimeError), vcc.staging() as d:
+                (d / "view").write_bytes(b"x")
+                raise RuntimeError
+            self.assertEqual(sorted(e.name for e in root.iterdir()), ["other", f"run-{os.getpid()}-live"])
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                code = ("import os, signal, sys; sys.path.insert(0, sys.argv[1]); import vbios_corpus_check as v\n"
+                        "with v.staging() as d:\n    (d / 'view').write_bytes(b'x'); print(d, flush=True)\n"
+                        "    os.kill(os.getpid(), int(sys.argv[2])); signal.pause()\n")
+                r = subprocess.run([sys.executable, "-c", code, str(ROOT / "tools"), str(int(sig))],
+                                   check=False, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertFalse(Path(r.stdout.strip()).exists(), sig)
+            os.chmod(root, 0o755)
+            with self.assertRaises(OSError):
+                vcc.staging_root()
 
 
 if __name__ == "__main__":

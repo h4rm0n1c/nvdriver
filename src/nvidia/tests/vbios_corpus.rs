@@ -12,6 +12,7 @@ use nv_rs_core::gpu::rom_bit::{
     find_bit_token, locate_validated, parse_bit_header, parse_bit_perf_ptrs, read_bit_token,
     BitTokenId,
 };
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -230,23 +231,85 @@ fn vbios_corpus() {
     std::fs::write(out, text).expect("write NV_RS_VBIOS_CORPUS_OUT");
 }
 
+/// xorshift64. State 0 maps to 0 for ever, so a zero seed is refused.
+struct Xorshift64(u64);
+
+impl Xorshift64 {
+    fn new(seed: u64) -> Self {
+        assert_ne!(
+            seed, 0,
+            "xorshift64 needs a non-zero seed (NV_RS_VBIOS_CORPUS_SEED)"
+        );
+        Self(seed)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+/// Mutations stay in `base..base + SPAN` (truncations) and `base..base + 0x300` (byte changes).
+const SPAN: usize = 0x400;
+
+/// Attempts, distinct mutated inputs and panicking attempts for one image and region.
+#[derive(Default)]
+struct Tally {
+    attempts: u64,
+    distinct: u64,
+    panics: Vec<u64>,
+}
+
+/// `count` mutation attempts after `base` in `img`, each passed to `exercise`. A mutant equals
+/// `img` outside `base..base + SPAN`, so its length and the bytes there identify it exactly; an
+/// attempt that leaves `img` unchanged or repeats an earlier mutant is not counted as distinct.
+fn mutate_region(img: &[u8], base: usize, count: u64, rnd: &mut Xorshift64) -> Tally {
+    let ident = |m: &[u8]| {
+        let (lo, hi) = (base.min(m.len()), (base + SPAN).min(m.len()));
+        (m.len(), m[lo..hi].to_vec())
+    };
+    let unchanged = ident(img);
+    let mut seen = HashSet::new();
+    let mut t = Tally::default();
+    for n in 0..count {
+        let mut m = img.to_vec();
+        if n % 10 == 0 {
+            let cut = base + (rnd.next() as usize % SPAN);
+            m.truncate(cut.min(m.len()));
+        } else {
+            for _ in 0..1 + rnd.next() as usize % 4 {
+                let o = base + (rnd.next() as usize % 0x300);
+                if o < m.len() {
+                    m[o] = rnd.next() as u8;
+                }
+            }
+        }
+        t.attempts += 1;
+        let id = ident(&m);
+        if id != unchanged && seen.insert(id) {
+            t.distinct += 1;
+        }
+        if catch_unwind(AssertUnwindSafe(|| exercise(&m))).is_err() {
+            t.panics.push(n);
+        }
+    }
+    t
+}
+
 /// Byte changes and truncations after the DCB pointer (the scheme of the #1426 corpus check)
-/// and in the BIT directory. xorshift64 with `NV_RS_VBIOS_CORPUS_SEED`, so a run repeats.
+/// and in the BIT directory, with `NV_RS_VBIOS_CORPUS_SEED`, so a run repeats. No panic is not
+/// semantic correctness: a mutated input has no reference to compare with.
 #[test]
 #[ignore = "needs NV_RS_VBIOS_CORPUS_LIST (run through tools/vbios_corpus_check.py)"]
 fn vbios_corpus_mutations() {
     let views = corpus_views().expect("NV_RS_VBIOS_CORPUS_LIST not set");
     let out =
         std::env::var("NV_RS_VBIOS_CORPUS_FUZZ_OUT").expect("NV_RS_VBIOS_CORPUS_FUZZ_OUT not set");
-    let mut seed = env_u64("NV_RS_VBIOS_CORPUS_SEED", 0x1426);
+    let mut rnd = Xorshift64::new(env_u64("NV_RS_VBIOS_CORPUS_SEED", 0x1426));
     let per_image = env_u64("NV_RS_VBIOS_CORPUS_MUTATIONS", 3000);
-    let mut rnd = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
-    let (mut runs, mut panics) = ([0u64; 2], String::new());
+    let (mut attempts, mut distinct, mut panics) = ([0u64; 2], [0u64; 2], String::new());
     for (key, path) in views {
         let img = std::fs::read(&path).expect("read view");
         let regions = [
@@ -255,48 +318,31 @@ fn vbios_corpus_mutations() {
         ];
         for (r, base) in regions.into_iter().enumerate() {
             let Some(base) = base else { continue };
-            for n in 0..per_image {
-                let mut m = img.clone();
-                if n % 10 == 0 {
-                    let cut = base + (rnd() as usize % 0x400);
-                    m.truncate(cut.min(m.len()));
-                } else {
-                    for _ in 0..1 + rnd() as usize % 4 {
-                        let o = base + (rnd() as usize % 0x300);
-                        if o < m.len() {
-                            m[o] = rnd() as u8;
-                        }
-                    }
-                }
-                runs[r] += 1;
-                if catch_unwind(AssertUnwindSafe(|| exercise(&m))).is_err() {
-                    let _ = write!(
-                        panics,
-                        "{}\"{key} {} {n}\"",
-                        if panics.is_empty() { "" } else { "," },
-                        ["dcb", "bit"][r]
-                    );
-                }
+            let t = mutate_region(&img, base, per_image, &mut rnd);
+            attempts[r] += t.attempts;
+            distinct[r] += t.distinct;
+            for n in t.panics {
+                let _ = write!(
+                    panics,
+                    "{}\"{key} {} {n}\"",
+                    if panics.is_empty() { "" } else { "," },
+                    ["dcb", "bit"][r]
+                );
             }
         }
     }
     std::fs::write(
         out,
         format!(
-            "{{\"runs\":[{},{}],\"panics\":[{panics}]}}\n",
-            runs[0], runs[1]
+            "{{\"attempts\":[{},{}],\"distinct\":[{},{}],\"panics\":[{panics}]}}\n",
+            attempts[0], attempts[1], distinct[0], distinct[1]
         ),
     )
     .expect("write NV_RS_VBIOS_CORPUS_FUZZ_OUT");
 }
 
-/// The harness itself on inputs that need no corpus: nothing, a header without tables, and
-/// an image whose DCB and BIT pointers lead outside it.
-#[test]
-fn harness_describes_synthetic_inputs() {
-    let empty = describe(&[]);
-    assert!(empty.contains("\"enum\":null"), "{empty}");
-    assert!(empty.contains("\"offset\":null"), "{empty}");
+/// An image with a DCB pointer (0x1f0, past the end of the tables) and a BIT with one 'P' token.
+fn synthetic_image() -> Vec<u8> {
     let mut img = vec![0u8; 0x200];
     img[0] = 0x55;
     img[1] = 0xaa;
@@ -306,6 +352,17 @@ fn harness_describes_synthetic_inputs() {
     let sum = bit.iter().fold(0u8, |a, &b| a.wrapping_add(b));
     img[0x10b] = 0u8.wrapping_sub(sum);
     img[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x68, 0, 0xf0, 0x01]);
+    img
+}
+
+/// The harness itself on inputs that need no corpus: nothing, a header without tables, and
+/// an image whose DCB and BIT pointers lead outside it.
+#[test]
+fn harness_describes_synthetic_inputs() {
+    let empty = describe(&[]);
+    assert!(empty.contains("\"enum\":null"), "{empty}");
+    assert!(empty.contains("\"offset\":null"), "{empty}");
+    let mut img = synthetic_image();
     let d = describe(&img);
     assert!(
         d.contains("\"offset\":256,\"tokens\":[[80,2,104,496]]"),
@@ -315,4 +372,26 @@ fn harness_describes_synthetic_inputs() {
     exercise(&img);
     img.truncate(0x1f4);
     exercise(&img);
+}
+
+/// The mutation engine on the synthetic image (zero-padded so both regions have room): every
+/// attempt is counted, most give a distinct input, none panics, and the same seed repeats the run.
+#[test]
+fn harness_mutates_synthetic_input() {
+    let mut img = synthetic_image();
+    img.resize(0x600, 0);
+    for base in [0x1f0, 0x100] {
+        let t = mutate_region(&img, base, 500, &mut Xorshift64::new(0x1426));
+        assert_eq!(t.attempts, 500);
+        assert!(t.distinct > 300 && t.distinct <= 500, "{}", t.distinct);
+        assert!(t.panics.is_empty(), "{:?}", t.panics);
+        let again = mutate_region(&img, base, 500, &mut Xorshift64::new(0x1426));
+        assert_eq!(again.distinct, t.distinct);
+    }
+}
+
+#[test]
+#[should_panic(expected = "non-zero seed")]
+fn harness_refuses_zero_seed() {
+    let _ = Xorshift64::new(0);
 }
