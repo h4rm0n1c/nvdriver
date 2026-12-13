@@ -207,6 +207,54 @@ pub const fn idle_gpc_ndiv_for_khz(khz: u32) -> u16 {
     }
 }
 
+/// Converts `idle_pstate_gpc_khz` when dynamic PMU V/F is active: defaults to P8 `300 MHz`
+/// (`DEFAULT_IDLE_P8_GPC_NDIV = 40`) and allows down to `135 MHz` (`MIN_IDLE_GPC_NDIV = 18`);
+/// when V/F is inactive, preserves the boot-rail `555 MHz` (`74`) floor.
+#[inline]
+pub const fn idle_gpc_ndiv_for_khz_with_vf(khz: u32, vf_active: bool) -> u16 {
+    if !vf_active {
+        return idle_gpc_ndiv_for_khz(khz);
+    }
+    if khz == 0 {
+        return crate::gpu::gv100_p0_boost::DEFAULT_IDLE_P8_GPC_NDIV;
+    }
+    let min_ndiv = crate::gpu::gv100_p0_boost::MIN_IDLE_GPC_NDIV;
+    let ndiv = khz.saturating_add(3_750) / 7_500;
+    if ndiv < min_ndiv as u32 {
+        min_ndiv
+    } else if ndiv > IDLE_PSTATE_MAX_NDIV as u32 {
+        IDLE_PSTATE_MAX_NDIV
+    } else {
+        ndiv as u16
+    }
+}
+
+/// Returns the safe LOGIC rail voltage (uV) for an idle target `target_ndiv`:
+/// - When `target_ndiv <= MIN_SAFE_GPC_NDIV` (verified P8 low-power idle clocks where
+///   `XBAR/NVD/SYS` are also stepped down to `555 MHz` via `set_gv100_idle_clocks`),
+///   returns `IDLE_VOLT_UV` (`650 mV`, respecting `vbios_min_uv`).
+/// - When an explicit `idle_pstate_gpc_khz` override exceeds `MIN_SAFE_GPC_NDIV`
+///   (e.g. `1290 MHz` / NDIV `172` with P0 fabric clocks), returns the calibrated
+///   V/F voltage for `target_ndiv` instead of dropping the rail to `650 mV`.
+#[inline]
+pub const fn idle_target_volt_uv(target_ndiv: u16, vbios_min_uv: u32, vbios_max_uv: u32) -> u32 {
+    if target_ndiv <= crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV {
+        let lo = crate::gpu::pmu_volt::clamp_safe_volt_uv(vbios_min_uv);
+        let idle = crate::gpu::pmu_volt::IDLE_VOLT_UV;
+        if idle < lo {
+            lo
+        } else {
+            idle
+        }
+    } else {
+        crate::gpu::pmu_volt::target_volt_uv_for_ndiv_bounded(
+            target_ndiv,
+            vbios_min_uv,
+            vbios_max_uv,
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdlePstateGovernor {
     mode: IdlePstateMode,
@@ -290,6 +338,35 @@ impl IdlePstateGovernor {
         activity_seen: bool,
         idle_ndiv: u16,
         active_ndiv: u16,
+        apply_clock: F,
+    ) -> Option<IdlePstateMode> {
+        self.tick_with_clock_paced(
+            enabled,
+            delay_secs,
+            gpu_util_pct,
+            activity_seen,
+            idle_ndiv,
+            active_ndiv,
+            true,
+            apply_clock,
+        )
+    }
+
+    /// Variant of [`Self::tick_with_clock`] that separates immediate lock/wake reconciliation
+    /// from 1 Hz elapsed-second accounting. When `advance_elapsed_sec` is `false` (e.g. an
+    /// out-of-cadence clock-lock update on a 200 ms tick), wakes from `LowPower` and live
+    /// `idle_ndiv` updates while already in `LowPower` apply immediately, but `idle_secs`
+    /// and `total_idle_secs` do not advance and an `Active` GPU does not enter `LowPower` early.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_with_clock_paced<F: FnMut(IdlePstateMode, u16) -> bool>(
+        &mut self,
+        enabled: bool,
+        delay_secs: u32,
+        gpu_util_pct: u32,
+        activity_seen: bool,
+        idle_ndiv: u16,
+        active_ndiv: u16,
+        advance_elapsed_sec: bool,
         mut apply_clock: F,
     ) -> Option<IdlePstateMode> {
         if !enabled || gpu_util_pct > 0 || activity_seen {
@@ -305,17 +382,28 @@ impl IdlePstateGovernor {
             }
             return None;
         }
-        let threshold = if delay_secs == 0 { 1 } else { delay_secs };
-        self.idle_secs = self.idle_secs.saturating_add(1);
         if self.mode == IdlePstateMode::LowPower {
-            self.total_idle_secs = self.total_idle_secs.saturating_add(1);
-            if self.applied_idle_ndiv != Some(idle_ndiv)
-                && apply_clock(IdlePstateMode::LowPower, idle_ndiv)
-            {
-                self.applied_idle_ndiv = Some(idle_ndiv);
+            if advance_elapsed_sec {
+                self.idle_secs = self.idle_secs.saturating_add(1);
+                self.total_idle_secs = self.total_idle_secs.saturating_add(1);
+            }
+            if self.applied_idle_ndiv != Some(idle_ndiv) {
+                if apply_clock(IdlePstateMode::LowPower, idle_ndiv) {
+                    self.applied_idle_ndiv = Some(idle_ndiv);
+                } else {
+                    // A failed live reconfiguration may have partially mutated hardware
+                    // (e.g. rail or fabric clocks before GPC readback failed); clear the
+                    // cached NDIV so even reverting to the previous target reapplies.
+                    self.applied_idle_ndiv = None;
+                }
             }
             return None;
         }
+        if !advance_elapsed_sec {
+            return None;
+        }
+        let threshold = if delay_secs == 0 { 1 } else { delay_secs };
+        self.idle_secs = self.idle_secs.saturating_add(1);
         if self.idle_secs >= threshold {
             if !apply_clock(IdlePstateMode::LowPower, idle_ndiv) {
                 return None;
@@ -345,16 +433,45 @@ impl IdlePstateGovernor {
         idle_ndiv: u16,
         active_ndiv: u16,
         live_ndiv: Option<&mut u16>,
-        mut apply_clock: F,
+        apply_clock: F,
     ) -> Option<IdlePstateMode> {
-        let mut written = None;
-        let transition = self.tick_with_clock(
+        self.tick_tracking_live_ndiv_paced(
             enabled,
             delay_secs,
             gpu_util_pct,
             activity_seen,
             idle_ndiv,
             active_ndiv,
+            true,
+            live_ndiv,
+            apply_clock,
+        )
+    }
+
+    /// [`Self::tick_tracking_live_ndiv`] with explicit 1 Hz elapsed-second pacing
+    /// (`advance_elapsed_sec`), delegating to [`Self::tick_with_clock_paced`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_tracking_live_ndiv_paced<F: FnMut(IdlePstateMode, u16) -> bool>(
+        &mut self,
+        enabled: bool,
+        delay_secs: u32,
+        gpu_util_pct: u32,
+        activity_seen: bool,
+        idle_ndiv: u16,
+        active_ndiv: u16,
+        advance_elapsed_sec: bool,
+        live_ndiv: Option<&mut u16>,
+        mut apply_clock: F,
+    ) -> Option<IdlePstateMode> {
+        let mut written = None;
+        let transition = self.tick_with_clock_paced(
+            enabled,
+            delay_secs,
+            gpu_util_pct,
+            activity_seen,
+            idle_ndiv,
+            active_ndiv,
+            advance_elapsed_sec,
             |mode, ndiv| {
                 let ok = apply_clock(mode, ndiv);
                 if ok {
@@ -732,6 +849,132 @@ mod tests {
             &[
                 (IdlePstateMode::LowPower, 74),
                 (IdlePstateMode::LowPower, 100)
+            ]
+        );
+    }
+
+    #[test]
+    fn idle_target_volt_uses_p8_only_for_p8_clocks() {
+        // Default 300 MHz (40) and 555 MHz (74) use 650 mV P8 rail.
+        assert_eq!(idle_target_volt_uv(40, 625_000, 950_000), 650_000);
+        assert_eq!(idle_target_volt_uv(74, 625_000, 950_000), 650_000);
+        // High explicit idle override (1290 MHz / 172) keeps its calibrated 750 mV rail.
+        assert_eq!(idle_target_volt_uv(172, 625_000, 950_000), 750_000);
+    }
+
+    #[test]
+    fn lock_reconcile_without_elapsed_second_does_not_inflate_idle_counters() {
+        let mut gov = IdlePstateGovernor::new();
+        let mut live = 190u16;
+        let mut applied = std::vec::Vec::new();
+
+        // Repeated out-of-cadence lock updates while Active must NOT advance idle_secs or enter LowPower.
+        for _ in 0..10 {
+            assert_eq!(
+                gov.tick_tracking_live_ndiv_paced(
+                    true,
+                    5,
+                    0,
+                    false,
+                    40,
+                    190,
+                    false,
+                    Some(&mut live),
+                    |m, n| {
+                        applied.push((m, n));
+                        true
+                    },
+                ),
+                None
+            );
+        }
+        assert_eq!(gov.mode(), IdlePstateMode::Active);
+        assert_eq!(gov.current_idle_secs(), 0);
+        assert_eq!(gov.total_idle_secs(), 0);
+        assert!(applied.is_empty());
+
+        // True 1 Hz ticks enter LowPower after 5 seconds.
+        for s in 1..=5 {
+            let res = gov.tick_tracking_live_ndiv_paced(
+                true,
+                5,
+                0,
+                false,
+                40,
+                190,
+                true,
+                Some(&mut live),
+                |m, n| {
+                    applied.push((m, n));
+                    true
+                },
+            );
+            assert_eq!(
+                res,
+                if s == 5 {
+                    Some(IdlePstateMode::LowPower)
+                } else {
+                    None
+                }
+            );
+        }
+        assert_eq!(gov.mode(), IdlePstateMode::LowPower);
+        assert_eq!(gov.total_idle_secs(), 1);
+        assert_eq!(live, 40);
+
+        // Out-of-cadence lock updates in LowPower re-apply changed idle_ndiv without inflating counters.
+        for target in [60u16, 48, 60] {
+            assert_eq!(
+                gov.tick_tracking_live_ndiv_paced(
+                    true,
+                    5,
+                    0,
+                    false,
+                    target,
+                    190,
+                    false,
+                    Some(&mut live),
+                    |m, n| {
+                        applied.push((m, n));
+                        true
+                    },
+                ),
+                None
+            );
+        }
+        assert_eq!(gov.total_idle_secs(), 1);
+        assert_eq!(gov.current_idle_secs(), 5);
+        assert_eq!(live, 60);
+
+        // A high-floor lock (`enabled = false`) still wakes immediately off-cadence.
+        assert_eq!(
+            gov.tick_tracking_live_ndiv_paced(
+                false,
+                5,
+                0,
+                false,
+                60,
+                160,
+                false,
+                Some(&mut live),
+                |m, n| {
+                    applied.push((m, n));
+                    true
+                },
+            ),
+            Some(IdlePstateMode::Active)
+        );
+        assert_eq!(gov.mode(), IdlePstateMode::Active);
+        assert_eq!(gov.current_idle_secs(), 0);
+        assert_eq!(live, 160);
+        assert_eq!(
+            applied.as_slice(),
+            &[
+                (IdlePstateMode::LowPower, 40),
+                (IdlePstateMode::LowPower, 60),
+                (IdlePstateMode::LowPower, 48),
+                (IdlePstateMode::LowPower, 60),
+                (IdlePstateMode::Active, 160),
             ]
         );
     }
