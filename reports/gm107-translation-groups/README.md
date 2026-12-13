@@ -125,18 +125,32 @@ Median Mreads/s, second run (distinct addresses in brackets):
 
 ## Prior literature
 
-- **Mei & Chu**, "Dissecting GPU Memory Hierarchy through Microbenchmarking", arXiv:1509.02308. GTX 980 under stock:
-  - L1 TLB: 16 entries of "2 MB".
-  - L2 TLB: 65 entries (one set of 17 and six of 8).
-  - L2 cache: 32-byte line, replacement not LRU, hashed mapping.
-- **Karnagel, Ben-Nun, Werner, Habich and Lehner**, "Big Data causing Big (TLB) Problems: Taming Random Memory Accesses on the GPU", DaMoN 2017. K80 (GK210) and P100 under stock:
-  - K80 has three TLB levels: 16 × 128 KB, 65 × 2 MB and about 1,032 × 2 MB (about 2,064 MB).
-  - The two larger levels use a page 16 times the allocation page. Section 4.5 offers, explicitly as speculation, that a miss loads 16 contiguous pages.
-- **What agrees with this work:** the factor of 16 between the allocation page and the group.
-- **What does not:**
-  - Neither study could test 4 KiB pages, because stock maps big pages.
-  - Our pairs at exactly 1,024 groups are slow, where a 1,032-entry LRU structure would hold them.
-- Both studies measure other chips (GK210, GP100, GM204), not GM107. Their numbers are context here, not GM107 facts.
+The grouping and its alignment are not new. Prior measurements on other NVIDIA GPUs, all under stock drivers:
+
+- **Zhang, Allen, Yao, Gao and Ge**, "TunneLs for Bootlegging: Fully Reverse-Engineering GPU TLBs for Challenging Isolation Guarantees of NVIDIA MIG", ACM CCS 2023, DOI 10.1145/3576915.3616672. Turing and Ampere.
+  - Translations share one L2/L3 TLB entry when the pages are in the same *aligned* 16-page range (1 MB for 64 KB pages, 32 MB for 2 MB pages).
+  - They report this "disproves" dynamically coalescing entries.
+  - Their eviction-set method identifies the TLB structure. Ours does not: it cannot separate a grouped TLB from a page-walk cache.
+- **Jia, Maggioni, Staiger and Scarpazza**, "Dissecting the NVIDIA Volta GPU Architecture via Microbenchmarking", arXiv:1804.06826, 2018. Their table includes a Maxwell M60 (GM204):
+  - L1 TLB of 128 KiB entries (about 2 MiB reach);
+  - L2 TLB of 2 MiB entries (about 128 MiB);
+  - L3 of about 2,048 MiB in 2 MiB entries, so about 1,024 entries.
+  This is the closest prior Maxwell data. It agrees with our 1,024-group threshold and our 2 MiB span effect.
+- **Karnagel, Ben-Nun, Werner, Habich and Lehner**, "Big Data causing Big (TLB) Problems", DaMoN 2017. K80 and P100.
+  - The factor 16, and an L3 of about 1,032 entries on K80.
+  - They suggest, explicitly as speculation, a 16-page fill on a miss. Our P4 cell contradicts a fill anchored at the missing page.
+- **Nayak, Pratheek B., Ganapathy and Basu**, "(Mis)managed", ACM ASIA CCS 2021. Pascal: 16-page units and a last level near 1,025 MB. They read this as dynamic coalescing, which Zhang et al. dispute.
+- **Mei and Chu**, "Dissecting GPU Memory Hierarchy through Microbenchmarking", arXiv:1509.02308 (TPDS 2017). GTX 980:
+  - a 16-entry L1 TLB with "2 MB" entries, which the later papers read as 128 KB entries probed at 2 MB stride;
+  - a 32-byte L2 line, which is in tension with our post-hoc per-128-byte-line reading;
+  - non-LRU replacement and hashed mapping.
+
+**What this work adds,** within the papers we checked:
+- data for GM107;
+- the same rule under one driver with two page-table entry sizes, 4 KiB (64 KiB groups) and 128 KiB (2 MiB groups);
+- predictions published before independent tests on another person's board, under another stock version.
+
+It does not add a TLB structure; Zhang et al. measure that directly for later generations. Full comparison with verified citations: private working manuscript, to be published with this report.
 
 ## Competing explanations (none is established)
 
