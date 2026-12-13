@@ -143,6 +143,23 @@ TOOL_SIGNALS_IN_SHUTDOWN = TOOL.replace(
     "v.stop_group = stop_group\nwith v.staging()", 1)
 
 
+# TOOL, where SIGTERM is sent at the first line run_harness's run() executes after cargo's wait returns:
+# a cancellation at normal completion, before the group kill.
+TOOL_CANCEL_AFTER_WAIT = TOOL.replace(
+    "with v.staging()",
+    "import linecache, os, signal\nstate = {'after': False, 'sent': False}\n"
+    "def line(frame, event, arg):\n"
+    "    if event == 'line' and not state['sent']:\n"
+    "        if state['after']:\n"
+    "            state['sent'] = True; os.kill(os.getpid(), signal.SIGTERM)\n"
+    "        elif 'os.waitid(' in linecache.getline(frame.f_code.co_filename, frame.f_lineno):\n"
+    "            state['after'] = True\n"
+    "    return line\n"
+    "def call(frame, event, arg):\n"
+    "    return line if frame.f_code.co_name == 'run' and frame.f_code.co_filename == v.__file__ else None\n"
+    "sys.settrace(call)\nwith v.staging()", 1)
+
+
 def fake_cargo(bin_dir, body):
     cargo = Path(bin_dir, "cargo")
     cargo.write_text("#!/bin/sh\n" + body)
@@ -378,7 +395,7 @@ class CorpusCheckTests(unittest.TestCase):
             roms, envy = self.corpus(tmp, {"a.rom": data})
             sha = hashlib.sha256(data).hexdigest()
             jl = Path(tmp) / "parser.jsonl"
-            jl.write_text(json.dumps({"key": sha[:16] + ".image", **parsed()}) + "\n")
+            jl.write_text(json.dumps({"key": sha + ".image", **parsed()}) + "\n")
             dcb = []
             for name in (sha[:16], sha):
                 for old in envy.iterdir():
@@ -391,6 +408,24 @@ class CorpusCheckTests(unittest.TestCase):
                 dcb.append({k: v for k, v in counts.items() if v})
         self.assertEqual(dcb, [{"no-reference": 1}, {"agree": 1}])
 
+    def test_recorded_parser_rows_join_by_the_full_digest_only(self):
+        # A recorded row keyed by a 16-digit prefix (the old key) belongs to no image of this corpus.
+        data = image()
+        with TemporaryDirectory() as tmp:
+            roms, envy = self.corpus(tmp, {"a.rom": data})
+            sha = hashlib.sha256(data).hexdigest()
+            counts = []
+            for key in (sha[:16], sha):
+                jl = Path(tmp) / "parser.jsonl"
+                jl.write_text(json.dumps({"key": key + ".image", **parsed()}) + "\n")
+                rep = Path(tmp) / "report.json"
+                rc, _ = self.run_tool(roms, "--envytools-dir", envy, "--parser-jsonl", jl, "--checks", "dcb",
+                                      "--json", rep)
+                self.assertEqual(rc, 0)
+                got = json.loads(rep.read_text())["summary"]["dcb"]["image/as stored"]
+                counts.append({k: v for k, v in got.items() if v})
+        self.assertEqual(counts, [{"no-reference": 1}, {"agree": 1}])
+
     def test_end_to_end_with_recorded_parser_output(self):
         files = {"lab.rom": image(), "flash.rom": nvflash(image(device=0x1381, isbn=None))}
         with TemporaryDirectory() as tmp:
@@ -398,7 +433,7 @@ class CorpusCheckTests(unittest.TestCase):
             (envy / (hashlib.sha256(files["flash.rom"]).hexdigest() + ".txt")).unlink()
             lines = []
             for data in files.values():
-                sha = hashlib.sha256(data).hexdigest()[:16]
+                sha = hashlib.sha256(data).hexdigest()
                 lines.append({"key": sha + ".image", **parsed()})
                 lines.append({"key": sha + ".prom-rotated", **parsed()})
                 lines.append({"key": sha + ".raw-file", **parsed(base=0x600, ok=False)})
@@ -544,9 +579,10 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertFalse(stale.exists())
             self.assertEqual(os.listdir(root), ["other"])
             for sig in (signal.SIGTERM, signal.SIGINT):
-                code = ("import os, signal, sys; sys.path.insert(0, sys.argv[1]); import vbios_corpus_check as v\n"
+                code = ("import os, signal, sys, time; sys.path.insert(0, sys.argv[1]); import vbios_corpus_check as v\n"
                         "with v.staging() as (d, _):\n    (d / 'view').write_bytes(b'x'); print(d, flush=True)\n"
-                        "    os.kill(os.getpid(), int(sys.argv[2])); signal.pause()\n")
+                        "    os.kill(os.getpid(), int(sys.argv[2])); time.sleep(0.2)\n"
+                        "    v.check_cancelled()\n")                      # where run_harness starts
                 with spawned(sys.executable, "-c", code, ROOT / "tools", int(sig), stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, text=True) as p:
                     d = Path(p.stdout.readline().strip())
@@ -557,9 +593,10 @@ class CorpusCheckTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 vcc.staging_root()
 
-    def test_a_signal_during_cleanup_is_held_until_cleanup_is_done(self):
-        # A second thread is alive, as in a full test run: the kernel may deliver the process signal to
-        # it, so the hold must not depend on the main thread's signal mask (C4).
+    def test_a_signal_during_cleanup_does_not_cut_it_short(self):
+        # C4. A second thread is alive, as in a full test run (the kernel may deliver the process signal
+        # to it). SIGTERM during the cleanup: the cleanup finishes, then the run exits 128 + SIGTERM. The
+        # handler in place before the run is not called.
         got, done = [], threading.Event()
         other = threading.Thread(target=done.wait, daemon=True)
         other.start()
@@ -570,16 +607,34 @@ class CorpusCheckTests(unittest.TestCase):
 
                 def release(d):
                     os.kill(os.getpid(), signal.SIGTERM)
-                    self.assertEqual(got, [])                       # held, not delivered
+                    time.sleep(0.05)                                # the handler has run by now
                     return real(d)
-                with mock.patch.object(vcc, "release", release), vcc.staging() as (d, _):
-                    pass
+                with self.assertRaises(SystemExit) as stop:
+                    with mock.patch.object(vcc, "release", release), vcc.staging() as (d, _):
+                        pass
+                self.assertEqual(stop.exception.code, 128 + signal.SIGTERM)
                 self.assertFalse(d.exists())
-                self.assertEqual(got, [signal.SIGTERM])             # delivered after the cleanup
+                self.assertEqual(got, [])
+                self.assertIs(signal.getsignal(signal.SIGTERM).__class__, type(lambda: 0))
         finally:
             signal.signal(signal.SIGTERM, before)
             done.set()
             other.join()
+
+    def test_the_cancel_handler_never_raises(self):
+        # C4. It only records the first signal and kills the live groups.
+        saved = dict(vcc._cancel)
+        try:
+            vcc._cancel.update(signal=None, groups=set())
+            self.assertIsNone(vcc.on_cancel_signal(signal.SIGTERM, None))
+            self.assertIsNone(vcc.on_cancel_signal(signal.SIGHUP, None))
+            self.assertEqual(vcc._cancel["signal"], signal.SIGTERM)
+            with self.assertRaises(SystemExit) as stop:
+                vcc.check_cancelled()
+            self.assertEqual(stop.exception.code, 128 + signal.SIGTERM)
+        finally:
+            vcc._cancel.clear()
+            vcc._cancel.update(saved)
 
     def test_reclaim_decides_by_lock_not_pid(self):
         with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
@@ -725,6 +780,16 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertEqual((left, err), ([], ""))
             self.assertFalse(d.exists())
             self.assertEqual(os.listdir(vcc.staging_root()), [])
+
+    def test_a_cancellation_as_cargo_ends_still_kills_its_group(self):
+        # C4. cargo exits 0 and leaves a process in its group; SIGTERM arrives right after the wait
+        # returns, before the group kill. The group is still killed and staging removed; exit 143.
+        with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
+            d, _, status, err, left = self.harness_run('sleep 300 &\necho "$!" > "$MARK"\n',
+                                                       tool=TOOL_CANCEL_AFTER_WAIT)
+            self.assertEqual((status.si_code, status.si_status), (os.CLD_EXITED, 128 + signal.SIGTERM))
+            self.assertEqual((left, err), ([], ""))
+            self.assertFalse(d.exists())
 
     def test_a_staging_root_with_a_line_break_is_refused_before_staging(self):
         # C5. The harness reads "key path" lines; a line break in the path would split a record.

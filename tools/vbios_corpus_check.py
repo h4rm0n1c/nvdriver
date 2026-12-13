@@ -89,9 +89,8 @@ line break in its path is refused before anything is staged. cargo runs in a pro
 own. When cargo exits, and on an exception, SIGINT, SIGTERM or SIGHUP, the tool kills that group and
 removes the directory once no process holds the lock (it waits up to 10 s). A directory that is
 still locked then is left for a later run and named on stderr; so is a directory that cannot be
-removed, with the reason. Once one of those signals has started the shutdown, the others are held
-and dropped until it is done; one that arrives while a run ends normally is held until the cleanup
-is done. SIGKILL, a crash of the interpreter or a power loss leaves the copies on disk. Each run
+removed, with the reason. Those signals never interrupt the tool: the first one is recorded and
+kills cargo's group, the run then shuts down in order and exits with 128 + the signal number. SIGKILL, a crash of the interpreter or a power loss leaves the copies on disk. Each run
 first removes the run directories whose lock it can take without waiting: no process holds them. It
 does not use the pid in the name: a run in another PID namespace (a container) that shares the
 directory is invisible to kill(), but its lock is not. A run directory without a lock file (an older
@@ -504,12 +503,11 @@ def compare(c, p, v, rec, t, frame, ed, eb, spec):
 # C2 deletion. A run directory counts as removed only if it no longer exists after the attempt
 #    (remove_run). Each one that is still there is named on stderr with the reason; nothing is
 #    reported as removed that was not.
-# C4 cancellation. The first SIGINT, SIGTERM or SIGHUP of a run starts the shutdown, and the ones
-#    that follow it are dropped, so no signal can cut short the group kill (C1) or the directory
-#    removal (C2). stop_group and the staging cleanup run as held steps (signals_held): a signal
-#    that arrives inside one is recorded and raised again when the step ends, so it reaches the
-#    handler in place then. The handler decides from this state, not from the signal mask, because
-#    the kernel may deliver a process signal to any thread.
+# C4 cancellation. The handler for SIGINT, SIGTERM and SIGHUP never raises, so no signal can cut
+#    the group kill (C1) or the directory removal (C2) short at any point. It records the first
+#    signal and kills every live cargo group. The run leaves at fixed points (check_cancelled):
+#    before it starts cargo, after it has reaped cargo, and after the staging cleanup, with
+#    SystemExit(128 + signal).
 # C5 manifest. The harness reads its lists one view per line ("key path"), so a staging root that
 #    contains a line break is refused before anything is staged.
 # The pid in a run directory's name is a label for a person; no decision uses it.
@@ -517,22 +515,22 @@ RUN_DIR = re.compile(r"run-\d+-[A-Za-z0-9_]+")
 LOCK = "lock"
 STOP_TIMEOUT = 10.0      # seconds: for a killed group's leader to exit, and for the run's lock to be free
 CANCEL_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-_held = {"depth": 0, "signals": []}      # C4: held steps running, and the signals received in them
+_cancel = {"signal": None, "groups": set()}   # C4: the first cancelling signal, and live cargo groups
 
 
-@contextlib.contextmanager
-def signals_held():
-    """A held step (C4): a CANCEL_SIGNALS signal that the run's handler receives inside it is recorded,
-    and raised again when the outermost held step ends."""
-    _held["depth"] += 1
-    try:
-        yield
-    finally:
-        _held["depth"] -= 1
-        if not _held["depth"]:
-            pending, _held["signals"] = _held["signals"], []
-            for sig in pending:
-                signal.raise_signal(sig)
+def on_cancel_signal(sig, _frame):
+    """C4: records the first cancelling signal and kills the live cargo groups. Never raises."""
+    if _cancel["signal"] is None:
+        _cancel["signal"] = sig
+    for group in tuple(_cancel["groups"]):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGKILL)
+
+
+def check_cancelled():
+    """C4: leaves the run here with SystemExit(128 + signal) when a cancelling signal was recorded."""
+    if _cancel["signal"] is not None:
+        raise SystemExit(128 + _cancel["signal"])
 
 
 def staging_root():
@@ -666,42 +664,29 @@ def staging():
     for name, why in kept:
         print(kept_notice(root / name, why), file=sys.stderr)
     d = Path(tempfile.mkdtemp(prefix=f"run-{os.getpid()}-", dir=root))
-    cancelled = []
-
-    def stop(sig, _frame):
-        if cancelled:                          # C4: a later signal of a shutdown already started
-            return
-        if _held["depth"]:                     # C4: inside a held step; raised again after it
-            _held["signals"].append(sig)
-            return
-        cancelled.append(sig)
-        raise SystemExit(128 + sig)
+    _cancel.update(signal=None, groups=set())
     old, fd = {}, None
     try:
         fd = lock_run(d)
         for s in CANCEL_SIGNALS:
             with contextlib.suppress(ValueError):      # not the main thread: no handler
-                old[s] = signal.signal(s, stop)
+                old[s] = signal.signal(s, on_cancel_signal)
         yield d, fd
     finally:
-        # C4: the cleanup is a held step (at most STOP_TIMEOUT). After a cancellation the later
-        # signals are dropped; otherwise one that arrived goes to the handler that was in place
-        # before this run, once that handler is back.
-        with signals_held():
-            try:
-                if fd is None:                         # never locked: no process was started with it
-                    why = remove_run(d)
-                    why = why and kept_notice(d, why)
-                else:
-                    os.close(fd)
-                    why = release(d)
-                if why:
-                    print(why, file=sys.stderr)
-            finally:
-                if cancelled:
-                    _held["signals"].clear()
-                for s, h in old.items():
-                    signal.signal(s, h)
+        # C4: the handler never raises, so this cleanup (at most STOP_TIMEOUT) runs to its end.
+        try:
+            if fd is None:                             # never locked: no process was started with it
+                why = remove_run(d)
+                why = why and kept_notice(d, why)
+            else:
+                os.close(fd)
+                why = release(d)
+            if why:
+                print(why, file=sys.stderr)
+        finally:
+            for s, h in old.items():
+                signal.signal(s, h)
+    check_cancelled()
 
 
 # ---------------------------------------------------------------- harness
@@ -725,13 +710,18 @@ def run_harness(tree, listfile, outfile, fuzzlist, fuzzout, fuzz, seed, lock):
     cmd = ["cargo", "test", "-q", "-p", "nv-rs-core", "--test", "vbios_corpus", "--", "--ignored", "--test-threads=1"]
 
     def run(args, env):
+        check_cancelled()                                            # C4: no cargo after a cancellation
         p = subprocess.Popen(cmd + args, cwd=tree, stdin=subprocess.DEVNULL, stdout=sys.stderr, env=env,
                              pass_fds=(lock,), process_group=0)
+        _cancel["groups"].add(p.pid)
         try:
+            if _cancel["signal"] is not None:                        # C4: cancelled while it started
+                on_cancel_signal(_cancel["signal"], None)
             os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)    # exited, left unreaped for stop_group
         finally:
-            with signals_held():                                     # C4
-                stop_group(p)
+            stop_group(p)
+            _cancel["groups"].discard(p.pid)
+        check_cancelled()                                            # C4: after the group is gone
         if p.returncode != 0:
             raise subprocess.CalledProcessError(p.returncode, p.args)
     if fuzz:
@@ -793,7 +783,7 @@ def main(argv=None):
         rec = images[sha]
         rec["views"] = []
         for name, bases, prov, vb in views(rec, data[sha]):
-            key = f"{sha[:16]}.{name}"
+            key = f"{sha}.{name}"          # full digest: a recorded row names one image only
             rec["views"].append({"view": name, "image_bases": list(bases), "image_bytes": rec["size"] - rec["prefix"],
                                  "provenance": prov, "bytes": len(vb), "key": key})
             staged[key] = vb
