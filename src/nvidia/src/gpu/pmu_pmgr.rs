@@ -568,13 +568,15 @@ pub fn sample_hw_idle_utilization<R: RegisterIo>(regs: &mut R) -> Option<(u32, u
     );
 
     let total = raw_total & PMU_IDLE_COUNT_MASK;
-    let denom = total / 100;
-    if denom == 0 {
-        return None;
-    }
-    let gr_pct = ((raw_gr & PMU_IDLE_COUNT_MASK) / denom).min(100);
-    let fb_pct = ((raw_fb & PMU_IDLE_COUNT_MASK) / denom).min(100);
-    Some((gr_pct, fb_pct))
+    let pct = |raw: u32| {
+        super::gm107_perfmon_policy::busy_pct(
+            raw & PMU_IDLE_COUNT_MASK,
+            total,
+            super::gm107_perfmon_policy::Scale::UNITY,
+        )
+        .map(|u| u.min(100))
+    };
+    Some((pct(raw_gr)?, pct(raw_fb)?))
 }
 
 #[cfg(test)]
