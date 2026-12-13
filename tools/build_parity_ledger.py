@@ -1016,14 +1016,18 @@ def _poll_loops(clean: str, *, bound_by_value: bool = False):
     """(start, brace, header, body) for each `for _ in 0..N` loop with a poll hint; start and
     brace are the positions of its `for` and of the `{` that opens its body.
 
-    The inherited view matches the hints as written (`0..10_000`). The checked-read view also
-    takes a bound whose value is a bound hint (`_bound_is_a_poll_hint`): there a block comment
-    can leave a space after `0..`, and the bound can be spelled another way."""
+    The inherited view matches the hints as written (`0..10_000`). In the checked-read view a
+    block comment can leave a space after `0..`, so the hints are matched with that space
+    removed (`0.. 10_000 + 1`), and a bound whose value is a bound hint also counts, in any
+    spelling (`_bound_is_a_poll_hint`)."""
     for m in re.finditer(r"\bfor\s+_\s+in\s+0\.\.[^\n{]*\{", clean):
         body = _extract_balanced_brace_body(clean, m.end() - 1)
         if body is None:
             continue
-        if any(h in m.group(0) + body for h in MMIO_POLL_HINTS) or (
+        hinted = m.group(0)
+        if bound_by_value:
+            hinted = re.sub(r"0\.\.\s+", "0..", hinted, count=1)
+        if any(h in hinted + body for h in MMIO_POLL_HINTS) or (
             bound_by_value and _bound_is_a_poll_hint(m.group(0))
         ):
             yield m.start(), m.end() - 1, m.group(0), body
