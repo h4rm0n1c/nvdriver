@@ -1,0 +1,132 @@
+//! Stock InfoROM locate for the natively run chips (ChipHal 0x18-0x23, GM107 to GV100).
+//!
+//! On these chips the OBJINFOROM HAL at `+0x3a8` is `_nv037079rm` (`return 0x56`), so
+//! `_nv037083rm` always takes its VBIOS path: it walks the image list built by
+//! `_nv060125rm` (`rom_descriptors`) and takes the first code-type `0x70` image whose
+//! record at `relative_offset + extension_offset` reads `"ISBN"` with `'R' 'I'` at
+//! bytes 10 and 11. A `0x70` image with another record (`BV`) is skipped. With
+//! `S = record + u32(record + 4)`, the InfoROM file system is at image offset `S + 0x10`
+//! and is `u32(S + 10) - 0x10` bytes long. All arithmetic is 32-bit and wraps.
+//!
+//! The located offset is image relative, the PROM-window offset in the default
+//! window. Stock checks it only after the Pmgr translation `_nv051772rm` (Pmgr
+//! `+0x220`) has added the IFR offset field of BAR0 `0xe208` (bits 2..23; bit 0 is
+//! not tested): the result must be 4 KiB aligned, else 0x40. The translated value is
+//! not stored; the flash reader translates again for every access. In an nvflash
+//! file the same offset is the `NVGI` image base plus the located offset.
+//!
+//! This module is pure: it reads through the caller's accessor and never touches a
+//! register. The gates around the walk (Pmgr present, `gpu+0x898`, the SPI device
+//! flag `inforom+0x670`, the SPI device) and the mount belong to the caller.
+use super::rom_descriptors::{Descriptor, Descriptors};
+use super::rom_validate::{byte, dword, SafetyError};
+use nv_rs_abi::NvStatus;
+
+/// PCI expansion-image code type of the image that carries the record (`'p'`).
+const RECORD_IMAGE: u8 = 0x70;
+/// The bytes `_nv037083rm` compares, in its order: `"ISBN"` at 0..3, `'R' 'I'` at 10, 11.
+const RECORD_BYTES: [(u32, u8); 6] = [
+    (0, b'I'),
+    (1, b'S'),
+    (2, b'B'),
+    (3, b'N'),
+    (10, b'R'),
+    (11, b'I'),
+];
+/// BAR0 register whose bits 2..23 hold the byte offset of the image in the flash.
+pub const IFR_OFFSET_REGISTER: u32 = 0xe208;
+/// The field `_nv051772rm` adds (`v & 0xfffffc`).
+pub const IFR_OFFSET_MASK: u32 = 0x00ff_fffc;
+/// `_nv037083rm` returns this when the translated offset is not 4 KiB aligned.
+pub const MISALIGNED: NvStatus = NvStatus(0x40);
+
+/// One located InfoROM file system, as `_nv037083rm` writes it to its out-parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Location {
+    /// Image-relative offset of the `ISBN` record.
+    pub record: u32,
+    /// Image-relative offset of the file system (`*offset`, `S + 0x10`).
+    pub offset: u32,
+    /// Size of the file system (`*size`, `u32(S + 10) - 0x10`).
+    pub size: u32,
+}
+
+impl Location {
+    /// The flash offset of the file system: `offset + prefix`, where `prefix` is the
+    /// image's offset in the flash ([`ifr_prefix`] of BAR0 `0xe208` on the card, the
+    /// `NVGI` image base in a file). `Err(MISALIGNED)` when it is not 4 KiB aligned.
+    pub fn flash_offset(&self, prefix: u32) -> Result<u32, NvStatus> {
+        let flash = self.offset.wrapping_add(prefix);
+        if flash & 0xfff != 0 {
+            return Err(MISALIGNED);
+        }
+        Ok(flash)
+    }
+}
+
+/// The image's flash offset from a BAR0 `0xe208` value, as `_nv051772rm` takes it.
+pub const fn ifr_prefix(ifr_offset_register: u32) -> u32 {
+    ifr_offset_register & IFR_OFFSET_MASK
+}
+
+/// `_nv037083rm` VBIOS path over the descriptor list. `read(offset, width)` reads 1 or
+/// 4 little-endian bytes at an image-relative offset (stock `_nv054392rm` mode 3, the
+/// default PROM window; `rom_prom::Reader::read` on the card). `Ok(None)` is stock's
+/// 0x56: no `0x70` image holds an `ISBN`/`RI` record.
+pub fn locate<E>(
+    descriptors: &[Descriptor],
+    read: &mut impl FnMut(u32, u32) -> Result<u32, E>,
+) -> Result<Option<Location>, E> {
+    for descriptor in descriptors {
+        if descriptor.code_type != RECORD_IMAGE {
+            continue;
+        }
+        let record = descriptor
+            .relative_offset
+            .wrapping_add(descriptor.extension_offset);
+        if !is_record(record, read)? {
+            continue;
+        }
+        let start = record.wrapping_add(read(record.wrapping_add(4), 4)?);
+        let size = read(start.wrapping_add(10), 4)?;
+        return Ok(Some(Location {
+            record,
+            offset: start.wrapping_add(0x10),
+            size: size.wrapping_sub(0x10),
+        }));
+    }
+    Ok(None)
+}
+
+/// The six byte compares, stopping at the first mismatch as stock does.
+fn is_record<E>(record: u32, read: &mut impl FnMut(u32, u32) -> Result<u32, E>) -> Result<bool, E> {
+    for (at, expected) in RECORD_BYTES {
+        if read(record.wrapping_add(at), 1)? != u32::from(expected) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// [`locate`] over a CPU image: `data` is the whole image as parsed by
+/// `rom_descriptors::parse_owned_gv100`, so offsets are taken from its `image_base`.
+/// A read outside `data` is `SafetyError::Bounds` where stock's MMIO read would not
+/// fail. The file view's flash offset is `location.flash_offset(descriptors.image_base)`.
+pub fn locate_in_image<const N: usize>(
+    data: &[u8],
+    descriptors: &Descriptors<N>,
+) -> Result<Option<Location>, SafetyError> {
+    let base = descriptors.image_base;
+    locate(descriptors.entries(), &mut |offset, width| {
+        let at = base.checked_add(offset).ok_or(SafetyError::Bounds)?;
+        if width == 1 {
+            byte(data, at).map(u32::from)
+        } else {
+            dword(data, at)
+        }
+    })
+}
+
+#[cfg(test)]
+#[path = "inforom_locate_tests.rs"]
+mod tests;
