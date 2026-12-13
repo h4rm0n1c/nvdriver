@@ -13,8 +13,9 @@ use nv_rs_abi::NvStatus;
 // ---------------------------------------------------------------------------
 // Device (`0x0080xxxx`) control IDs
 // ---------------------------------------------------------------------------
-/// `_nv022143rm` (12 B): copies 3 u32s from `bif+0xbc8/+0xbcc/+0xbd0` (all 0 on GV100).
-pub const CMD_DEV_BIF_GET_DMA_BASE_SYSMEM_ADDR: u32 = 0x0080_0106;
+/// `_nv022143rm` (12 B): copies 3 u32s from `bif+0xbc8/+0xbcc/+0xbd0`
+/// ([`dev_bif_get_pcie_power_control_mask`]).
+pub const CMD_DEV_BIF_GET_PCIE_POWER_CONTROL_MASK: u32 = 0x0080_0106;
 /// `_nv022208rm` -> `_nv030737rm` (12 B): `gpu+0x92c == 0` on GV100 -> `NOT_SUPPORTED`.
 pub const CMD_DEV_GPU_GET_VIRTUALIZATION_SWITCH: u32 = 0x0080_028c;
 /// `_nv022149rm` (32 B): `hdcp+0x2e8 == 0` on GV100 -> `INVALID_DEVICE` (`0x26`).
@@ -266,6 +267,26 @@ pub fn dev_dma_set_default_vaspace(params: &[u8]) -> NvStatus {
     }
 }
 
+/// `pciePowerControlMask` bit 31, `NOT_IN_REGISTRY` (public `nvrm_registry.h`).
+pub const PCIE_POWER_CONTROL_NOT_IN_REGISTRY: u32 = 0x8000_0000;
+
+/// `0x00800106` (`_nv022143rm`): `pciePowerControlMask`, `...IdentifiedKeyOrder` and
+/// `...IdentifiedKeyLocation` from OBJBIF+0xbc8/+0xbcc/+0xbd0, returns `OK`.
+///
+/// OBJBIF StateInitLocked (`_nv017792rm`) sets bit 31 of +0xbc8 on every chip, then looks up the
+/// `PCIEPowerControl` key (three names, four sources) and the SBIOS key `RMSbiosEnableASPMDT`. A
+/// found key replaces +0xbc8 with its value and stores the name and source codes in +0xbcc and
+/// +0xbd0; with nothing found the fields stay `[0x8000_0000, 0, 0]` (`reports/pcie-power-control-rea/`).
+/// nvdriver does not read these keys, so it answers the nothing-found reply.
+#[inline(never)]
+pub fn dev_bif_get_pcie_power_control_mask(params: &mut [u8]) -> NvStatus {
+    let st = zero_and_return(params, 12, status::OK);
+    if st == status::OK {
+        put_u32(params, 0, PCIE_POWER_CONTROL_NOT_IN_REGISTRY);
+    }
+    st
+}
+
 /// `0x20800a55` (`_nv058146rm`): exact 44-entry (`0x0301`) + 8-entry (`0x0201`) u16 ID lookup.
 #[inline(never)]
 pub fn internal_lookup_devid_0a55(params: &mut [u8]) -> NvStatus {
@@ -418,7 +439,7 @@ pub fn perf_get_info_a034(params: &mut [u8]) -> NvStatus {
 pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     let st = match cmd {
         // ---- Device (`0x0080xxxx`) ----
-        CMD_DEV_BIF_GET_DMA_BASE_SYSMEM_ADDR => zero_and_return(params, 12, status::OK),
+        CMD_DEV_BIF_GET_PCIE_POWER_CONTROL_MASK => dev_bif_get_pcie_power_control_mask(params),
         CMD_DEV_GPU_GET_VIRTUALIZATION_SWITCH => status::NOT_SUPPORTED,
         CMD_DEV_CIPHER_AES_ENCRYPT | CMD_DEV_CIPHER_SESSION_KEY => status::INVALID_DEVICE,
         CMD_DEV_CIPHER_SESSION_KEY_STATUS => zero_and_return(params, 4, status::OK),

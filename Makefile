@@ -101,6 +101,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_owned_clock_templates.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_clock_factory_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_clock_registry_binary.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_pcie_power_control_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_vram_size_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_vram_pramin_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_vram_pramin_read_binary.py --check

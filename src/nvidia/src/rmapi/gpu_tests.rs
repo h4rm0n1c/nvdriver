@@ -3378,10 +3378,10 @@ fn ctrl_ext_rea_handlers_match_580_oracle() {
     // 1. Device controls (0x0080xxxx)
     let mut bif = [0xAAu8; 12];
     assert_eq!(
-        ctrl_ext::dispatch(ctrl_ext::CMD_DEV_BIF_GET_DMA_BASE_SYSMEM_ADDR, &mut bif),
+        ctrl_ext::dispatch(ctrl_ext::CMD_DEV_BIF_GET_PCIE_POWER_CONTROL_MASK, &mut bif),
         Some(status::OK)
     );
-    assert_eq!(bif, [0u8; 12]);
+    assert_eq!(bif, [0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     let mut vsw = [0u8; 12];
     assert_eq!(
@@ -3689,6 +3689,82 @@ fn ctrl_ext2_rea_verified_handlers() {
         Some(status::INSUFFICIENT_RESOURCES)
     );
     assert_eq!(ctrl_ext2::dispatch(0xDEAD_BEEF, &mut []), None);
+}
+
+include!("pcie_power_control_vectors.rs");
+
+/// `0x00800106` (`_nv022143rm`): the reply is what OBJBIF StateInitLocked (`_nv017792rm`) leaves
+/// when no `PCIEPowerControl` or `RMSbiosEnableASPMDT` key is found. The vectors are the 580
+/// instructions of `_nv017792rm` then `_nv022143rm` under Unicorn
+/// (`tools/generate_pcie_power_control_oracle.py`).
+#[test]
+fn pcie_power_control_mask_is_the_no_key_reply() {
+    use super::ctrl_ext;
+
+    let (label, original_status, none) = PCIE_POWER_CONTROL_VECTORS[0];
+    assert_eq!(label, "none");
+    let mut params = [0xaau8; 12];
+    let st = ctrl_ext::dev_bif_get_pcie_power_control_mask(&mut params);
+    assert_eq!(st.0, original_status);
+    for (i, word) in none.iter().enumerate() {
+        assert_eq!(
+            u32::from_le_bytes(params[4 * i..4 * i + 4].try_into().unwrap()),
+            *word
+        );
+    }
+    // Every found key gives a different reply: the value, and non-zero name and source codes.
+    for &(label, status, reply) in &PCIE_POWER_CONTROL_VECTORS[1..] {
+        assert_eq!(status, 0, "{label}");
+        assert_ne!(reply, none, "{label}");
+        assert!(reply[1] != 0 && reply[2] != 0, "{label}");
+    }
+    // Three key names, each from four sources, then the SBIOS key.
+    assert_eq!(
+        PCIE_POWER_CONTROL_QUERIES
+            .iter()
+            .filter(|(_, key)| key.starts_with("PCIEPowerControl"))
+            .count(),
+        12
+    );
+    // Too short a parameter block is refused before anything is written.
+    let mut short = [0xaau8; 11];
+    assert_eq!(
+        ctrl_ext::dev_bif_get_pcie_power_control_mask(&mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(short, [0xaau8; 11]);
+
+    // The Device control path gives the same reply on every chip nvdriver runs natively.
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    for boot0 in [0x1170_00a2u32, 0x1240_00a1, 0x1340_00a1, 0x1400_00a1] {
+        node.gpus.facts_mut(0xb300).unwrap().boot0 = boot0;
+        let mut params = std::vec![0xaau8; 12];
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&device.to_le_bytes());
+        req[8..12]
+            .copy_from_slice(&ctrl_ext::CMD_DEV_BIF_GET_PCIE_POWER_CONTROL_MASK.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&12u32.to_le_bytes());
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!((rc, word(&top, 28)), (0, 0), "boot0 {boot0:#x}");
+        assert_eq!(
+            params[..],
+            [0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0],
+            "boot0 {boot0:#x}"
+        );
+    }
 }
 
 #[test]
