@@ -404,6 +404,33 @@ class CorpusCheckTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("isbn  ISBN BV", text)
 
+    def test_symbolic_links_are_followed_only_when_named(self):
+        with TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "outside.rom"
+            outside.write_bytes(image(device=0x1401))
+            roms, _ = self.corpus(tmp, {"a.rom": image()})
+            (roms / "link.rom").symlink_to(outside)
+            imgs, skipped = vcc.inventory([str(roms)])
+            self.assertEqual([r["device"] for r in imgs.values()], ["10de:1380"])
+            self.assertEqual(skipped, {"symbolic link in a directory (not followed)": 1})
+            named, skipped = vcc.inventory([str(roms / "link.rom")])
+            self.assertEqual([r["device"] for r in named.values()], ["10de:1401"])
+            self.assertEqual(skipped, {})
+
+    def test_parsers_need_python_3_11_before_cargo_starts(self):
+        with TemporaryDirectory() as tmp:
+            roms, _ = self.corpus(tmp, {"a.rom": image()})
+            with mock.patch.object(vcc.sys, "version_info", (3, 10, 14)), \
+                    mock.patch.object(vcc, "run_harness") as harness, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as stop:
+                    self.run_tool(roms)
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn("Python 3.11", err.getvalue())
+                harness.assert_not_called()
+                rc, _ = self.run_tool(roms, "--no-parser")       # bytes only still runs
+                self.assertEqual(rc, 0)
+
     def test_malformed_inputs(self):
         # the two reported cases: PCIR vendor present but device word cut off; NPDE signature only
         b = bytearray(32)

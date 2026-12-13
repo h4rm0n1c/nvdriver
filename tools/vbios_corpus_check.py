@@ -9,7 +9,10 @@ holds hashes, offsets, counts and decoded fields, never image bytes. Do not comm
 views. Views are staged on disk only while cargo runs (see "Staging" below).
 
 Steps:
-1. Inventory. Every regular file up to 64 MiB under the arguments is read once. A file is a
+1. Inventory. Every regular file up to 64 MiB under the arguments is read once. A file named
+   as an argument is read through a symbolic link; a symbolic link found while searching a
+   directory is not followed (it is counted as skipped), so a directory argument reads only
+   files inside that directory. A file is a
    VBIOS image when it holds a complete PCI expansion ROM header (55 AA, PCIR, vendor and
    device words) with vendor 10de. Identity is the SHA-256 of the bytes read; the views and
    the byte-derived references (CCB, ISBN) are made from those same bytes, never from a second
@@ -173,10 +176,11 @@ def family(device):
     return next((f for lo, hi, f in FAMILIES if lo <= device <= hi), "unknown")
 
 
-def read_regular(p):
-    """The bytes of regular file `p` from one read, or None (not regular, unreadable, over 64 MiB)."""
+def read_regular(p, follow=True):
+    """The bytes of regular file `p` from one read, or None (not regular, unreadable, over 64 MiB, or a
+    symbolic link when `follow` is false)."""
     try:
-        with open(os.open(p, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+        with open(os.open(p, os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW)), "rb") as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return None
             b = f.read(MAX_FILE + 1)
@@ -189,17 +193,20 @@ def inventory(args):
     """{sha256: record} for the VBIOS images found under `args`; and the skipped files.
 
     Each record keeps the bytes that were hashed under "_bytes"; everything later uses them."""
-    paths = []
+    paths = []                                  # (path, named): named files may be links, found ones not
     for a in args:
         if os.path.isdir(a):
             for top, dirs, files in os.walk(a):
                 dirs.sort()
-                paths += [os.path.join(top, f) for f in sorted(files)]
+                paths += [(os.path.join(top, f), False) for f in sorted(files)]
         else:
-            paths.append(a)
+            paths.append((a, True))
     images, skipped = {}, Counter()
-    for p in paths:
-        b = read_regular(p)
+    for p, named in paths:
+        if not named and os.path.islink(p):
+            skipped["symbolic link in a directory (not followed)"] += 1
+            continue
+        b = read_regular(p, follow=named)
         if b is None:
             skipped["not a regular file, unreadable or over 64 MiB"] += 1
             continue
@@ -726,6 +733,9 @@ def main(argv=None):
         ap.error(f"unknown check: {','.join(sorted(set(checks) - set(CHECKS)))}")
     if a.no_parser:
         checks = [c for c in checks if c not in PARSER_CHECKS]
+    if any(c in PARSER_CHECKS for c in checks) and not a.parser_jsonl and sys.version_info < (3, 11):
+        ap.error("running the parsers needs Python 3.11 or later (cargo runs in a process group of its "
+                 "own); use --no-parser or --parser-jsonl with an older python3")
     images, skipped = inventory(a.inputs)
     if not images:
         ap.error("no VBIOS image found")
