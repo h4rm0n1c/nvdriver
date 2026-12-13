@@ -11142,8 +11142,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // Before the batch-5 entry, which keeps the GV100 mock's reply for the
             // multi-state oracle (`ctrl_ext5::mc_0810`).
             ctrl_ext5::CMD_MC_0810 => crate::rmapi::nvml_ctrl::bios_info_v2_with_version(
-                gpu.bios_version,
-                gpu.bios_oem_version,
+                gpu.bios_version_read
+                    .then_some((gpu.bios_version, gpu.bios_oem_version)),
                 params,
             ),
             CMD_GPU_QUERY_ECC_CONFIGURATION => {

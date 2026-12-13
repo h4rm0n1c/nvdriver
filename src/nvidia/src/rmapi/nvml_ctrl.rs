@@ -864,21 +864,22 @@ pub fn bios_info_v2_entry(
 /// (`0x0675a3e0`), which `_nv006046rm` binds to subdevice slot `0x178` for RM variant 2,
 /// PF_MONOLITHIC (`gpu::gv100::PF_MONOLITHIC_HAL_INDEX`; `0x06d70280`) [D]. Variant 0 binds
 /// `_nv057396rm` (zeroes every entry) and the other variants a `NOT_SUPPORTED` stub.
+/// - OBJVBIOS (GPU+`0x20c8`) absent, tested before the count (`0x0675a409` -> `0x0675a6b0`):
+///   `INVALID_STATE`, list untouched. Here `vbios` is `None` until activation has read the VBIOS;
 /// - `count` outside 1..=15: `INVALID_ARGUMENT`, list untouched;
 /// - each entry: [`bios_info_v2_entry`]; the reply is the last status an entry set.
 ///
-/// Not modelled: OBJVBIOS absent (`INVALID_STATE`) and GPU+`0x9a0` set (`NOT_SUPPORTED`;
+/// Not modelled: GPU+`0x9a0` set (`NOT_SUPPORTED`;
 /// 0 on GV100, `analysis/closed-driver-580/first-open-spine.md`). Checked against the
 /// original under Unicorn (`tools/generate_bios_info_v2_oracle.py`).
 #[inline(never)]
-pub fn bios_info_v2_with_version(
-    bios_version: u32,
-    oem_version: u8,
-    params: &mut [u8],
-) -> NvStatus {
+pub fn bios_info_v2_with_version(vbios: Option<(u32, u8)>, params: &mut [u8]) -> NvStatus {
     if params.len() < 124 {
         return status::INVALID_PARAM_STRUCT;
     }
+    let Some((bios_version, oem_version)) = vbios else {
+        return status::INVALID_STATE;
+    };
     let count = get(params, 0);
     if count.wrapping_sub(1) >= 15 {
         return status::INVALID_ARGUMENT;

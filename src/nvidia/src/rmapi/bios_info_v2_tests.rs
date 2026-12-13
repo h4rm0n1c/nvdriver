@@ -21,7 +21,7 @@ fn every_vector_matches_the_original_handler() {
     assert!(CASES.len() >= 90);
     for &(version, oem, count, indices, want_status, want_data) in CASES {
         let mut p = params(count, indices);
-        let got = bios_info_v2_with_version(version, oem, &mut p);
+        let got = bios_info_v2_with_version(Some((version, oem)), &mut p);
         assert_eq!(got.0, want_status, "count {count:#x} indices {indices:x?}");
         for (i, want) in want_data.iter().enumerate() {
             let at = 8 + 8 * i;
@@ -57,7 +57,7 @@ fn vectors_cover_the_branches() {
 fn short_buffer_is_refused_and_public_indices_have_no_status() {
     let mut short = [0u8; 123];
     assert_eq!(
-        bios_info_v2_with_version(0x8600_3a00, 4, &mut short),
+        bios_info_v2_with_version(Some((0x8600_3a00, 4)), &mut short),
         status::INVALID_PARAM_STRUCT
     );
     assert_eq!(
@@ -65,4 +65,21 @@ fn short_buffer_is_refused_and_public_indices_have_no_status() {
         (Some(0x8600_3a00), None)
     );
     assert_eq!(bios_info_v2_entry(0x8600_3a00, 4, 1), (Some(4), None));
+}
+
+#[test]
+fn an_unread_vbios_is_invalid_state_with_the_list_untouched() {
+    // OBJVBIOS absent in `_nv057395rm`: before activation has read the VBIOS.
+    let mut p = params(2, &[0, 1]);
+    let before = p;
+    assert_eq!(
+        bios_info_v2_with_version(None, &mut p),
+        status::INVALID_STATE
+    );
+    assert_eq!(p, before);
+    let mut short = [0u8; 123];
+    assert_eq!(
+        bios_info_v2_with_version(None, &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
 }
