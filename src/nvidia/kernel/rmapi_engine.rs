@@ -8209,11 +8209,12 @@ impl LiveEngine {
     /// reads `NV_THERM_TEMP1_SENSOR_TSENSE(0)` (`0x20460`, else `0x20400`),
     /// evaluates `ThermalPolicyState`,
     /// updates `FanPolicyState` PWM curve, and steps `ClockPerfTable` P-state when throttling.
+    /// `None`, with the policy state unchanged, when neither sensor gives a reading: an
+    /// unknown temperature is not evaluated as a number.
     #[inline(never)]
-    pub fn pmu_control_tick(&mut self) -> (NvTemp, ThermalThrottleLevel, u8) {
+    pub fn pmu_control_tick(&mut self) -> Option<(NvTemp, ThermalThrottleLevel, u8)> {
         let raw = self.rd32(u64::from(NV_THERM_TEMP1_SENSOR_TSENSE_BASE));
-        let temp = NvTemp::from_control_sensors(raw, self.rd32(0x2_0400))
-            .unwrap_or(NvTemp::from_celsius(45));
+        let temp = NvTemp::from_control_sensors(raw, self.rd32(0x2_0400))?;
         let level = self.thermal_policy.evaluate(temp);
         self.last_throttle = level;
         let pct = self.fan_policy.curve_pct(
@@ -8228,7 +8229,7 @@ impl LiveEngine {
             ThermalThrottleLevel::EmergencyShutdown => 8,
         };
         let _ = self.clock_perf.set_pstate(target_pstate);
-        (temp, level, pct)
+        Some((temp, level, pct))
     }
 
     /// `_nv058605rm` (`0x20802609`): serialize 0x38-byte power policy status.

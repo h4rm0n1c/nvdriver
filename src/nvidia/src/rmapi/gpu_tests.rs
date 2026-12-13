@@ -2043,30 +2043,66 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
 
 #[test]
 fn attach_temperature_comes_from_the_chips_die_sensor() {
+    use super::node::{attach_register_optional, ATTACH_REGISTERS, ATTACH_TEMPERATURE};
     use crate::gpu::thermal_power::{DieSensor, I2CS_SENSOR};
-    let index = |reg: u32| {
-        super::node::ATTACH_REGISTERS
-            .iter()
-            .position(|&attach| attach == reg)
-            .unwrap()
-    };
-    let attach = |boot: u32| {
+    let open = |boot: u32| {
         let mut node = Box::new(Node::new());
         let mut gpu = v100(0);
         gpu.facts = Some(GpuFacts::new(boot, 0x1380_10de, 0x10de, 0xa2));
         node.gpus.add(gpu).unwrap();
         node.gpu_open(0).unwrap();
-        let mut values = [0xbadf_5040; super::node::ATTACH_REGISTERS.len()];
-        // [O] GTX 750 Ti: nvidia_rs read 0x20400 = 0x1d; stock read 0x200f8 = 0x20001bf0.
-        values[index(I2CS_SENSOR)] = 0x1d;
-        values[index(DieSensor::Single.register())] = 0x2000_1bf0;
-        values[index(DieSensor::Indexed.register())] = 0x2000_1f08;
+        node
+    };
+    // Each chip reads one sensor register, the one stock reads; every other entry is the list's.
+    for (boot, sensor) in [
+        (0x1170_00a2, DieSensor::Single.register()), // GM107: 0x200f8
+        (0x1340_00a1, DieSensor::Indexed.register()), // GP104: 0x20460
+        (0x1400_00a1, I2CS_SENSOR),                  // GV100: 0x20400 as before
+    ] {
+        let node = open(boot);
+        let read: Vec<u32> = (0..ATTACH_REGISTERS.len())
+            .map(|index| node.gpu_attach_register(0, index).unwrap())
+            .collect();
+        for (index, &register) in read.iter().enumerate() {
+            let expected = if index == ATTACH_TEMPERATURE {
+                sensor
+            } else {
+                ATTACH_REGISTERS[index]
+            };
+            assert_eq!(register, expected, "{boot:#x} index {index}");
+        }
+        let sensors = [
+            I2CS_SENSOR,
+            DieSensor::Single.register(),
+            DieSensor::Indexed.register(),
+        ];
+        assert_eq!(read.iter().filter(|r| sensors.contains(r)).count(), 1);
+        assert_eq!(node.gpu_attach_register(0, ATTACH_REGISTERS.len()), None);
+        assert_eq!(node.gpu_attach_register(1, 0), None);
+    }
+    let attach = |boot: u32, word: u32| {
+        let mut node = open(boot);
+        node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 40;
+        let mut values = [0xbadf_5040; ATTACH_REGISTERS.len()];
+        values[ATTACH_TEMPERATURE] = word;
         node.gpu_attach_registers(0, &values).unwrap();
         node.gpus.facts(0xb300).unwrap().temp_celsius
     };
-    assert_eq!(attach(0x1170_00a2), 27, "GM107: 0x200f8");
-    assert_eq!(attach(0x1340_00a1), 31, "GP104: 0x20460");
-    assert_eq!(attach(0x1400_00a1), 29, "GV100: 0x20400 as before");
+    // [O] GTX 750 Ti: stock read 0x200f8 = 0x20001bf0 (27.94 C); rounded down.
+    assert_eq!(attach(0x1170_00a2, 0x2000_1bf0), 27, "GM107: 0x200f8");
+    assert_eq!(attach(0x1340_00a1, 0x2000_1f08), 31, "GP104: 0x20460");
+    assert_eq!(attach(0x1400_00a1, 0x1d), 29, "GV100: 0x20400");
+    // No reading (a failed read is all ones, [O] GM107 0x20460 is 0xbadf5040, bits 30:29
+    // clear) is unknown (0), not the earlier value and not a low temperature.
+    assert_eq!(attach(0x1170_00a2, u32::MAX), 0);
+    assert_eq!(attach(0x1170_00a2, 0xbadf_5040), 0);
+    assert_eq!(attach(0x1170_00a2, 0x0000_1f08), 0);
+    assert_eq!(attach(0x1400_00a1, 0), 0);
+    // Only a failed temperature read leaves the rest of the snapshot publishable.
+    for index in 0..ATTACH_REGISTERS.len() {
+        assert_eq!(attach_register_optional(index), index == ATTACH_TEMPERATURE);
+    }
+    assert_eq!(ATTACH_REGISTERS[ATTACH_TEMPERATURE], I2CS_SENSOR);
 }
 
 #[test]

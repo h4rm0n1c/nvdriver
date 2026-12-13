@@ -6290,13 +6290,31 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
 pub extern "C" fn nv_rs_rmapi_attach_register_count() -> u32 {
     ATTACH_REGISTERS.len() as u32
 }
-/// BAR0 offset of attach register `index`, or `u32::MAX`.
+/// BAR0 offset of attach register `index` of the GPU behind `minor`
+/// (`Node::gpu_attach_register`: the temperature entry is the chip's sensor), or `u32::MAX`.
+/// `*optional` (when not null) is whether a failed read of it may be passed on as all ones
+/// (`node::attach_register_optional`) instead of leaving the snapshot unpublished.
+///
+/// # Safety
+/// As for `nv_rs_rmapi_gpu_open`; `optional` is null or writable.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_rmapi_attach_register(index: u32) -> u32 {
-    ATTACH_REGISTERS
-        .get(index as usize)
-        .copied()
-        .unwrap_or(u32::MAX)
+pub unsafe extern "C" fn nv_rs_rmapi_attach_register(
+    node: *mut Node,
+    minor: u32,
+    index: u32,
+    optional: *mut bool,
+) -> u32 {
+    unsafe {
+        if !optional.is_null() {
+            optional.write(node::attach_register_optional(index as usize));
+        }
+        if !valid(node) {
+            return u32::MAX;
+        }
+        (&*node)
+            .gpu_attach_register(minor, index as usize)
+            .unwrap_or(u32::MAX)
+    }
 }
 
 /// Whether the attach registers of the GPU behind `minor` are still to be read.

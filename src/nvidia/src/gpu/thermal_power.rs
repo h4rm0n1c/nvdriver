@@ -160,18 +160,30 @@ impl DieSensor {
     }
 }
 
-/// The GPU temperature in whole degrees (`GpuFacts::temp_celsius`): sensor 0 of `sensor`, or
-/// [`I2CS_SENSOR`] when the chip's sensor is not modelled. `read` is called once, with the
-/// register to read. `None` when the word is no reading or the degrees are outside 1..=125.
-/// Degrees are rounded down, as `NvTemp::whole_celsius` does.
+/// The one register [`die_temperature_celsius`] reads for `sensor`: sensor 0 of the chip's die
+/// sensor, or [`I2CS_SENSOR`] when the chip's sensor is not modelled.
+pub const fn temperature_register(sensor: Option<DieSensor>) -> u32 {
+    match sensor {
+        Some(sensor) => sensor.register(),
+        None => I2CS_SENSOR,
+    }
+}
+
+/// The GPU temperature in whole degrees (`GpuFacts::temp_celsius`) from the word of
+/// [`temperature_register`]. `read` is called once, with that register. `None` when the word
+/// is no reading or the degrees are outside 1..=125. Degrees are rounded down, as
+/// `NvTemp::whole_celsius` does, so the 1/32 °C fraction is not kept. One read, no retry:
+/// stock's `_nv059099rm` spins on an invalid word until the GPU timeout, which the callers
+/// (holding the RM API lock) do not (`reports/therm-sensor-rea/README.md`).
 pub fn die_temperature_celsius(
     sensor: Option<DieSensor>,
     read: impl FnOnce(u32) -> u32,
 ) -> Option<i32> {
+    let raw = read(temperature_register(sensor));
     let Some(sensor) = sensor else {
-        return i2cs_celsius(read(I2CS_SENSOR));
+        return i2cs_celsius(raw);
     };
-    let celsius = sensor.decode(read(sensor.register()))?.whole_celsius();
+    let celsius = sensor.decode(raw)?.whole_celsius();
     (1..=125).contains(&celsius).then_some(celsius)
 }
 
