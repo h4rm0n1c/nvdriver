@@ -15,10 +15,15 @@
 //! - `_nv050910rm` `0x069ed7c0` (`PStateTime`): `Profile::from_pstate_time`.
 //! - `_nv050987rm`/`_nv050996rm`/`_nv050398rm` (two timers, one dispatch): `TimerDispatch` and
 //!   `Cadence` with `Rearm::FromCallback`. `Rearm::PhaseLocked` is an nvdriver choice.
+//! - `_nv015096rm` `0x06a06590` / `_nv049921rm` `0x06a10390` and the selection at `0x06a0700c`
+//!   (perf-limit arbitration of one domain): `Arbitration`, `arbitrate`, `utilisation_mode`.
+//! - `_nv014904rm` `0x06a09210` (controller range from the arbitration, re-clamp of the stored
+//!   targets): `HostPolicy::arbitrated`.
 //!
 //! Not in this module (owned elsewhere): reading and validating the counters (telemetry),
-//! clock quantisation to CSTEP entries and the step ladder (VBIOS table owner), the P-state
-//! arbiter, thermal/power caps, and actuation.
+//! clock quantisation to CSTEP entries and the step ladder (VBIOS table owner), the evaluation
+//! of each limit's range (thermal, power, voltage and client limits), and actuation. The
+//! oracle takes evaluated limit ranges as inputs and only combines them as stock does.
 
 use super::ga10x_gsp::{PERF_BOOST_DURATION_INFINITE, PERF_BOOST_DURATION_MAX};
 use super::pmu_pmgr::PMU_IDLE_COUNT_MASK;
@@ -315,8 +320,16 @@ impl Profile {
 
     /// `_nv050910rm`: `PStateTime` = {[15:0] period ms, [23:16] decrease count, [31:24] hold};
     /// a zero field takes the default. Returns the profile and the activity-hold reload
-    /// (`perf+0x881e8`, ticks). The period product is 32-bit (`IMUL EDX, EDX, 0xf4240` at
-    /// `0x069ed930`), so periods above 4294 ms wrap (5000 ms -> 705 ms).
+    /// (`perf+0x881e8`, ticks).
+    ///
+    /// Stock's arithmetic, reproduced for fidelity: `ms * 1_000_000` is a 32-bit product
+    /// (`IMUL EDX, EDX, 0xf4240` at `0x069ed930`), zero-extended and tested for zero
+    /// (`CMOVZ` 1 s at `0x069ed93c`) before the 64-bit store at `perf+0x881d8`. Periods above
+    /// 4294 ms therefore wrap (5000 ms -> 705.03 ms); the product is never 0 for a non-zero
+    /// field. The timers then add this period to the callback time in 64 bits with a carry
+    /// check (`_nv059565rm` `0x06c02950`: carry -> status 0x1f, no re-arm).
+    /// The wrap is a stock defect that this oracle documents; it is a non-goal for nvdriver,
+    /// whose own cadence must not adopt it (reject or saturate such a period instead).
     pub fn from_pstate_time(reg: u32) -> (Profile, u32) {
         let ns = u64::from((reg & 0xffff).wrapping_mul(1_000_000));
         let count = (reg >> 16) & 0xff;
@@ -341,9 +354,13 @@ pub struct Controller {
     pub suppress: bool,
     /// `+0x1bdd`: payload changed (FB scale change); the next sample restarts the run at 1.
     pub changed: bool,
-    /// `perf+0x8e1a0[ctrl]`: last stored target. `None` at start; stock's initial value is not
-    /// traced (no literal writer besides `_nv050978rm`; zero-initialised is [H]). If it is 0, a
-    /// first controller-0 decrease to index 0 does not publish in stock.
+    /// `perf+0x8e1a0[ctrl]`: last stored target. Stock writes it only through `_nv050978rm`
+    /// (byte search for `a0 e1 08 00` / `a4 e1 08 00` / `68 38 02 00`: the clamp itself, the
+    /// re-clamp in `_nv014904rm` `0x06a093f8`, the publish read in `_nv051006rm`); nothing
+    /// resets it on perfmon enable or on a P-state change. Its value before the first write is
+    /// that of the freshly constructed perf object (zero is [A], not traced), and the first
+    /// utilisation-mode arbitration re-clamps it into the controller range (`arbitrated`).
+    /// The oracle starts at `None` and does not invent that value.
     pub target: Option<u32>,
 }
 
@@ -398,9 +415,11 @@ pub const BOOST_TO_MAX: u32 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rearm {
     /// Stock: each callback re-arms its timer one period after the callback ran
-    /// (`_nv050996rm` `0x069d51a0` -> `_nv059565rm` `0x06c02950`: now + period). Callback
-    /// latency accumulates; there is no fixed phase. Stock stops re-arming when now + period
-    /// overflows (status 0x1f); the oracle saturates, which also never fires again.
+    /// (`_nv050996rm` `0x069d51a0` -> `_nv059565rm` `0x06c02950`: a relative re-arm on both of
+    /// its branches, now + period with a 64-bit carry check, or `_nv059564rm` with the
+    /// period). Callback latency accumulates, so the mean period is the period plus the mean
+    /// latency and there is no fixed phase. Stock stops re-arming when now + period overflows
+    /// (status 0x1f); the oracle saturates, which also never fires again.
     FromCallback,
     /// nvdriver choice, not stock: one period after the previous deadline, or one period
     /// after `now` when more than a period was missed (no burst catch-up). Keeps the mean
@@ -475,6 +494,156 @@ impl TimerDispatch {
             TimerWork::Sample
         }
     }
+}
+
+/// One stock perf limit as the arbiter combines it: its index (the iteration order) and the
+/// flag byte at limit `+0x60`. From stock's static limit table: 0x20-byte entries at
+/// `0x05e5ca80..0x05e5e200`, walked by `_nv050545rm` (`0x06a0a855`); `_nv050501rm`
+/// `0x069df980` copies entry byte 0 to `+0x58` (index) and byte 8 to `+0x60` (flags).
+/// Names are the table's own strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limit {
+    pub index: u8,
+    pub flags: u8,
+}
+
+impl Limit {
+    /// Flag bit 0: a floor (`_nv015096rm` raises the low end).
+    pub const FLOOR: u8 = 1;
+    /// Flag bit 1: a cap (`_nv015096rm` lowers the high end).
+    pub const CAP: u8 = 2;
+    /// Controller 0's stored target (`_nv051006rm` publishes `perf+0x8e1a0` on limit 1).
+    pub const UTIL_DOMAIN_GROUP0: Limit = Limit {
+        index: 0x01,
+        flags: 0x11,
+    };
+    /// Controller 1's stored target (`_nv051006rm`: controller c >= 1 on limit c + 1).
+    pub const UTIL_DOMAIN_GROUP1: Limit = Limit {
+        index: 0x02,
+        flags: 0x11,
+    };
+    pub const PERFORMANCE_CAP0: Limit = Limit {
+        index: 0x0b,
+        flags: 0x12,
+    };
+    /// The PERF_BOOST floor (`_nv058095rm` uses 0x13 when the limit group has no entry 0xd;
+    /// the static table has none).
+    pub const BOOST: Limit = Limit {
+        index: 0x13,
+        flags: 0x11,
+    };
+    pub const THERM_POLICY_DOM_GRP_0: Limit = Limit {
+        index: 0x98,
+        flags: 0x22,
+    };
+    pub const THERM_POLICY_DOM_GRP_1: Limit = Limit {
+        index: 0x99,
+        flags: 0x22,
+    };
+    /// The header voltage limits of `step-voltage-combination.md` section 2.3 (0xa0/0xa4/0xa8).
+    pub const OVERVOLTAGE_LOGIC: Limit = Limit {
+        index: 0xa0,
+        flags: 0x12,
+    };
+    pub const RELIABILITY_LOGIC: Limit = Limit {
+        index: 0xa8,
+        flags: 0x12,
+    };
+    pub const THERMAL: Limit = Limit {
+        index: 0xae,
+        flags: 0x12,
+    };
+}
+
+/// A limit's evaluated range in the arbitrated unit (P-state index, or kHz for a clock
+/// domain): limit `+0x294`/`+0x298` (per domain `+8*d`). A P-state limit has `lo == hi`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitRange {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl LimitRange {
+    pub const fn at(v: u32) -> LimitRange {
+        LimitRange { lo: v, hi: v }
+    }
+}
+
+/// The arbiter's accumulator for one domain (`out+0x334` for the P-state, `out+0x30+0x24*d`
+/// for clock domain d): `lo` (`+4`), `hi` (`+8`) and `ctrl_lo` (`+0x14`), which only limits
+/// above index 8 move. Stock starts each arbitration from a template (`limits+0xc14`, copied
+/// in `_nv050523rm`/`_nv050524rm`) whose values are not traced: the caller supplies them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arbitration {
+    pub lo: u32,
+    pub hi: u32,
+    pub ctrl_lo: u32,
+}
+
+impl Arbitration {
+    /// `_nv015096rm` `0x06a06590` for one limit: the floor first, then the cap. A floor above
+    /// the high end lifts it; a cap below the low end lowers it, so the later limit wins.
+    /// The P-state branch of `_nv049921rm` `0x06a10390` (the other arbiter) gives the same
+    /// values (it differs only in `<` against `<=`, which changes the recorded source index).
+    pub fn apply(&mut self, limit: Limit, r: LimitRange) {
+        let tracked = limit.index > 8;
+        if limit.flags & Limit::FLOOR != 0 {
+            if self.lo <= r.lo {
+                self.lo = r.lo;
+                if self.hi < r.lo {
+                    self.hi = r.lo;
+                }
+            }
+            if tracked && self.ctrl_lo <= r.lo {
+                self.ctrl_lo = r.lo;
+            }
+        }
+        if limit.flags & Limit::CAP != 0 {
+            if r.hi <= self.hi {
+                self.hi = r.hi;
+                if r.hi < self.lo {
+                    self.lo = r.hi;
+                }
+            }
+            if tracked && r.hi < self.ctrl_lo {
+                self.ctrl_lo = r.hi;
+            }
+        }
+    }
+
+    /// The arbitrated value: the low end in utilisation mode, else the high end (`CMOVNZ` at
+    /// `0x06a0700c` in `_nv050523rm`; the same choice in `_nv050524rm`, and per clock domain
+    /// `+0x50 = +0x34 or +0x38`).
+    pub const fn chosen(&self, utilisation: bool) -> u32 {
+        if utilisation {
+            self.lo
+        } else {
+            self.hi
+        }
+    }
+}
+
+/// One arbitration of a domain: every limit in ascending index order (the limit group's
+/// iterator `_nv012206rm` `0x06aac9b0`, called forward), whatever the order of `limits`.
+/// Limits that stock skips (inactive, or in the exclusion mask) must not be passed.
+pub fn arbitrate(start: Arbitration, limits: &[(Limit, LimitRange)]) -> Arbitration {
+    let mut a = start;
+    for index in 0..=u8::MAX {
+        for &(l, r) in limits {
+            if l.index == index {
+                a.apply(l, r);
+            }
+        }
+    }
+    a
+}
+
+/// `_nv014972rm` `0x06a086c0` (limit-group slot `+0xb78`): perfmon enabled and not paused
+/// (`(perf+0x8e100 & 5) == 1`). It selects the low end of each arbitrated range and the
+/// re-clamp of the stored targets. Not modelled: its `perf+0x33b` branch, which excludes
+/// limits 0..0x19 from the arbitration and returns false (meaning not traced).
+pub const fn utilisation_mode(perfmon: u32) -> bool {
+    perfmon & 5 == 1
 }
 
 /// The host-fallback state machine. Pure: every input is an argument.
@@ -628,6 +797,34 @@ impl HostPolicy {
         if let Some(ctrl) = self.ctrl.get_mut(c) {
             ctrl.changed = true;
         }
+    }
+
+    /// After an arbitration (`_nv014904rm` `0x06a09210`), for controller `c` and the
+    /// arbitration of its domain: the controller range becomes max `+0x1bd0` = `a.hi`
+    /// (`0x06a093bb`) and min `+0x1bd4` = `a.ctrl_lo` (`0x06a093be`), so the controller's own
+    /// target (limit 1 or 2, index <= 8) never raises its minimum while a floor above index 8
+    /// (PERF_BOOST) does. Then, in utilisation mode only (`TEST R13B` at `0x06a093e8`), the
+    /// stored target is re-clamped by `_nv050978rm` (`0x06a09407` controller 0, then
+    /// controller 1), which publishes it when it changed. Returns `(min, max, republished)`.
+    /// A target never stored (`None`) stays unset: stock re-clamps its initial value there.
+    pub fn arbitrated(
+        &mut self,
+        c: usize,
+        a: &Arbitration,
+        utilisation: bool,
+    ) -> (u32, u32, Option<u32>) {
+        let (min, max) = (a.ctrl_lo, a.hi);
+        let mut republished = None;
+        if let Some(ctrl) = self.ctrl.get_mut(c) {
+            if let (true, Some(t)) = (utilisation, ctrl.target) {
+                let t2 = clamp_target(t, min, max);
+                ctrl.target = Some(t2);
+                if t2 != t {
+                    republished = Some(t2);
+                }
+            }
+        }
+        (min, max, republished)
     }
 
     /// The 1 Hz RM tick (`_nv014846rm`): boost slots, activity hold, floor, countdowns. `top` is

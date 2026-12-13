@@ -782,3 +782,188 @@ fn robustness_a_stalled_scheduler_delays_the_decrease_in_wall_time() {
     s.run(10_000, 30_000, 0, 0);
     assert_eq!(s.events(1).next(), Some((20_000, 2_039_000)));
 }
+
+// Cycle 13 (2026-12-13): the perf-limit arbiter and the controller range. Labels as above.
+
+/// The P-state template of the tests: indices 0 (P8) and 1 (P0), as in `ctx`. Stock's
+/// template values (`limits+0xc14`) are not traced; this is the full range.
+const PSTATES: Arbitration = Arbitration {
+    lo: 0,
+    hi: 1,
+    ctrl_lo: 0,
+};
+
+#[test]
+fn stock_arbiter_takes_the_low_end_in_utilisation_mode_and_the_high_end_otherwise() {
+    // STOCK `_nv050523rm` `0x06a0700c` CMOVNZ (+0x338 low / +0x33c high), `_nv014972rm`
+    // `0x06a086c0` (`(perf+0x8e100 & 5) == 1`).
+    let a = arbitrate(PSTATES, &[]);
+    assert_eq!((a.chosen(true), a.chosen(false)), (0, 1));
+    assert!(utilisation_mode(1) && utilisation_mode(3));
+    assert!(!utilisation_mode(0) && !utilisation_mode(5) && !utilisation_mode(4));
+    // Controller 0's stored target is a floor on limit 1: P0 raises the low end only.
+    let a = arbitrate(PSTATES, &[(Limit::UTIL_DOMAIN_GROUP0, LimitRange::at(1))]);
+    assert_eq!((a.lo, a.hi), (1, 1));
+    assert_eq!(a.chosen(true), 1);
+}
+
+#[test]
+fn stock_arbiter_applies_limits_in_index_order_and_the_later_one_wins() {
+    // STOCK `_nv015096rm` `0x06a06590` per limit, in the forward order of `_nv012206rm`
+    // `0x06aac9b0`; the slice order does not matter.
+    let boost = (Limit::BOOST, LimitRange::at(1));
+    let perf_cap = (Limit::PERFORMANCE_CAP0, LimitRange::at(0));
+    let therm = (Limit::THERM_POLICY_DOM_GRP_0, LimitRange::at(0));
+    // A cap below the BOOST index (0x0b) loses to the floor (0x13).
+    for l in [[perf_cap, boost], [boost, perf_cap]] {
+        let a = arbitrate(PSTATES, &l);
+        assert_eq!((a.lo, a.hi, a.chosen(true)), (1, 1, 1));
+    }
+    // A thermal-policy cap (0x98) wins over the utilisation and BOOST floors.
+    let util = (Limit::UTIL_DOMAIN_GROUP0, LimitRange::at(1));
+    for l in [[util, boost, therm], [therm, boost, util]] {
+        let a = arbitrate(PSTATES, &l);
+        assert_eq!((a.lo, a.hi, a.chosen(true), a.chosen(false)), (0, 0, 0, 0));
+    }
+}
+
+#[test]
+fn stock_arbiter_floor_and_cap_move_the_far_end() {
+    // STOCK `_nv015096rm`: a floor above the high end lifts it; a cap below the low end lowers
+    // it. kHz on a clock domain (the GPC2CLK accumulator).
+    let gpc = Arbitration {
+        lo: 810_000,
+        hi: 2_300_000,
+        ctrl_lo: 810_000,
+    };
+    let floor = Limit {
+        index: 0x50,
+        flags: Limit::FLOOR,
+    };
+    let cap = Limit {
+        index: 0x60,
+        flags: Limit::CAP,
+    };
+    let a = arbitrate(gpc, &[(floor, LimitRange::at(2_400_000))]);
+    assert_eq!((a.lo, a.hi), (2_400_000, 2_400_000));
+    let a = arbitrate(gpc, &[(cap, LimitRange::at(500_000))]);
+    assert_eq!((a.lo, a.hi), (500_000, 500_000));
+    // A floor below the low end and a cap above the high end change nothing.
+    let a = arbitrate(
+        gpc,
+        &[
+            (floor, LimitRange::at(700_000)),
+            (cap, LimitRange::at(2_587_000)),
+        ],
+    );
+    assert_eq!(a, gpc);
+    // One limit with both bits (FORCED-style, flags 0x1f): floor first, then cap.
+    let both = Limit {
+        index: 0x81,
+        flags: Limit::FLOOR | Limit::CAP,
+    };
+    let a = arbitrate(
+        gpc,
+        &[(
+            both,
+            LimitRange {
+                lo: 2_100_000,
+                hi: 2_200_000,
+            },
+        )],
+    );
+    assert_eq!((a.lo, a.hi), (2_100_000, 2_200_000));
+}
+
+#[test]
+fn stock_controller_min_ignores_limits_up_to_index_8() {
+    // STOCK `_nv015096rm` (`8 < index` for `+0x14`) and `_nv014904rm` `0x06a093be`
+    // (`+0x1bd4` = `+0x14`), `0x06a093bb` (`+0x1bd0` = `+8`).
+    let mut p = HostPolicy::gm107(Profile::HOST_FALLBACK);
+    let a = arbitrate(PSTATES, &[(Limit::UTIL_DOMAIN_GROUP0, LimitRange::at(1))]);
+    assert_eq!(p.arbitrated(0, &a, true), (0, 1, None));
+    let a = arbitrate(
+        PSTATES,
+        &[
+            (Limit::UTIL_DOMAIN_GROUP0, LimitRange::at(0)),
+            (Limit::BOOST, LimitRange::at(1)),
+        ],
+    );
+    assert_eq!(p.arbitrated(0, &a, true), (1, 1, None));
+    // A later cap lowers the controller minimum too.
+    let a = arbitrate(
+        PSTATES,
+        &[
+            (Limit::BOOST, LimitRange::at(1)),
+            (Limit::THERMAL, LimitRange::at(0)),
+        ],
+    );
+    assert_eq!((a.ctrl_lo, a.hi), (0, 0));
+}
+
+#[test]
+fn stock_boost_floor_blocks_the_controller_0_decrease() {
+    // STOCK composite: PERF_BOOST (0x13 > 8) raises controller 0's minimum to the top P-state
+    // [`_nv014904rm` `0x06a093be`], and the decrease needs `min < cur` [`_nv050334rm`]. So
+    // controller 0 takes no decision while the floor holds, and P0 -> P8 needs the 15 FB
+    // samples after the floor has gone. Corrects policy-architecture.md section 2 item 10.
+    let mut p = HostPolicy::gm107(Profile::HOST_FALLBACK);
+    let held = arbitrate(PSTATES, &[(Limit::BOOST, LimitRange::at(1))]);
+    let (min, max, _) = p.arbitrated(0, &held, true);
+    let mut c = ctx(2_039_000, 1);
+    c.pstate.min = min;
+    c.pstate.max = max;
+    for _ in 0..30 {
+        assert_eq!(p.sample(&counts(0, 0), &c)[0], None);
+    }
+    // The run kept counting; once the floor is gone the next sample decreases.
+    let free = arbitrate(PSTATES, &[]);
+    let (min, max, _) = p.arbitrated(0, &free, true);
+    c.pstate.min = min;
+    c.pstate.max = max;
+    let d = p.sample(&counts(0, 0), &c)[0];
+    assert_eq!(d.map(|x| (x.dir, x.target)), Some((Dir::Down, 0)));
+}
+
+#[test]
+fn stock_arbitration_reclamps_the_stored_target_in_utilisation_mode_only() {
+    // STOCK `_nv014904rm` `0x06a093e8` (gate) -> `_nv050978rm` `0x06a09407` (controller 0),
+    // then controller 1; `_nv050978rm` publishes a changed value (`_nv051006rm`).
+    let mut p = HostPolicy::gm107(Profile::HOST_FALLBACK);
+    p.ctrl[0].target = Some(0);
+    p.ctrl[1].target = Some(2_039_000);
+    let boost = arbitrate(PSTATES, &[(Limit::BOOST, LimitRange::at(1))]);
+    assert_eq!(p.arbitrated(0, &boost, false), (1, 1, None));
+    assert_eq!(p.ctrl[0].target, Some(0));
+    assert_eq!(p.arbitrated(0, &boost, true), (1, 1, Some(1)));
+    assert_eq!(p.ctrl[0].target, Some(1));
+    // In range: re-clamped to itself, nothing published.
+    assert_eq!(p.arbitrated(0, &boost, true), (1, 1, None));
+    // Controller 1 against a GPC cap (kHz domain), independent of controller 0.
+    let gpc = Arbitration {
+        lo: 810_000,
+        hi: 2_300_000,
+        ctrl_lo: 2_100_000,
+    };
+    assert_eq!(
+        p.arbitrated(1, &gpc, true),
+        (2_100_000, 2_300_000, Some(2_100_000))
+    );
+    assert_eq!(p.ctrl[0].target, Some(1));
+    // A target never stored stays unset (stock's initial value is not traced).
+    let mut q = HostPolicy::gm107(Profile::HOST_FALLBACK);
+    assert_eq!(q.arbitrated(0, &boost, true), (1, 1, None));
+    assert_eq!(q.ctrl[0].target, None);
+}
+
+#[test]
+fn stock_pstate_time_wrap_is_never_zero() {
+    // STOCK `_nv050910rm` `0x069ed930` IMUL then `0x069ed93c` CMOVZ on the product: the 1 s
+    // default needs a zero field; a wrapped product is small but non-zero (non-goal for
+    // nvdriver: documented, not adopted).
+    assert_eq!(Profile::from_pstate_time(4295).0.sample_period_ns, 32_704);
+    assert_eq!(
+        Profile::from_pstate_time(0xffff).0.sample_period_ns,
+        u64::from(65_535u32.wrapping_mul(1_000_000))
+    );
+}
