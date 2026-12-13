@@ -876,6 +876,35 @@ fn stock_arbiter_floor_and_cap_move_the_far_end() {
 }
 
 #[test]
+fn assumption_arbiter_a_inverted_range_of_a_floor_and_cap_limit_gives_its_high_end() {
+    // ASSUMPTION: GM107 runs arbiter A (`_nv050523rm`, `perf+0x35f` clear; the selector's
+    // writer is not found). Under A the values are STOCK:
+    // - Input: `_nv050523rm` evaluates a voltage limit (`+0x1a4 == 4`) on the P-state domain
+    //   to `hi` = highest P-state with voltage <= V (`0x06a077b6`..`0x06a077d0`) and `lo` =
+    //   lowest with voltage >= V (`0x06a07b46`..`0x06a07b57`). V between P-state 0 and 1
+    //   gives `{lo 1, hi 0}`; only `max(lo, hi)` is range-checked (`0x06a06fa8`).
+    // - Fold: `_nv015096rm` floor (`0x06a065f4`..`0x06a0662a`) then cap (`0x06a06635`..
+    //   `0x06a06671`), so the cap wins: lo == hi == ctrl_lo == r.hi.
+    // Rows with both bits exist in the static table (FORCED 0x81 flags 0x1f,
+    // UNLOAD_DRIVER_VOLTAGE_RAIL_0 0x93 flags 0x13, and 13 more). Under arbiter B
+    // (`_nv049921rm` `0x06a10390`) the same input is rejected (0x1f) and the limit has no
+    // effect; the oracle does not model B.
+    let rail = Limit {
+        index: 0x93,
+        flags: Limit::FLOOR | Limit::CAP,
+    };
+    let inverted = LimitRange { lo: 1, hi: 0 };
+    let a = arbitrate(PSTATES, &[(rail, inverted)]);
+    assert_eq!((a.lo, a.hi, a.ctrl_lo), (0, 0, 0));
+    // Also when a lower-index floor has already lifted the low end (BOOST 0x13 < 0x93).
+    let a = arbitrate(
+        PSTATES,
+        &[(rail, inverted), (Limit::BOOST, LimitRange::at(1))],
+    );
+    assert_eq!((a.lo, a.hi, a.ctrl_lo), (0, 0, 0));
+}
+
+#[test]
 fn stock_controller_min_ignores_limits_up_to_index_8() {
     // STOCK `_nv015096rm` (`8 < index` for `+0x14`) and `_nv014904rm` `0x06a093be`
     // (`+0x1bd4` = `+0x14`), `0x06a093bb` (`+0x1bd0` = `+8`).

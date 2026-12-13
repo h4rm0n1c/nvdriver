@@ -557,6 +557,10 @@ impl Limit {
 
 /// A limit's evaluated range in the arbitrated unit (P-state index, or kHz for a clock
 /// domain): limit `+0x294`/`+0x298` (per domain `+8*d`). A P-state limit has `lo == hi`.
+/// Stock's evaluator in `_nv050523rm` can give `lo > hi`: for a voltage limit (`+0x1a4 == 4`,
+/// P-state domain) `hi` is the highest P-state whose voltage is at most the limit's
+/// (`0x06a077d0`) and `lo` the lowest whose voltage is at least the limit's (`0x06a07b57`),
+/// so a limit voltage strictly between two P-state voltages gives `lo == hi + 1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LimitRange {
     pub lo: u32,
@@ -581,10 +585,16 @@ pub struct Arbitration {
 }
 
 impl Arbitration {
-    /// `_nv015096rm` `0x06a06590` for one limit: the floor first, then the cap. A floor above
-    /// the high end lifts it; a cap below the low end lowers it, so the later limit wins.
+    /// `_nv015096rm` `0x06a06590` for one limit: the floor first (`0x06a065ef`), then the cap
+    /// (`0x06a06635`). A floor above the high end lifts it; a cap below the low end lowers it,
+    /// so the later limit wins. For an ordered range (`r.lo <= r.hi`) the order inside one
+    /// limit does not matter (both orders clamp into `[r.lo, r.hi]`). For an inverted range
+    /// of a limit with both bits, the cap applied last wins: `lo == hi == r.hi`.
     /// The P-state branch of `_nv049921rm` `0x06a10390` (the other arbiter) gives the same
-    /// values (it differs only in `<` against `<=`, which changes the recorded source index).
+    /// values for ordered ranges (it differs only in `<` against `<=`, which changes the
+    /// recorded source index). It rejects an inverted range (`hi < lo`: return 0x1f before any
+    /// fold, ignored by `_nv050524rm`), so there the limit has no effect. Which arbiter GM107
+    /// runs (`perf+0x35f`) is not resolved; this function models `_nv015096rm`.
     pub fn apply(&mut self, limit: Limit, r: LimitRange) {
         let tracked = limit.index > 8;
         if limit.flags & Limit::FLOOR != 0 {
