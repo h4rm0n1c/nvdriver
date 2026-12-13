@@ -1123,7 +1123,13 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();
-    let who = caller(0, false, 1);
+    // The handler bodies below include PRIVILEGED, kernel-only and INTERNAL commands; an
+    // in-kernel client reaches all of them past the control prologue
+    // (`control_privilege_prologue_through_the_node` covers the user side).
+    let who = Caller {
+        owner: super::server::KERNEL_MODESET_OWNER,
+        ..caller(0, false, 1)
+    };
     let client = root(&mut node, &who);
     let block = device_block(client);
     let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
@@ -10843,6 +10849,70 @@ fn gp100_pcie_16gb_power_limits_are_125_to_250_w() {
         assert_eq!(other.facts().power_limit_mw, 300_000);
         assert_eq!(limits(&mut other), (150_000, 300_000, 300_000));
         assert_eq!(other.control(set, &mut request(300_000)), 0);
+    }
+}
+
+/// The control prologue's flag checks (`_nv056312rm` -> `_nv054096rm`) on the native path, for
+/// a user caller without and with administrator rights on Maxwell, Pascal and Volta.
+#[test]
+fn control_privilege_prologue_through_the_node() {
+    let limit = |mw: u32| {
+        let mut req = std::vec![0u8; 12];
+        req[0] = 1;
+        req[1] = 0xfe;
+        req[4..8].copy_from_slice(&mw.to_le_bytes());
+        req
+    };
+    // GM107 (GTX 750 Ti), GP100 (Tesla P100), GV100 (Tesla V100).
+    for (boot0, pci) in [
+        (0x1170_00a2u32, 0x1380_10deu32),
+        (0x1300_00a1, 0x15f8_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let before = sub.facts().power_limit_mw;
+        let target = before - 10_000;
+        // PRIVILEGED (0x2080e61e, flags 0x44): refused to a user, the limit unchanged.
+        sub.who.admin = false;
+        assert_eq!(
+            sub.control(
+                CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET,
+                &mut limit(target)
+            ),
+            status::INSUFFICIENT_PERMISSIONS.0,
+            "boot0 {boot0:#x}"
+        );
+        assert_eq!(sub.facts().power_limit_mw, before, "boot0 {boot0:#x}");
+        // Kernel-only (0x2080182c, flags 0x1000): refused to an administrator from user space.
+        // INTERNAL (0x20804002, flags 0xc0): NOT_SUPPORTED. NON_PRIVILEGED (0x2080a61f, 0x48): runs.
+        for admin in [false, true] {
+            sub.who.admin = admin;
+            assert_eq!(
+                sub.control(CMD_BUS_SET_KBIF_PCIE_GEN, &mut std::vec![1u8; 1]),
+                status::INSUFFICIENT_PERMISSIONS.0
+            );
+            assert_eq!(
+                sub.control(0x2080_4002, &mut std::vec![0u8; 4]),
+                status::NOT_SUPPORTED.0
+            );
+            assert_eq!(
+                sub.control(
+                    CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET,
+                    &mut std::vec![0u8; 8]
+                ),
+                0
+            );
+        }
+        // The same request from an administrator runs the handler.
+        assert_eq!(
+            sub.control(
+                CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET,
+                &mut limit(target)
+            ),
+            0,
+            "boot0 {boot0:#x}"
+        );
+        assert_eq!(sub.facts().power_limit_mw, target, "boot0 {boot0:#x}");
     }
 }
 
