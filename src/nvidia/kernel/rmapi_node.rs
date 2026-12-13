@@ -2454,18 +2454,13 @@ pub(crate) unsafe fn update_live_telemetry(
             let _ = nv_rs_pci_read32(pci, off, &mut v);
             v
         };
-        let raw_temp = rd(0x2_0400);
-        if (raw_temp >> 20) != 0xbad && raw_temp != u32::MAX {
-            let c = (raw_temp & 0x1ff) as i32;
-            if (1..=125).contains(&c) {
-                f.temp_celsius = c;
-            } else {
-                // Fail-safe (#141): clear stale temperature when sensor reading is out of range.
-                f.temp_celsius = 0;
-            }
-        } else {
-            f.temp_celsius = 0;
-        }
+        // Fail-safe (#141): no usable reading clears a stale temperature.
+        let sensor = nv_rs_core::gpu::thermal_power::DieSensor::for_pmc_boot0(f.boot0);
+        f.temp_celsius =
+            nv_rs_core::gpu::thermal_power::die_temperature_celsius(sensor, |reg| {
+                rd(u64::from(reg))
+            })
+            .unwrap_or(0);
         let read_nafll_khz = |reg: u64| -> Option<u32> {
             let v = rd(reg);
             if (v >> 20) == 0xbad || v == u32::MAX {

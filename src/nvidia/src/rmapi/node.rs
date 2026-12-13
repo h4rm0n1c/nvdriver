@@ -52,7 +52,9 @@ pub const MAX_PARAMS: usize = 0x4_0000;
 /// (`0xa10000 + 0x8000 * i`, `i = 0..6`), and the thermal sensor `NV_THERM_I2CS_SENSOR_00`
 /// (`0x20400`), and the 11 pre-GSP FB/L2/bus-width geometry registers
 /// (`FbGeometry::REGISTERS`).
-pub const ATTACH_REGISTERS: [u32; 41] = [
+/// Last, the two die sensor registers stock reads (`0x200f8`, `0x20460`;
+/// `thermal_power::DieSensor`), of which the attach uses the chip's.
+pub const ATTACH_REGISTERS: [u32; 43] = [
     class_db::REGISTERS[0],
     class_db::REGISTERS[1],
     kernel_ce::REGISTERS[0],
@@ -82,7 +84,7 @@ pub const ATTACH_REGISTERS: [u32; 41] = [
     0xa2_8000,
     0xa3_0000,
     0xa3_8000,
-    0x2_0400,
+    crate::gpu::thermal_power::I2CS_SENSOR,
     super::gpu::FbGeometry::REGISTERS[0],
     super::gpu::FbGeometry::REGISTERS[1],
     super::gpu::FbGeometry::REGISTERS[2],
@@ -94,6 +96,8 @@ pub const ATTACH_REGISTERS: [u32; 41] = [
     super::gpu::FbGeometry::REGISTERS[8],
     super::gpu::FbGeometry::REGISTERS[9],
     super::gpu::FbGeometry::REGISTERS[10],
+    crate::gpu::thermal_power::DieSensor::Single.register(),
+    crate::gpu::thermal_power::DieSensor::Indexed.register(),
 ];
 
 /// One ioctl: who issued it, the escape number and the kind of node it arrived on.
@@ -6533,12 +6537,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             None => CeState::Unknown,
         };
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
-        let tsense = values[29];
-        if (tsense >> 20) != 0xbad && tsense != u32::MAX {
-            let c = (tsense & 0x1ff) as i32;
-            if (1..=125).contains(&c) {
-                facts.temp_celsius = c;
-            }
+        // It is used only when the chip's die sensor is not modelled (`DieSensor`).
+        let sensor = crate::gpu::thermal_power::DieSensor::for_pmc_boot0(facts.boot0);
+        let temperature = crate::gpu::thermal_power::die_temperature_celsius(sensor, |reg| {
+            ATTACH_REGISTERS
+                .iter()
+                .position(|&attach| attach == reg)
+                .map_or(u32::MAX, |index| values[index])
+        });
+        if let Some(celsius) = temperature {
+            facts.temp_celsius = celsius;
         }
         // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS.
         let mut fb_words = [0u32; super::gpu::FbGeometry::REGISTERS.len()];

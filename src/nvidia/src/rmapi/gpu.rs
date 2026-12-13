@@ -2710,7 +2710,8 @@ pub struct GpuFacts {
     pub active_nvlink_mask: u32,
     /// Per-link live GV100 NVLink 2.0 topology (`active`, `remote_gpu_id`, `remote_link`).
     pub nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo; 6],
-    /// GPU core temperature in Celsius from `NV_THERM_I2CS_SENSOR_00` (`0x20400`).
+    /// GPU core temperature in whole degrees Celsius, 0 when unknown
+    /// (`thermal_power::die_temperature_celsius`).
     pub temp_celsius: i32,
     /// `gpu+0x915` (GPU initialized / attached on hardware, used by `0x208001b2` `_nv057839rm`).
     pub gpu_initialized: bool,

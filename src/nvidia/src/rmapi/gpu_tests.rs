@@ -2042,6 +2042,34 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
 }
 
 #[test]
+fn attach_temperature_comes_from_the_chips_die_sensor() {
+    use crate::gpu::thermal_power::{DieSensor, I2CS_SENSOR};
+    let index = |reg: u32| {
+        super::node::ATTACH_REGISTERS
+            .iter()
+            .position(|&attach| attach == reg)
+            .unwrap()
+    };
+    let attach = |boot: u32| {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.facts = Some(GpuFacts::new(boot, 0x1380_10de, 0x10de, 0xa2));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut values = [0xbadf_5040; super::node::ATTACH_REGISTERS.len()];
+        // [O] GTX 750 Ti: nvidia_rs read 0x20400 = 0x1d; stock read 0x200f8 = 0x20001bf0.
+        values[index(I2CS_SENSOR)] = 0x1d;
+        values[index(DieSensor::Single.register())] = 0x2000_1bf0;
+        values[index(DieSensor::Indexed.register())] = 0x2000_1f08;
+        node.gpu_attach_registers(0, &values).unwrap();
+        node.gpus.facts(0xb300).unwrap().temp_celsius
+    };
+    assert_eq!(attach(0x1170_00a2), 27, "GM107: 0x200f8");
+    assert_eq!(attach(0x1340_00a1), 31, "GP104: 0x20460");
+    assert_eq!(attach(0x1400_00a1), 29, "GV100: 0x20400 as before");
+}
+
+#[test]
 fn p100_pcie_gr_topology_uses_fuse_status() {
     let discover = |disabled_gpcs, disabled_tpcs: [u32; 6]| {
         let mut node = Box::new(Node::new());
