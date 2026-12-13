@@ -2,7 +2,7 @@
 
 **Status: draft for review by SAFry76. Not yet posted on #1381.**
 
-Authors: h4rm0n1c (analysis). SAFry76 contributed the Tesla M10 data and the 128 KiB big-page implementation; whether he is a co-author is his decision. Independent hardware test of prediction 1: ruckc (Quadro M2000M).
+Authors: h4rm0n1c (analysis). SAFry76 contributed the Tesla M10 data and the 128 KiB big-page implementation; whether he is a co-author is his decision. Independent hardware tests (prediction 1 and the clustered-address test): ruckc (Quadro M2000M).
 
 This addendum re-analyses data that is already public. There are no new runs.
 - Its input is the three GTX 750 Ti CSV files in `reports/gm107-750ti-stride-sweep/` (#1351) and the Tesla M10 per-pair table of #1381.
@@ -58,6 +58,33 @@ This addendum re-analyses data that is already public. There are no new runs.
   - the capacity of the structure involved.
 - **It does not separate** the group rule from "page-table spread plus 1,024 or more distinct addresses". For uniform strides both predict the same cells. A clustered-address test is being prepared.
 - **Unexplained:** the collapse here is shallow (0.08 to 0.12 of the plateau) compared with the 750 Ti's 4 KiB-page collapse (0.002 to 0.005). Its depth also does not change monotonically with stride.
+
+## Prospective test 2: clustered addresses (independent hardware test by ruckc)
+
+**Run by:** ruckc, on his Quadro M2000M under stock 580.196.07, using the address-pattern mode of this tool (fork commit `6d8676b0`, stacked on #1424). The predictions were written before the run (#1381 7664061638). Data and provenance: `m2000m-ruckc-clustered/`.
+
+![Clustered-address test: measured medians per cell, and which of the three rules each cell's result agrees with](m2000m-ruckc-clustered/m2000m-clustered-test.png)
+
+- **Purpose.** The uniform-stride sweeps could not separate three rules:
+  - **H-group:** slow at 1,024 or more aligned groups;
+  - **H-spread:** slow when the page-table range is large and 1,024 or more addresses are read;
+  - **H-anchor:** like H-group, but a miss fills the 16 pages starting at the missing page.
+- **Design.** Five fixed address sets in one 2 GiB span were read with the same kernel, visiting order, reads per launch and timing.
+- **Result.** All six cells came out as H-group predicted:
+  - P2 (1,024 addresses in 512 groups) and P5 (2,048 in 512) are fast (1,096 and 1,091 Mreads/s), like the P3 control. That rules out H-spread.
+  - P4 (1,024 aligned groups, but only 512 unaligned windows) is slow (108), like the P1 control. That rules out H-anchor.
+- **Checks** (reproduced from the CSV):
+  - The two P1 cells, first and last, agree within 0.7 %.
+  - Repetitions agree within 2.3 %.
+  - The clock moved by +2.3 %.
+  - Fast cells ran 64 launches and slow cells about 20, as the tool sizes each sample. The per-launch host cost (about 10 µs against 1-10 ms per launch) cannot account for a tenfold difference.
+  - The address table adds one group to every cell equally.
+  - P5 touches more distinct cache lines than P1 and is still fast, so this is not L2 data capacity.
+- **Established.** A behavioural rule for this GM107 under stock with 128 KiB pages configured: throughput depends on the number of distinct **aligned** 2 MiB groups a launch touches. The threshold lies between 513 and 1,025 groups. The number of addresses does not matter once the group count is fixed.
+- **Not established:**
+  - which structure holds the groups (aligned grouped TLB entries and a cache of aligned 128-byte page-table lines both predict every cell);
+  - the page size that maps the allocation;
+  - the capacity, beyond the bracket.
 
 ## Test of prediction 4 (run on 2026-12-13, after this draft was first shared)
 
@@ -120,7 +147,8 @@ Median Mreads/s, second run (distinct addresses in brackets):
 | Page-table lines kept in the L2 data cache with ordinary replacement | does not fit (finding 1, last point) |
 | A set-associative structure indexed by low address bits, with a power-of-two number of sets | does not fit: at 512 groups, group spacings of 1, 2, 4, 8, 16 and 32 are all fast |
 | The page-directory structure | does not fit: 1,024 groups inside one directory entry are slow; 512 groups over nine entries are fast |
-| "Spread of page-table memory plus ≥ 1,024 distinct addresses" | fits these patterns; clustered addresses would separate it |
+| "Spread of page-table memory plus ≥ 1,024 distinct addresses" | ruled out by the clustered-address test (P2, P5 fast) |
+| A miss fills 16 pages starting at the missing page (unaligned window) | ruled out by the clustered-address test (P4 slow) |
 | Other translations (code, constants, output buffer) taking entries | possible addition; would put the effective limit a few entries below the nominal size |
 
 ## Predictions (written before any test)
@@ -136,7 +164,7 @@ Median Mreads/s, second run (distinct addresses in brackets):
      - If the upper part of the allocation were mapped with 4 KiB pages, the 2 GiB and 4 GiB pairs would collapse at the same strides as predicted. A collapse at exactly the predicted pairs is therefore consistent with the prediction, but it does not exclude that case.
      - A run with no collapse at 2 GiB or 4 GiB is informative either way: the group size then does not scale with the page size under stock, or something else holds the translations.
      - Only reading the page-table entries of the allocation would establish its mapping size.
-2. **Clustered addresses:** 1,024 addresses that fall in 512 groups spread over 1 GiB. The group explanation predicts fast; "spread plus addresses" predicts slow. This needs a new access-pattern option in the tool.
+2. **Clustered addresses:** 1,024 addresses that fall in 512 groups spread over 1 GiB. The group explanation predicts fast; "spread plus addresses" predicts slow. This needs a new access-pattern option in the tool. (Tested by ruckc on 2026-12-13 with a 2 GiB span; see "Prospective test 2". The text is unchanged from before the run.)
 3. **Finer sampling** of G between 512 and 1,024. A sharp onset near 1,024 points to a fully associative structure. A gradual onset below 1,024 points to non-LRU replacement or associativity. This needs non-power-of-two slot counts in the tool.
 4. **L2 allocation unit**, stock only, strides of 32, 64 and 128 B (run on 2026-12-13; see "Test of prediction 4"; the text below is unchanged from before the run):
    - A 32-byte allocation unit keeps the step between 16,384 and 32,768 addresses at every stride.
@@ -158,6 +186,7 @@ Median Mreads/s, second run (distinct addresses in brackets):
 | `classify-output.txt` | its output |
 | `cells.csv` | the 143 cells: groups of 64 KiB and 2 MiB, stock, BP- and BP+ medians, and the slow flag |
 | `figure.py` | draws `gm107-translation-groups.png` / `.svg` from `cells.csv` (matplotlib) |
+| `m2000m-ruckc-clustered/` | ruckc's clustered-address run (CSV as posted), its provenance, and `figure_clustered.py` |
 | `m2000m-ruckc/` | ruckc's stock-only M2000M run (CSV as he posted it), its provenance, and `figure_prospective.py` |
 | `l2-subline/` | the two stock-only sub-line-stride sweeps (CSV) and `l2_subline.py`, which prints the tables above |
 
