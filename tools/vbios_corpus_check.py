@@ -503,11 +503,12 @@ def compare(c, p, v, rec, t, frame, ed, eb, spec):
 # C2 deletion. A run directory counts as removed only if it no longer exists after the attempt
 #    (remove_run). Each one that is still there is named on stderr with the reason; nothing is
 #    reported as removed that was not.
-# C4 cancellation. The first SIGINT, SIGTERM or SIGHUP of a run blocks all three before it starts the
-#    shutdown, and the ones that follow it are dropped, so no signal can cut short the group kill
-#    (C1) or the directory removal (C2). stop_group and the staging cleanup also run with the three
-#    held when the run ends without a signal; a signal that arrives then reaches the handler in
-#    place before the run once the cleanup is done.
+# C4 cancellation. The first SIGINT, SIGTERM or SIGHUP of a run starts the shutdown, and the ones
+#    that follow it are dropped, so no signal can cut short the group kill (C1) or the directory
+#    removal (C2). stop_group and the staging cleanup run as held steps (signals_held): a signal
+#    that arrives inside one is recorded and raised again when the step ends, so it reaches the
+#    handler in place then. The handler decides from this state, not from the signal mask, because
+#    the kernel may deliver a process signal to any thread.
 # C5 manifest. The harness reads its lists one view per line ("key path"), so a staging root that
 #    contains a line break is refused before anything is staged.
 # The pid in a run directory's name is a label for a person; no decision uses it.
@@ -515,16 +516,22 @@ RUN_DIR = re.compile(r"run-\d+-[A-Za-z0-9_]+")
 LOCK = "lock"
 STOP_TIMEOUT = 10.0      # seconds: for a killed group's leader to exit, and for the run's lock to be free
 CANCEL_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+_held = {"depth": 0, "signals": []}      # C4: held steps running, and the signals received in them
 
 
 @contextlib.contextmanager
 def signals_held():
-    """Blocks CANCEL_SIGNALS inside the block (C4); the mask in place before comes back after it."""
-    before = signal.pthread_sigmask(signal.SIG_BLOCK, CANCEL_SIGNALS)
+    """A held step (C4): a CANCEL_SIGNALS signal that the run's handler receives inside it is recorded,
+    and raised again when the outermost held step ends."""
+    _held["depth"] += 1
     try:
         yield
     finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+        _held["depth"] -= 1
+        if not _held["depth"]:
+            pending, _held["signals"] = _held["signals"], []
+            for sig in pending:
+                signal.raise_signal(sig)
 
 
 def staging_root():
@@ -658,12 +665,13 @@ def staging():
     for name, why in kept:
         print(kept_notice(root / name, why), file=sys.stderr)
     d = Path(tempfile.mkdtemp(prefix=f"run-{os.getpid()}-", dir=root))
-    entry = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     cancelled = []
 
     def stop(sig, _frame):
-        signal.pthread_sigmask(signal.SIG_BLOCK, CANCEL_SIGNALS)   # C4: nothing interrupts the shutdown
-        if cancelled:
+        if cancelled:                          # C4: a later signal of a shutdown already started
+            return
+        if _held["depth"]:                     # C4: inside a held step; raised again after it
+            _held["signals"].append(sig)
             return
         cancelled.append(sig)
         raise SystemExit(128 + sig)
@@ -675,26 +683,24 @@ def staging():
                 old[s] = signal.signal(s, stop)
         yield d, fd
     finally:
-        # C4: the three signals are held until the directory is removed or named (at most
-        # STOP_TIMEOUT). After a cancellation the later ones are dropped; otherwise one that arrived
-        # goes to the handler that was in place before this run.
-        signal.pthread_sigmask(signal.SIG_BLOCK, CANCEL_SIGNALS)
-        try:
-            if fd is None:                             # never locked: no process was started with it
-                why = remove_run(d)
-                why = why and kept_notice(d, why)
-            else:
-                os.close(fd)
-                why = release(d)
-            if why:
-                print(why, file=sys.stderr)
-        finally:
-            if cancelled:
-                for s in signal.sigpending() & set(CANCEL_SIGNALS):
-                    signal.sigtimedwait([s], 0)
-            for s, h in old.items():
-                signal.signal(s, h)
-            signal.pthread_sigmask(signal.SIG_SETMASK, entry)
+        # C4: the cleanup is a held step (at most STOP_TIMEOUT). After a cancellation the later
+        # signals are dropped; otherwise one that arrived goes to the handler that was in place
+        # before this run, once that handler is back.
+        with signals_held():
+            try:
+                if fd is None:                         # never locked: no process was started with it
+                    why = remove_run(d)
+                    why = why and kept_notice(d, why)
+                else:
+                    os.close(fd)
+                    why = release(d)
+                if why:
+                    print(why, file=sys.stderr)
+            finally:
+                if cancelled:
+                    _held["signals"].clear()
+                for s, h in old.items():
+                    signal.signal(s, h)
 
 
 # ---------------------------------------------------------------- harness

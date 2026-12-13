@@ -12,6 +12,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -536,7 +537,11 @@ class CorpusCheckTests(unittest.TestCase):
                 vcc.staging_root()
 
     def test_a_signal_during_cleanup_is_held_until_cleanup_is_done(self):
-        got = []
+        # A second thread is alive, as in a full test run: the kernel may deliver the process signal to
+        # it, so the hold must not depend on the main thread's signal mask (C4).
+        got, done = [], threading.Event()
+        other = threading.Thread(target=done.wait, daemon=True)
+        other.start()
         before = signal.signal(signal.SIGTERM, lambda sig, _frame: got.append(sig))
         try:
             with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
@@ -552,6 +557,8 @@ class CorpusCheckTests(unittest.TestCase):
                 self.assertEqual(got, [signal.SIGTERM])             # delivered after the cleanup
         finally:
             signal.signal(signal.SIGTERM, before)
+            done.set()
+            other.join()
 
     def test_reclaim_decides_by_lock_not_pid(self):
         with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
