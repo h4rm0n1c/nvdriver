@@ -1283,6 +1283,69 @@ mod tests {
         }
     }
 
+    /// The 750 Ti slice of `enumerates_real_gm107_750ti_desktop_dcb` through the PROM reader: its CCB 4.0 table (version 0x40, 15
+    /// entries) routes each output to the port stock `_nv021796rm` assigns. CCB 0/8/6 are I2C
+    /// access entries `0x05000080`/`0x05000588`/`0x05000186` (port 3:0, speed code 8 in 7:4);
+    /// the DP output's CCB 10 is the DP AUX access entry `0x06000d00` (AUX 0).
+    #[test]
+    fn read_prom_gm107_750ti_ccb40_routes_ddc_and_aux_ports() {
+        const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gm107-750ti-dcb.bin");
+        const DCB_OFFSET: usize = 0x5480;
+        const CCB_OFFSET: usize = 0x551b;
+        // Rounded up so the reader's aligned 32-bit reads of the last table bytes stay inside.
+        let mut rom = [0u8; (DCB_OFFSET + SLICE.len() + 3) & !3];
+        rom[DCB_OFFSET..DCB_OFFSET + SLICE.len()].copy_from_slice(SLICE);
+        rom[0] = 0x55;
+        rom[1] = 0xaa;
+        rom[0x36..0x38].copy_from_slice(&(DCB_OFFSET as u16).to_le_bytes());
+        fn rd(img: &[u8], limit: usize) -> impl FnMut(u32) -> Result<u32, ()> + '_ {
+            move |off: u32| {
+                let o = off as usize;
+                if o + 4 <= limit.min(img.len()) {
+                    Ok(u32::from_le_bytes([
+                        img[o],
+                        img[o + 1],
+                        img[o + 2],
+                        img[o + 3],
+                    ]))
+                } else {
+                    Err(())
+                }
+            }
+        }
+
+        let mut info = BoardDisplayInfo::empty();
+        assert!(read_prom_dcb_board_info_checked_into(
+            &mut info,
+            rd(&rom, rom.len())
+        ));
+        assert!(info.ccb_present);
+        // (DDC port, AUX port) per output: DVI-I TMDS, DVI-I CRT, HDMI, DP, DP-partnered TMDS.
+        let expected = [
+            (Some(0), None),
+            (Some(0), None),
+            (Some(8), None),
+            (None, Some(0)),
+            (Some(6), None),
+        ];
+        for (i, &(ddc, aux)) in expected.iter().enumerate() {
+            assert_eq!(info.pmgr_i2c_port_for_output(i), ddc, "output {i} DDC port");
+            assert_eq!(info.aux_port_for_output(i), aux, "output {i} AUX port");
+        }
+        assert_eq!(info.ddc_display_mask(), 0x1f);
+        let hybrid = info.i2c_ports[8].expect("CCB 8");
+        assert_eq!((hybrid.raw, hybrid.speed_khz), (0x0500_0588, 300));
+
+        // A ROM that ends inside the CCB entries fails cleanly and leaves the info empty.
+        for end in [CCB_OFFSET + 2, CCB_OFFSET + 5 + 4 * 8 + 2] {
+            assert!(!read_prom_dcb_board_info_checked_into(
+                &mut info,
+                rd(&rom, end)
+            ));
+            assert_eq!(info, BoardDisplayInfo::empty());
+        }
+    }
+
     /// Real VBIOS DCB slice from an EVGA GeForce GTX 750 Ti (GM107, `10de:1380`, subsystem
     /// `3842:3751`, VBIOS 82.07.32.00.50), a desktop board with DVI-I, HDMI and DisplayPort.
     /// The slice is bytes `0x5480..0x5676` of the 166,912-byte ROM and keeps its absolute

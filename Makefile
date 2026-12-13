@@ -168,6 +168,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_nbsi_prefix_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_acpi_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_acpi_history_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_ccb_entry_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_clock_level_program.py --check
 	cd $(ROOT) && python3 tools/gpu_generate_clock_owned_oracle.py --check
 	cd $(ROOT) && python3 tools/gpu_generate_clock_factory_oracle.py --check
