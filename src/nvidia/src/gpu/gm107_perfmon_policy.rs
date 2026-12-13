@@ -12,8 +12,9 @@
 //! - `_nv014846rm` `0x069d4af0` tail + `_nv050332rm` `0x069e36e0`: the 1 Hz tick
 //!   (`HostPolicy::second_tick`).
 //! - `_nv058095rm` `0x069e2ec0`: PERF_BOOST CUDA slots (`HostPolicy::perf_boost`).
-//! - `_nv050910rm` `0x069ed7c0` (`PStateTime`) and `_nv050987rm`/`_nv050996rm` (two timers):
-//!   `Profile::HOST_FALLBACK` and `Cadence`.
+//! - `_nv050910rm` `0x069ed7c0` (`PStateTime`): `Profile::from_pstate_time`.
+//! - `_nv050987rm`/`_nv050996rm`/`_nv050398rm` (two timers, one dispatch): `TimerDispatch` and
+//!   `Cadence` with `Rearm::FromCallback`. `Rearm::PhaseLocked` is an nvdriver choice.
 //!
 //! Not in this module (owned elsewhere): reading and validating the counters (telemetry),
 //! clock quantisation to CSTEP entries and the step ladder (VBIOS table owner), the P-state
@@ -99,8 +100,9 @@ impl Scale {
     }
 }
 
-/// `_nv050960rm` per-counter arithmetic: `count * num / den / (total / 100)`; `None` when
-/// `total / 100` is 0 (stock returns `0xffff` and takes no decision). Not clamped.
+/// `_nv050960rm` per-counter arithmetic: `count * num / den / (total / 100)` in 64 bits,
+/// truncated to 32 bits as in stock; `None` when `total / 100` is 0 (stock returns `0xffff` and
+/// takes no decision). Not clamped.
 pub fn busy_pct(count: u32, total: u32, scale: Scale) -> Option<u32> {
     let base = u64::from(total / 100);
     if base == 0 {
@@ -110,7 +112,7 @@ pub fn busy_pct(count: u32, total: u32, scale: Scale) -> Option<u32> {
         return Some(0);
     }
     let v = u64::from(count) * u64::from(scale.num) / u64::from(scale.den) / base;
-    Some(u32::try_from(v).unwrap_or(u32::MAX))
+    Some(v as u32)
 }
 
 /// Host sampler state: the last utilisation of each counter (`+0x1c`).
@@ -141,7 +143,7 @@ impl Sampler {
         for i in 0..COUNTERS {
             let mut u = busy_pct(counts[i] & PMU_IDLE_COUNT_MASK, total, scale[i]).unwrap_or(0);
             if spec[i].row == Some(Row::B) {
-                u = u.saturating_add(self.util[i].saturating_mul(2)) / 3;
+                u = u.wrapping_add(self.util[i] * 2) / 3;
             }
             self.util[i] = u.min(100);
             if spec[i].row.is_some() {
@@ -153,17 +155,19 @@ impl Sampler {
     }
 }
 
-/// `_nv049931rm(upper, f_lo, f, margin)`.
+/// `_nv049931rm(upper, f_lo, f, margin)` `0x069d5980`, bit for bit: the product `f_lo * span`
+/// is 32-bit (`IMUL EAX, R8D` at `0x069d59b0`), `upper / 2` is a signed halving, and both
+/// comparisons after the division are signed (`JL` at `0x069d59bb`, `CMOVGE` at `0x069d59c6`).
 pub fn lower_threshold(upper: u32, f_lo: u32, f: u32, margin: u32) -> u32 {
     let span = upper.wrapping_sub(margin);
     if f == 0 || span < 6 {
-        return upper / 2;
+        return ((upper as i32) / 2) as u32;
     }
-    let v = u64::from(f_lo) * u64::from(span) / u64::from(f);
-    if v <= u64::from(span) {
-        (v as u32).max(5)
-    } else {
+    let v = f_lo.wrapping_mul(span) / f;
+    if (span as i32) < (v as i32) {
         span
+    } else {
+        (v as i32).max(5) as u32
     }
 }
 
@@ -214,43 +218,59 @@ pub enum Dir {
     Down,
 }
 
+/// The clamp of `_nv050978rm` `0x06a5f410`: the maximum first, then the minimum, so the
+/// minimum wins when the range is inverted.
+fn clamp_target(t: u32, min: u32, max: u32) -> u32 {
+    let t = if max <= t { max } else { t };
+    if t <= min {
+        min
+    } else {
+        t
+    }
+}
+
 /// `_nv049930rm` followed by the clamp of `_nv050978rm`, for controller 1. `upper` is the
 /// controller's own row (GPC2CLK: row A). `wide_band` is `perf+0x36e && column == 1` (false on
 /// GM107 column 0). The optional `perf+0x1ff8` policy object is not modelled.
+/// The arithmetic is 32-bit as in stock (`IMUL`/`DIV` at `0x06a5f7df` and `0x06a5f8b5`; no
+/// difference below ~4 GHz). `upper == 0` asserts in stock and returns 0 (`0x06a5f5d1`).
 pub fn gpc_target(ctx: &GpcContext, dir: Dir, util: u32, upper: u32, wide_band: bool) -> u32 {
-    let f = u64::from(ctx.cur);
-    let u = u64::from(util & 0xff);
-    let up = u64::from(upper);
+    if upper == 0 {
+        return clamp_target(0, ctx.min, ctx.max);
+    }
+    let f = ctx.cur;
+    let u = util & 0xff;
     let t = match dir {
         Dir::Down => {
-            let t = ((up + 4 + 4 * u) * f / (5 * up)).min(f);
-            t.max(u64::from(ctx.floor))
+            let t =
+                upper.wrapping_add(4).wrapping_add(4 * u).wrapping_mul(f) / upper.wrapping_mul(5);
+            t.min(f).max(ctx.floor)
         }
         Dir::Up => {
-            let h = u64::from(ctx.pstate_high);
-            let band = if wide_band { 20 } else { 10 };
-            let t = if u < band + up {
-                let p = (u + 1) * f / up;
+            let h = ctx.pstate_high;
+            let band: u32 = if wide_band { 20 } else { 10 };
+            let t = if u < band.wrapping_add(upper) {
+                let p = (u + 1).wrapping_mul(f) / upper;
                 if f < h && h < p {
                     h
                 } else {
                     p
                 }
             } else {
-                let x = u64::from(ctx.nominal);
+                let x = ctx.nominal;
                 let m = x.min(h);
                 if m > f {
                     m
                 } else if f < x {
                     x
                 } else {
-                    f * 11 / 10
+                    f.wrapping_mul(11) / 10
                 }
             };
-            t.max(f).min(u64::from(ctx.top_high))
+            t.max(f).min(ctx.top_high)
         }
     };
-    (t as u32).clamp(ctx.min, ctx.max.max(ctx.min))
+    clamp_target(t, ctx.min, ctx.max)
 }
 
 /// `_nv049930rm` controller-0 branch followed by the clamp.
@@ -259,7 +279,7 @@ pub fn pstate_target(ctx: &PstateContext, dir: Dir) -> u32 {
         Dir::Up => ctx.top,
         Dir::Down => ctx.cur.saturating_sub(1),
     };
-    t.clamp(ctx.min, ctx.max.max(ctx.min))
+    clamp_target(t, ctx.min, ctx.max)
 }
 
 /// What happens to a decrease that the suppression flag blocks.
@@ -294,17 +314,15 @@ impl Profile {
     };
 
     /// `_nv050910rm`: `PStateTime` = {[15:0] period ms, [23:16] decrease count, [31:24] hold};
-    /// a zero field takes the default. Returns the profile and the activity hold (ticks).
+    /// a zero field takes the default. Returns the profile and the activity-hold reload
+    /// (`perf+0x881e8`, ticks). The period product is 32-bit (`IMUL EDX, EDX, 0xf4240` at
+    /// `0x069ed930`), so periods above 4294 ms wrap (5000 ms -> 705 ms).
     pub fn from_pstate_time(reg: u32) -> (Profile, u32) {
-        let ms = u64::from(reg & 0xffff);
+        let ns = u64::from((reg & 0xffff).wrapping_mul(1_000_000));
         let count = (reg >> 16) & 0xff;
         let hold = reg >> 24;
         let p = Profile {
-            sample_period_ns: if ms == 0 {
-                1_000_000_000
-            } else {
-                ms * 1_000_000
-            },
+            sample_period_ns: if ns == 0 { 1_000_000_000 } else { ns },
             decrease_samples: if count == 0 { 15 } else { count },
             ..Profile::HOST_FALLBACK
         };
@@ -323,7 +341,9 @@ pub struct Controller {
     pub suppress: bool,
     /// `+0x1bdd`: payload changed (FB scale change); the next sample restarts the run at 1.
     pub changed: bool,
-    /// `perf+0x8e1a0[ctrl]`: last stored target.
+    /// `perf+0x8e1a0[ctrl]`: last stored target. `None` at start; stock's initial value is not
+    /// traced (no literal writer besides `_nv050978rm`; zero-initialised is [H]). If it is 0, a
+    /// first controller-0 decrease to index 0 does not publish in stock.
     pub target: Option<u32>,
 }
 
@@ -374,33 +394,86 @@ pub const BOOST_ASYNC: u32 = 1 << 5;
 pub const BOOST_CUDA_PRIORITY: u32 = 1 << 6;
 pub const BOOST_TO_MAX: u32 = 2;
 
-/// Deadline scheduler on a monotonic clock. Fires once when `now >= next`; the next deadline is
-/// one period after the previous one (stock re-arms each timer from its own callback), or one
-/// period after `now` when more than a period was missed (no burst catch-up).
+/// How a [`Cadence`] picks its next deadline after it fires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rearm {
+    /// Stock: each callback re-arms its timer one period after the callback ran
+    /// (`_nv050996rm` `0x069d51a0` -> `_nv059565rm` `0x06c02950`: now + period). Callback
+    /// latency accumulates; there is no fixed phase. Stock stops re-arming when now + period
+    /// overflows (status 0x1f); the oracle saturates, which also never fires again.
+    FromCallback,
+    /// nvdriver choice, not stock: one period after the previous deadline, or one period
+    /// after `now` when more than a period was missed (no burst catch-up). Keeps the mean
+    /// period under a jittery clock source such as the 5 Hz park tick.
+    PhaseLocked,
+}
+
+/// Deadline scheduler on a monotonic clock. Fires once when `now >= next`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cadence {
     pub period_ns: u64,
     pub next_ns: u64,
+    pub rearm: Rearm,
 }
 
 impl Cadence {
-    pub const fn start(now_ns: u64, period_ns: u64) -> Cadence {
+    pub const fn start(now_ns: u64, period_ns: u64, rearm: Rearm) -> Cadence {
         Cadence {
             period_ns,
             next_ns: now_ns.saturating_add(period_ns),
+            rearm,
         }
     }
     pub fn due(&mut self, now_ns: u64) -> bool {
         if now_ns < self.next_ns {
             return false;
         }
-        let next = self.next_ns.saturating_add(self.period_ns);
+        let next = match self.rearm {
+            Rearm::FromCallback => now_ns,
+            Rearm::PhaseLocked => self.next_ns,
+        }
+        .saturating_add(self.period_ns);
         self.next_ns = if next <= now_ns {
             now_ns.saturating_add(self.period_ns)
         } else {
             next
         };
         true
+    }
+}
+
+/// What one `_nv050398rm` dispatch does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerWork {
+    /// The 1 Hz tick (`HostPolicy::second_tick`).
+    Tick,
+    /// One host sample (`HostPolicy::sample`).
+    Sample,
+}
+
+/// `_nv050398rm` `0x069d50a0` dispatch of the two timers. Timer A's callback sets
+/// `perf+0x33d` and then dispatches; timer B's callback only dispatches. A dispatch with the flag
+/// set runs the 1 Hz tick and clears the flag, otherwise it runs one sample: never both. So when
+/// A's dispatch is deferred to a work item (`perf+0x345`) or skipped (`_nv050950rm` fails), the
+/// next dispatch, normally B's, runs the tick instead of that period's sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimerDispatch {
+    /// `perf+0x33d`.
+    pub tick_pending: bool,
+}
+
+impl TimerDispatch {
+    /// Timer A's callback, before its dispatch.
+    pub fn timer_a(&mut self) {
+        self.tick_pending = true;
+    }
+    /// One dispatch.
+    pub fn run(&mut self) -> TimerWork {
+        if core::mem::take(&mut self.tick_pending) {
+            TimerWork::Tick
+        } else {
+            TimerWork::Sample
+        }
     }
 }
 
@@ -533,6 +606,16 @@ impl HostPolicy {
             });
         }
         out
+    }
+
+    /// A host sample while perfmon is disabled or paused (`(perf+0x8e100 & 5) != 1`,
+    /// `_nv050334rm` `0x06a5fc05..`): no counter read and no decision; every controller's run
+    /// restarts at 0. Countdowns, suppression, the payload-changed flag and the stored
+    /// utilisation are unchanged.
+    pub fn sample_inactive(&mut self) {
+        for c in self.ctrl.iter_mut() {
+            c.run = 0;
+        }
     }
 
     /// Controller 1's own row: its primary clock domain is GPC2CLK (`_nv050980rm`, `+0x1bc4`).

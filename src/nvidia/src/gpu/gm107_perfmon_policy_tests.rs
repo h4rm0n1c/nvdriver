@@ -117,7 +117,9 @@ fn sampler_scale_smoothing_clamp_and_zero_total() {
     c[7] = 99;
     assert_eq!(s.sample(&GM107_COUNTERS, &c, &scale), None);
     assert_eq!(s.util[3], 0);
-    assert!(s.util[0] > 0 && s.util[0] < 50);
+    // 50 -> (90 + 100) / 3 = 63 at the clamp sample -> (0 + 126) / 3 = 42 [D `0x06a5c670`]; was a
+    // range check (reviewer tightened).
+    assert_eq!(s.util[0], 42);
 }
 
 #[test]
@@ -180,8 +182,8 @@ impl Sim {
         Sim {
             pol: HostPolicy::gm107(profile),
             // Stock creates the 1 Hz timer first, then the sample timer [D `_nv050987rm`].
-            second: Cadence::start(0, 1_000_000_000),
-            sample: Cadence::start(0, profile.sample_period_ns),
+            second: Cadence::start(0, 1_000_000_000, Rearm::FromCallback),
+            sample: Cadence::start(0, profile.sample_period_ns, Rearm::FromCallback),
             f,
             pstate: 1,
             log: [(0, 0, 0); 64],
@@ -382,7 +384,8 @@ fn countdown_clears_suppression_on_the_45th_tick() {
 
 #[test]
 fn cadence_keeps_the_mean_period_under_irregular_ticks() {
-    let mut c = Cadence::start(0, 1_000_000_000);
+    // ROBUSTNESS (nvdriver choice): stock re-arms from the callback and drifts instead.
+    let mut c = Cadence::start(0, 1_000_000_000, Rearm::PhaseLocked);
     let mut fired = 0;
     let mut t = 0u64;
     let mut k = 0u64;
@@ -396,7 +399,7 @@ fn cadence_keeps_the_mean_period_under_irregular_ticks() {
     }
     assert!((59..=60).contains(&fired), "{fired}");
     // A long stall fires once, then restarts one period later.
-    let mut c = Cadence::start(0, 1_000_000_000);
+    let mut c = Cadence::start(0, 1_000_000_000, Rearm::PhaseLocked);
     assert!(c.due(10_000_000_000));
     assert!(!c.due(10_500_000_000));
     assert!(c.due(11_000_000_000));
@@ -423,4 +426,359 @@ fn proportional_step_stops_at_the_current_pstate_high() {
         ..gpc(2_039_000)
     };
     assert_eq!(gpc_target(&g, Dir::Up, 63, 60, false), 2_100_000);
+}
+
+// Reviewer additions (2026-12-13). Each test is labelled STOCK (stock 580.178.04 behaviour,
+// re-read in Ghidra at the cited address) or ROBUSTNESS (an nvdriver requirement that stock does
+// not define).
+
+/// Full-range GPC context for arithmetic-width vectors (no clamp effect).
+fn wide(cur: u32) -> GpcContext {
+    GpcContext {
+        cur,
+        min: 0,
+        max: u32::MAX,
+        step_below: None,
+        floor: 0,
+        pstate_high: 0,
+        top_high: u32::MAX,
+        nominal: 0,
+    }
+}
+
+#[test]
+fn stock_lower_threshold_is_32_bit_with_signed_compares() {
+    // STOCK `_nv049931rm` `0x069d59b0` IMUL EAX, R8D (32-bit): 80e6 * 55 wraps to 105032704.
+    assert_eq!(lower_threshold(60, 80_000_000, 80_000_001, 5), 5);
+    // `0x069d59bb` JL is signed: v = 2.2e9 reads as negative, so not "above span" -> floor 5.
+    assert_eq!(lower_threshold(60, 40_000_000, 1, 5), 5);
+    // span 5 (< 6) -> U / 2 = 8, not the floor of 5 (the old vector (10, 1, 2, 5) gave 5 both ways).
+    assert_eq!(lower_threshold(16, 2, 2, 11), 8);
+    // `0x069d599b..` signed halving: U = -1 -> 0.
+    assert_eq!(lower_threshold(u32::MAX, 0, 0, 5), 0);
+}
+
+#[test]
+fn stock_gpc_target_is_32_bit_and_zero_upper_returns_min() {
+    // STOCK `_nv049930rm` `0x06a5f7df` IMUL EAX, [RSP+0x30]: (64 + 400) * 1e7 wraps.
+    assert_eq!(
+        gpc_target(&wide(10_000_000), Dir::Down, 100, 60, false),
+        1_150_109
+    );
+    // `0x06a5f5d1`: U == 0 asserts and returns 0, which the clamp raises to min (was a divide
+    // by zero in the oracle).
+    assert_eq!(
+        gpc_target(&gpc(2_300_000), Dir::Down, 50, 0, false),
+        2_039_000
+    );
+    assert_eq!(
+        gpc_target(&gpc(2_300_000), Dir::Up, 50, 0, false),
+        2_039_000
+    );
+}
+
+#[test]
+fn stock_raw_targets_before_quantisation() {
+    // STOCK `_nv049930rm`: the quantiser stand-in of the sealed-session tests absorbs +-26 MHz;
+    // these pin the unquantised values.
+    // u >= U + 10, X = f: 11 f / 10.
+    assert_eq!(
+        gpc_target(&gpc(2_039_000), Dir::Up, 70, 60, false),
+        2_242_900
+    );
+    // u < U + 10: (u + 1) f / U.
+    assert_eq!(
+        gpc_target(&gpc(2_039_000), Dir::Up, 63, 60, false),
+        2_174_933
+    );
+    // Down: (U + 4 + 4u) f / 5U.
+    assert_eq!(
+        gpc_target(&gpc(2_300_000), Dir::Down, 53, 60, false),
+        2_116_000
+    );
+    // Down at u = 0: 490666, raised to the P-state-0 floor (`0x06a5f802` CMOVNC).
+    let g = GpcContext {
+        min: 0,
+        ..gpc(2_300_000)
+    };
+    assert_eq!(gpc_target(&g, Dir::Down, 0, 60, false), 810_000);
+}
+
+#[test]
+fn stock_pstate_time_period_is_a_32_bit_product() {
+    // STOCK `_nv050910rm` `0x069ed930` IMUL EDX, EDX, 0xf4240.
+    assert_eq!(
+        Profile::from_pstate_time(4294).0.sample_period_ns,
+        4_294_000_000
+    );
+    assert_eq!(
+        Profile::from_pstate_time(5000).0.sample_period_ns,
+        705_032_704
+    );
+    // A non-default decrease count (the original vector used 15 = the default).
+    let (p, hold) = Profile::from_pstate_time(0x0503_00fa);
+    assert_eq!(
+        (p.sample_period_ns, p.decrease_samples, hold),
+        (250_000_000, 3, 5)
+    );
+    // The countdown (0x2d immediate) and the pending rule do not come from the key.
+    assert_eq!(p.countdown_ticks, 45);
+    assert_eq!(p.suppressed, SuppressedDecrease::Pending);
+}
+
+#[test]
+fn stock_dispatch_runs_tick_or_sample_never_both() {
+    // STOCK `_nv050398rm` `0x069d50a0` + `_nv050996rm` `0x069d51a0`.
+    let mut d = TimerDispatch::default();
+    d.timer_a();
+    assert_eq!(d.run(), TimerWork::Tick);
+    assert_eq!(d.run(), TimerWork::Sample);
+    // A's dispatch deferred: B's dispatch runs the tick, the deferred work item samples.
+    d.timer_a();
+    assert_eq!(d.run(), TimerWork::Tick);
+    assert_eq!(d.run(), TimerWork::Sample);
+    // Two A callbacks with no dispatch between them give one tick (the flag is a bool).
+    d.timer_a();
+    d.timer_a();
+    assert_eq!(d.run(), TimerWork::Tick);
+    assert_eq!(d.run(), TimerWork::Sample);
+}
+
+#[test]
+fn stock_inactive_perfmon_restarts_the_runs_only() {
+    // STOCK `_nv050334rm` `0x06a5fc05..`: (perf+0x8e100 & 5) != 1 zeroes every run.
+    let mut p = HostPolicy::gm107(Profile::HOST_FALLBACK);
+    for _ in 0..14 {
+        p.sample(&counts(0, 0), &ctx(2_300_000, 1));
+    }
+    assert_eq!((p.ctrl[0].run, p.ctrl[1].run), (14, 14));
+    p.ctrl[1].countdown = 7;
+    p.ctrl[1].suppress = true;
+    let util = p.sampler.util;
+    p.sample_inactive();
+    assert_eq!((p.ctrl[0].run, p.ctrl[1].run), (0, 0));
+    assert_eq!((p.ctrl[1].countdown, p.ctrl[1].suppress), (7, true));
+    assert_eq!(p.sampler.util, util);
+    p.ctrl[1].countdown = 0;
+    p.ctrl[1].suppress = false;
+    for i in 1..=15 {
+        let d = p.sample(&counts(0, 0), &ctx(2_300_000, 1));
+        assert_eq!(d[1].is_some(), i == 15, "{i}");
+    }
+}
+
+#[test]
+fn stock_pri_error_counts_read_as_full_load() {
+    // STOCK `_nv050960rm` `0x06a5c670`: no validity check; a PRI error word is masked and used.
+    // Eight equal words give 100 % everywhere, so both controllers raise.
+    let c = [0xbadf_1100; COUNTERS];
+    let mut p = HostPolicy::gm107(Profile::HOST_FALLBACK);
+    let d = p.sample(&c, &ctx(2_039_000, 0));
+    assert_eq!(p.sampler.util[3], 100);
+    assert_eq!(p.sampler.util[4], 100);
+    // Row B is smoothed from 0: 100 / 3.
+    assert_eq!(p.sampler.util[0], 33);
+    assert_eq!(d[0].map(|x| (x.dir, x.target)), Some((Dir::Up, 1)));
+    assert_eq!(d[1].map(|x| x.dir), Some(Dir::Up));
+}
+
+#[test]
+fn stock_bit_31_is_masked_without_wrap_detection() {
+    // STOCK `_nv050960rm`: `& 0x7fffffff` on every count, total included.
+    let mut s = Sampler::default();
+    let mut c = counts(0, 0);
+    c[3] = 0x8000_0000 | 500_000;
+    c[7] = 0x8000_0000 | 1_000_000;
+    s.sample(&GM107_COUNTERS, &c, &[Scale::UNITY; COUNTERS]);
+    assert_eq!(s.util[3], 50);
+}
+
+#[test]
+fn stock_raise_at_max_takes_no_decision_and_does_not_suppress() {
+    // STOCK `_nv050334rm` `0x06a5ff69` CMP [max], cur; JBE: a raise at max falls through to the
+    // decrease test, which fails (run 0); suppress is set only on the raise path.
+    let mut p = HostPolicy::gm107(Profile::HOST_FALLBACK);
+    p.ctrl[0].countdown = 10;
+    p.ctrl[1].countdown = 10;
+    let d = p.sample(&counts(95, 95), &ctx(2_300_000, 1));
+    assert_eq!(d, [None, None]);
+    assert!(!p.ctrl[0].suppress && !p.ctrl[1].suppress);
+}
+
+#[test]
+fn stock_invalid_sample_does_not_count_toward_the_decrease() {
+    // STOCK `_nv050334rm`: sampler status != 0 skips everything (run neither advanced nor reset);
+    // the decrease needs 15 valid samples, not 15 timer periods.
+    let mut p = HostPolicy::gm107(Profile::HOST_FALLBACK);
+    for _ in 0..14 {
+        assert_eq!(p.sample(&counts(0, 0), &ctx(2_300_000, 1))[1], None);
+    }
+    let mut z = counts(0, 0);
+    z[7] = 99;
+    assert_eq!(p.sample(&z, &ctx(2_300_000, 1)), [None, None]);
+    assert_eq!(p.ctrl[1].run, 14);
+    let d = p.sample(&counts(0, 0), &ctx(2_300_000, 1));
+    assert_eq!(d[1].map(|x| x.dir), Some(Dir::Down));
+}
+
+#[test]
+fn stock_scale_change_restarts_the_run_at_one() {
+    // STOCK `_nv050334rm` `0x06a5fc5x`: +0x1bdd set -> clear it, run = 1 (not run + 1); the
+    // per-counter reset still applies afterwards in the same sample.
+    let mut p = HostPolicy::gm107(Profile::HOST_FALLBACK);
+    for _ in 0..10 {
+        p.sample(&counts(0, 0), &ctx(2_300_000, 1));
+    }
+    p.scale_changed(1);
+    p.sample(&counts(0, 0), &ctx(2_300_000, 1));
+    assert_eq!((p.ctrl[0].run, p.ctrl[1].run), (11, 1));
+    assert!(!p.ctrl[1].changed);
+    for i in 2..=15 {
+        let d = p.sample(&counts(0, 0), &ctx(2_300_000, 1));
+        assert_eq!(d[1].is_some(), i == 15, "{i}");
+    }
+    p.scale_changed(1);
+    p.sample(&counts(95, 0), &ctx(2_039_000, 1));
+    assert_eq!(p.ctrl[1].run, 0);
+}
+
+#[test]
+fn stock_step_query_paths_of_the_gpc_lower_threshold() {
+    // STOCK `_nv050334rm` `0x06a5fdec..0x06a5fe29`.
+    let run_after_3 = |step: Option<u32>, gr: u32| {
+        let mut p = HostPolicy::gm107(Profile::HOST_FALLBACK);
+        let mut c = ctx(2_300_000, 1);
+        c.gpc.step_below = step;
+        for _ in 0..3 {
+            p.sample(&counts(gr, 0), &c);
+        }
+        p.ctrl[1].run
+    };
+    // Query ok, min <= f_lo < cur: lower 54, u = 50 keeps the run.
+    assert_eq!(run_after_3(Some(2_274_000), 50), 3);
+    // Query failed, cur > min: lower from min = 48, u = 50 ends the run; no forced reset at idle.
+    assert_eq!(run_after_3(None, 50), 0);
+    assert_eq!(run_after_3(None, 0), 3);
+    // Query ok but f_lo < min: the run is reset even at idle.
+    assert_eq!(run_after_3(Some(2_000_000), 0), 0);
+}
+
+#[test]
+fn stock_activity_hold_sets_the_top_floor_then_clears() {
+    // STOCK `_nv014846rm` `0x069d4af0`: hold != 0 -> hold - 1, floor = top, active.
+    let mut p = HostPolicy::gm107(Profile::HOST_FALLBACK);
+    p.hold = 2;
+    assert_eq!(p.second_tick(1), Floor::Set(1));
+    assert_eq!(p.second_tick(1), Floor::Unchanged);
+    assert_eq!(p.second_tick(1), Floor::Cleared);
+    assert_eq!(p.second_tick(1), Floor::Unchanged);
+    assert_eq!((p.hold, p.floor), (0, None));
+}
+
+#[test]
+fn stock_clamp_min_wins_over_an_inverted_range() {
+    // STOCK `_nv050978rm` `0x06a5f410`: max first, then min.
+    let ps = PstateContext {
+        cur: 3,
+        min: 2,
+        max: 1,
+        top: 5,
+        lower: [0; 4],
+    };
+    assert_eq!(pstate_target(&ps, Dir::Down), 2);
+    assert_eq!(pstate_target(&ps, Dir::Up), 2);
+    let g = GpcContext {
+        min: 2_200_000,
+        max: 2_100_000,
+        ..gpc(2_150_000)
+    };
+    assert_eq!(gpc_target(&g, Dir::Down, 0, 60, false), 2_200_000);
+    assert_eq!(gpc_target(&g, Dir::Up, 95, 60, false), 2_200_000);
+}
+
+#[test]
+fn stock_rearm_from_callback_carries_latency_forward() {
+    // STOCK `_nv050996rm` `0x069d51a0` -> `_nv059565rm` `0x06c02950`: next = callback + period.
+    let mut c = Cadence::start(0, 1_000_000_000, Rearm::FromCallback);
+    assert!(c.due(1_300_000_000));
+    assert!(!c.due(2_000_000_000));
+    assert!(c.due(2_300_000_000));
+    // The phase-locked nvdriver variant returns to the grid.
+    let mut c = Cadence::start(0, 1_000_000_000, Rearm::PhaseLocked);
+    assert!(c.due(1_300_000_000));
+    assert!(c.due(2_000_000_000));
+    // Under the same jittery 200 ms clock, stock-style re-arm fires less often.
+    let fired = |rearm| {
+        let mut c = Cadence::start(0, 1_000_000_000, rearm);
+        let (mut n, mut t, mut k) = (0, 0u64, 0u64);
+        while t < 60_000_000_000 {
+            n += u32::from(c.due(t));
+            k += 1;
+            t += 200_000_000 + if k.is_multiple_of(3) { 150_000_000 } else { 0 };
+        }
+        n
+    };
+    assert!(fired(Rearm::FromCallback) < fired(Rearm::PhaseLocked));
+}
+
+#[test]
+fn stock_controllers_decide_independently_in_one_sample() {
+    // STOCK `_nv050334rm` `0x06a5ff4d..`: per-controller loop, controller 0 first; the countdown
+    // and suppress flag are per controller.
+    let mut p = HostPolicy::gm107(Profile::HOST_FALLBACK);
+    let mut d = [None; CONTROLLERS];
+    for _ in 0..15 {
+        d = p.sample(&counts(95, 0), &ctx(2_039_000, 1));
+    }
+    assert_eq!(d[0].map(|x| (x.dir, x.target)), Some((Dir::Down, 0)));
+    assert_eq!(d[1].map(|x| x.dir), Some(Dir::Up));
+    assert_eq!((p.ctrl[0].countdown, p.ctrl[1].countdown), (45, 0));
+    let d = p.sample(&counts(95, 0), &ctx(2_039_000, 1));
+    assert_eq!(d[1].map(|x| x.dir), Some(Dir::Up));
+    assert!(!p.ctrl[1].suppress);
+    // Controller 0 repeats the same target: a decision, but no publication.
+    assert_eq!(d[0].map(|x| x.changed), Some(false));
+}
+
+#[test]
+fn robustness_cadence_survives_clock_end_and_backwards_time() {
+    // ROBUSTNESS: overflow checks are on in the kernel object, so no add may panic. Stock stops
+    // re-arming on overflow (`0x06c02950`, 0x1f); the oracle saturates to the clock end.
+    for rearm in [Rearm::FromCallback, Rearm::PhaseLocked] {
+        let mut c = Cadence::start(u64::MAX - 500_000_000, 1_000_000_000, rearm);
+        assert!(!c.due(u64::MAX - 1));
+        assert!(c.due(u64::MAX));
+        // A clock that steps backwards does not fire.
+        let mut c = Cadence::start(10_000_000_000, 1_000_000_000, rearm);
+        assert!(!c.due(5_000_000_000));
+        assert!(c.due(11_000_000_000));
+    }
+}
+
+#[test]
+fn robustness_park_tick_quantises_a_short_pstate_time() {
+    // ROBUSTNESS: stock runs PStateTime on its own timer; on the 200 ms park tick a 100 ms
+    // period fires once per tick, so 15 samples take 3 s, not 1.5 s.
+    let mut s = Sim::new(Profile::from_pstate_time(100).0, 2_300_000);
+    s.run(0, 10_000, 0, 0);
+    assert_eq!(s.events(1).next(), Some((3_000, 2_039_000)));
+}
+
+#[test]
+fn robustness_a_stalled_scheduler_delays_the_decrease_in_wall_time() {
+    // ROBUSTNESS: utilisation is a ratio, so a longer window gives the same value (below the
+    // 2^31 mask); but the run counts samples, so a 5 s stall moves the decrease 5 s later.
+    let mut a = Sampler::default();
+    let mut b = Sampler::default();
+    let one = counts(40, 20);
+    let three = one.map(|x| x * 3);
+    let scale = [Scale::UNITY; COUNTERS];
+    assert_eq!(
+        a.sample(&GM107_COUNTERS, &one, &scale),
+        b.sample(&GM107_COUNTERS, &three, &scale)
+    );
+    let mut s = Sim::new(Profile::HOST_FALLBACK, 2_300_000);
+    s.run(0, 5_000, 0, 0);
+    s.run(10_000, 30_000, 0, 0);
+    assert_eq!(s.events(1).next(), Some((20_000, 2_039_000)));
 }
