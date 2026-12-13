@@ -1573,13 +1573,15 @@ def _without_source_lines(value):
 def semantic_diff(old: dict, new: dict) -> dict:
     """Compare two ledger reports and separate source-location drift from semantic changes.
 
-    Rows are matched on (domain, id with source line numbers masked). Rows that share a
-    masked key inside one domain are paired in file order; when such a group changes size, the
-    added or removed rows are marked "ambiguous", because which row of the group was added or
-    removed cannot be told from the ledger alone. A row whose only differences are
-    line numbers in its location fields is location drift. Added or removed rows are inventory
-    changes; any other field difference (status, verification, evidence, note, ...) is a
-    verification change, whether or not the lines also moved.
+    Rows are matched on (domain, id with source line numbers masked). A key held by one row on
+    each side identifies that row, and a pair whose only differences are line numbers in its
+    location fields is location drift. Rows that share a masked key (several loops in one file)
+    are paired in file order, but the ledger cannot tell whether a pair describes the same
+    loop: a line-only pair there is "uncertain_correspondence", not location drift, and a
+    changed pair there is marked "uncertain_pairing". When such a group changes size, the
+    added or removed rows are marked "ambiguous". Added or removed rows are inventory changes;
+    any other field difference (status, verification, evidence, note, ...) is a verification
+    change, whether or not the lines also moved.
     """
 
     def keyed(report):
@@ -1590,9 +1592,10 @@ def semantic_diff(old: dict, new: dict) -> dict:
         return rows
 
     old_rows, new_rows = keyed(old), keyed(new)
-    location_drift, added, removed, changed = [], [], [], []
+    location_drift, uncertain, added, removed, changed = [], [], [], [], []
     for key in sorted(set(old_rows) | set(new_rows), key=lambda k: (str(k[0]), k[1])):
         before, after = old_rows.get(key, []), new_rows.get(key, [])
+        unique = len(before) == 1 and len(after) == 1
         for a, b in zip(before, after):
             if a == b:
                 continue
@@ -1604,12 +1607,14 @@ def semantic_diff(old: dict, new: dict) -> dict:
                 field for field in _LOCATION_FIELDS
                 if _without_source_lines(a.get(field)) != _without_source_lines(b.get(field))
             ]
+            pair = {"domain": key[0], "old_id": a.get("id"), "new_id": b.get("id")}
             if fields or masked:
-                changed.append({"domain": key[0], "old_id": a.get("id"), "new_id": b.get("id"),
-                                "fields": sorted(fields + masked)})
+                changed.append({**pair, "fields": sorted(fields + masked),
+                                **({} if unique else {"uncertain_pairing": True})})
+            elif unique:
+                location_drift.append(pair)
             else:
-                location_drift.append({"domain": key[0], "old_id": a.get("id"),
-                                       "new_id": b.get("id")})
+                uncertain.append(pair)
         # A group of rows that differ only by source line cannot be matched row by row when
         # its size changes: say so instead of naming one row as the added or removed one.
         ambiguous = len(before) != len(after) and max(len(before), len(after)) > 1
@@ -1625,9 +1630,16 @@ def semantic_diff(old: dict, new: dict) -> dict:
         if old.get(field) != new.get(field)
     }
     semantic = bool(added or removed or changed or summary_changed)
+    if semantic:
+        verdict = "semantic"
+    elif uncertain:
+        verdict = "uncertain"
+    else:
+        verdict = "location_drift" if location_drift else "identical"
     return {
-        "verdict": "semantic" if semantic else ("location_drift" if location_drift else "identical"),
+        "verdict": verdict,
         "location_drift": location_drift,
+        "uncertain_correspondence": uncertain,
         "inventory_added": added,
         "inventory_removed": removed,
         "verification_changed": changed,
@@ -1653,7 +1665,9 @@ def _ledger_shape_error(report) -> str | None:
 
 
 def run_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> int:
-    """`--semantic-diff OLD NEW`: print the comparison; exit 0 unless the meaning changed (5).
+    """`--semantic-diff OLD NEW`: print the comparison; exit 0 when nothing changed or only
+    source lines moved, 5 when the meaning changed, 6 when no meaning changed but some rows
+    could not be matched to one loop (uncertain correspondence).
 
     Exit 2 when a file cannot be read or is not a ledger report.
     """
@@ -1669,7 +1683,7 @@ def run_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> int:
             return 2
     result = semantic_diff(old, new)
     print(json.dumps(result, indent=2))
-    return 5 if result["verdict"] == "semantic" else 0
+    return {"semantic": 5, "uncertain": 6}.get(result["verdict"], 0)
 
 
 def render_markdown(report: dict) -> str:
