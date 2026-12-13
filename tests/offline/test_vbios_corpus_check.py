@@ -133,6 +133,15 @@ TOOL = ("import sys; sys.path.insert(0, sys.argv[1]); import vbios_corpus_check 
         "    v.run_harness(d, d / 'list', d / 'out', d / 'fl', d / 'fz', 0, 1, lock)\n")
 
 
+# TOOL, where stop_group first sends SIGHUP and SIGINT to the tool itself: a second and third signal
+# that arrive while the shutdown started by the first one kills cargo's group.
+TOOL_SIGNALS_IN_SHUTDOWN = TOOL.replace(
+    "with v.staging()",
+    "import os, signal\nreal = v.stop_group\n"
+    "def stop_group(p):\n    os.kill(os.getpid(), signal.SIGHUP); os.kill(os.getpid(), signal.SIGINT); real(p)\n"
+    "v.stop_group = stop_group\nwith v.staging()", 1)
+
+
 def fake_cargo(bin_dir, body):
     cargo = Path(bin_dir, "cargo")
     cargo.write_text("#!/bin/sh\n" + body)
@@ -643,14 +652,14 @@ class CorpusCheckTests(unittest.TestCase):
                 self.assertEqual(vcc.reclaim_stale(root), (1, []))
                 self.assertFalse(d.exists())
 
-    def harness_run(self, cargo, stop_timeout=10, sig=None):
+    def harness_run(self, cargo, stop_timeout=10, sig=None, tool=TOOL):
         """Runs TOOL on `cargo` (a sh body) in a session of its own; `sig` is sent to the tool alone once cargo
         has written $MARK. (run directory, marker text, wait status, stderr, pids left in the session)."""
         with TemporaryDirectory() as bin_dir:
             mark, err = Path(bin_dir, "mark"), Path(bin_dir, "err")
             fake_cargo(bin_dir, cargo)
             env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", MARK=str(mark), PY=sys.executable)
-            with open(err, "w") as ef, spawned(sys.executable, "-c", TOOL, ROOT / "tools", stop_timeout,
+            with open(err, "w") as ef, spawned(sys.executable, "-c", tool, ROOT / "tools", stop_timeout,
                                               stdout=subprocess.PIPE, stderr=ef, text=True, env=env) as tool:
                 d = Path(tool.stdout.readline().strip())
                 marker = wait_file(mark, tool)
@@ -676,6 +685,39 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertEqual((left, err), ([], ""))
             self.assertFalse(d.exists())
             self.assertEqual(os.listdir(vcc.staging_root()), [])
+
+    def test_later_signals_cannot_interrupt_the_shutdown_of_the_first(self):
+        # C4. SIGTERM starts the shutdown; SIGHUP and SIGINT arrive while the group is being killed. The
+        # group is still killed and reaped, staging is removed, and the run ends with the first signal.
+        with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
+            d, _, status, err, left = self.harness_run(
+                'sleep 300 &\necho "$$ $!" > "$MARK.new" && mv "$MARK.new" "$MARK"\nwait\n',
+                sig=signal.SIGTERM, tool=TOOL_SIGNALS_IN_SHUTDOWN)
+            self.assertEqual((status.si_code, status.si_status), (os.CLD_EXITED, 128 + signal.SIGTERM))
+            self.assertEqual((left, err), ([], ""))
+            self.assertFalse(d.exists())
+            self.assertEqual(os.listdir(vcc.staging_root()), [])
+
+    def test_a_staging_root_with_a_line_break_is_refused_before_staging(self):
+        # C5. The harness reads "key path" lines; a line break in the path would split a record.
+        with TemporaryDirectory() as tmp:
+            for bad in ("a\nb", "a\rb"):
+                with self.subTest(repr(bad)):
+                    xdg = Path(tmp, bad)
+                    xdg.mkdir()
+                    with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(xdg)}):
+                        with self.assertRaises(OSError):
+                            vcc.staging_root()
+                        corpus_dir = Path(tmp, f"corpus-{ord(bad[1])}")
+                        corpus_dir.mkdir()
+                        roms, _ = self.corpus(corpus_dir, {"a.rom": image()})
+                        with mock.patch.object(vcc, "run_harness") as harness, \
+                                contextlib.redirect_stderr(io.StringIO()) as err:
+                            rc, _ = self.run_tool(roms)
+                        self.assertEqual(rc, 2)
+                        self.assertIn("line break", err.getvalue())
+                        harness.assert_not_called()
+                    self.assertEqual(os.listdir(xdg), [])               # nothing created or staged
 
     def test_staging_is_left_while_a_process_outside_the_group_holds_the_lock(self):
         # C1. A process that left cargo's group keeps the lock: the tool cannot confirm it is gone, so the

@@ -79,22 +79,25 @@ Steps:
    No panic is not semantic correctness: mutated inputs have no reference. A run repeats
    exactly for the same corpus, seed and count.
 
-Staging: the views are written to a new run-<pid>-* directory under a private per-user
-directory ($XDG_RUNTIME_DIR/vbios-corpus-check, else <tmp>/vbios-corpus-check-<uid>; mode
-0700, owned by the user, or the tool stops). The run holds an exclusive flock on the file
-"lock" in its directory, and cargo and every process it starts inherit that lock, so the
-directory is locked while the tool or any of them runs. cargo runs in a process group of its
-own. When cargo exits, and on an exception, SIGINT, SIGTERM or SIGHUP, the tool kills that group
-and removes the directory once no process holds the lock (it waits up to 10 s). A directory
-that is still locked then is left for a later run and named on stderr; so is a directory that
-cannot be removed, with the reason. A signal that arrives during that cleanup is held until it
+Staging: the views are written to a new run-<pid>-* directory under a private per-user directory
+($XDG_RUNTIME_DIR/vbios-corpus-check, else <tmp>/vbios-corpus-check-<uid>; mode 0700, owned by the
+user, or the tool stops). The run holds an exclusive flock on the file "lock" in its directory, and
+cargo and every process it starts inherit that lock, so the directory is locked while the tool or
+any of them runs. The lists given to the harness hold one path per line, so a staging root with a
+line break in its path is refused before anything is staged. cargo runs in a process group of its
+own. When cargo exits, and on an exception, SIGINT, SIGTERM or SIGHUP, the tool kills that group and
+removes the directory once no process holds the lock (it waits up to 10 s). A directory that is
+still locked then is left for a later run and named on stderr; so is a directory that cannot be
+removed, with the reason. Once one of those signals has started the shutdown, the others are held
+and dropped until it is done; one that arrives while a run ends normally is held until the cleanup
 is done. SIGKILL, a crash of the interpreter or a power loss leaves the copies on disk. Each run
-first removes the run directories whose lock it can take without waiting: no process holds them. It does not use the pid in the name: a run in another PID
-namespace (a container) that shares the directory is invisible to kill(), but its lock is not.
-A run directory without a lock file (an older version of this tool), whose lock cannot be
-tested (a filesystem without flock), or that cannot be removed is kept and named on stderr;
-remove it by hand. A process that inherited the lock, left cargo's process group and never
-exits keeps a left-over directory until it exits. $XDG_RUNTIME_DIR is also emptied at logout.
+first removes the run directories whose lock it can take without waiting: no process holds them. It
+does not use the pid in the name: a run in another PID namespace (a container) that shares the
+directory is invisible to kill(), but its lock is not. A run directory without a lock file (an older
+version of this tool), whose lock cannot be tested (a filesystem without flock), or that cannot be
+removed is kept and named on stderr; remove it by hand. A process that inherited the lock, left
+cargo's process group and never exits keeps a left-over directory until it exits. $XDG_RUNTIME_DIR
+is also emptied at logout.
 
 Exit status: 0 done (whatever the findings), 2 bad arguments or the harness failed.
 """
@@ -491,7 +494,7 @@ def compare(c, p, v, rec, t, frame, ed, eb, spec):
 
 # Contracts of the staging and harness code (tests/offline/test_vbios_corpus_check.py checks each):
 # C1 ownership. cargo runs in a process group of its own that this tool starts and owns. Whenever
-#    run_harness returns or raises (cargo done or failed, KeyboardInterrupt, SIGTERM or SIGHUP as
+#    run_harness returns or raises (cargo done or failed, or SIGINT, SIGTERM or SIGHUP as
 #    SystemExit), it kills that group while the group leader is not yet reaped (so the group id
 #    cannot belong to another group), then reaps the leader, waiting at most STOP_TIMEOUT. Every
 #    process of the group inherits the run's lock, so the run directory is deleted only after no
@@ -500,16 +503,36 @@ def compare(c, p, v, rec, t, frame, ed, eb, spec):
 # C2 deletion. A run directory counts as removed only if it no longer exists after the attempt
 #    (remove_run). Each one that is still there is named on stderr with the reason; nothing is
 #    reported as removed that was not.
+# C4 cancellation. The first SIGINT, SIGTERM or SIGHUP of a run blocks all three before it starts the
+#    shutdown, and the ones that follow it are dropped, so no signal can cut short the group kill
+#    (C1) or the directory removal (C2). stop_group and the staging cleanup also run with the three
+#    held when the run ends without a signal; a signal that arrives then reaches the handler in
+#    place before the run once the cleanup is done.
+# C5 manifest. The harness reads its lists one view per line ("key path"), so a staging root that
+#    contains a line break is refused before anything is staged.
 # The pid in a run directory's name is a label for a person; no decision uses it.
 RUN_DIR = re.compile(r"run-\d+-[A-Za-z0-9_]+")
 LOCK = "lock"
 STOP_TIMEOUT = 10.0      # seconds: for a killed group's leader to exit, and for the run's lock to be free
+CANCEL_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+@contextlib.contextmanager
+def signals_held():
+    """Blocks CANCEL_SIGNALS inside the block (C4); the mask in place before comes back after it."""
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, CANCEL_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 def staging_root():
     """The private per-user directory under which views are staged (created 0700 if missing)."""
     xdg = os.environ.get("XDG_RUNTIME_DIR")
     root = Path(xdg, "vbios-corpus-check") if xdg else Path(tempfile.gettempdir(), f"vbios-corpus-check-{os.getuid()}")
+    if "\n" in str(root) or "\r" in str(root):               # C5: the lists hold one path per line
+        raise OSError(f"staging root {str(root)!r} contains a line break; the harness lists one path per line")
     with contextlib.suppress(FileExistsError):
         os.mkdir(root, 0o700)
     st = os.lstat(root)
@@ -635,21 +658,27 @@ def staging():
     for name, why in kept:
         print(kept_notice(root / name, why), file=sys.stderr)
     d = Path(tempfile.mkdtemp(prefix=f"run-{os.getpid()}-", dir=root))
+    entry = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    cancelled = []
 
     def stop(sig, _frame):
+        signal.pthread_sigmask(signal.SIG_BLOCK, CANCEL_SIGNALS)   # C4: nothing interrupts the shutdown
+        if cancelled:
+            return
+        cancelled.append(sig)
         raise SystemExit(128 + sig)
     old, fd = {}, None
     try:
         fd = lock_run(d)
-        for s in (signal.SIGTERM, signal.SIGHUP):
+        for s in CANCEL_SIGNALS:
             with contextlib.suppress(ValueError):      # not the main thread: no handler
                 old[s] = signal.signal(s, stop)
         yield d, fd
     finally:
-        # A signal that arrives during the cleanup must not cut it short: SIGINT, SIGTERM and SIGHUP
-        # are held until the directory is removed or named (at most STOP_TIMEOUT), and one that
-        # arrived then goes to the handler that was in place before this run.
-        held = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+        # C4: the three signals are held until the directory is removed or named (at most
+        # STOP_TIMEOUT). After a cancellation the later ones are dropped; otherwise one that arrived
+        # goes to the handler that was in place before this run.
+        signal.pthread_sigmask(signal.SIG_BLOCK, CANCEL_SIGNALS)
         try:
             if fd is None:                             # never locked: no process was started with it
                 why = remove_run(d)
@@ -660,9 +689,12 @@ def staging():
             if why:
                 print(why, file=sys.stderr)
         finally:
+            if cancelled:
+                for s in signal.sigpending() & set(CANCEL_SIGNALS):
+                    signal.sigtimedwait([s], 0)
             for s, h in old.items():
                 signal.signal(s, h)
-            signal.pthread_sigmask(signal.SIG_SETMASK, held)
+            signal.pthread_sigmask(signal.SIG_SETMASK, entry)
 
 
 # ---------------------------------------------------------------- harness
@@ -691,7 +723,8 @@ def run_harness(tree, listfile, outfile, fuzzlist, fuzzout, fuzz, seed, lock):
         try:
             os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)    # exited, left unreaped for stop_group
         finally:
-            stop_group(p)
+            with signals_held():                                     # C4
+                stop_group(p)
         if p.returncode != 0:
             raise subprocess.CalledProcessError(p.returncode, p.args)
     if fuzz:
