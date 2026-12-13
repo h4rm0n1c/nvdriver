@@ -4,9 +4,14 @@ use super::{legacy_hal::chip, registers::RegisterIo, RuntimeVariant};
 use nv_rs_abi::NvStatus;
 
 pub const PROM_BASE: u32 = 0x0030_0000;
-/// GV100 acquisition capacity: VBIOS +0x158 `_nv059975rm`.
+/// GV100 read bound: the VBIOS +0x158 value `_nv059975rm` (stock's initial image buffer size).
 pub const GV100_MAX_BYTES: usize = 0x0008_0000;
-/// GM107..GP108 acquisition capacity: VBIOS +0x158 `_nv059974rm`.
+/// GM107..GP108 read bound: the VBIOS +0x158 value `_nv059974rm` (stock's initial image buffer size).
+///
+/// Stock does not bound its PROM copy by this value: `_nv059933rm` grows the buffer to the end of
+/// the last image found by the descriptor walk (on a Tesla P40 stock copied 0x45000 bytes). Here it
+/// is only a conservative read bound until a per-chip read aperture is established; a read past it
+/// is refused, never answered with other data.
 pub const MAXWELL_PASCAL_MAX_BYTES: usize = 0x0004_0000;
 
 /// Selected physical policy, not proof that PROM is the winning VBIOS source.
@@ -21,8 +26,9 @@ impl PromSelection {
     ///
     /// For each of these chips `_nv006045rm` puts `_nv057325rm` (always true) in
     /// GPIO +0x198, `_nv006018rm` puts `_nv059939rm` in VBIOS +0x118, and the
-    /// VBIOS +0x158 capacity getter is `_nv059974rm` (0x40000) or, on GV100 only,
-    /// `_nv059975rm` (0x80000). `rom_selection_vectors.rs` records these.
+    /// VBIOS +0x158 getter is `_nv059974rm` (0x40000) or, on GV100 only, `_nv059975rm` (0x80000).
+    /// That value is stock's initial image buffer size, not a stock read limit; this selection
+    /// uses it as a conservative read bound. `rom_selection_vectors.rs` records these.
     pub fn select(
         architecture: u32,
         implementation: u32,
@@ -131,8 +137,8 @@ mod tests {
                 "{:#x}",
                 case.hal
             );
-            // The original predicate refuses no offset on these chips, so the only
-            // bound is the capacity (narrower than the original accessor).
+            // The original predicate refuses no offset on these chips. The only bound here is
+            // the +0x158 value, which is narrower than stock (stock's copy can go past it).
             assert_eq!(case.access, [true; PROM_ACCESS_OFFSETS.len()]);
             assert_eq!(case.access_fn, "_nv057325rm");
             // `rom_prom::Reader::lookup_base` is the port of this callback.

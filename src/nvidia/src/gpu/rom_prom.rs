@@ -322,7 +322,7 @@ mod tests {
         };
         assert_eq!(Reader::new(gm107(), &mut io).copy_base(), Ok(Some(0)));
         assert_eq!(io.reads, [0]);
-        // The IFR copy is still inside the GM107 capacity, so the reader can see it.
+        // The IFR copy is still inside the GM107 read bound, so the reader can see it.
         io.reads.clear();
         let mut reader = Reader::new(gm107(), &mut io);
         assert_eq!(reader.read(0x3fa00, 4), Ok(0x4947_564e));
@@ -354,7 +354,9 @@ mod tests {
     }
 
     #[test]
-    fn maxwell_reads_stop_at_the_stock_capacity() {
+    fn maxwell_reads_stop_at_the_selected_bound() {
+        // The bound is the +0x158 value. Stock itself can read past it (see `MAXWELL_PASCAL_MAX_BYTES`);
+        // this checks that our reader refuses rather than reads beyond the selected bound.
         static WORDS: [(u32, u32); 0] = [];
         let mut io = View {
             words: &WORDS,

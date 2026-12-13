@@ -4,7 +4,7 @@
 For each pre-GSP chip HAL index (0x18 GM107 .. 0x23 GV100) this runs, in isolated Unicorn
 memory, only original instructions:
   - the pure HAL setters `_nv006045rm` (GPIO object, +0x198 PROM access predicate),
-    `_nv006018rm` (VBIOS object, +0x118 image base lookup and +0x158 acquisition capacity)
+    `_nv006018rm` (VBIOS object, +0x118 image base lookup and +0x158 initial image size; stock does not bound its PROM copy by it)
     and `_nv005901rm` (KernelBif object, +0x228 BAR0 shadow range);
   - then each selected leaf callback once: the predicate at fixed PROM offsets, the capacity
     getter, and the shadow-range getter.
