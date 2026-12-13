@@ -2,7 +2,7 @@
 
 **Status: draft for review by SAFry76. Not yet posted on #1381.**
 
-Authors: h4rm0n1c (analysis). SAFry76 contributed the Tesla M10 data and the 128 KiB big-page implementation; whether he is a co-author is his decision.
+Authors: h4rm0n1c (analysis). SAFry76 contributed the Tesla M10 data and the 128 KiB big-page implementation; whether he is a co-author is his decision. Independent hardware test of prediction 1: ruckc (Quadro M2000M).
 
 This addendum re-analyses data that is already public. There are no new runs.
 - Its input is the three GTX 750 Ti CSV files in `reports/gm107-750ti-stride-sweep/` (#1351) and the Tesla M10 per-pair table of #1381.
@@ -37,6 +37,27 @@ This addendum re-analyses data that is already public. There are no new runs.
   - It does if the unit is a 128-byte line.
   - It does not if the unit is the 32-byte sector that Mei & Chu report as the L2 line size (effective capacity 0.5 to 1 MiB).
   - This is not settled.
+
+## Prospective test of prediction 1 (independent hardware test by ruckc)
+
+**Run by:** ruckc, on his Quadro M2000M (GM107, 4 GiB) under stock 580.196.07, using this tool at `f93565ba`. The prediction (prediction 1 below) was written and posted before his run. Data and full provenance: `m2000m-ruckc/`.
+
+![Quadro M2000M, stock: every cell at 1,024 or more 2 MiB groups is slow, every other cell is fast](m2000m-ruckc/m2000m-prospective-test.png)
+
+- **What was predicted:** slow at a 2 GiB span with a stride of 2 MiB or less; fast at 4 and 8 MiB; nothing slow at 1 GiB or less.
+- **What was observed:**
+  - The six 2 GiB cells at 64 KiB to 2 MiB read 94 to 136 Mreads/s.
+  - The 4 and 8 MiB cells read 1,122 and 1,160.
+  - All 39 cells at 1 GiB or less read between 1,130 and 9,299.
+- **Exact group counts:** the allocation starts 1.875 MiB into a 2 MiB-aligned group. Counting aligned groups exactly, the slow cells touch 1,025 groups (1,024 at the 2 MiB stride), and the 4 MiB cell touches 512.
+  - With "slow when 1,024 or more groups", all 47 cells are classified correctly (`m2000m-ruckc/figure_prospective.py` recomputes the counts).
+- **This confirms a prospective prediction** on a second board, a different stock version, and 128 KiB pages (configured geometry, `0x100c80` bit 0 clear).
+- **It does not establish:**
+  - the page size that maps the allocation;
+  - the hardware mechanism;
+  - the capacity of the structure involved.
+- **It does not separate** the group rule from "page-table spread plus 1,024 or more distinct addresses". For uniform strides both predict the same cells. A clustered-address test is being prepared.
+- **Unexplained:** the collapse here is shallow (0.08 to 0.12 of the plateau) compared with the 750 Ti's 4 KiB-page collapse (0.002 to 0.005). Its depth also does not change monotonically with stride.
 
 ## Test of prediction 4 (run on 2026-12-13, after this draft was first shared)
 
@@ -104,7 +125,7 @@ Median Mreads/s, second run (distinct addresses in brackets):
 
 ## Predictions (written before any test)
 
-1. **Stock only, a Maxwell board with at least 4 GiB, 128 KiB big pages.**
+1. **Stock only, a Maxwell board with at least 4 GiB, 128 KiB big pages.** (Tested by ruckc on 2026-12-12; see "Prospective test of prediction 1". The text below is unchanged from before the run.)
    - If the whole allocation is mapped with 128 KiB pages and the group rule holds:
      - slow if and only if min(distinct addresses, span / 2 MiB) ≥ 1,024;
      - that is, 2 GiB at a stride of 2 MiB or less, and 4 GiB at a stride of 4 MiB or less;
@@ -137,6 +158,7 @@ Median Mreads/s, second run (distinct addresses in brackets):
 | `classify-output.txt` | its output |
 | `cells.csv` | the 143 cells: groups of 64 KiB and 2 MiB, stock, BP- and BP+ medians, and the slow flag |
 | `figure.py` | draws `gm107-translation-groups.png` / `.svg` from `cells.csv` (matplotlib) |
+| `m2000m-ruckc/` | ruckc's stock-only M2000M run (CSV as he posted it), its provenance, and `figure_prospective.py` |
 | `l2-subline/` | the two stock-only sub-line-stride sweeps (CSV) and `l2_subline.py`, which prints the tables above |
 
 ```
