@@ -2,7 +2,7 @@
 //! when a runtime session starts and at most one restore when it ends.
 //!
 //! This module decides only when the two library calls run and records what they reported.
-//! The board rule, the entry-state admission and the read-back checks stay in
+//! The board rule, the entry-state and temperature admission and the read-back checks stay in
 //! `boost_gm107_p0` / `restore_gm107_p0`; nothing here repeats them. The caller owns the
 //! register backend exclusively from `start` until `stop` or `no_access`.
 //!

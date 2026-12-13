@@ -16,6 +16,9 @@ pub const NV_THERM_TEMP1_SENSOR_TSENSE_BASE: u32 = 0x0002_0460;
 /// verified in `_nv059301rm`).
 pub const NV_THERM_TEMP1_SENSOR_TSENSE_0: u32 = 0x0002_00f8;
 
+/// Integer on-die sensor `NV_THERM_I2CS_SENSOR_00` (`0x20400`), decoded by `NvTemp::from_i2cs`.
+pub const NV_THERM_I2CS_SENSOR_00: u32 = 0x0002_0400;
+
 /// Fixed-point 24.8 signed Celsius (`NvTemp`, 1/256 °C per LSB).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NvTemp(pub i32);
@@ -81,6 +84,13 @@ impl NvTemp {
                 return Some(temp);
             }
         }
+        Self::from_i2cs(i2cs)
+    }
+
+    /// Decodes the integer `NV_THERM_I2CS_SENSOR_00` (`0x20400`) word: whole °C in bits
+    /// `[8:0]`. A PRI error or bus-loss word, 0 (the #141 fail-safe "unknown") and anything
+    /// above 125 °C are not readings.
+    pub const fn from_i2cs(i2cs: u32) -> Option<Self> {
         let celsius = i2cs & 0x1ff;
         if is_pri_error(i2cs) || celsius == 0 || celsius > 125 {
             None

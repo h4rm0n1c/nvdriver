@@ -263,6 +263,80 @@ fn the_check_after_an_unconfirmed_session_only_reads() {
 }
 
 #[test]
+fn a_session_boosts_only_on_a_valid_temperature_at_or_below_the_limit() {
+    let limit = BOOST_ADMIT_MAX_C as u32;
+    for (raw, admitted) in [
+        (limit, true),
+        (1, true),
+        (limit + 1, false),
+        (125, false),
+        // Not readings: the fail-safe 0, out of range, a PRI error and bus loss.
+        (0, false),
+        (126, false),
+        (0xbadf_1100, false),
+        (u32::MAX, false),
+    ] {
+        let mut io = Io::default();
+        io.regs.insert(NV_THERM_I2CS_SENSOR_00, raw);
+        let mut attachment = started(&mut io);
+        if admitted {
+            assert_eq!(attachment.state(), State::Boosted, "raw {raw:#x}");
+            assert_eq!(attachment.stop(&mut io, |_| {}), State::Restored);
+            continue;
+        }
+        // Refused before the first write: nothing to restore, the session goes on unboosted.
+        assert_eq!(attachment.state(), State::Refused, "raw {raw:#x}");
+        assert_eq!(
+            cause_words(attachment.cause()),
+            [3, NV_THERM_I2CS_SENSOR_00, raw]
+        );
+        assert!(!attachment.state().is_failure());
+        assert!(!attachment.restore_due() && !attachment.ends_unconfirmed());
+        assert_eq!(attachment.stop(&mut io, |_| {}), State::Refused);
+        assert!(writes(&io).is_empty(), "raw {raw:#x}");
+        assert_fallback(&io);
+    }
+}
+
+#[test]
+fn the_temperature_is_read_once_after_the_entry_state_and_before_the_first_write() {
+    let mut io = Io::default();
+    assert_eq!(started(&mut io).state(), State::Boosted);
+    let reads: Vec<usize> = io
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Event::Read(NV_THERM_I2CS_SENSOR_00, _)))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(reads.len(), 1);
+    let first_write = io
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::Write(..)))
+        .unwrap();
+    assert!(reads[0] < first_write);
+    assert!(io.events[..reads[0]]
+        .iter()
+        .any(|e| matches!(e, Event::Read(HUBK06_DIVIDER, _))));
+}
+
+#[test]
+fn the_check_after_an_unconfirmed_session_does_not_read_the_temperature() {
+    // The read-only check confirms the clocks only; a hot device is still verified.
+    let mut io = Io::default();
+    io.regs.insert(NV_THERM_I2CS_SENSOR_00, 100);
+    assert_eq!(
+        verify_unconfirmed(&mut io, DEVICE, SUBSYSTEM).0,
+        State::Verified
+    );
+    assert!(!io
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::Read(NV_THERM_I2CS_SENSOR_00, _))));
+}
+
+#[test]
 fn the_check_fails_closed_on_a_register_error() {
     let mut io = Io {
         fail_read: Some(1),

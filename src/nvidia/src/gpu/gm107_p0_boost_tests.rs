@@ -34,6 +34,8 @@ const BASELINE: &[(u32, u32)] = &[
     (0x13715c, 0x81200202),
     (0x13717c, 0x20000003),
     (0x13726c, 0x81200202),
+    // On-die temperature, 45 °C (not part of the snapshot; below the boost admission limit).
+    (0x020400, 45),
 ];
 
 // Stock 580.178.04 native-state Unicorn replay for PWM/GPC and stock

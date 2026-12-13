@@ -12,7 +12,14 @@
 
 use super::hbm_clock::is_bus_error;
 use super::registers::RegisterIo;
+use super::thermal_power::{NvTemp, NV_THERM_I2CS_SENSOR_00};
 use nv_rs_abi::NvStatus;
+
+/// Highest on-die temperature (`0x20400`, whole °C) at which `boost_gm107_p0` starts. This is
+/// our policy, not a stock value: stock has no boost of this kind. It is a conservative limit
+/// (the qualification runner's own start limit) until a thermal policy gives one with its
+/// source.
+pub const BOOST_ADMIT_MAX_C: i32 = 70;
 
 const BOOT0: u32 = 0x000000;
 const PWM_PERIOD: u32 = 0x020340;
@@ -466,6 +473,8 @@ fn disable_pll(
 /// The recovery result reports whether the fallback routes, GPC cleanup,
 /// and restored PWM setting were confirmed after a transition failure.
 /// Failed recovery returns the state needed to retry restore on the same GPU.
+/// The temperature is read after the entry state is admitted and before the first write,
+/// with the same register access; no other or earlier reading is used.
 pub fn boost_gm107_p0(
     io: &mut impl RegisterIo,
     device_id: u16,
@@ -473,11 +482,25 @@ pub fn boost_gm107_p0(
     mut delay_us: impl FnMut(u32),
 ) -> Result<SavedGraphicsClock, BoostError> {
     let mut saved = capture(io, device_id, subsystem_id).map_err(BoostError::Preflight)?;
+    admit_temperature(io).map_err(BoostError::Preflight)?;
     if let Err(cause) = boost(io, &mut saved, &mut delay_us) {
         let recovery = restore_gm107_p0(io, saved, &mut delay_us);
         return Err(BoostError::Transition { cause, recovery });
     }
     Ok(saved)
+}
+
+/// Refuses the boost unless `0x20400` gives a valid reading (`NvTemp::from_i2cs`) at or below
+/// `BOOST_ADMIT_MAX_C`. The refusal carries the raw word.
+fn admit_temperature(io: &mut impl RegisterIo) -> Result<(), ClockError> {
+    let raw = read(io, NV_THERM_I2CS_SENSOR_00)?;
+    match NvTemp::from_i2cs(raw) {
+        Some(temp) if temp.whole_celsius() <= BOOST_ADMIT_MAX_C => Ok(()),
+        _ => Err(ClockError::Readback {
+            offset: NV_THERM_I2CS_SENSOR_00,
+            value: raw,
+        }),
+    }
 }
 
 /// Read-only: confirms by read-back that the board presents an entry state

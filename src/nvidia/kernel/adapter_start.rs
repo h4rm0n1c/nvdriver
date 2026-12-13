@@ -2937,9 +2937,11 @@ fn gm107_boost_precheck(
 
 /// Opt-in graphics clock boost of the qualified GM107 board (`gm107_p0_boost=1`, default
 /// off), run once per runtime session by the runtime thread, after the engines are active and
-/// before the first client. The library call refuses every other board and entry state; no
-/// board rule is repeated here. A direct diagnostic open does not park and serves no client,
-/// so it does not boost.
+/// before the first client. The library call refuses every other board and entry state, and
+/// a GPU whose on-die temperature, read by that call in this lock hold, is not a valid reading
+/// at or below `BOOST_ADMIT_MAX_C`; no such rule is repeated here, and no earlier reading
+/// (hwmon, live telemetry, an earlier session) is used. A refused session runs unboosted. A
+/// direct diagnostic open does not park and serves no client, so it does not boost.
 ///
 /// The entry state this boost saves lives in the session's `Attachment` only, for the one
 /// restore in `gm107_boost_stop`. No later session uses it (see `gm107_boost_precheck`). A
