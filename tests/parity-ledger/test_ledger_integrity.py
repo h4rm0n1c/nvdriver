@@ -664,6 +664,13 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
                 fixture = lambda body: _poll_fixture(body).replace("0..10_000 {", f"{bound} {{")
                 self.assertEqual(self.scan(fixture(polling)), [False])
                 self.assertEqual(self.scan(fixture(canonical)), [True])
+        # A gap before a textual hint in a bound that is not a plain literal: inventoried, and
+        # never certified (the certified forms need a literal bound).
+        for bound in ("0.. 10_000 + 1", "0../*x*/10_000 + 1"):
+            with self.subTest(bound):
+                fixture = lambda body: _poll_fixture(body).replace("0..10_000 {", f"{bound} {{")
+                self.assertEqual(self.scan(fixture(polling)), [False])
+                self.assertEqual(self.scan(fixture(canonical)), [False])
         # A bound that is not a poll hint is still outside the inventory, gap or not.
         self.assertEqual(self.scan(_poll_fixture(polling).replace("0..10_000 {", "0../*x*/64 {")), [])
         # The inherited view is not changed: it joins the tokens around a comment, and a
