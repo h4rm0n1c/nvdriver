@@ -208,6 +208,73 @@ fn mode3_nesting_is_bounded() {
     assert_eq!(map.entry_uv(6, Temperature::None), None);
 }
 
+/// Entries in a table of `levels` mode 3 levels: one root, then `levels` chains of five, the last
+/// of mode 0. Every mode 3 entry names the start of the next chain in both halves of its pair.
+const NESTED_MAX: usize = 1 + 5 * 8;
+const NESTED_ROM: usize = 4 + 13 + NESTED_MAX * 0x22;
+
+fn nested_rom(levels: usize) -> [u8; NESTED_ROM] {
+    let count = 1 + 5 * levels;
+    let mut rom = [0u8; NESTED_ROM];
+    rom[4..17].copy_from_slice(&[
+        0x20,
+        13,
+        0x22,
+        count as u8,
+        1,
+        0,
+        0,
+        0xff,
+        0xff,
+        0xff,
+        0,
+        0,
+        0xff,
+    ]);
+    for index in 0..count {
+        let at = 17 + index * 0x22;
+        // Chain k (k >= 1) holds entries 1 + 5 * (k - 1) ..= 5 * k; the root is chain 0.
+        let chain = if index == 0 { 0 } else { (index - 1) / 5 + 1 };
+        let last_in_chain = index == 0 || index % 5 == 0;
+        rom[at] = if chain < levels { 3 } else { 0 };
+        rom[at + 1] = if last_in_chain {
+            0xff
+        } else {
+            (index + 1) as u8
+        };
+        rom[at + 6..at + 10].copy_from_slice(&0x001f_ffffu32.to_le_bytes()); // max limit
+        if chain < levels {
+            let next = (1 + 5 * chain) as u8;
+            rom[at + 10] = next;
+            rom[at + 11] = next;
+        }
+    }
+    rom
+}
+
+#[test]
+fn mode3_evaluation_work_is_bounded() {
+    // Two levels: 1 + 10 * (1 + 10) = 111 entry evaluations, within the bound.
+    let rom = nested_rom(2);
+    let header = voltage_map20_header(&rom, 4).unwrap();
+    let calibration = VoltageMapCalibration::new(&header, 1609, 1);
+    let map = VoltageMap::new(&rom, 4, header, calibration, false).unwrap();
+    assert!(map.entry_uv(0, Temperature::None).is_some());
+    assert!(map.chain_uv(0, Temperature::None).is_some());
+    // Three levels nest well within the depth bound but need 1 + 10 * 111 = 1,111 evaluations:
+    // refused by the work bound alone.
+    for (levels, entries) in [(3, 16), (8, 41)] {
+        // Eight levels are the 41-entry table from the #1444 review: about 1.1 * 10^8 evaluations
+        // without the work bound.
+        let rom = nested_rom(levels);
+        let header = voltage_map20_header(&rom, 4).unwrap();
+        assert_eq!(usize::from(header.entry_count), entries);
+        let map = VoltageMap::new(&rom, 4, header, calibration, false).unwrap();
+        assert_eq!(map.entry_uv(0, Temperature::None), None, "{levels} levels");
+        assert_eq!(map.chain_uv(0, Temperature::None), None, "{levels} levels");
+    }
+}
+
 #[test]
 fn round_up_without_levels_keeps_the_value() {
     assert_eq!(round_up_to_level(123, &[], true), 123);

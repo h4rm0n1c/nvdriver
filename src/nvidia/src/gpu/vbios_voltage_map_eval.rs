@@ -29,8 +29,15 @@ const NO_LINK: u8 = 0xff;
 /// `_nv060929rm` refuses the whole table when a chain has more entries than this.
 const MAX_CHAIN: u8 = 5;
 /// How deep mode 3 entries may refer to other mode 3 entries. Stock has no bound (a cycle
-/// recurses without end); this bound is this module's own.
+/// recurses without end); this bound is this module's own. It bounds the recursion depth, and so
+/// the stack used by one evaluation.
 const MAX_NESTING: u8 = 8;
+/// Entry evaluations one public call may make. Stock has no such bound; this module's own. Each
+/// mode 3 level evaluates two chains of up to [`MAX_CHAIN`] entries with no reuse, so without it a
+/// table within [`MAX_NESTING`] could need about 10^8 evaluations. The deepest voltage map we know
+/// of (83 GM10x/GM20x images) needs 12 for one chain; a call that would need more than this
+/// returns `None` instead of a value.
+const MAX_EVALUATIONS: u16 = 256;
 /// The fixed temperature of selector 1, 127.0 degrees Celsius in 8.8, and its square.
 const FIXED_TEMPERATURE: i32 = 0x7f00;
 const FIXED_TEMPERATURE_SQUARED: i32 = 0x3f01;
@@ -148,32 +155,49 @@ impl<'a> VoltageMap<'a> {
 
     /// The value of entry `index` alone (`_nv016671rm`): the mode's result clamped to the entry
     /// limits (lower limit first), or the midpoint of the limits when the calibration does not
-    /// evaluate or a mode 3 entry names no entry. `None` for an index at or above the entry count.
+    /// evaluate or a mode 3 entry names no entry. `None` for an index at or above the entry count,
+    /// and by this module's bounds when mode 3 entries nest deeper than [`MAX_NESTING`] or the
+    /// evaluation needs more than [`MAX_EVALUATIONS`] entry evaluations.
     pub fn entry_uv(&self, index: u8, temperature: Temperature) -> Option<i32> {
-        self.entry_value(index, temperature, 0)
+        self.entry_value(index, temperature, 0, &mut { MAX_EVALUATIONS })
     }
 
     /// The requested voltage of the chain that starts at entry `index` (`_nv060919rm`, unsigned
     /// result): the sum of the entry values, 0 when the sum is negative, `u32::MAX` when it does
     /// not fit. Stock then rounds it to a level of the voltage device ([`round_up_to_level`]).
+    /// `None` in the same cases as [`Self::entry_uv`]; the bounds apply to the whole chain.
     pub fn chain_uv(&self, index: u8, temperature: Temperature) -> Option<u32> {
-        let sum = self.chain_sum(index, temperature, 0)?;
+        let sum = self.chain_sum(index, temperature, 0, &mut { MAX_EVALUATIONS })?;
         Some(u32::try_from(sum.max(0)).unwrap_or(u32::MAX))
     }
 
-    fn chain_sum(&self, mut index: u8, temperature: Temperature, depth: u8) -> Option<i64> {
+    /// `budget` is the number of entry evaluations still allowed in this public call.
+    fn chain_sum(
+        &self,
+        mut index: u8,
+        temperature: Temperature,
+        depth: u8,
+        budget: &mut u16,
+    ) -> Option<i64> {
         if index >= self.header.entry_count {
             return None;
         }
         let mut sum = 0i64;
         while index != NO_LINK {
-            sum += i64::from(self.entry_value(index, temperature, depth)?);
+            sum += i64::from(self.entry_value(index, temperature, depth, budget)?);
             index = self.entry(index)?.byte1;
         }
         Some(sum)
     }
 
-    fn entry_value(&self, index: u8, temperature: Temperature, depth: u8) -> Option<i32> {
+    fn entry_value(
+        &self,
+        index: u8,
+        temperature: Temperature,
+        depth: u8,
+        budget: &mut u16,
+    ) -> Option<i32> {
+        *budget = budget.checked_sub(1)?;
         let entry = self.entry(index)?;
         let midpoint = entry.min.wrapping_add(entry.max) / 2;
         if !self.calibration.evaluate {
@@ -190,8 +214,8 @@ impl<'a> VoltageMap<'a> {
                     midpoint
                 } else {
                     let depth = depth.checked_add(1).filter(|&depth| depth <= MAX_NESTING)?;
-                    let first = self.signed_chain(first, temperature, depth)?;
-                    first.max(self.signed_chain(second, temperature, depth)?)
+                    let first = self.signed_chain(first, temperature, depth, budget)?;
+                    first.max(self.signed_chain(second, temperature, depth, budget)?)
                 }
             }
         };
@@ -200,8 +224,14 @@ impl<'a> VoltageMap<'a> {
 
     /// `_nv060919rm` with a signed result (how a mode 3 entry reads the chains it names): the sum
     /// saturated to `i32`, not rounded to a device level.
-    fn signed_chain(&self, index: u8, temperature: Temperature, depth: u8) -> Option<i32> {
-        let sum = self.chain_sum(index, temperature, depth)?;
+    fn signed_chain(
+        &self,
+        index: u8,
+        temperature: Temperature,
+        depth: u8,
+        budget: &mut u16,
+    ) -> Option<i32> {
+        let sum = self.chain_sum(index, temperature, depth, budget)?;
         Some(sum.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
     }
 

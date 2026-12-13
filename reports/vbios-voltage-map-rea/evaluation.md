@@ -140,3 +140,9 @@ Stock's mode 3 is the larger of the two chains it names `[D]` `[E]`. Nouveau's `
 
 - A link to an index at or above the entry count makes `VoltageMap::new` return `None`.
 - Mode 3 entries may nest at most 8 deep; deeper evaluation returns `None`. Stock has no bound.
+- One public call (`entry_uv`, `chain_uv`) makes at most 256 entry evaluations; a call that needs more returns
+  `None`. Stock has no such bound. Without it, cost grows by about ten per mode 3 level (two chains of up to five
+  entries, no reuse): the 41-entry table in the #1444 review needs about 1.1 * 10^8 evaluations within the nesting
+  bound. Across 83 GM10x/GM20x voltage maps the deepest nesting is 3 levels and the most any one chain needs is 12
+  evaluations, so no known table reaches the bound. The nesting bound stays: it bounds recursion depth (stack).
+  Results for every table within both bounds are unchanged (the oracle vectors still match).
