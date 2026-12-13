@@ -996,19 +996,36 @@ INHERITED_READ_HINTS = ("read32(", "rd32(", "bar0_read(", "read_pri_register(")
 _CHECKED_READ_CALL = re.compile(r"\bpci_read32_checked\s*\(")
 
 
-def _poll_loops(clean: str, *, bound_may_follow_a_gap: bool = False):
+_HINT_BOUNDS = frozenset(int(h[3:].replace("_", "")) for h in MMIO_POLL_HINTS if h.startswith("0.."))
+_BOUND_LITERAL = re.compile(rf"for\s+_\s+in\s+0\.\.\s*(?P<n>{_INTEGER_LITERAL})\s*\{{")
+_INTEGER_SUFFIX = re.compile(r"[iu](?:8|16|32|64|128|size)$")
+
+
+def _bound_is_a_poll_hint(header: str) -> bool:
+    """The loop bound is an integer literal whose value is one of the bound hints, in any spelling
+    (`10000`, `10_000u32`, `0x2710`) and with any space after `0..`."""
+    m = _BOUND_LITERAL.fullmatch(header)
+    if not m:
+        return False
+    digits = _INTEGER_SUFFIX.sub("", m["n"]).replace("_", "")
+    base = {"0x": 16, "0o": 8, "0b": 2}.get(digits[:2], 10)
+    return int(digits[2:] if base != 10 else digits, base) in _HINT_BOUNDS
+
+
+def _poll_loops(clean: str, *, bound_by_value: bool = False):
     """(start, brace, header, body) for each `for _ in 0..N` loop with a poll hint; start and
     brace are the positions of its `for` and of the `{` that opens its body.
 
-    The bound hints are written without a space (`0..10_000`). In the checked-read view a block
-    comment between `0..` and the bound leaves a space there, so that view asks for the hints to
-    be matched with that whitespace removed. The inherited view does not."""
+    The inherited view matches the hints as written (`0..10_000`). The checked-read view also
+    takes a bound whose value is a bound hint (`_bound_is_a_poll_hint`): there a block comment
+    can leave a space after `0..`, and the bound can be spelled another way."""
     for m in re.finditer(r"\bfor\s+_\s+in\s+0\.\.[^\n{]*\{", clean):
         body = _extract_balanced_brace_body(clean, m.end() - 1)
-        hinted = m.group(0)
-        if bound_may_follow_a_gap:
-            hinted = re.sub(r"0\.\.\s+", "0..", hinted, count=1)
-        if body is not None and any(h in hinted + body for h in MMIO_POLL_HINTS):
+        if body is None:
+            continue
+        if any(h in m.group(0) + body for h in MMIO_POLL_HINTS) or (
+            bound_by_value and _bound_is_a_poll_hint(m.group(0))
+        ):
             yield m.start(), m.end() - 1, m.group(0), body
 
 
@@ -1036,7 +1053,7 @@ def scan_mmio_poll_loops(source: str) -> list[tuple[int, bool]]:
     strict = strip_rust_comments(
         source, mask_literals=True, block_comment_gap=" ", offsets=strict_at
     )
-    for start, brace, header, body in _poll_loops(strict, bound_may_follow_a_gap=True):
+    for start, brace, header, body in _poll_loops(strict, bound_by_value=True):
         start, brace = strict_at[start], strict_at[brace]
         if any(start <= end and begin <= brace for begin, end, _guarded in inherited):
             continue
@@ -1539,8 +1556,9 @@ def normalize_entry(e: dict) -> dict:
 # Source-location parts of a ledger row. Today only `mmio_bus_loss_guards` rows carry them:
 # `<file>.rs:L<line>` in `id`, `op_id`, `rust_location` and `rust_impl`, and the bare `L<line>`
 # that `normalize_entry` derives into `name`. Moving code changes those rows without changing
-# what the ledger says about the port.
-_SOURCE_LINE = re.compile(r"(\.rs:|^)L\d+\b")
+# what the ledger says about the port. The `#<n>` of a second loop on one line
+# (`_poll_row_ids`) is masked with the line: a line break between the loops drops it.
+_SOURCE_LINE = re.compile(r"(\.rs:|^)L\d+(?:#\d+)?\b")
 _LOCATION_FIELDS = ("id", "op_id", "name", "rust_location", "rust_impl")
 
 
