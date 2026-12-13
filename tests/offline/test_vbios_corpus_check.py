@@ -1,5 +1,6 @@
 """tools/vbios_corpus_check.py on invented VBIOS images (no third-party bytes, no cargo run)."""
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -11,6 +12,7 @@ import stat
 import struct
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,6 +23,40 @@ sys.path.insert(0, str(ROOT / "tools"))
 import vbios_corpus_check as vcc
 
 CCB40 = (0x05000080, 0x06000d01)          # I2C port 0 (speed nibble 8); DP AUX port 1
+
+# Holds an exclusive flock on argv[1] until stdin closes.
+HOLD = ("import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR); fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "print('locked', flush=True); sys.stdin.read()\n")
+
+
+def dead_pid():
+    """The pid of a process that has exited (as a run in another PID namespace looks from here)."""
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    return p.pid
+
+
+def stale_run(root, pid, tag="stale"):
+    """A run directory as the tool leaves it after SIGKILL: a view and an unheld lock file."""
+    d = root / f"run-{pid}-{tag}"
+    d.mkdir()
+    (d / "view").write_bytes(b"x")
+    os.close(os.open(d / "lock", os.O_CREAT | os.O_WRONLY, 0o600))
+    return d
+
+
+def wait_gone(pid):
+    """Waits until `pid` (not a child of this process) has exited and closed its files."""
+    for _ in range(600):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                if f.read().rsplit(")", 1)[1].split()[0] in "ZX":
+                    return
+        except FileNotFoundError:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"process {pid} did not exit")
+
 
 
 def image(device=0x1380, ccb=CCB40, isbn=b"BV"):
@@ -351,18 +387,19 @@ class CorpusCheckTests(unittest.TestCase):
         with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
             root = vcc.staging_root()
             self.assertEqual(stat.S_IMODE(os.lstat(root).st_mode), 0o700)
-            dead = subprocess.Popen([sys.executable, "-c", "pass"])
-            dead.wait()
-            for name in (f"run-{dead.pid}-stale", f"run-{os.getpid()}-live", "other"):
-                (root / name).mkdir()
-                (root / name / "view").write_bytes(b"x")
-            with self.assertRaises(RuntimeError), vcc.staging() as d:
+            stale = stale_run(root, dead_pid())
+            (root / "other").mkdir()
+            with self.assertRaises(RuntimeError), vcc.staging() as (d, _):
+                self.assertEqual(sorted(os.listdir(d)), ["lock"])
+                self.assertEqual(stat.S_IMODE(os.lstat(d / "lock").st_mode), 0o600)
+                self.assertEqual(vcc.reclaim_one(d), "held")          # its own lock is taken
                 (d / "view").write_bytes(b"x")
                 raise RuntimeError
-            self.assertEqual(sorted(e.name for e in root.iterdir()), ["other", f"run-{os.getpid()}-live"])
+            self.assertFalse(stale.exists())
+            self.assertEqual(os.listdir(root), ["other"])
             for sig in (signal.SIGTERM, signal.SIGINT):
                 code = ("import os, signal, sys; sys.path.insert(0, sys.argv[1]); import vbios_corpus_check as v\n"
-                        "with v.staging() as d:\n    (d / 'view').write_bytes(b'x'); print(d, flush=True)\n"
+                        "with v.staging() as (d, _):\n    (d / 'view').write_bytes(b'x'); print(d, flush=True)\n"
                         "    os.kill(os.getpid(), int(sys.argv[2])); signal.pause()\n")
                 r = subprocess.run([sys.executable, "-c", code, str(ROOT / "tools"), str(int(sig))],
                                    check=False, capture_output=True, text=True, timeout=60)
@@ -372,12 +409,70 @@ class CorpusCheckTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 vcc.staging_root()
 
-    def test_concurrent_runs_reclaim(self):
+    def test_reclaim_decides_by_lock_not_pid(self):
         with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
             root = vcc.staging_root()
+            # (a) A live run whose pid this process cannot see (another PID namespace): the name has a
+            # pid that is gone here, and a process holds the lock. Kept.
+            live = stale_run(root, dead_pid(), "live")
+            holder = subprocess.Popen([sys.executable, "-c", HOLD, str(live / "lock")], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(holder.stdout.readline(), "locked\n")
+                self.assertEqual(vcc.reclaim_stale(root), (0, []))
+                self.assertTrue((live / "view").is_file())
+            finally:
+                holder.communicate("", timeout=60)
+            # (b) The same directory once no process holds the lock: removed.
+            self.assertEqual(vcc.reclaim_stale(root), (1, []))
+            self.assertFalse(live.exists())
+            # (c) No lock file (unknown, e.g. an older version of the tool), or a lock that cannot be
+            # tested: kept and named. A pid that is gone changes nothing.
+            old = root / f"run-{dead_pid()}-old"
+            old.mkdir()
+            (old / "view").write_bytes(b"x")
+            untestable = stale_run(root, dead_pid(), "nolocks")
+            with mock.patch.object(vcc.fcntl, "flock", side_effect=OSError(errno.ENOLCK, "No locks available")):
+                self.assertEqual(vcc.reclaim_stale(root), (0, [
+                    (old.name, "no lock file"), (untestable.name, "lock not testable (No locks available)")]))
+            self.assertTrue((old / "view").is_file() and (untestable / "view").is_file())
+            self.assertEqual(vcc.reclaim_stale(root), (1, [(old.name, "no lock file")]))
+            self.assertTrue(old.is_dir())
+            # A lock that is not a regular file, or a symbolic link: kept.
+            os.mkfifo(old / "lock")
+            self.assertEqual(vcc.reclaim_stale(root), (0, [(old.name, "lock is not a file of this user")]))
+            os.unlink(old / "lock")
+            os.symlink(old / "view", old / "lock")
+            self.assertEqual(vcc.reclaim_stale(root)[0], 0)
+            self.assertTrue(old.is_dir())
+
+    def test_reclaim_tolerates_directories_removed_by_other_runs(self):
+        with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
+            root = vcc.staging_root()
+            # (d) Another run removes the stale directory after enumeration: before the lstat, before the
+            # lock file is opened, or after the lock is taken. Skipped, not an error, not reported.
+            for name in ("lstat", "open", "flock"):
+                stale = stale_run(root, dead_pid())
+                real, done = getattr(vcc.os if name != "flock" else vcc.fcntl, name), []
+
+                def removed_by_other_run(*a, real=real, done=done, stale=stale, **k):
+                    if not done:
+                        done.append(1)
+                        shutil.rmtree(stale)
+                    return real(*a, **k)
+                with mock.patch.object(vcc.os if name != "flock" else vcc.fcntl, name, removed_by_other_run):
+                    self.assertEqual(vcc.reclaim_stale(root), (0, []), name)
+                self.assertFalse(stale.exists())
+            stale = stale_run(root, dead_pid())
+            with mock.patch.object(vcc.os, "lstat", side_effect=PermissionError), self.assertRaises(PermissionError):
+                vcc.reclaim_stale(root)
+            self.assertTrue(stale.is_dir())
+
+    def test_concurrent_runs_reclaim(self):
+        with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
             # A live run in another process keeps its directory while this run reclaims.
             code = ("import sys; sys.path.insert(0, sys.argv[1]); import vbios_corpus_check as v\n"
-                    "with v.staging() as d:\n    print(d, flush=True); sys.stdin.read()\n")
+                    "with v.staging() as (d, _):\n    print(d, flush=True); sys.stdin.read()\n")
             live = subprocess.Popen([sys.executable, "-c", code, str(ROOT / "tools")], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, text=True)
             try:
@@ -388,21 +483,51 @@ class CorpusCheckTests(unittest.TestCase):
             finally:
                 live.communicate("", timeout=60)
             self.assertFalse(theirs.exists())
-            # A stale directory that another run removes after enumeration is skipped; other errors propagate.
-            dead = subprocess.Popen([sys.executable, "-c", "pass"])
-            dead.wait()
-            stale, real = root / f"run-{dead.pid}-stale", vcc.pid_alive
 
-            def removed_by_other_run(pid):
-                shutil.rmtree(stale, ignore_errors=True)
-                return real(pid)
-            stale.mkdir()
-            with mock.patch.object(vcc, "pid_alive", removed_by_other_run):
-                self.assertEqual(vcc.reclaim_stale(root), 0)
-            stale.mkdir()
-            with mock.patch.object(vcc.os, "lstat", side_effect=PermissionError), self.assertRaises(PermissionError):
-                vcc.reclaim_stale(root)
-            self.assertTrue(stale.is_dir())
+    def test_lock_lives_as_long_as_the_processes_cargo_starts(self):
+        # (e) The tool is killed (SIGKILL: no cleanup) while "cargo" and a process it started still run.
+        # The lock passes to them, so the directory stays until the last of them exits.
+        with TemporaryDirectory() as xdg, TemporaryDirectory() as bin_dir, \
+                mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
+            root = vcc.staging_root()
+            mark = Path(bin_dir, "pids")
+            cargo = Path(bin_dir, "cargo")
+            cargo.write_text('#!/bin/sh\nsleep 300 &\necho "$$ $!" > "$MARK.new" && mv "$MARK.new" "$MARK"\nwait\n')
+            cargo.chmod(0o700)
+            code = ("import sys; sys.path.insert(0, sys.argv[1]); import vbios_corpus_check as v\n"
+                    "with v.staging() as (d, lock):\n    print(d, flush=True)\n"
+                    "    v.run_harness(d, d / 'list', d / 'out', d / 'fl', d / 'fz', 0, 1, lock)\n")
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", MARK=str(mark))
+            tool = subprocess.Popen([sys.executable, "-c", code, str(ROOT / "tools")], stdout=subprocess.PIPE,
+                                    text=True, env=env)
+            child = grandchild = None
+            try:
+                d = Path(tool.stdout.readline().strip())
+                for _ in range(600):
+                    if mark.exists() or tool.poll() is not None:
+                        break
+                    time.sleep(0.1)
+                child, grandchild = map(int, mark.read_text().split())
+                os.kill(tool.pid, signal.SIGKILL)
+                tool.wait(timeout=60)
+                self.assertEqual(vcc.reclaim_stale(root), (0, []))      # cargo and its child hold the lock
+                os.kill(child, signal.SIGKILL)
+                wait_gone(child)
+                self.assertEqual(vcc.reclaim_stale(root), (0, []))      # its child still holds it
+                self.assertTrue(d.is_dir())
+                os.kill(grandchild, signal.SIGKILL)
+                wait_gone(grandchild)
+                self.assertEqual(vcc.reclaim_stale(root), (1, []))
+                self.assertFalse(d.exists())
+            finally:
+                for pid in (child, grandchild):
+                    if pid:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(pid, signal.SIGKILL)
+                if tool.poll() is None:
+                    tool.kill()
+                    tool.wait()
+                tool.stdout.close()
 
 
 if __name__ == "__main__":
