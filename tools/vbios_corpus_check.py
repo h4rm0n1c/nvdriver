@@ -657,25 +657,29 @@ def lock_run(d):
 def staging():
     """(directory, lock fd) of a new private run. On exit, exception, SIGINT, SIGTERM and SIGHUP the directory
     is removed once no process holds its lock (C1, C2); if it cannot be, it is left and named on stderr."""
-    root = staging_root()
-    removed, kept = reclaim_stale(root)
-    if removed:
-        print(f"removed {removed} staging directories left by interrupted runs", file=sys.stderr)
-    for name, why in kept:
-        print(kept_notice(root / name, why), file=sys.stderr)
-    d = Path(tempfile.mkdtemp(prefix=f"run-{os.getpid()}-", dir=root))
+    # C4: the handlers come first, so a signal while the run directory and its lock are made is handled.
     _cancel.update(signal=None, groups=set())
-    old, fd = {}, None
+    old, d, fd = {}, None, None
+    for s in CANCEL_SIGNALS:
+        with contextlib.suppress(ValueError):          # not the main thread: no handler
+            old[s] = signal.signal(s, on_cancel_signal)
     try:
+        root = staging_root()
+        removed, kept = reclaim_stale(root)
+        if removed:
+            print(f"removed {removed} staging directories left by interrupted runs", file=sys.stderr)
+        for name, why in kept:
+            print(kept_notice(root / name, why), file=sys.stderr)
+        d = Path(tempfile.mkdtemp(prefix=f"run-{os.getpid()}-", dir=root))
         fd = lock_run(d)
-        for s in CANCEL_SIGNALS:
-            with contextlib.suppress(ValueError):      # not the main thread: no handler
-                old[s] = signal.signal(s, on_cancel_signal)
+        check_cancelled()                              # C4: cancelled while the run was set up
         yield d, fd
     finally:
         # C4: the handler never raises, so this cleanup (at most STOP_TIMEOUT) runs to its end.
         try:
-            if fd is None:                             # never locked: no process was started with it
+            if d is None:
+                why = None
+            elif fd is None:                           # never locked: no process was started with it
                 why = remove_run(d)
                 why = why and kept_notice(d, why)
             else:
@@ -694,6 +698,7 @@ def staging():
 def stop_group(p):
     """Kills process group `p.pid` and reaps its leader `p` (C1). `p` must not be reaped yet: a leader that is
     not reaped keeps its pid, and with it the group id, from being given to another process."""
+    _cancel["groups"].discard(p.pid)    # C4: before the reap, while the unreaped leader still pins the id
     with contextlib.suppress(ProcessLookupError):
         os.killpg(p.pid, signal.SIGKILL)
     with contextlib.suppress(subprocess.TimeoutExpired):
@@ -720,7 +725,6 @@ def run_harness(tree, listfile, outfile, fuzzlist, fuzzout, fuzz, seed, lock):
             os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)    # exited, left unreaped for stop_group
         finally:
             stop_group(p)
-            _cancel["groups"].discard(p.pid)
         check_cancelled()                                            # C4: after the group is gone
         if p.returncode != 0:
             raise subprocess.CalledProcessError(p.returncode, p.args)

@@ -621,6 +621,47 @@ class CorpusCheckTests(unittest.TestCase):
             done.set()
             other.join()
 
+    def test_a_group_leaves_the_cancel_registry_before_its_leader_is_reaped(self):
+        # C4. Once the leader is reaped its id can be reused; the handler must no longer signal it.
+        seen = []
+
+        class Leader:
+            pid = 424242
+
+            def wait(self, _timeout):
+                seen.append(self.pid in vcc._cancel["groups"])
+        saved = dict(vcc._cancel)
+        try:
+            vcc._cancel.update(signal=None, groups={Leader.pid})
+            with mock.patch.object(vcc.os, "killpg") as killpg:
+                vcc.stop_group(Leader())
+            killpg.assert_called_once_with(Leader.pid, signal.SIGKILL)
+            self.assertEqual(seen, [False])
+        finally:
+            vcc._cancel.clear()
+            vcc._cancel.update(saved)
+
+    def test_cancel_handlers_are_in_place_before_the_run_directory_is_made(self):
+        # C4. A signal while the directory and its lock are made goes to the run's handler.
+        seen = []
+        real_reclaim, real_lock = vcc.reclaim_stale, vcc.lock_run
+
+        def reclaim(root):
+            seen.append(signal.getsignal(signal.SIGTERM) is vcc.on_cancel_signal)
+            return real_reclaim(root)
+
+        def lock(d):
+            seen.append(signal.getsignal(signal.SIGHUP) is vcc.on_cancel_signal)
+            return real_lock(d)
+        before = signal.getsignal(signal.SIGTERM)
+        with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}), \
+                mock.patch.object(vcc, "reclaim_stale", reclaim), mock.patch.object(vcc, "lock_run", lock):
+            with vcc.staging() as (d, _):
+                pass
+            self.assertFalse(d.exists())
+        self.assertEqual(seen, [True, True])
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
     def test_the_cancel_handler_never_raises(self):
         # C4. It only records the first signal and kills the live groups.
         saved = dict(vcc._cancel)
