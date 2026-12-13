@@ -310,7 +310,7 @@ fn pstate_controller_targets_p8_after_15_idle_fb_samples() {
         let d = p.sample(&counts(0, 0), &ctx(2_039_000, 1));
         assert_eq!(d[0].is_some(), i == 15);
     }
-    assert_eq!(p.ctrl[0].target, Some(0));
+    assert_eq!(p.ctrl[0].target, 0);
     assert_eq!(p.ctrl[0].countdown, 45);
     // FB above 8 % at P0 restarts the run [D]; above 58 % at P8 raises to P0.
     p.sample(&counts(0, 9), &ctx(2_039_000, 1));
@@ -876,9 +876,13 @@ fn stock_arbiter_floor_and_cap_move_the_far_end() {
 }
 
 #[test]
-fn assumption_arbiter_a_inverted_range_of_a_floor_and_cap_limit_gives_its_high_end() {
-    // ASSUMPTION: GM107 runs arbiter A (`_nv050523rm`, `perf+0x35f` clear; the selector's
-    // writer is not found). Under A the values are STOCK:
+fn stock_inverted_range_of_a_floor_and_cap_limit_gives_its_high_end() {
+    // STOCK (cycle 15; was ASSUMPTION in cycle 14). GM107 runs arbiter A: `_nv014901rm`
+    // `0x06a0862e` takes `_nv050523rm` while `perf+0x35f` is clear. The perf object is zeroed
+    // at creation (`_nv006712rm`, memset of 0x8f228 bytes at `0x06ddd0e3`); the only non-zero
+    // store to `+0x35f` is `_nv050986rm` `0x069d2710`, reached only when `perf+0x358` is set
+    // (`0x069d26e6`); `_nv005850rm` stores `perf+0x358 = (0xe0000000 >> chip) & 1`
+    // (`0x06ddcbed`), 0 for GM107 (chip index 0x18). Under A:
     // - Input: `_nv050523rm` evaluates a voltage limit (`+0x1a4 == 4`) on the P-state domain
     //   to `hi` = highest P-state with voltage <= V (`0x06a077b6`..`0x06a077d0`) and `lo` =
     //   lowest with voltage >= V (`0x06a07b46`..`0x06a07b57`). V between P-state 0 and 1
@@ -886,9 +890,8 @@ fn assumption_arbiter_a_inverted_range_of_a_floor_and_cap_limit_gives_its_high_e
     // - Fold: `_nv015096rm` floor (`0x06a065f4`..`0x06a0662a`) then cap (`0x06a06635`..
     //   `0x06a06671`), so the cap wins: lo == hi == ctrl_lo == r.hi.
     // Rows with both bits exist in the static table (FORCED 0x81 flags 0x1f,
-    // UNLOAD_DRIVER_VOLTAGE_RAIL_0 0x93 flags 0x13, and 13 more). Under arbiter B
-    // (`_nv049921rm` `0x06a10390`) the same input is rejected (0x1f) and the limit has no
-    // effect; the oracle does not model B.
+    // UNLOAD_DRIVER_VOLTAGE_RAIL_0 0x93 flags 0x13, and 13 more). Arbiter B (`_nv049921rm`
+    // `0x06a10390`, not run on GM107) would reject the same input (0x1f); not modelled.
     let rail = Limit {
         index: 0x93,
         flags: Limit::FLOOR | Limit::CAP,
@@ -918,7 +921,8 @@ fn stock_controller_min_ignores_limits_up_to_index_8() {
             (Limit::BOOST, LimitRange::at(1)),
         ],
     );
-    assert_eq!(p.arbitrated(0, &a, true), (1, 1, None));
+    // The constructed target 0 is re-clamped to the new minimum and republished.
+    assert_eq!(p.arbitrated(0, &a, true), (1, 1, Some(1)));
     // A later cap lowers the controller minimum too.
     let a = arbitrate(
         PSTATES,
@@ -959,13 +963,13 @@ fn stock_arbitration_reclamps_the_stored_target_in_utilisation_mode_only() {
     // STOCK `_nv014904rm` `0x06a093e8` (gate) -> `_nv050978rm` `0x06a09407` (controller 0),
     // then controller 1; `_nv050978rm` publishes a changed value (`_nv051006rm`).
     let mut p = HostPolicy::gm107(Profile::HOST_FALLBACK);
-    p.ctrl[0].target = Some(0);
-    p.ctrl[1].target = Some(2_039_000);
+    p.ctrl[0].target = 0;
+    p.ctrl[1].target = 2_039_000;
     let boost = arbitrate(PSTATES, &[(Limit::BOOST, LimitRange::at(1))]);
     assert_eq!(p.arbitrated(0, &boost, false), (1, 1, None));
-    assert_eq!(p.ctrl[0].target, Some(0));
+    assert_eq!(p.ctrl[0].target, 0);
     assert_eq!(p.arbitrated(0, &boost, true), (1, 1, Some(1)));
-    assert_eq!(p.ctrl[0].target, Some(1));
+    assert_eq!(p.ctrl[0].target, 1);
     // In range: re-clamped to itself, nothing published.
     assert_eq!(p.arbitrated(0, &boost, true), (1, 1, None));
     // Controller 1 against a GPC cap (kHz domain), independent of controller 0.
@@ -978,11 +982,33 @@ fn stock_arbitration_reclamps_the_stored_target_in_utilisation_mode_only() {
         p.arbitrated(1, &gpc, true),
         (2_100_000, 2_300_000, Some(2_100_000))
     );
-    assert_eq!(p.ctrl[0].target, Some(1));
-    // A target never stored stays unset (stock's initial value is not traced).
+    assert_eq!(p.ctrl[0].target, 1);
+    // A fresh policy holds the constructed value 0 (the perf object is zeroed at creation,
+    // memset at `0x06ddd0e3`): the first utilisation-mode arbitration moves it to the
+    // minimum and publishes it; outside utilisation mode it stays 0.
     let mut q = HostPolicy::gm107(Profile::HOST_FALLBACK);
-    assert_eq!(q.arbitrated(0, &boost, true), (1, 1, None));
-    assert_eq!(q.ctrl[0].target, None);
+    assert_eq!((q.ctrl[0].target, q.ctrl[1].target), (0, 0));
+    assert_eq!(q.arbitrated(0, &boost, false), (1, 1, None));
+    assert_eq!(q.ctrl[0].target, 0);
+    assert_eq!(q.arbitrated(0, &boost, true), (1, 1, Some(1)));
+    assert_eq!(q.ctrl[0].target, 1);
+}
+
+#[test]
+fn stock_first_decision_to_the_constructed_target_is_not_published() {
+    // STOCK composite: the stored target starts at 0 (memset `0x06ddd0e3`) and `_nv050978rm`
+    // publishes only a changed value. Without an earlier utilisation-mode arbitration, the
+    // first controller-0 decision down to P-state index 0 changes nothing and is not
+    // published. Whether such an arbitration always comes first is not traced [A].
+    let mut p = HostPolicy::gm107(Profile::HOST_FALLBACK);
+    let mut last = None;
+    for _ in 0..15 {
+        last = p.sample(&counts(0, 0), &ctx(2_039_000, 1))[0];
+    }
+    assert_eq!(
+        last.map(|x| (x.dir, x.target, x.changed)),
+        Some((Dir::Down, 0, false))
+    );
 }
 
 #[test]

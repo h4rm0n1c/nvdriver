@@ -15,8 +15,10 @@
 //! - `_nv050910rm` `0x069ed7c0` (`PStateTime`): `Profile::from_pstate_time`.
 //! - `_nv050987rm`/`_nv050996rm`/`_nv050398rm` (two timers, one dispatch): `TimerDispatch` and
 //!   `Cadence` with `Rearm::FromCallback`. `Rearm::PhaseLocked` is an nvdriver choice.
-//! - `_nv015096rm` `0x06a06590` / `_nv049921rm` `0x06a10390` and the selection at `0x06a0700c`
-//!   (perf-limit arbitration of one domain): `Arbitration`, `arbitrate`, `utilisation_mode`.
+//! - `_nv015096rm` `0x06a06590` (arbiter A, the one GM107 runs: `perf+0x35f` clear, see
+//!   `Arbitration::apply`) and the selection at `0x06a0700c` (perf-limit arbitration of one
+//!   domain): `Arbitration`, `arbitrate`, `utilisation_mode`. Arbiter B (`_nv049921rm`
+//!   `0x06a10390`) is not modelled.
 //! - `_nv014904rm` `0x06a09210` (controller range from the arbitration, re-clamp of the stored
 //!   targets): `HostPolicy::arbitrated`.
 //!
@@ -358,10 +360,11 @@ pub struct Controller {
     /// (byte search for `a0 e1 08 00` / `a4 e1 08 00` / `68 38 02 00`: the clamp itself, the
     /// re-clamp in `_nv014904rm` `0x06a093f8`, the publish read in `_nv051006rm`); nothing
     /// resets it on perfmon enable or on a P-state change. Its value before the first write is
-    /// that of the freshly constructed perf object (zero is [A], not traced), and the first
-    /// utilisation-mode arbitration re-clamps it into the controller range (`arbitrated`).
-    /// The oracle starts at `None` and does not invent that value.
-    pub target: Option<u32>,
+    /// 0: the perf object (0x8f228 bytes, so it holds `+0x8e1a0`) is zeroed when it is created
+    /// (`_nv006712rm`: `_nv052705rm(obj, 0, 0x8f228)` at `0x06ddd0e3`, a memset) and no
+    /// other code writes it. The first utilisation-mode arbitration re-clamps it into the
+    /// controller range (`arbitrated`).
+    pub target: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -593,8 +596,14 @@ impl Arbitration {
     /// The P-state branch of `_nv049921rm` `0x06a10390` (the other arbiter) gives the same
     /// values for ordered ranges (it differs only in `<` against `<=`, which changes the
     /// recorded source index). It rejects an inverted range (`hi < lo`: return 0x1f before any
-    /// fold, ignored by `_nv050524rm`), so there the limit has no effect. Which arbiter GM107
-    /// runs (`perf+0x35f`) is not resolved; this function models `_nv015096rm`.
+    /// fold, ignored by `_nv050524rm`), so there the limit has no effect. GM107 runs this
+    /// arbiter (A): `_nv014901rm` `0x06a0862e` takes B only when `perf+0x35f` is set, and on
+    /// GM107 nothing sets it. The perf object is created zeroed (`0x06ddd0e3`); the only
+    /// non-zero store, `_nv050986rm` `0x069d2710`, needs `perf+0x358` (`0x069d26e6`), which
+    /// the chip property initialiser `_nv005850rm` sets to `(0xe0000000 >> chip) & 1`
+    /// (`0x06ddcbed`): 0 for GM107 (chip index 0x18). GM107 takes `perf+0x357` instead
+    /// (`(0x1f000000 >> chip) & 1` at `0x06ddcbdc`) and `_nv050986rm` `0x069d196b` sets
+    /// `+0x35d`/`+0x35e`.
     pub fn apply(&mut self, limit: Limit, r: LimitRange) {
         let tracked = limit.index > 8;
         if limit.flags & Limit::FLOOR != 0 {
@@ -685,7 +694,7 @@ impl HostPolicy {
                 countdown: 0,
                 suppress: false,
                 changed: false,
-                target: None,
+                target: 0,
             }; CONTROLLERS],
             slots: [BoostSlot {
                 client: 0,
@@ -775,8 +784,8 @@ impl HostPolicy {
                 let row = self.gpc_row();
                 gpc_target(&ctx.gpc, dir, util[c], self.upper[row as usize], false)
             };
-            let changed = self.ctrl[c].target != Some(target);
-            self.ctrl[c].target = Some(target);
+            let changed = self.ctrl[c].target != target;
+            self.ctrl[c].target = target;
             out[c] = Some(Decision {
                 ctrl: c as u8,
                 dir,
@@ -816,7 +825,9 @@ impl HostPolicy {
     /// (PERF_BOOST) does. Then, in utilisation mode only (`TEST R13B` at `0x06a093e8`), the
     /// stored target is re-clamped by `_nv050978rm` (`0x06a09407` controller 0, then
     /// controller 1), which publishes it when it changed. Returns `(min, max, republished)`.
-    /// A target never stored (`None`) stays unset: stock re-clamps its initial value there.
+    /// From the constructed value 0 (see `Controller::target`) the first utilisation-mode
+    /// arbitration therefore moves the target to the controller minimum and publishes it
+    /// when that minimum is not 0.
     pub fn arbitrated(
         &mut self,
         c: usize,
@@ -826,9 +837,10 @@ impl HostPolicy {
         let (min, max) = (a.ctrl_lo, a.hi);
         let mut republished = None;
         if let Some(ctrl) = self.ctrl.get_mut(c) {
-            if let (true, Some(t)) = (utilisation, ctrl.target) {
+            if utilisation {
+                let t = ctrl.target;
                 let t2 = clamp_target(t, min, max);
-                ctrl.target = Some(t2);
+                ctrl.target = t2;
                 if t2 != t {
                     republished = Some(t2);
                 }
