@@ -2423,6 +2423,7 @@ pub(crate) unsafe fn activate_runtime(
                 f.bios_version = bver;
                 f.bios_oem_version = oem;
             }
+            f.bios_version_read = true;
             f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
             populate_live_inforom(pci, &mut f.props);
             unsafe extern "C" {
@@ -2692,6 +2693,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.vram_total_bytes = total_vram;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
+            // Tried below (PROM, then ACPI `_ROM`); a failed read keeps the seed, as before.
+            facts.bios_version_read = true;
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
@@ -4745,7 +4748,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_vbios_version(
         let Some(facts) = (&*node).gpus.facts(gpu_id) else {
             return 0;
         };
-        if !facts.is_pre_gsp() || facts.is_gv11b() {
+        // Before activation has tried the PROM read, the facts hold the registration seed.
+        if !facts.is_pre_gsp() || facts.is_gv11b() || !facts.bios_version_read {
             return 0;
         }
         let entry = |index| {
@@ -4799,12 +4803,18 @@ fn procfs_vbios_words_come_from_native_facts_only() {
     };
     let gm107 = add(1, 0x1380, 0x1170_00a2);
     let tu104 = add(2, 0x1eb1, 0x1640_00a1);
+    let (mut revision, mut oem) = (0u32, 0u32);
+    // Registered but not activated: the facts hold the seed, so there is nothing to print.
+    assert_eq!(
+        unsafe { nv_rs_rmapi_gpu_vbios_version(raw, gm107, &mut revision, &mut oem) },
+        0
+    );
     for id in [gm107, tu104] {
         let facts = unsafe { (*raw).gpus.facts_mut(id) }.expect("facts");
         facts.bios_version = 0x8210_4000;
         facts.bios_oem_version = 0x7c;
+        facts.bios_version_read = true;
     }
-    let (mut revision, mut oem) = (0u32, 0u32);
     assert_eq!(
         unsafe { nv_rs_rmapi_gpu_vbios_version(raw, gm107, &mut revision, &mut oem) },
         1
