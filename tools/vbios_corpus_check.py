@@ -356,7 +356,7 @@ def isbn(img):
         pl, blocks, code, last = u16(img, h + 0xa), u16(img, h + 0x10), img[h + 0x14], img[h + 0x15] >> 7
         npde = (h + pl + 0xf) & ~0xf                 # 16-byte aligned absolute position (as nouveau)
         if img[npde:npde + 4] == b"NPDE" and u16(img, npde + 4) in (0x100, 0x101):
-            hlen, nblocks = u8(img, npde + 6), u16(img, npde + 8)
+            hlen, nblocks = u16(img, npde + 6), u16(img, npde + 8)     # 16-bit, as rom_validate/rom_prom
             if hlen is None or nblocks is None:
                 return "malformed (NPDE ends in the file)"
             if hlen < 0x0b:

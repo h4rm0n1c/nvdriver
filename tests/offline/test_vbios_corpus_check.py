@@ -497,6 +497,26 @@ class CorpusCheckTests(unittest.TestCase):
                 rc, _ = self.run_tool(roms, "--no-parser")       # bytes only still runs
                 self.assertEqual(rc, 0)
 
+    def test_the_npde_length_is_a_16_bit_word(self):
+        # Image 0: PCIR not last, 2 blocks; NPDE length 0x010a (16-bit), 1 block, indicator 0x80 (last).
+        # Image 1 at 0x200 is a 0x70 image with an RI record that the last-image decision excludes. A
+        # one-byte read gives length 0x0a (< 0x0b), clears "last" and reports the RI record.
+        b = bytearray(0x400)
+        b[0:3] = b"\x55\xaa\x02"
+        struct.pack_into("<H", b, 0x18, 0x40)
+        struct.pack_into("<4sHHHH", b, 0x40, b"PCIR", 0x10de, 0x1380, 0, 0x18)
+        struct.pack_into("<HHBB", b, 0x50, 2, 0, 0x00, 0x00)
+        struct.pack_into("<4sHHHB", b, 0x60, b"NPDE", 0x101, 0x010a, 1, 0x80)
+        x = 0x200
+        b[x:x + 2] = b"\x55\xaa"
+        struct.pack_into("<H", b, x + 0x18, 0x40)
+        struct.pack_into("<4sHHHH", b, x + 0x40, b"PCIR", 0x10de, 0x1380, 0, 0x18)
+        struct.pack_into("<HHBB", b, x + 0x50, 1, 0, 0x70, 0x80)
+        b[x + 0x58:x + 0x64] = b"ISBN\x00\x00\x00\x00\x00\x00RI"
+        self.assertEqual(vcc.isbn(bytes(b)), "no 0x70 image")
+        struct.pack_into("<H", b, 0x66, 0x000a)                       # a short NPDE: the chain goes on
+        self.assertEqual(vcc.isbn(bytes(b)), "ISBN RI")
+
     def test_malformed_inputs(self):
         # the two reported cases: PCIR vendor present but device word cut off; NPDE signature only
         b = bytearray(32)
