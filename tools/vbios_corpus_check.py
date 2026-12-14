@@ -90,14 +90,17 @@ own. When cargo exits, and on an exception, SIGINT, SIGTERM or SIGHUP, the tool 
 removes the directory once no process holds the lock (it waits up to 10 s). A directory that is
 still locked then is left for a later run and named on stderr; so is a directory that cannot be
 removed, with the reason. Those signals never interrupt the tool: the first one is recorded and
-kills cargo's group, the run then shuts down in order and exits with 128 + the signal number. SIGKILL, a crash of the interpreter or a power loss leaves the copies on disk. Each run
-first removes the run directories whose lock it can take without waiting: no process holds them. It
-does not use the pid in the name: a run in another PID namespace (a container) that shares the
-directory is invisible to kill(), but its lock is not. A run directory without a lock file (an older
-version of this tool), whose lock cannot be tested (a filesystem without flock), or that cannot be
-removed is kept and named on stderr; remove it by hand. A process that inherited the lock, left
-cargo's process group and never exits keeps a left-over directory until it exits. $XDG_RUNTIME_DIR
-is also emptied at logout.
+kills cargo's group, the run then shuts down in order and exits with 128 + the signal number.
+SIGKILL, a crash of the interpreter or a power loss leaves the copies on disk. Each run that stages
+views for cargo first removes the run directories whose lock it can take without waiting: no process
+holds them. A run with --no-parser or --parser-jsonl does not touch the staging directory, so it
+neither removes nor reports copies left by an interrupted run; the next run that starts cargo does,
+or remove them by hand. It does not use the pid in the name: a run in another PID namespace (a
+container) that shares the directory is invisible to kill(), but its lock is not. A run directory
+without a lock file (an older version of this tool), whose lock cannot be tested (a filesystem
+without flock), or that cannot be removed is kept and named on stderr; remove it by hand. A process
+that inherited the lock, left cargo's process group and never exits keeps a left-over directory
+until it exits. $XDG_RUNTIME_DIR is also emptied at logout.
 
 Exit status: 0 done (whatever the findings), 2 bad arguments or the harness failed.
 """
