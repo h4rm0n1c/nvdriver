@@ -12,10 +12,11 @@
 
 use super::hbm_clock::is_bus_error;
 use super::registers::RegisterIo;
-use super::thermal_power::{NvTemp, NV_THERM_I2CS_SENSOR_00};
+use super::thermal_power::{die_temperature_celsius, DieSensor};
 use nv_rs_abi::NvStatus;
 
-/// Highest on-die temperature (`0x20400`, whole °C) at which `boost_gm107_p0` starts. This is
+/// Highest on-die temperature (whole °C, from the chip's die sensor) at which `boost_gm107_p0`
+/// starts. This is
 /// our policy, not a stock value: stock has no boost of this kind. It is a conservative limit
 /// (the qualification runner's own start limit) until a thermal policy gives one with its
 /// source.
@@ -490,16 +491,23 @@ pub fn boost_gm107_p0(
     Ok(saved)
 }
 
-/// Refuses the boost unless `0x20400` gives a valid reading (`NvTemp::from_i2cs`) at or below
-/// `BOOST_ADMIT_MAX_C`. The refusal carries the raw word.
+/// Refuses the boost unless the chip's die sensor (`DieSensor::for_pmc_boot0`; `0x200f8` on
+/// GM107) gives a reading (`die_temperature_celsius`) at or below `BOOST_ADMIT_MAX_C`. A chip
+/// without a modelled sensor is refused with its `BOOT0` word; an invalid reading is refused
+/// with the sensor register and its raw word.
 fn admit_temperature(io: &mut impl RegisterIo) -> Result<(), ClockError> {
-    let raw = read(io, NV_THERM_I2CS_SENSOR_00)?;
-    match NvTemp::from_i2cs(raw) {
-        Some(temp) if temp.whole_celsius() <= BOOST_ADMIT_MAX_C => Ok(()),
-        _ => Err(ClockError::Readback {
-            offset: NV_THERM_I2CS_SENSOR_00,
-            value: raw,
-        }),
+    let boot0 = read(io, BOOT0)?;
+    let Some(sensor) = DieSensor::for_pmc_boot0(boot0) else {
+        return Err(ClockError::Readback {
+            offset: BOOT0,
+            value: boot0,
+        });
+    };
+    let offset = sensor.register();
+    let raw = read(io, offset)?;
+    match die_temperature_celsius(Some(sensor), |_| raw) {
+        Some(celsius) if celsius <= BOOST_ADMIT_MAX_C => Ok(()),
+        _ => Err(ClockError::Readback { offset, value: raw }),
     }
 }
 

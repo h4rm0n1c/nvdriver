@@ -262,22 +262,45 @@ fn the_check_after_an_unconfirmed_session_only_reads() {
     assert!(writes(&io).is_empty());
 }
 
+/// GM107's die sensor: `NV_THERM_TEMP1_SENSOR_TSENSE_0` (`DieSensor::Single`).
+const SENSOR: u32 = 0x0200f8;
+
+/// A `0x200f8` word: `valid` in bits 30:29, the temperature in 1/32 °C as signed 9.5 fixed
+/// point in bits 16:3.
+const fn sensor_word(valid: u32, thirty_seconds: i32) -> u32 {
+    (valid << 29) | (((thirty_seconds as u32) << 3) & 0x1_fff8)
+}
+
+#[test]
+fn the_temperature_comes_from_the_die_sensor_of_the_chip() {
+    let boot0 = Io::default().regs[&BOOT0];
+    assert_eq!(DieSensor::for_pmc_boot0(boot0), Some(DieSensor::Single));
+    assert_eq!(DieSensor::Single.register(), SENSOR);
+}
+
 #[test]
 fn a_session_boosts_only_on_a_valid_temperature_at_or_below_the_limit() {
-    let limit = BOOST_ADMIT_MAX_C as u32;
+    let limit = BOOST_ADMIT_MAX_C * 32;
     for (raw, admitted) in [
-        (limit, true),
-        (1, true),
-        (limit + 1, false),
-        (125, false),
-        // Not readings: the fail-safe 0, out of range, a PRI error and bus loss.
+        (sensor_word(1, limit), true),
+        // Whole degrees round down: 70 31/32 °C is 70 °C.
+        (sensor_word(1, limit + 31), true),
+        (sensor_word(3, limit), true),
+        (sensor_word(1, 32), true),
+        (sensor_word(1, limit + 32), false),
+        (sensor_word(1, 125 * 32), false),
+        // Not readings: bits 30:29 clear (stock's INVALID_STATE), below 1 °C, negative,
+        // above 125 °C, a PRI error and bus loss.
+        (sensor_word(0, 45 * 32), false),
+        (sensor_word(1, 31), false),
+        (sensor_word(1, -5 * 32), false),
+        (sensor_word(1, 126 * 32), false),
         (0, false),
-        (126, false),
         (0xbadf_1100, false),
         (u32::MAX, false),
     ] {
         let mut io = Io::default();
-        io.regs.insert(NV_THERM_I2CS_SENSOR_00, raw);
+        io.regs.insert(SENSOR, raw);
         let mut attachment = started(&mut io);
         if admitted {
             assert_eq!(attachment.state(), State::Boosted, "raw {raw:#x}");
@@ -286,16 +309,33 @@ fn a_session_boosts_only_on_a_valid_temperature_at_or_below_the_limit() {
         }
         // Refused before the first write: nothing to restore, the session goes on unboosted.
         assert_eq!(attachment.state(), State::Refused, "raw {raw:#x}");
-        assert_eq!(
-            cause_words(attachment.cause()),
-            [3, NV_THERM_I2CS_SENSOR_00, raw]
-        );
+        assert_eq!(cause_words(attachment.cause()), [3, SENSOR, raw]);
         assert!(!attachment.state().is_failure());
         assert!(!attachment.restore_due() && !attachment.ends_unconfirmed());
         assert_eq!(attachment.stop(&mut io, |_| {}), State::Refused);
         assert!(writes(&io).is_empty(), "raw {raw:#x}");
         assert_fallback(&io);
     }
+}
+
+#[test]
+fn a_chip_without_a_modelled_die_sensor_is_refused() {
+    // BOOT0 changes to GV100 (not in the chip profiles) between the entry state and the
+    // temperature: no sensor, no reading, no write.
+    const GV100_BOOT0: u32 = 0x1400_00a1;
+    assert_eq!(DieSensor::for_pmc_boot0(GV100_BOOT0), None);
+    let mut io = Io {
+        read_once: Some((BOOT0, 2, GV100_BOOT0)),
+        ..Io::default()
+    };
+    let attachment = started(&mut io);
+    assert_eq!(attachment.state(), State::Refused);
+    assert_eq!(cause_words(attachment.cause()), [3, BOOT0, GV100_BOOT0]);
+    assert!(!io
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::Read(SENSOR, _))));
+    assert!(writes(&io).is_empty());
 }
 
 #[test]
@@ -306,7 +346,7 @@ fn the_temperature_is_read_once_after_the_entry_state_and_before_the_first_write
         .events
         .iter()
         .enumerate()
-        .filter(|(_, e)| matches!(e, Event::Read(NV_THERM_I2CS_SENSOR_00, _)))
+        .filter(|(_, e)| matches!(e, Event::Read(SENSOR, _)))
         .map(|(i, _)| i)
         .collect();
     assert_eq!(reads.len(), 1);
@@ -325,7 +365,7 @@ fn the_temperature_is_read_once_after_the_entry_state_and_before_the_first_write
 fn the_check_after_an_unconfirmed_session_does_not_read_the_temperature() {
     // The read-only check confirms the clocks only; a hot device is still verified.
     let mut io = Io::default();
-    io.regs.insert(NV_THERM_I2CS_SENSOR_00, 100);
+    io.regs.insert(SENSOR, sensor_word(1, 100 * 32));
     assert_eq!(
         verify_unconfirmed(&mut io, DEVICE, SUBSYSTEM).0,
         State::Verified
@@ -333,7 +373,7 @@ fn the_check_after_an_unconfirmed_session_does_not_read_the_temperature() {
     assert!(!io
         .events
         .iter()
-        .any(|e| matches!(e, Event::Read(NV_THERM_I2CS_SENSOR_00, _))));
+        .any(|e| matches!(e, Event::Read(SENSOR, _))));
 }
 
 #[test]
