@@ -728,11 +728,20 @@ def run_harness(tree, listfile, outfile, fuzzlist, fuzzout, fuzz, seed, lock):
         check_cancelled()                                            # C4: after the group is gone
         if p.returncode != 0:
             raise subprocess.CalledProcessError(p.returncode, p.args)
-    if fuzz:
-        env.update(NV_RS_VBIOS_CORPUS_FUZZ_OUT=str(fuzzout), NV_RS_VBIOS_CORPUS_SEED=str(seed),
-                   NV_RS_VBIOS_CORPUS_MUTATIONS=str(fuzz))
-        run(["--exact", "vbios_corpus_mutations"], dict(env, NV_RS_VBIOS_CORPUS_LIST=str(fuzzlist)))
-    run(["--exact", "vbios_corpus"], env)
+    # C1: the group kill relies on an unreaped leader. An inherited ignored SIGCHLD would make the kernel
+    # reap cargo by itself, so the default disposition is in place while cargo runs.
+    chld = None
+    with contextlib.suppress(ValueError):              # not the main thread: the caller's disposition
+        chld = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    try:
+        if fuzz:
+            env.update(NV_RS_VBIOS_CORPUS_FUZZ_OUT=str(fuzzout), NV_RS_VBIOS_CORPUS_SEED=str(seed),
+                       NV_RS_VBIOS_CORPUS_MUTATIONS=str(fuzz))
+            run(["--exact", "vbios_corpus_mutations"], dict(env, NV_RS_VBIOS_CORPUS_LIST=str(fuzzlist)))
+        run(["--exact", "vbios_corpus"], env)
+    finally:
+        if chld is not None:
+            signal.signal(signal.SIGCHLD, chld)
 
 
 def fuzz_summary(fz, seed, per, images):

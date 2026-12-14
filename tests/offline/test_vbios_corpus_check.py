@@ -794,7 +794,7 @@ class CorpusCheckTests(unittest.TestCase):
                 self.assertEqual(vcc.reclaim_stale(root), (1, []))
                 self.assertFalse(d.exists())
 
-    def harness_run(self, cargo, stop_timeout=10, sig=None, tool=TOOL):
+    def harness_run(self, cargo, stop_timeout=10, sig=None, tool=TOOL, **spawn):
         """Runs TOOL on `cargo` (a sh body) in a session of its own; `sig` is sent to the tool alone once cargo
         has written $MARK. (run directory, marker text, wait status, stderr, pids left in the session)."""
         with TemporaryDirectory() as bin_dir:
@@ -802,7 +802,7 @@ class CorpusCheckTests(unittest.TestCase):
             fake_cargo(bin_dir, cargo)
             env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", MARK=str(mark), PY=sys.executable)
             with open(err, "w") as ef, spawned(sys.executable, "-c", tool, ROOT / "tools", stop_timeout,
-                                              stdout=subprocess.PIPE, stderr=ef, text=True, env=env) as tool:
+                                              stdout=subprocess.PIPE, stderr=ef, text=True, env=env, **spawn) as tool:
                 d = Path(tool.stdout.readline().strip())
                 marker = wait_file(mark, tool)
                 if sig:
@@ -839,6 +839,18 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertEqual((left, err), ([], ""))
             self.assertFalse(d.exists())
             self.assertEqual(os.listdir(vcc.staging_root()), [])
+
+    def test_an_inherited_ignored_sigchld_does_not_reap_cargo_for_us(self):
+        # C1. Started with SIGCHLD ignored: cargo exits 0 and leaves a process in its group. The tool still
+        # waits on cargo, kills the group and removes staging, and exits 0.
+        def ignore_sigchld():
+            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        with TemporaryDirectory() as xdg, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": xdg}):
+            d, _, status, err, left = self.harness_run('sleep 300 &\necho "$!" > "$MARK"\n',
+                                                       preexec_fn=ignore_sigchld)
+            self.assertEqual((status.si_code, status.si_status), (os.CLD_EXITED, 0), err)
+            self.assertEqual((left, err), ([], ""))
+            self.assertFalse(d.exists())
 
     def test_a_cancellation_as_cargo_ends_still_kills_its_group(self):
         # C4. cargo exits 0 and leaves a process in its group; SIGTERM arrives right after the wait
