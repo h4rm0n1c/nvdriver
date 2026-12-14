@@ -2764,11 +2764,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.vram_total_bytes = total_vram;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
-            // Tried below (PROM, then ACPI `_ROM`); a failed read keeps the seed, as before.
-            facts.bios_version_read = true;
-            if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
-                facts.bios_version = bver;
-                facts.bios_oem_version = oem;
+            // Read PROM (or ACPI `_ROM` fallback) into a local pair first, then publish
+            // `bios_version`, `bios_oem_version`, and `bios_version_read` together under
+            // `nv_rs_rmapi_node_lock` so concurrent procfs readers never observe a torn pair.
+            let mut bios_pair = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
+            if bios_pair.is_some() {
                 facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
                 facts.vbios_ecc_capable =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
@@ -2803,8 +2803,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     if !acpi_cache.take_read_failure()
                         && let Some((bver, oem)) = acpi_bver
                     {
-                        facts.bios_version = bver;
-                        facts.bios_oem_version = oem;
+                        bios_pair = Some((bver, oem));
                         let acpi_clocks =
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(|addr| {
                                 acpi_cache.read32(addr, acpi_fetch)
@@ -2886,6 +2885,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                 }
             }
+            #[cfg(not(nv_rs_edu_guest))]
+            nv_rs_rmapi_node_lock();
+            if let Some((bver, oem)) = bios_pair {
+                facts.bios_version = bver;
+                facts.bios_oem_version = oem;
+            }
+            facts.bios_version_read = true;
+            #[cfg(not(nv_rs_edu_guest))]
+            nv_rs_rmapi_node_unlock();
             if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
                 // Set on every activation: an unreadable SKU must not keep the one an earlier
                 // activation of this record read, so it falls back to "896".
