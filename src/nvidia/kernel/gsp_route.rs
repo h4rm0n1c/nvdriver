@@ -35,6 +35,7 @@ unsafe extern "C" {
     fn nv_rs_ga10x_route_trace() -> bool;
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
+    fn nv_rs_current_uid() -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rusd_schedule(ms: u32);
@@ -242,6 +243,11 @@ pub(crate) fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
     }
 }
 
+/// Same printer as [`trace`], without the route-trace switch, so a hardware run
+/// that already has `runtime_engines` shows the media lines.
+pub(crate) fn hw_note64(what: &'static [u8], a: u64, b: u64, c: u64, d: u64) {
+    unsafe { nv_rs_ga10x_note(core::ptr::null_mut(), what.as_ptr(), a, b, c, d) }
+}
 fn err(r: Result<u32, i32>) -> u32 {
     match r {
         Ok(st) => st,
@@ -520,6 +526,9 @@ const MIRROR_BUCKETS_LEN: usize = 2048;
 /// A CUDA context takes 54, and all GPUs share the table: enough for two GPUs with as many contexts as
 /// `ga10x_objects` has channel groups for (85 each, 9,180 mirrors).
 const MAX_MIRRORS: usize = 16384;
+/// Per-owner quota for non-kernel files so one unprivileged client cannot exhaust the
+/// entire global mirror table and starve other clients on GSP-RM.
+const MAX_MIRRORS_PER_OWNER: usize = MAX_MIRRORS / 2;
 // hash chains store `slot_index + 1` in a u16
 const _: () = assert!(MAX_MIRRORS < u16::MAX as usize);
 static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
@@ -611,6 +620,8 @@ struct MemMapper {
     used: bool,
     gpu: u32,
     owner: u64,
+    /// Uid of the task that allocated the mapper (quota key).
+    uid: u32,
     client: u32,
     parent: u32,
     object: u32,
@@ -642,6 +653,7 @@ const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
     used: false,
     gpu: 0,
     owner: 0,
+    uid: 0,
     client: 0,
     parent: 0,
     object: 0,
@@ -677,7 +689,28 @@ fn mm_pending_count() -> &'static mut u32 {
     unsafe { &mut *core::ptr::addr_of_mut!(MM_PENDING_COUNT) }
 }
 
+/// Mapper slots (`nodes` false) or queued operation nodes (`nodes` true) that `uid` holds.
+/// Kernel (modeset) mappers are not counted. The key is the uid, not the file: one user who
+/// opens many files still gets one share.
+fn mm_uid_used(uid: u32, nodes: bool) -> usize {
+    mem_mappers()
+        .iter()
+        .filter(|m| m.used && m.uid == uid && m.owner != KERNEL_MODESET_OWNER)
+        .map(|m| if nodes { m.queue.q_len as usize } else { 1 })
+        .sum()
+}
+
 fn mm_push(idx: usize, op: MemMapperNode) -> bool {
+    // One user may not take the whole global pool from the other tenants. The stored uid
+    // is used: the pump can run in another task's context.
+    let (owner, uid) = (mem_mappers()[idx].owner, mem_mappers()[idx].uid);
+    if !nv_rs_core::rmapi::memory::mem_mapper_owner_may_take(
+        mm_uid_used(uid, true),
+        MAX_MM_PENDING,
+        owner == KERNEL_MODESET_OWNER,
+    ) {
+        return false;
+    }
     mem_mappers()[idx]
         .queue
         .push(mm_pool(), mm_pending_count(), op)
@@ -820,7 +853,27 @@ fn find_root(gpu: u32, client: u32) -> Option<Mirror> {
         .copied()
 }
 
+fn has_mirror_capacity_for_owner(owner: u64) -> bool {
+    let t = table();
+    if owner != 0 && owner != nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER {
+        let mut owned = 0usize;
+        let hi = mirror_hi();
+        for e in &t[..hi] {
+            if e.used && e.owner == owner {
+                owned += 1;
+                if owned >= MAX_MIRRORS_PER_OWNER {
+                    return false;
+                }
+            }
+        }
+    }
+    t.iter().any(|e| !e.used)
+}
+
 fn add(m: Mirror) -> bool {
+    if !has_mirror_capacity_for_owner(m.owner) {
+        return false;
+    }
     let t = table();
     let Some(idx) = t.iter().position(|e| !e.used) else {
         return false;
@@ -883,6 +936,9 @@ fn drop_mirror_slot(
         } else if e.class == 0x9096 && g.zbc_mutated {
             g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
         }
+        // An event GSP-RM posted before its free must not wake a later event of the client with the same handle
+        // (posts match by `(client, hEvent)`; a handle names one object of a client, so only an event's can match).
+        g.purge_gsp_posted_events(client, Some(e.object));
         if release_fw {
             objs::obj_free(g, client, e.object);
         } else {
@@ -999,6 +1055,11 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         // device allocation from that mirror alone would submit it under the old firmware identity.
         // Only the owner that the mirror records may continue it.
         return root.owner == owner;
+    }
+    // Check both per-owner quota and global mirror capacity before allocating the
+    // firmware root so a rejected mirror can never orphan an untracked root on GSP-RM.
+    if !has_mirror_capacity_for_owner(owner) {
+        return false;
     }
     // NV0000_ALLOC_PARAMETERS: hClient, processID, processName[100], pOsPidInfo (8-aligned): 120 bytes
     let p = scratch(120);
@@ -1357,6 +1418,9 @@ fn validate(
         return Err(ST_NOT_SUPPORTED);
     }
     let admin = unsafe { nv_rs_os_capable_admin() };
+    if nv_rs_core::rmapi::abi::gss_legacy_privileged(cmd) && !admin {
+        return Err(ST_INSUFFICIENT_PERMISSIONS);
+    }
     if m.flags & RMCTRL_PRIVILEGED != 0
         && !admin
         && !nv_rs_core::rmapi::server::unprivileged_since_r615(cmd)
@@ -1396,35 +1460,9 @@ pub(crate) fn pre(
     if escape == 0x29 && top.len() >= 16 {
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
         let (client, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
-        // Only handle host-only modeset ContextDma objects here (objects that have no
-        // GSP mirror and no `node.classes` entry). For mirrored or `node.classes` objects
-        // (including backing memory and devices), defer modeset cleanup and display instmem
-        // unbinding to `post` so a rejected free leaves live bindings intact.
-        let caller_owns_client = node.server.client_owner(client) == Some(owner)
-            || find_root_by_client(client).is_some_and(|r| r.owner == owner);
-        if object != client
-            && caller_owns_client
-            && find(client, object).is_none()
-            && node.classes.find(client, object).is_none()
-            && remove_host_only_modeset_ctx(client, object)
-        {
-            if let Some(root) = find_root_by_client(client) {
-                if let Some(g) = ga10x::get(root.gpu) {
-                    disp_instmem_unbind_all(g, client, object);
-                }
-            }
-            wr(top, 12, 0);
+        if let Some(st) = pre_free(node, owner, client, parent, object) {
+            wr(top, 12, st);
             return Some(0);
-        }
-        if object != client && find(client, object).is_none() {
-            if let Some(st) = free_memory_users(&mut node.gpu_nice, client, owner, object) {
-                wr(top, 12, st);
-                return Some(0);
-            }
-            if let Some(st) = pre_free_virtual_sparse(node, client, parent, object, owner) {
-                wr(top, 12, st);
-                return Some(0);
-            }
         }
         // only an RM_FREE the native path accepts (size, node)
         if matches!(
@@ -1439,6 +1477,18 @@ pub(crate) fn pre(
                 object,
                 &mut FailedGpus::default(),
             );
+        }
+        return None;
+    }
+    // NV_ESC_RM_VID_HEAP_CONTROL FREE / HW_FREE free like NV_ESC_RM_FREE: same hooks.
+    if escape == 0x4a {
+        if let Some(object) = nv_rs_core::rmapi::node::vid_heap_free_handle(top) {
+            // NVOS32: hRoot, hObjectParent (the device), status at +0x14
+            let client = rd(top, 0);
+            if let Some(st) = pre_free(node, owner, client, rd(top, 4), object) {
+                wr(top, 0x14, st);
+                return Some(0);
+            }
         }
         return None;
     }
@@ -2394,8 +2444,8 @@ pub(crate) fn pre(
     } else {
         nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580
     };
-    if !nested.is_empty()
-        || cmd == 0x0080_1801
+    // A flat block would carry the caller's NvP64 into GSP-RM as a GSP-side pointer.
+    if !nv_rs_core::gpu::gsp_pointer_controls::ga10x_route_forwards_flat(cmd, nested.is_empty())
         || nv_rs_core::gpu::gsp_pointer_controls::holds_user_pointer(abi, cmd)
     {
         trace(
@@ -3077,6 +3127,12 @@ fn bus_get_info_v1_gsp(
     Some(0)
 }
 
+/// A global TGID in the calling task's PID namespace; 0 when it cannot see it.
+fn ns_pid(pid: u32) -> u32 {
+    use nv_rs_core::rmapi::memory::OsMemory;
+    crate::rmapi_node::memory_os::KernelOs.caller_ns_pid(pid)
+}
+
 /// `NV2080_CTRL_CMD_GPU_GET_PIDS`: the processes whose clients hold the asked object on this GPU
 /// (`gpuGetProcWithObject_IMPL`). The mirrors are the objects user clients have on it: a subdevice for
 /// `NV20_SUBDEVICE_0`, else an object of the asked class under one of the GPU's channels (a `ChannelDescendant`).
@@ -3106,7 +3162,8 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
             pi::PidQuery::Nothing => false,
         };
         if holds {
-            let pid = node.server.client_pid(m.client).unwrap_or(0);
+            // The caller's PID namespace view, as on the native path (node.rs).
+            let pid = ns_pid(node.server.client_pid(m.client).unwrap_or(0));
             count = pi::pids_add(params, count, pid);
             if count == pi::GET_PIDS_MAX {
                 break;
@@ -3130,7 +3187,7 @@ fn get_pid_info(node: &mut Node, gpu: u32, params: &mut [u8]) -> u32 {
         .classes
         .memory
         .video_usage(gpu, |client, bytes, share| {
-            let pid = server.client_pid(client).unwrap_or(0);
+            let pid = ns_pid(server.client_pid(client).unwrap_or(0));
             pi::pid_info_add(params, count, pid, bytes, share);
         });
     match r {
@@ -3491,6 +3548,15 @@ pub(crate) fn post(
             }
         }
         0x4a if top.len() >= 0xb8 => {
+            if rd(top, 0x14) == 0 {
+                if let Some(object) = nv_rs_core::rmapi::node::vid_heap_free_handle(top) {
+                    // NVOS32 +0x04 is the device, not the object's parent: use the mirror's.
+                    let root = rd(top, 0);
+                    if let Some(m) = find(root, object) {
+                        rm_free_object(&mut node.gpu_nice, root, m.parent, object, true);
+                    }
+                }
+            }
             if rd(top, 8) == 2 && rd(top, 0x14) == 0 {
                 let (client, parent, h_mem) = (rd(top, 0), rd(top, 4), rd(top, 0x2c));
                 if let Some(st) = post_alloc_virtual_sparse(node, client, parent, h_mem) {
@@ -3639,6 +3705,8 @@ struct Ga10xDmaMap {
     dma_pte_kind: u8,
     dma_sparse: bool,
     space: u32,
+    /// The backing refuses writable PTEs (read-only pinned user pages).
+    access_ro: bool,
 }
 
 #[inline(never)]
@@ -3669,9 +3737,26 @@ fn prepare_ga10x_dma_map(
     else {
         return Err((ST_INVALID_ARGUMENT, None));
     };
+    // Virtual ranges and video offsets belong to the GPU that owns them.
+    let dma_gpu_ok = node
+        .classes
+        .memory
+        .find(client, h_dma)
+        .is_none_or(|v| nv_rs_core::rmapi::memory::usable_on_gpu(&v, g.gpu_id));
+    if !dma_gpu_ok
+        || (matches!(mem.backing, nv_rs_core::rmapi::memory::Backing::Video { .. })
+            && !nv_rs_core::rmapi::memory::usable_on_gpu(&mem, g.gpu_id))
+    {
+        return Err((ST_INVALID_ARGUMENT, None));
+    }
     if mem_offset > mem.size {
         return Err((ST_INVALID_ARGUMENT, None));
     }
+    // Read-only pinned user pages never get writable PTEs (both 0x57 post and the 0x00fe MAP op).
+    // The per-backing `resolve_mapping_pte_attrs` below gives the same ACCESS decision; this call
+    // refuses a writable map of DEVICE_READ_ONLY pages before any PTE is written.
+    let access_ro = nv_rs_core::rmapi::memory::dma_map_read_only(&mem.backing, flags)
+        .map_err(|st| (st.0, None))?;
     let page_off = mem_offset & 0xfff;
     let aligned_off = mem_offset & !0xfff;
     if (raw_va & 0xfff) != 0 && (raw_va & 0xfff) != page_off {
@@ -3788,6 +3873,7 @@ fn prepare_ga10x_dma_map(
         dma_pte_kind,
         dma_sparse,
         space,
+        access_ro,
     }))
 }
 
@@ -3822,6 +3908,7 @@ fn map_dma_ga10x(
         dma_pte_kind,
         dma_sparse,
         space,
+        access_ro,
         ..
     } = *map;
     let pages_n = map_len >> 12;
@@ -3926,7 +4013,8 @@ fn map_dma_ga10x(
             };
             let kind = gpu_pte_kind(g, kind);
             // shared pages and a GPU's RUSD buffer (written by GSP-RM, read by every 0xde object) map read-only
-            let eff_ro = read_only || shared || node.classes.rusd.is_buffer(mem.gpu, pages);
+            let eff_ro =
+                read_only || shared || access_ro || node.classes.rusd.is_buffer(mem.gpu, pages);
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
@@ -4000,7 +4088,7 @@ fn map_dma_ga10x(
                     va + (mapped_pages << 12),
                     dmas,
                     kind,
-                    read_only,
+                    read_only || access_ro,
                     volatile,
                 ) {
                     written_pages = mapped_pages.saturating_add(partial);
@@ -4046,6 +4134,40 @@ fn sync_dev_dir(node: &mut Node, client: u32, binding: Ga10xMapSpaceBinding) {
         );
     }
 }
+
+/// Before nvdriver frees `client`'s `object` (NV_ESC_RM_FREE, or VID_HEAP_CONTROL FREE / HW_FREE): free a host-only
+/// modeset ContextDma here, free the GA10x channels that use the object, and unmap a sparse virtual range.
+/// `Some(status)`: the free is answered here with it.
+#[inline(never)]
+fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) -> Option<u32> {
+    // Only handle host-only modeset ContextDma objects here (objects that have no
+    // GSP mirror and no `node.classes` entry). For mirrored or `node.classes` objects
+    // (including backing memory and devices), defer modeset cleanup and display instmem
+    // unbinding to `post` so a rejected free leaves live bindings intact.
+    let caller_owns_client = node.server.client_owner(client) == Some(owner)
+        || find_root_by_client(client).is_some_and(|r| r.owner == owner);
+    if object != client
+        && caller_owns_client
+        && find(client, object).is_none()
+        && node.classes.find(client, object).is_none()
+        && remove_host_only_modeset_ctx(client, object)
+    {
+        if let Some(root) = find_root_by_client(client) {
+            if let Some(g) = ga10x::get(root.gpu) {
+                disp_instmem_unbind_all(g, client, object);
+            }
+        }
+        return Some(0);
+    }
+    if object == client || find(client, object).is_some() {
+        return None;
+    }
+    if let Some(st) = free_memory_users(&mut node.gpu_nice, client, owner, object) {
+        return Some(st);
+    }
+    pre_free_virtual_sparse(node, client, parent, object, owner)
+}
+
 
 #[inline(never)]
 fn post_map_memory_dma(
@@ -4138,6 +4260,25 @@ fn post_map_memory_dma(
     let (root, space_id, _) = map.binding;
     match map_dma_ga10x(node, g, &map, h_mem, flags, kind_override) {
         Ok(true) => {
+            if map.binding.2.is_some() {
+                let last = map.va + map.map_len - 0x1000;
+                let (lv, e, _) = g.mem.probe4k(root, map.va);
+                let (lv_last, e_last, _) = g.mem.probe4k(root, last);
+                hw_note64(
+                    b"map-dma walk (root, va|levels, pte, mapped len)\0",
+                    root,
+                    map.va | u64::from(lv),
+                    e,
+                    map.map_len,
+                );
+                hw_note64(
+                    b"map-dma walk last (object size, last va|levels, pte, asked len)\0",
+                    map.mem.size,
+                    last | u64::from(lv_last),
+                    e_last,
+                    req_len,
+                );
+            }
             sync_dev_dir(node, client, map.binding);
             if let Some(st) = node.commit_pending_post_dma_map(os, engine, root, space_id) {
                 Some(st.0)
@@ -4148,6 +4289,13 @@ fn post_map_memory_dma(
             }
         }
         Ok(false) => {
+            hw_note64(
+                b"map-dma backing has no frames, no PTEs (client:dev, hDma:hMem, va, len)\0",
+                u64::from(client) << 32 | u64::from(raw_dev),
+                u64::from(h_dma) << 32 | u64::from(h_mem),
+                map.va,
+                map.map_len,
+            );
             node.abort_pending_post_dma_map(os, engine, 0, 0, false, true);
             Some(if has_pending { ST_INVALID_STATE } else { 0 })
         }
@@ -4395,6 +4543,16 @@ fn post_alloc_mem_mapper(
     } else {
         parent
     };
+    // One user may not take every mapper slot from the other tenants. The alloc runs in
+    // the caller's ioctl, so the current uid is the caller's.
+    let uid = unsafe { nv_rs_current_uid() };
+    if !nv_rs_core::rmapi::memory::mem_mapper_owner_may_take(
+        mm_uid_used(uid, false),
+        MAX_MEM_MAPPERS,
+        owner == KERNEL_MODESET_OWNER,
+    ) {
+        return Some(ST_NO_MEMORY);
+    }
     let Some(slot) = mem_mappers().iter_mut().find(|m| !m.used) else {
         return Some(ST_NO_MEMORY);
     };
@@ -4402,6 +4560,7 @@ fn post_alloc_mem_mapper(
         used: true,
         gpu: par.gpu,
         owner,
+        uid,
         client,
         parent,
         object,
@@ -5570,7 +5729,10 @@ fn post_alloc(
                 && par.class == 0x2080
                 && params.len() >= 16
                 && (rd(params, 12) & 0x0800_0000) != 0;
-            if is_subdev_nonstall || (is_event && is_gsp_display_class(par.class)) {
+            // Every event arms the GPU's event IRQ, not only non-stall and display ones: GSP-RM
+            // posts forwarded events back as `EVENT_POST_EVENT`, read from the MSGQ by the IRQ's
+            // GSP slot or the deferred retry, which skips GPUs whose events are off.
+            if is_event {
                 crate::ga10x_events::arm(g);
             }
             if is_subdev_nonstall {
@@ -5588,6 +5750,13 @@ fn post_alloc(
                 }
                 wr(p, 0x10, 0);
                 wr(p, 0x14, 0);
+                // As NVIDIA's GSP client does (`NV_RM_RPC_ALLOC_EVENT` on FW clients, 580.196.07
+                // through 621.73.04): with `NV01_EVENT_CLIENT_RM` GSP-RM posts the event back to the
+                // client RM as `EVENT_POST_EVENT` (hClient, hEvent; `_kgspRpcPostEvent`), which the
+                // posted-event path delivers. Without it the compute object's SM-exception notifiers
+                // never reach libcuda, and a CUDA trap, breakpoint or misaligned-address fault leaves
+                // it waiting forever.
+                wr(p, 0x0c, rd(p, 0x0c) | nv_rs_core::rmapi::event::FLAG_CLIENT_RM);
             }
             let r = g.rm_alloc(client, parent, object, eff_class, p);
             trace(
@@ -6755,6 +6924,12 @@ fn disp_instmem_bind(
     let Some(mem) = node.classes.memory.find(client, h_mem) else {
         return ST_INVALID_ARGUMENT;
     };
+    // Only memory of this GPU and a display channel of this GPU: another GPU's video
+    // offset would point this display engine at this GPU's VRAM at that offset.
+    let chan_gpu_ok = h_channel == 0 || find(client, h_channel).is_some_and(|c| c.gpu == gpu_id);
+    if !nv_rs_core::rmapi::memory::usable_on_gpu(&mem, gpu_id) || !chan_gpu_ok {
+        return ST_INVALID_ARGUMENT;
+    }
     // Match 580.196.07 `instmemCommitContextDma_v03_00` (0x1aa1c5..0x1aa3c7):
     // - (flags >> 16) & 3: 1 = force BLOCK_LINEAR, 2 = force PITCH, 0 = auto from PTE kind, 3 = INVALID_STATE.
     // - (flags & 3) == 1: READ_ONLY (clears w0 bit 2).
@@ -7204,6 +7379,8 @@ fn free_client(
             );
             if rm_free_confirmed(r) {
                 objs::client_free(g, client);
+                // the client's events posted before the free must not wake a later client with the same handle
+                g.purge_gsp_posted_events(client, None);
                 // GSP-RM confirmed the free: the root mirror is dead state now. Confirmation
                 // includes OBJECT_NOT_FOUND, because a retried free whose earlier reply was lost
                 // finds the object already gone -- the same status the reclaimer and the KMS
@@ -7779,9 +7956,13 @@ unsafe fn gpu_events(
                 }
                 let _ = (pe.data, pe.info16, pe.notify_list);
                 for e in events.events.iter().flatten() {
-                    let exact = pe.event != 0 && e.client == pe.client && e.handle == pe.event;
-                    let by_idx =
-                        pe.event == 0 && e.client == pe.client && (e.notify_index & 0xffff) == idx;
+                    // `gpu`'s GSP-RM posted the record, so only an event on `gpu` is its target. The same
+                    // (hClient, hEvent) can name another owner's event on another GPU: a client whose free
+                    // this GSP-RM refused keeps its firmware events (and their posts) after `close` forgets
+                    // it, and its handles are free for reuse.
+                    let on_gpu = e.gpu_id == gpu && e.client == pe.client;
+                    let exact = on_gpu && pe.event != 0 && e.handle == pe.event;
+                    let by_idx = on_gpu && pe.event == 0 && (e.notify_index & 0xffff) == idx;
                     if exact || by_idx {
                         if e.callback_fn != 0 {
                             let ev_words = if pe.plug_mask != 0 || pe.unplug_mask != 0 {
@@ -8177,7 +8358,61 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
 
 /// Zeroes newly allocated video memory of a GA10x GPU. `None`: not one.
 pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
-    ga10x::get(gpu).map(|g| g.mem.zero(phys, bytes).is_ok())
+    ga10x::get(gpu).map(|g| crate::ga10x_scrub::zero_vram(g, phys, bytes).is_ok())
+}
+
+/// CE scrubber is up and may own scrub-on-free. `false` for a non-GA10x gpu.
+pub(crate) fn scrub_active(gpu: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::is_active(g))
+}
+
+pub(crate) fn scrub_submit(gpu: u32, base: u64, bytes: u64) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::submit_range(g, base, bytes).is_ok())
+}
+
+/// CPU-zero of a range the CE did not finish. `None`: not a GSP-RM gpu.
+pub(crate) fn scrub_sync_zero(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
+    ga10x::get(gpu).map(|g| crate::ga10x_scrub::sync_zero_vram(g, phys, bytes).is_ok())
+}
+
+/// New scrub channel after a clean stop. False when the old client is still live.
+pub(crate) fn scrub_rearm(gpu: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::rearm(g))
+}
+
+/// Semaphore value after draining the GSP queue. `None` when the channel is not active,
+/// the read failed, or an RC is pending. `None` is not seq 0.
+pub(crate) fn scrub_sample(gpu: u32) -> Option<u32> {
+    ga10x::get(gpu).and_then(|g| crate::ga10x_scrub::sample(g))
+}
+
+/// `Some(clean)` when a scrub-channel fault or an earlier retire still needs the RM node.
+pub(crate) fn scrub_take_fault(gpu: u32) -> Option<bool> {
+    ga10x::get(gpu).and_then(|g| crate::ga10x_scrub::take_fault(g))
+}
+
+pub(crate) fn scrub_retired_clean(gpu: u32) -> bool {
+    ga10x::get(gpu)
+        .map(|g| crate::ga10x_scrub::retired_clean(g))
+        .unwrap_or(true)
+}
+
+pub(crate) fn scrub_wait(gpu: u32, seq: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::wait(g, seq).is_ok())
+}
+
+pub(crate) fn scrub_chunks() -> usize {
+    crate::ga10x_scrub::noted_len()
+}
+
+pub(crate) fn scrub_chunk(index: usize) -> (u64, u64, u32) {
+    crate::ga10x_scrub::noted_chunk(index)
+}
+
+pub(crate) fn scrub_retire(gpu: u32) {
+    if let Some(g) = ga10x::get(gpu) {
+        crate::ga10x_scrub::fail(g);
+    }
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
@@ -9287,6 +9522,7 @@ mod tests {
                     sparse: false,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             };
             if op_type <= 2 {
@@ -9969,7 +10205,7 @@ mod tests {
             let obj = 0x7000_0000u32 + (i as u32);
             if add(Mirror {
                 gpu,
-                owner: 1,
+                owner: 100 + (i as u64 & 1),
                 client,
                 parent: client,
                 object: obj,
@@ -10017,6 +10253,184 @@ mod tests {
     }
 
     #[test]
+    fn post_alloc_forwards_events_to_gsp_rm_as_client_rm() {
+        use nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::event::FLAG_CLIENT_RM;
+        let gpu = 0x0007_0007u32;
+        let client = 0xc1e0_0007u32;
+        let compute = 0xc5c0_0007u32;
+        let event = 0x0079_0007u32;
+        assert!(add(Mirror {
+            gpu,
+            owner: 1,
+            client,
+            parent: client,
+            object: compute,
+            class: 0xc5c0,
+            ..EMPTY
+        }));
+        // NV0005_ALLOC_PARAMETERS: hParentClient, hSrcResource, hClass, notifyIndex, data (OS event pointer).
+        // TURING_COMPUTE_A notifier 1 is one of the SM-exception events libcuda waits on after a trap.
+        let mut params = [0u8; 0x18];
+        wr(&mut params, 0x08, 0x79);
+        wr(&mut params, 0x0c, 1);
+        wr(&mut params, 0x10, 0xdead_beef);
+        let reply = [0u8; H];
+        let mut node = Node::new();
+        let (st, sent) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_ALLOC, &reply)],
+            |gsp| {
+                let st = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    post_alloc(&mut node, client, compute, event, 0x79, &mut params, 1)
+                });
+                (st, gsp.test_cmdq_payload(0, H + 0x18))
+            },
+        );
+        drop_client(gpu, client);
+        assert_eq!(st, Some(0));
+        // GSP_RM_ALLOC (client, parent, object, class), then the event's parameters
+        assert_eq!(
+            [rd(&sent, 0), rd(&sent, 4), rd(&sent, 8), rd(&sent, 12)],
+            [client, compute, event, 0x79]
+        );
+        // hSrcResource filled in, the OS-event pointer stays kernel-side, and GSP-RM is asked to post the event
+        // back to the client RM (`EVENT_POST_EVENT`) as NVIDIA's GSP client does
+        assert_eq!(rd(&sent, H + 4), compute);
+        assert_eq!(rd(&sent, H + 0x10), 0);
+        assert_eq!(rd(&sent, H + 0x0c), FLAG_CLIENT_RM | 1);
+    }
+
+    #[test]
+    fn freed_event_and_client_drop_their_queued_gsp_posts() {
+        use nv_rs_core::gpu::gsp_rpc::FREE_PAYLOAD_BYTES;
+        let gpu = 0x0007_0008u32;
+        let owner = 0x7778u64;
+        let client = 0xc1e0_0008u32;
+        let other = 0xc1e0_0009u32;
+        let compute = 0xc5c0_0008u32;
+        let event = 0x0079_0008u32;
+        let event2 = 0x0079_0009u32;
+        drop_client(gpu, client);
+        for (parent, object, class) in [
+            (0, client, CLASS_ROOT),
+            (client, compute, 0xc5c0),
+            (compute, event, 0x79),
+        ] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client,
+                parent,
+                object,
+                class,
+                ..EMPTY
+            }));
+        }
+        let free_reply = [0u8; FREE_PAYLOAD_BYTES];
+        let mut node = Node::new();
+        // `queued`: what the IRQ drain or an earlier RPC `wait()` read and gpu_events has not delivered yet
+        let mut free_with_queued = |queued: &[(u32, u32)], free: &mut dyn FnMut(&mut Node)| {
+            crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::FREE, &free_reply)], |gsp| {
+                for &(c, e) in queued {
+                    gsp.test_post_event(c, e);
+                }
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    free(&mut node);
+                    let g = ga10x::get(gpu).unwrap();
+                    let mut left = std::vec::Vec::new();
+                    while let Some(pe) = g.take_gsp_posted_event() {
+                        left.push((pe.client, pe.event));
+                    }
+                    left
+                })
+            })
+        };
+        let after_event_free = free_with_queued(
+            &[
+                (client, event),
+                (other, event),
+                (client, event2),
+                (client, event),
+            ],
+            &mut |node| {
+                assert_eq!(
+                    rm_free_object(&mut node.gpu_nice, client, compute, event, true),
+                    Some(Ok(0))
+                );
+            },
+        );
+        let after_client_free = free_with_queued(&after_event_free, &mut |node| {
+            assert_eq!(free_client(&mut node.gpu_nice, client, owner), 0);
+        });
+        drop_client(gpu, client);
+        // the freed event's posts go; another client's post for the same handle and the client's other event stay
+        assert_eq!(after_event_free, [(other, event), (client, event2)]);
+        // the freed client's posts go
+        assert_eq!(after_client_free, [(other, event)]);
+    }
+
+    #[test]
+    fn gsp_posts_wake_only_events_on_the_posting_gpu() {
+        use nv_rs_core::rmapi::event::{Event, OsEvent, CLASS_OS_EVENT};
+        unsafe extern "C" {
+            fn nv_rs_test_fast_nonstall_clear_posts();
+            fn nv_rs_test_fast_nonstall_posted_count(owner: u64) -> u32;
+        }
+        let gpu = 0x0007_000au32;
+        let other_gpu = 0x0007_000bu32;
+        let client = 0xc1e0_000au32;
+        let stale = 0x0079_000au32;
+        let live = 0x0079_000bu32;
+        let (file_other, file_ours) = (0x7779u64, 0x777au64);
+        let mut node = Node::new();
+        // `(client, stale)` is another owner's event on `other_gpu` (the handles of a client whose free
+        // `gpu`'s GSP-RM refused, reused there); `(client, live)` is an event on `gpu`
+        let registered = [(1, file_other, stale, other_gpu), (2, file_ours, live, gpu)];
+        for (serial, file, handle, gpu_id) in registered {
+            let fd = serial as u32;
+            *node.classes.events.os.ensure_slot().unwrap() = Some(OsEvent {
+                client,
+                fd,
+                file,
+                serial,
+            });
+            *node.classes.events.events.ensure_slot().unwrap() = Some(Event {
+                client,
+                handle,
+                class: CLASS_OS_EVENT,
+                source: 0x2080_000a,
+                notify_index: 0,
+                record: serial,
+                callback_fn: 0,
+                callback_arg: 0,
+                nonstall: false,
+                gpu_id,
+            });
+        }
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            // by handle, then by notifier index (hEvent 0)
+            for e in [stale, live, 0] {
+                gsp.test_post_event(client, e);
+            }
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut remaining = MAX_MM_OPS_PER_DRAIN;
+                unsafe { gpu_events((&raw mut node).cast(), gpu, 0, &mut remaining) };
+                assert!(!ga10x::get(gpu).unwrap().has_posted_events());
+            });
+        });
+        let posted = unsafe {
+            [
+                nv_rs_test_fast_nonstall_posted_count(file_other),
+                nv_rs_test_fast_nonstall_posted_count(file_ours),
+            ]
+        };
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        // `gpu`'s records never reach the event on `other_gpu`; the one on `gpu` gets its own and the by-index one
+        assert_eq!(posted, [0, 2]);
+    }
+
+    #[test]
     fn post_alloc_reserves_mirror_slot_before_channel_or_share_alloc() {
         let gpu = 0x0007_0006u32;
         let client = 0xc1e0_0006u32;
@@ -10038,7 +10452,7 @@ mod tests {
             let obj = 0x7100_0000u32 + (i as u32);
             let _ = add(Mirror {
                 gpu,
-                owner: 1,
+                owner: 100 + (i as u64 % 3),
                 client,
                 parent: client,
                 object: obj,
@@ -10098,7 +10512,7 @@ mod tests {
             let obj = 0x7200_0000u32 + (i as u32);
             let _ = add(Mirror {
                 gpu,
-                owner: 1,
+                owner: 100 + (i as u64 % 3),
                 client,
                 parent: client,
                 object: obj,
