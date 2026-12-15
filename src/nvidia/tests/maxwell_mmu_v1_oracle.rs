@@ -4,6 +4,13 @@ use nv_rs_core::uvm::mmu_v1::{
 };
 use nv_rs_core::uvm::va_space::Protection;
 
+type PdeCase = (
+    &'static str,
+    Option<(u64, bool)>,
+    Option<(u64, bool)>,
+    &'static str,
+);
+
 fn parse_u64(s: &str) -> u64 {
     let s = s
         .strip_prefix("0x")
@@ -29,7 +36,7 @@ fn maxwell_mmu_v1_regression_fixture() {
     assert_eq!(index_bits(1, PAGE_128K, true), 10, "GM10x 128k PTE");
 
     // PDE cases.
-    let pde_cases: [(&str, Option<(u64, bool)>, Option<(u64, bool)>, &str); 5] = [
+    let pde_cases: [PdeCase; 5] = [
         (
             "big_vid_small_sys",
             Some((0x0000_0000_7ffe_0000, true)),
