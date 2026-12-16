@@ -1437,6 +1437,7 @@ unsafe extern "C" {
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
     fn nv_rs_uvm_pma_window_enabled() -> bool;
+    fn nv_rs_pascal_ri_inforom() -> bool;
 }
 
 /// Records a newly allocated `0xa06c` TSG in `gpu_nice` using the caller's active `Node` borrow
@@ -2723,6 +2724,11 @@ unsafe fn populate_live_inforom(
 
 /// Locates and mounts the VBIOS RI block filesystem for Pascal. The
 /// P100 15f8 board keeps its existing magic scan because its VBIOS has no RI record.
+///
+/// Stock's gates (`inforom_locate::Gates`): `gpu+0x898` is evaluated from `NV_PMC_BOOT_1`.
+/// The SPI flag and SPI device come from stock's board-object init, which is not
+/// modelled, so the mount runs only with `nvidia_rs.pascal_ri_inforom=1`. Pmgr presence
+/// is not checked separately either; the module parameter stands for these gates.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn mount_ri_block_fs(
@@ -2730,8 +2736,28 @@ unsafe fn mount_ri_block_fs(
     pci: *mut core::ffi::c_void,
     out: &mut nv_rs_core::gpu::gp100_inforom::Gp100InfoRom,
 ) -> bool {
+    use nv_rs_core::gpu::inforom_locate::{boot1_admits_vbios_path, Gates, PMC_BOOT_1};
+    use nv_rs_core::gpu::registers::RegisterIo;
     let [architecture, implementation, _] = facts.arch();
     if architecture != 0x130 || facts.pci_device_id >> 16 == 0x15f8 {
+        return false;
+    }
+    // SAFETY: reads a module parameter.
+    if !unsafe { nv_rs_pascal_ri_inforom() } {
+        return false;
+    }
+    let mut regs = PciPromRegs { pci };
+    let Ok(boot1) = regs.read32(PMC_BOOT_1) else {
+        return false;
+    };
+    // Pmgr, the SPI flag and the SPI device are not modelled; the opt-in stands for them.
+    let gates = Gates {
+        pmgr: true,
+        vbios_path: boot1_admits_vbios_path(boot1),
+        spi_flag: true,
+        spi_device: true,
+    };
+    if !gates.admit_walk() {
         return false;
     }
     let runtime = nv_rs_core::gpu::RuntimeVariant::PfMonolithic;
@@ -2742,7 +2768,6 @@ unsafe fn mount_ri_block_fs(
     ) else {
         return false;
     };
-    let mut regs = PciPromRegs { pci };
     let mut reader = nv_rs_core::gpu::rom_prom::Reader::new(selection, &mut regs);
     let descriptors = unsafe { &mut *ptr::addr_of_mut!(RI_INFOROM_DESCRIPTORS) };
     if reader.descriptors_into(descriptors).is_err() {
@@ -2761,10 +2786,10 @@ unsafe fn mount_ri_block_fs(
     let Ok(Some(location)) = location else {
         return false;
     };
-    let Ok(e208) = nv_rs_core::gpu::registers::RegisterIo::read32(
-        &mut regs,
-        nv_rs_core::gpu::inforom_locate::IFR_OFFSET_REGISTER,
-    ) else {
+    if !gates.admit_device() {
+        return false;
+    }
+    let Ok(e208) = regs.read32(nv_rs_core::gpu::inforom_locate::IFR_OFFSET_REGISTER) else {
         return false;
     };
     if location
@@ -2773,10 +2798,7 @@ unsafe fn mount_ri_block_fs(
     {
         return false;
     }
-    let rd32 = |addr: u64| {
-        use nv_rs_core::gpu::registers::RegisterIo;
-        regs.read32(addr as u32).unwrap_or(0xbad0_0000)
-    };
+    let rd32 = |addr: u64| regs.read32(addr as u32).unwrap_or(0xbad0_0000);
     nv_rs_core::gpu::gp100_inforom::read_at_into(
         rd32,
         location.offset,

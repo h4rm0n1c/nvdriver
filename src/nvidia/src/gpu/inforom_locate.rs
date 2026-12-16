@@ -16,8 +16,25 @@
 //! file the same offset is the `NVGI` image base plus the located offset.
 //!
 //! This module is pure: it reads through the caller's accessor and never touches a
-//! register. The gates around the walk (Pmgr present, `gpu+0x898`, the SPI device
-//! flag `inforom+0x670`, the SPI device) and the mount belong to the caller.
+//! register. The gates around the walk are [`Gates`]; their inputs and the mount belong
+//! to the caller.
+//!
+//! Gate sources on GM107..GV100 (580.178.04):
+//! - `gpu+0x898` is `_nv030906rm` for ChipHal 0x18-0x23 and every RM variant (OBJGPU
+//!   binder `_nv005984rm`): `gpu[0x4de2] == 0`. Only `_nv031028rm` sets `0x4de2`: for a
+//!   virtualization mode of 1-3, which these chips never report (`gpu+0x478` is
+//!   `_nv030703rm`, `-1`, and the OS fallback `_nv049679rm` returns 0), or when
+//!   `NV_PMC_BOOT_1[17:16] == 1` and a further VF register says so. See
+//!   [`boot1_admits_vbios_path`].
+//! - The lost check of `_nv037083rm` (`gpu+0x2120`, call `+0x2f8`) is on the path for a
+//!   nonzero InfoROM HAL result only, which these chips never take. The lost and reset
+//!   flags that matter are `gpu+0x917`, `+0x918`, `+0x919`, `+0x926`, read by
+//!   `_nv051772rm` before `0xe208` (status 0x10, reported as 0x40).
+//! - The SPI flag `inforom+0x670` is set by `_nv037150rm`, called only from
+//!   `_nv059935rm` once the SPI framework is constructed; the SPI device is registered
+//!   in the same function. `_nv059935rm` runs from the board-object init `_nv000057rm`
+//!   after the VBIOS DCB header parse (`_nv000066rm`, signature `0x4edcbdcb`). That
+//!   chain is not modelled here.
 use super::rom_descriptors::{Descriptor, Descriptors};
 use super::rom_validate::{byte, dword, SafetyError};
 use nv_rs_abi::NvStatus;
@@ -39,6 +56,43 @@ pub const IFR_OFFSET_REGISTER: u32 = 0xe208;
 pub const IFR_OFFSET_MASK: u32 = 0x00ff_fffc;
 /// `_nv037083rm` returns this when the translated offset is not 4 KiB aligned.
 pub const MISALIGNED: NvStatus = NvStatus(0x40);
+/// `NV_PMC_BOOT_1`, read by `_nv031028rm` (`_nv053907rm` on BAR0 `0x4`).
+pub const PMC_BOOT_1: u32 = 0x4;
+
+/// The caller state `_nv037083rm` tests on its VBIOS path, in its order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gates {
+    /// `gpu+0x22e8` (Pmgr) is not NULL.
+    pub pmgr: bool,
+    /// `gpu+0x898(gpu)` is true.
+    pub vbios_path: bool,
+    /// `inforom+0x670` is set.
+    pub spi_flag: bool,
+    /// Spi `+0x200(spi+0x1c8, 0)` returns a device.
+    pub spi_device: bool,
+}
+
+impl Gates {
+    /// Checked before the walk. When false stock returns `NOT_SUPPORTED` (0x56) without reading
+    /// BAR0 or writing an output.
+    pub const fn admit_walk(&self) -> bool {
+        self.pmgr && self.vbios_path
+    }
+
+    /// Checked after a record is found and its offset and size are written. When false
+    /// stock returns `NOT_SUPPORTED` (0x56) and does not write the device or reach `0xe208`.
+    pub const fn admit_device(&self) -> bool {
+        self.spi_flag && self.spi_device
+    }
+}
+
+/// Whether `NV_PMC_BOOT_1` alone shows that `gpu+0x898` holds on GM107..GV100.
+/// `_nv031028rm` can set `gpu[0x4de2]` (which makes the gate false) only when bits
+/// 17:16 are 1; it then reads a VF register (`0x8f020`, or `0xf020`) that this module
+/// does not model, so the answer is false there: the gate may be closed.
+pub const fn boot1_admits_vbios_path(boot1: u32) -> bool {
+    (boot1 >> 16) & 3 != 1
+}
 
 /// One located InfoROM file system, as `_nv037083rm` writes it to its out-parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -23,6 +23,8 @@ const VBIOS_PATH: u32 = 2;
 const SPI_FLAG: u32 = 4;
 const SPI_DEVICE: u32 = 8;
 const LOST: u32 = 0x10;
+/// `_nv037083rm`'s status for a closed gate or no record.
+const NOT_SUPPORTED: u32 = NvStatus::NOT_SUPPORTED.0;
 
 fn put32(data: &mut [u8], at: u32, value: u32) {
     data[at as usize..at as usize + 4].copy_from_slice(&value.to_le_bytes());
@@ -59,14 +61,25 @@ fn descriptors(spec: &[u32; 31]) -> Vec<Descriptor> {
         .collect()
 }
 
+/// The generator's flag bits as the stock gate state.
+fn gates(flags: u32) -> Gates {
+    Gates {
+        pmgr: flags & PMGR != 0,
+        vbios_path: flags & VBIOS_PATH != 0,
+        spi_flag: flags & SPI_FLAG != 0,
+        spi_device: flags & SPI_DEVICE != 0,
+    }
+}
+
 /// `_nv037083rm`'s observable result for one case: the gates around the walk are
 /// modelled here, the walk and the alignment check are the code under test. Returns
 /// (status, offset, size, device written, type, BAR0 dword addresses read).
 fn model(spec: &[u32; 31]) -> (u32, u32, u32, bool, u32, Vec<u32>) {
     let [e208, flags, ..] = *spec;
     let mut reads = Vec::new();
-    let untouched = (0x56, SENTINEL, SENTINEL, false, SENTINEL);
-    if flags & PMGR == 0 || flags & VBIOS_PATH == 0 {
+    let untouched = (NOT_SUPPORTED, SENTINEL, SENTINEL, false, SENTINEL);
+    let gates = gates(flags);
+    if !gates.admit_walk() {
         let (s, o, z, d, k) = untouched;
         return (s, o, z, d, k, reads);
     }
@@ -87,8 +100,8 @@ fn model(spec: &[u32; 31]) -> (u32, u32, u32, bool, u32, Vec<u32>) {
         return (s, o, z, d, k, reads);
     };
     let (offset, size) = (location.offset, location.size);
-    if flags & SPI_FLAG == 0 || flags & SPI_DEVICE == 0 {
-        return (0x56, offset, size, false, SENTINEL, reads);
+    if !gates.admit_device() {
+        return (NOT_SUPPORTED, offset, size, false, SENTINEL, reads);
     }
     if flags & LOST != 0 {
         // `_nv051772rm` refuses before it reads 0xe208; stock maps that to 0x40.
@@ -314,4 +327,40 @@ fn pascal_mount_refuses_when_stock_e208_offset_is_misaligned() {
     };
     assert_eq!(location.flash_offset(ifr_prefix(0x401)), Err(MISALIGNED));
     assert_eq!(location.flash_offset(ifr_prefix(0xa01)), Ok(0x3a000));
+}
+
+/// The oracle's gate cases, one gate closed at a time: the walk gates stop before any
+/// BAR0 read, the device gates after the walk and before `0xe208`.
+#[test]
+fn each_closed_gate_matches_the_original_status_and_reads() {
+    let all = PMGR | VBIOS_PATH | SPI_FLAG | SPI_DEVICE;
+    let gated = |flags: u32| {
+        LOCATE_CASES
+            .iter()
+            .find(|c| c.spec[0] == 0xa01 && c.spec[1] == flags && c.spec[3] == 0x38000)
+            .unwrap()
+    };
+    for (closed, reads) in [(PMGR, 0), (VBIOS_PATH, 0), (SPI_FLAG, 14), (SPI_DEVICE, 14)] {
+        let flags = all & !closed;
+        let case = gated(flags);
+        let gates = gates(flags);
+        assert!(!(gates.admit_walk() && gates.admit_device()), "{closed:#x}");
+        assert_eq!(gates.admit_walk(), reads != 0, "{closed:#x}");
+        assert_eq!(
+            (case.status, case.device, case.reads),
+            (NOT_SUPPORTED, false, reads)
+        );
+    }
+    let open = gated(all);
+    assert_eq!((open.status, open.device), (0, true));
+}
+
+#[test]
+fn boot1_closes_the_vbios_path_gate_only_for_field_value_one() {
+    assert!(boot1_admits_vbios_path(0));
+    assert!(boot1_admits_vbios_path(0x0002_0000));
+    assert!(boot1_admits_vbios_path(0x0003_0000));
+    assert!(boot1_admits_vbios_path(0xfffc_ffff));
+    assert!(!boot1_admits_vbios_path(0x0001_0000));
+    assert!(!boot1_admits_vbios_path(0xfffd_ffff));
 }
