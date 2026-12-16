@@ -628,7 +628,7 @@ impl GpuLease {
             let Some(id) = (*gpu).pci_identity else {
                 return false;
             };
-            let Some(uuid) = read_or_cached_silicon_uuid(gpu, true) else {
+            let Some(uuid) = read_or_cached_silicon_uuid::<true>(gpu) else {
                 return false;
             };
             let reserved = reserve_gm107_recovery_with_hooks(
@@ -651,7 +651,7 @@ impl GpuLease {
         unsafe {
             let gpu = self.raw.as_ptr();
             let admission = gm107_recovery_admission(
-                || read_or_cached_silicon_uuid(gpu, true),
+                || read_or_cached_silicon_uuid::<true>(gpu),
                 (*gpu).boot.boot0,
                 (*gpu).pci_identity.map(gm107_bdf_key),
                 (*gpu).gv100_owner_gen,
@@ -898,7 +898,7 @@ impl LockedGpuRegisters {
             {
                 return;
             }
-            let uuid = read_or_cached_silicon_uuid(gpu, false);
+            let uuid = read_or_cached_silicon_uuid::<false>(gpu);
             let (p0, volt, pcie, claimed) = claim_retained_gv100_recovery_payload_on_probe(
                 uuid,
                 (*gpu).boot.boot0,
@@ -932,7 +932,7 @@ impl LockedGpuRegisters {
             if (*gpu).gv100_slot_owned.get() {
                 return is_slot_owned_by(&RETAINED_GV100_RECOVERY.0, (*gpu).gv100_owner_gen);
             }
-            let Some(uuid) = read_or_cached_silicon_uuid(gpu, false) else {
+            let Some(uuid) = read_or_cached_silicon_uuid::<false>(gpu) else {
                 return false;
             };
             let (ok, p0, volt, pcie) = reserve_gv100_recovery_payload_for_owner(
@@ -988,7 +988,7 @@ impl LockedGpuRegisters {
                 if !has_any_waiting_gv100_recovery() {
                     return;
                 }
-                let uuid = read_or_cached_silicon_uuid(gpu, false);
+                let uuid = read_or_cached_silicon_uuid::<false>(gpu);
                 retire_waiting_gv100_recovery_after_verified_reset(
                     uuid,
                     (*gpu).boot.boot0,
@@ -1482,7 +1482,7 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
         if boot0 == nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100
             && has_any_waiting_gv100_recovery()
         {
-            let silicon_uuid = read_or_cached_silicon_uuid(storage, false);
+            let silicon_uuid = read_or_cached_silicon_uuid::<false>(storage);
             let mut devinit_word = 0u32;
             let verified_cold_reset = nv_rs_pci_read32(
                 (*storage).pci.as_ptr(),
@@ -2153,12 +2153,10 @@ fn is_slot_owned_by<T: RetainedRecord>(table: &UnsafeCell<[T; 32]>, owner_gen: u
 }
 
 /// The probe's 128-bit silicon fuse UUID (`try_compute_gpu_uuid_from_fuses`, non-zero),
-/// read once and cached for both the GV100 and GM107 recovery records. With `refuse_revoked`
-/// the fuses are read through `nv_rs_pci_read32_unless_suspend_revoked`, so a removed or
-/// suspend-revoked device gets no read and yields `None`; GV100 keeps `nv_rs_pci_read32`.
-unsafe fn read_or_cached_silicon_uuid(
+/// read once and cached for both the GV100 and GM107 recovery records. GM107 selects the
+/// suspend-revoked-aware backend at compile time; GV100 uses `nv_rs_pci_read32`.
+unsafe fn read_or_cached_silicon_uuid<const REFUSE_REVOKED: bool>(
     gpu: *mut KernelGpu,
-    refuse_revoked: bool,
 ) -> Option<[u8; 16]> {
     unsafe {
         if let Some(u) = (*gpu).silicon_uuid.get() {
@@ -2167,7 +2165,7 @@ unsafe fn read_or_cached_silicon_uuid(
         let pci = (*gpu).pci.as_ptr();
         let computed = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(|off| {
             let mut v = 0u32;
-            let status = if refuse_revoked {
+            let status = if REFUSE_REVOKED {
                 nv_rs_pci_read32_unless_suspend_revoked(pci, off, &mut v)
             } else {
                 nv_rs_pci_read32(pci, off, &mut v)
@@ -3931,7 +3929,9 @@ mod pm_tests {
 
     mod gm107_ledger {
         use super::*;
+        use std::sync::Mutex;
 
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
         static PINS: AtomicU32 = AtomicU32::new(0);
         static GET_REFUSES: AtomicBool = AtomicBool::new(false);
         const BOOT0: u32 = 0x1170_00a2;
@@ -3997,6 +3997,7 @@ mod pm_tests {
 
         #[test]
         fn pins_and_fails_closed_across_replacement() {
+            let _test_guard = TEST_LOCK.lock().unwrap();
             reset();
             // Capacity and module reference exist before the first possible boost write.
             assert!(reserve(uuid(1), 3, 10));
@@ -4038,6 +4039,7 @@ mod pm_tests {
 
         #[test]
         fn reserve_refused_while_same_identity_record_is_pending() {
+            let _test_guard = TEST_LOCK.lock().unwrap();
             reset();
             pending_record(10);
             // Neither the outgoing owner nor a later one may boost over a pending record.
@@ -4056,6 +4058,7 @@ mod pm_tests {
 
         #[test]
         fn stale_generation_admission_is_blocked() {
+            let _test_guard = TEST_LOCK.lock().unwrap();
             reset();
             pending_record(30);
             assert_eq!(admit(Some(uuid(1)), 3, 20), Gm107RecoveryAdmission::Blocked);
@@ -4074,6 +4077,7 @@ mod pm_tests {
 
         #[test]
         fn refused_reservations_balance_module_pins() {
+            let _test_guard = TEST_LOCK.lock().unwrap();
             reset();
             // Zero UUID and owner generation 0 are refused before any module reference.
             assert!(!reserve([0; 16], 3, 10));
@@ -4101,6 +4105,7 @@ mod pm_tests {
 
         #[test]
         fn reserve_again_by_the_same_owner_keeps_one_pin() {
+            let _test_guard = TEST_LOCK.lock().unwrap();
             reset();
             assert!(reserve(uuid(1), 3, 10));
             assert!(reserve(uuid(1), 3, 10));
@@ -4117,6 +4122,7 @@ mod pm_tests {
 
         #[test]
         fn close_hands_an_owned_record_off_as_pending() {
+            let _test_guard = TEST_LOCK.lock().unwrap();
             reset();
             assert!(reserve(uuid(1), 3, 10));
             let owned = Cell::new(true);
@@ -4138,6 +4144,7 @@ mod pm_tests {
 
         #[test]
         fn uuid_match_with_other_bdf_or_boot0_is_blocked() {
+            let _test_guard = TEST_LOCK.lock().unwrap();
             reset();
             pending_record(10);
             assert_eq!(admit(Some(uuid(1)), 4, 11), Gm107RecoveryAdmission::Blocked);
@@ -4168,6 +4175,7 @@ mod pm_tests {
 
         #[test]
         fn fuse_read_only_with_a_record_and_unreadable_uuid_blocks_only_on_pending() {
+            let _test_guard = TEST_LOCK.lock().unwrap();
             reset();
             let reads = Cell::new(0u32);
             let unreadable = || {

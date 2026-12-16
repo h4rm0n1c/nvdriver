@@ -94,6 +94,7 @@ class Gm107BoostResolveOrderTests(unittest.TestCase):
         kept = check.index("lease.finish_gm107_recovery(true);")
         retired = check.index("lease.finish_gm107_recovery(false);")
         self.assertTrue(verify < failure < kept < retired)
+        self.assertLess(check.index("return Err(-5);", kept), retired)
         self.assertEqual(check.count("lease.finish_gm107_recovery(false);"), 1)
         stop = function_body(self.text, "gm107_boost_stop")
         self.assertLess(stop.index("attachment.ends_unconfirmed()"),
