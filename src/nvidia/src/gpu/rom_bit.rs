@@ -246,6 +246,116 @@ pub enum BitTokenId {
     FalconData = 0x70,
 }
 
+/// The two ROM offsets stored by BIT `'V'` for the VField index and register descriptor tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitVirtualFuseTables {
+    pub fields: u32,
+    pub registers: u32,
+}
+
+/// A VField entry paired with its register descriptor. Only descriptor `0x34` is currently
+/// decoded: REA establishes its type-1, width-2 direct BAR0 32-bit access path. Other descriptor
+/// values are refused until their access semantics are derived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitVirtualFuseField {
+    pub descriptor: u8,
+    pub register: u32,
+    pub low_bit: u8,
+    pub high_bit: u8,
+}
+
+/// Decode BIT `'V'` versions 1 (`3w`) and 2 (`3d`), whose first two values point to the VField
+/// index and register descriptor tables (`_nv037435rm`).
+pub fn parse_bit_virtual_fuse_tables(
+    data: &[u8],
+    tok: &BitTokenEntry,
+) -> Result<BitVirtualFuseTables, NvStatus> {
+    let rec = bit_token_data(data, tok, BitTokenId::Virtual)?;
+    let (fields, registers) = match tok.data_version {
+        1 if rec.len() >= 6 => (
+            u32::from(crate::le::idx::u16(rec, 0)),
+            u32::from(crate::le::idx::u16(rec, 2)),
+        ),
+        2 if rec.len() >= 12 => (crate::le::idx::u32(rec, 0), crate::le::idx::u32(rec, 4)),
+        1 | 2 => return Err(NvStatus(0x56)),
+        _ => return Err(NvStatus(0x56)),
+    };
+    Ok(BitVirtualFuseTables { fields, registers })
+}
+
+/// Resolve one VField id through the stock `3b`, `1b1w`, and `1b3d` tables. The packed word
+/// contains a six-bit register-table index and inclusive low/high bit numbers. Unknown register
+/// descriptor/access modes are rejected instead of being treated as BAR0 reads.
+pub fn parse_bit_virtual_fuse_field(
+    data: &[u8],
+    tables: BitVirtualFuseTables,
+    field_id: u8,
+) -> Result<BitVirtualFuseField, NvStatus> {
+    fn table_header(
+        data: &[u8],
+        offset: u32,
+        min_stride: u8,
+    ) -> Result<(usize, usize, usize), NvStatus> {
+        let at = usize::try_from(offset).map_err(|_| NvStatus(0x37))?;
+        let header = data
+            .get(at..at.checked_add(3).ok_or(NvStatus(0x37))?)
+            .ok_or(NvStatus(0x37))?;
+        let stride = usize::from(header[1]);
+        if stride < usize::from(min_stride) {
+            return Err(NvStatus(0x56));
+        }
+        Ok((at, stride, usize::from(header[2])))
+    }
+
+    let (field_at, field_stride, field_count) = table_header(data, tables.fields, 3)?;
+    let mut index = 0usize;
+    while index < field_count {
+        let entry = field_at
+            .checked_add(3)
+            .and_then(|at| {
+                field_stride
+                    .checked_mul(index)
+                    .and_then(|step| at.checked_add(step))
+            })
+            .ok_or(NvStatus(0x37))?;
+        let bytes = data
+            .get(entry..entry.checked_add(3).ok_or(NvStatus(0x37))?)
+            .ok_or(NvStatus(0x37))?;
+        if bytes[0] == field_id {
+            let packed = crate::le::idx::u16(bytes, 1);
+            let register_index = usize::from((packed >> 10) & 0x3f);
+            let (register_at, register_stride, register_count) =
+                table_header(data, tables.registers, 13)?;
+            if register_index >= register_count {
+                return Err(NvStatus(0x56));
+            }
+            let record = register_at
+                .checked_add(3)
+                .and_then(|at| {
+                    register_stride
+                        .checked_mul(register_index)
+                        .and_then(|step| at.checked_add(step))
+                })
+                .ok_or(NvStatus(0x37))?;
+            let bytes = data
+                .get(record..record.checked_add(13).ok_or(NvStatus(0x37))?)
+                .ok_or(NvStatus(0x37))?;
+            let descriptor = bytes[0];
+            if descriptor != 0x34 {
+                return Err(NvStatus(0x56));
+            }
+            return Ok(BitVirtualFuseField {
+                descriptor,
+                register: crate::le::idx::u32(bytes, 1),
+                low_bit: (packed & 0x1f) as u8,
+                high_bit: ((packed >> 5) & 0x1f) as u8,
+            });
+        }
+        index += 1;
+    }
+    Err(NvStatus(0x56))
+}
+
 impl BitTokenId {
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -1590,5 +1700,127 @@ mod tests {
         let p = parse_bit_perf_ptrs(&data, &tok).unwrap();
         assert_eq!(p.thermal_table_ptr, 0x5000);
         assert_eq!(p.voltage_table_ptr, 0x4000);
+    }
+
+    #[test]
+    fn virtual_fuse_v1_and_v2_decode_the_two_vfield_table_pointers() {
+        let mut rom = [0u8; 20];
+        rom[0..6].copy_from_slice(&[0x76, 0x4f, 0xb0, 0x4e, 0, 0]);
+        let v1 = BitTokenEntry {
+            id: BitTokenId::Virtual as u8,
+            data_version: 1,
+            data_size: 6,
+            data_ptr: 0,
+        };
+        assert_eq!(
+            parse_bit_virtual_fuse_tables(&rom, &v1),
+            Ok(BitVirtualFuseTables {
+                fields: 0x4f76,
+                registers: 0x4eb0
+            })
+        );
+
+        rom[0..12].copy_from_slice(&[0x76, 0x4f, 0, 0, 0xb0, 0x4e, 0, 0, 0, 0, 0, 0]);
+        let v2 = BitTokenEntry {
+            data_version: 2,
+            data_size: 12,
+            ..v1
+        };
+        assert_eq!(
+            parse_bit_virtual_fuse_tables(&rom, &v2),
+            Ok(BitVirtualFuseTables {
+                fields: 0x4f76,
+                registers: 0x4eb0
+            })
+        );
+    }
+
+    #[test]
+    fn virtual_fuse_fields_resolve_tu106_shaped_mappings() {
+        let mut rom = [0u8; 80];
+        // 3b header followed by two 1b1w field entries: id 7 -> VField 1[11:0],
+        // id 8 -> VField 2[2:0].
+        rom[16..19].copy_from_slice(&[16, 3, 2]);
+        rom[19..22].copy_from_slice(&[7, 0x60, 0x05]); // packed 0x0560
+        rom[22..25].copy_from_slice(&[8, 0x40, 0x08]); // packed 0x0840
+
+        // 3b header followed by three 1b3d records; this supported descriptor's first dword
+        // is the BAR0 register offset. Remaining dwords are retained by the stock record layout.
+        rom[32..35].copy_from_slice(&[16, 13, 3]);
+        for (index, offset) in [(0usize, 0x118fb0u32), (1, 0x214a8), (2, 0x214a0)] {
+            let at = 35 + index * 13;
+            rom[at] = 0x34;
+            rom[at + 1..at + 5].copy_from_slice(&offset.to_le_bytes());
+        }
+        let tables = BitVirtualFuseTables {
+            fields: 16,
+            registers: 32,
+        };
+        assert_eq!(
+            parse_bit_virtual_fuse_field(&rom, tables, 7),
+            Ok(BitVirtualFuseField {
+                descriptor: 0x34,
+                register: 0x214a8,
+                low_bit: 0,
+                high_bit: 11,
+            })
+        );
+        assert_eq!(
+            parse_bit_virtual_fuse_field(&rom, tables, 8),
+            Ok(BitVirtualFuseField {
+                descriptor: 0x34,
+                register: 0x214a0,
+                low_bit: 0,
+                high_bit: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn virtual_fuse_parser_rejects_unsupported_descriptor_and_truncated_tables() {
+        let mut rom = [0u8; 64];
+        rom[8..11].copy_from_slice(&[16, 3, 1]);
+        rom[11..14].copy_from_slice(&[7, 0, 0]);
+        rom[24..27].copy_from_slice(&[16, 13, 1]);
+        rom[27] = 0x35; // Unknown descriptor/access mode.
+        let tables = BitVirtualFuseTables {
+            fields: 8,
+            registers: 24,
+        };
+        assert_eq!(
+            parse_bit_virtual_fuse_field(&rom, tables, 7),
+            Err(NvStatus(0x56))
+        );
+        assert_eq!(
+            parse_bit_virtual_fuse_field(&rom[..38], tables, 7),
+            Err(NvStatus(0x37))
+        );
+    }
+
+    #[test]
+    fn virtual_fuse_fields_match_tu106_rom_tables() {
+        const TU106: &[u8] = include_bytes!("../../tests/fixtures/tu106-aorus-2060s.rom");
+        let token = find_bit_token(TU106, 0x1b0, BitTokenId::Virtual)
+            .unwrap()
+            .unwrap();
+        let tables = parse_bit_virtual_fuse_tables(TU106, &token).unwrap();
+        assert_eq!(
+            parse_bit_virtual_fuse_field(TU106, tables, 7),
+            Ok(BitVirtualFuseField {
+                descriptor: 0x34,
+                register: 0x214a8,
+                low_bit: 0,
+                high_bit: 11,
+            })
+        );
+        assert_eq!(
+            parse_bit_virtual_fuse_field(TU106, tables, 8),
+            Ok(BitVirtualFuseField {
+                descriptor: 0x34,
+                register: 0x214a0,
+                low_bit: 0,
+                high_bit: 2,
+            })
+        );
     }
 }
