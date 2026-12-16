@@ -2731,10 +2731,10 @@ pub struct GpuFacts {
     pub uuid: [u8; 16],
     /// Marketing GPU name populated from GSP-RM static config (NUL-terminated ASCII).
     pub gpu_name: [u8; 64],
-    /// Tesla P100 PCIe 16 GB (10de:15f8) only: the InfoROM read out of its flash file system
-    /// (`gpu::gp100_inforom`) by the Maxwell/Pascal activation; `None` elsewhere or when no
-    /// file system was found, which keeps the InfoROM answers of every other GPU. The object
-    /// lives in a per-GPU static of the kernel crate; the facts only hold the reference.
+    /// Mounted block-filesystem InfoROM (`gpu::gp100_inforom`), read during Pascal/GV100
+    /// activation. The Tesla P100 PCIe 16 GB uses its existing magic scan; RI-bearing boards
+    /// use the VBIOS descriptor locator. The object lives in a per-GPU kernel static; facts
+    /// only hold the reference. `None` preserves the existing control answers.
     pub gp100_inforom: Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom>,
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
@@ -3248,6 +3248,11 @@ impl GpuFacts {
     ) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
         self.gp100_inforom
             .filter(|_| self.is_gp100() && self.pci_device_id >> 16 == 0x15f8)
+    }
+    /// A mounted block-filesystem InfoROM, supplied by activation only after its
+    /// VBIOS RI location and JFFS header have both been validated.
+    pub fn block_fs_inforom(&self) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
+        self.gp100_inforom.filter(|ir| ir.found)
     }
     /// The board's power policy envelope: VBIOS `PWR_POLICY` limits when captured,
     /// falling back to `nvml_ctrl::pwr_limits_for_board`.
@@ -12690,20 +12695,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // InfoROM flash file system [O], which the flat-object scan below does not read.
             // Other chips and boards, and a P100 whose file system was not found, keep the
             // answers below.
-            CMD_GPU_GET_OEM_BOARD_INFO if gpu.gp100_pcie_16gb_inforom().is_some() => {
-                crate::rmapi::nvml_ctrl::gp100_oem_board_info(gpu.gp100_pcie_16gb_inforom(), params)
+            CMD_GPU_GET_OEM_BOARD_INFO if gpu.block_fs_inforom().is_some() => {
+                crate::rmapi::nvml_ctrl::gp100_oem_board_info(gpu.block_fs_inforom(), params)
             }
-            CMD_GPU_GET_INFOROM_OBJECT_VERSION if gpu.gp100_pcie_16gb_inforom().is_some() => {
+            CMD_GPU_GET_INFOROM_OBJECT_VERSION if gpu.block_fs_inforom().is_some() => {
                 crate::rmapi::nvml_ctrl::gp100_inforom_object_version(
-                    gpu.gp100_pcie_16gb_inforom(),
+                    gpu.block_fs_inforom(),
                     params,
                 )
             }
-            CMD_GPU_GET_INFOROM_IMAGE_VERSION if gpu.gp100_pcie_16gb_inforom().is_some() => {
-                crate::rmapi::nvml_ctrl::gp100_inforom_image_version(
-                    gpu.gp100_pcie_16gb_inforom(),
-                    params,
-                )
+            CMD_GPU_GET_INFOROM_IMAGE_VERSION if gpu.block_fs_inforom().is_some() => {
+                crate::rmapi::nvml_ctrl::gp100_inforom_image_version(gpu.block_fs_inforom(), params)
             }
             CMD_GPU_GET_OEM_BOARD_INFO => {
                 if params.len() < 136 {
