@@ -111,7 +111,7 @@ impl PromSelection {
         implementation: u32,
         runtime: RuntimeVariant,
     ) -> Result<Self, NvStatus> {
-        if architecture != 0x13 {
+        if architecture != 0x13 && architecture != 0x14 {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         Self::select(architecture, implementation, runtime)?;
@@ -287,7 +287,9 @@ mod tests {
         assert!(ordinary.max_bytes() < 0x45000);
         assert_eq!(inforom.max_bytes(), GV100_VBIOS_CAPACITY);
         assert!(PromSelection::select_for_inforom(0x16, 2, RuntimeVariant::PfMonolithic).is_err());
-        assert!(PromSelection::select_for_inforom(0x14, 0, RuntimeVariant::PfMonolithic).is_err());
+        let gv100 =
+            PromSelection::select_for_inforom(0x14, 0, RuntimeVariant::PfMonolithic).unwrap();
+        assert_eq!(gv100.max_bytes(), GV100_VBIOS_CAPACITY);
     }
     #[test]
     fn chips_outside_the_recorded_hal_indexes_are_not_admitted() {

@@ -13725,7 +13725,7 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
     );
 
     // Unmounted Pascal, GV100 and GP102 keep the old answers. A validated RI mount
-    // supplies the block-FS answers on Pascal only; a manually supplied GV100 reference
+    // supplies the block-FS answers on Pascal and GV100; an unqualified GV100 reference
     // must not change its previous dispatch behavior.
     for (boot0, pci, uses_ri) in [
         (0x1300_00a1, 0x15f7_10de, true),
@@ -13750,8 +13750,10 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
                 assert_eq!(
                     answers(&mut injected),
                     before,
-                    "GV100 dispatch remains unchanged"
+                    "an unqualified GV100 reference remains ignored"
                 );
+                injected.facts().ri_block_fs_mounted = true;
+                assert_ne!(answers(&mut injected), before, "RI-mounted GV100");
             }
         }
     }

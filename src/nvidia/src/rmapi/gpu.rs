@@ -2731,11 +2731,14 @@ pub struct GpuFacts {
     pub uuid: [u8; 16],
     /// Marketing GPU name populated from GSP-RM static config (NUL-terminated ASCII).
     pub gpu_name: [u8; 64],
-    /// Mounted block-filesystem InfoROM (`gpu::gp100_inforom`), read during Pascal
+    /// Mounted block-filesystem InfoROM (`gpu::gp100_inforom`), read during Pascal or GV100
     /// activation. The Tesla P100 PCIe 16 GB uses its existing magic scan; RI-bearing boards
     /// use the VBIOS descriptor locator. The object lives in a per-GPU kernel static; facts
     /// only hold the reference. `None` preserves the existing control answers.
     pub gp100_inforom: Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom>,
+    /// Whether the current block-FS reference was mounted through its VBIOS RI record.
+    /// GV100 dispatch requires this provenance; its flat PROM scan remains authoritative.
+    pub ri_block_fs_mounted: bool,
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
@@ -3060,6 +3063,7 @@ impl GpuFacts {
             uuid: [0; 16],
             gpu_name: [0; 64],
             gp100_inforom: None,
+            ri_block_fs_mounted: false,
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
             vbios_clocks: None,
@@ -3249,11 +3253,14 @@ impl GpuFacts {
         self.gp100_inforom
             .filter(|_| self.is_gp100() && self.pci_device_id >> 16 == 0x15f8)
     }
-    /// A mounted block-filesystem InfoROM, supplied by activation only after its
-    /// Pascal VBIOS RI location and JFFS header have both been validated.
+    /// A mounted block-filesystem InfoROM, supplied by activation after its JFFS data was
+    /// validated. GV100 additionally requires activation to have used the VBIOS RI path.
     pub fn block_fs_inforom(&self) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
-        self.gp100_inforom
-            .filter(|ir| self.arch()[0] == 0x130 && ir.found)
+        self.gp100_inforom.filter(|ir| {
+            ir.found
+                && (self.arch()[0] == 0x130
+                    || (self.arch()[0] == 0x140 && self.ri_block_fs_mounted))
+        })
     }
     /// The board's power policy envelope: VBIOS `PWR_POLICY` limits when captured,
     /// falling back to `nvml_ctrl::pwr_limits_for_board`.

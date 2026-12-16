@@ -2722,13 +2722,13 @@ unsafe fn populate_live_inforom(
     props.populate_inforom_from_prom(&mut regs, scratch);
 }
 
-/// Locates and mounts the VBIOS RI block filesystem for Pascal. The
+/// Locates and mounts the VBIOS RI block filesystem for Pascal and GV100. The
 /// P100 15f8 board keeps its existing magic scan because its VBIOS has no RI record.
 ///
 /// Stock's gates (`inforom_locate::Gates`): `gpu+0x898` is evaluated from `NV_PMC_BOOT_1`.
 /// The SPI flag and SPI device come from stock's board-object init, which is not
-/// modelled, so the mount runs only with `nvidia_rs.ri_inforom=1`. Pmgr presence
-/// is not checked separately either; the module parameter stands for these gates.
+/// modelled, so the mount runs only with `nvidia_rs.ri_inforom=1` on Pascal and GV100.
+/// Pmgr presence is not checked separately either; the module parameter stands for these gates.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn mount_ri_block_fs(
@@ -2739,7 +2739,9 @@ unsafe fn mount_ri_block_fs(
     use nv_rs_core::gpu::inforom_locate::{boot1_admits_vbios_path, Gates, PMC_BOOT_1};
     use nv_rs_core::gpu::registers::RegisterIo;
     let [architecture, implementation, _] = facts.arch();
-    if architecture != 0x130 || facts.pci_device_id >> 16 == 0x15f8 {
+    if (architecture != 0x130 && architecture != 0x140)
+        || (architecture == 0x130 && facts.pci_device_id >> 16 == 0x15f8)
+    {
         return false;
     }
     // SAFETY: reads a module parameter.
@@ -2774,8 +2776,9 @@ unsafe fn mount_ri_block_fs(
         return false;
     }
     if !descriptors.is_zero_based() {
-        // The Tesla P40 dump and #1454 trace evidence only the zero-based default PROM view.
-        // Until a nonzero image base is translated through both RI reads and the mount, refuse it.
+        // The P40 dump and #1454 stock V100 trace evidence only the zero-based default PROM view.
+        // NVGI-prefixed GV100 default views remain unsupported until stock's translation for both
+        // the RI reads and the mount is established.
         return false;
     }
     let location = nv_rs_core::gpu::inforom_locate::locate(
@@ -2805,6 +2808,46 @@ unsafe fn mount_ri_block_fs(
         location.size,
         out,
     )
+}
+
+/// Populates the board's block-filesystem InfoROM from the RI record when supported.
+/// The Dell P100 keeps its existing JFFS magic scan because its VBIOS has no RI record.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn populate_block_fs_inforom(
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    gpu_id: u32,
+    pci: *mut core::ffi::c_void,
+) {
+    let architecture = facts.arch()[0];
+    if architecture != 0x130 && architecture != 0x140 {
+        return;
+    }
+    facts.gp100_inforom = None;
+    facts.ri_block_fs_mounted = false;
+    let Some((slot, claimed)) = (unsafe { gp100_inforom_slot(gpu_id) }) else {
+        return;
+    };
+    let ir = unsafe { &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot] };
+    let p100_magic_scan = architecture == 0x130
+        && facts.is_gp100()
+        && facts.pci_device_id >> 16 == 0x15f8;
+    let mounted = if p100_magic_scan {
+        let mut regs = PciPromRegs { pci };
+        let inforom_rd = |off: u64| {
+            use nv_rs_core::gpu::registers::RegisterIo;
+            regs.read32(off as u32).unwrap_or(0xbad0_0000)
+        };
+        nv_rs_core::gpu::gp100_inforom::read_into(inforom_rd, ir)
+    } else {
+        unsafe { mount_ri_block_fs(facts, pci, ir) }
+    };
+    if mounted {
+        facts.gp100_inforom = Some(&*ir);
+        facts.ri_block_fs_mounted = !p100_magic_scan;
+    } else if claimed {
+        unsafe { gp100_inforom_release_slot(gpu_id, slot) };
+    }
 }
 
 /// Applies any InfoROM `PBL` retired physical VRAM pages captured by the most recent
@@ -3062,6 +3105,7 @@ pub(crate) unsafe fn activate_runtime(
             f.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
+            populate_block_fs_inforom(f, gpu_id, pci);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
             let ecc_ctl = rd(0x9a_050c);
@@ -3613,32 +3657,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
             }
             let [arch, _, _] = facts.arch();
             if arch == 0x130 {
-                facts.gp100_inforom = None;
                 if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
                     // An unreadable SKU must not keep the one an earlier activation of this
                     // record read, so it falls back to "896".
                     facts.vbios_chip_sku =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
                 }
-                // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
-                // and is only written here.
-                if let Some((slot, claimed)) = gp100_inforom_slot(gpu_id) {
-                    let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
-                    let mounted = if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
-                        // This Dell VBIOS has no RI record, so retain the established P100 scan.
-                        let inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
-                        nv_rs_core::gpu::gp100_inforom::read_into(inforom_rd, ir)
-                    } else {
-                        mount_ri_block_fs(facts, pci, ir)
-                    };
-                    if mounted {
-                        facts.gp100_inforom = Some(&*ir);
-                    } else if claimed {
-                        // Claimed by this activation and never published: free it, so a
-                        // failed probe does not hold one of the `MAX_GPUS` slots.
-                        gp100_inforom_release_slot(gpu_id, slot);
-                    }
-                }
+                populate_block_fs_inforom(facts, gpu_id, pci);
             }
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // for both Maxwell and Pascal so UVM receives the live ECC state at registration.

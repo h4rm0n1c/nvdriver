@@ -327,6 +327,14 @@ mod tests {
     }
 
     #[test]
+    fn gv100_inforom_reader_uses_the_full_prom_window() {
+        let selection =
+            PromSelection::select_for_inforom(0x14, 0, crate::gpu::RuntimeVariant::PfMonolithic)
+                .unwrap();
+        assert_eq!(selection.max_bytes(), crate::gpu::rom::GV100_VBIOS_CAPACITY);
+    }
+
+    #[test]
     fn nvgi_first_window_without_an_image_at_the_base_has_no_copy_base() {
         static WORDS: [(u32, u32); 3] = [IFR[0], IFR[1], IFR[2]];
         let mut io = View {

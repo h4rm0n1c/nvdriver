@@ -623,7 +623,7 @@ MODULE_PARM_DESC(pascal_tlb_ack, "Pascal only, the GPU TLB invalidate of client 
 u32 nv_rs_pascal_tlb_ack(void) { return READ_ONCE(pascal_tlb_ack); }
 static bool ri_inforom = false;
 module_param(ri_inforom, bool, 0444);
-MODULE_PARM_DESC(ri_inforom, "Pascal other than the P100 PCIe 16 GB (10de:15f8): mount the InfoROM the VBIOS RI record locates (default 0). Stock also requires its SPI flag and SPI device, which nvidia_rs does not model, so the mount is opt-in");
+MODULE_PARM_DESC(ri_inforom, "Pascal or GV100: mount the InfoROM the VBIOS RI record locates (default 0). Stock also requires its SPI flag and SPI device, which nvidia_rs does not model, so the mount is opt-in");
 bool nv_rs_ri_inforom(void) { return ri_inforom; }
 static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
