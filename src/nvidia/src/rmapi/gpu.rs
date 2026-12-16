@@ -2764,8 +2764,7 @@ pub struct GpuFacts {
     pub live_sys_khz: u32,
     pub live_nvd_khz: u32,
     pub live_mclk_khz: u32,
-    /// True once `live_mclk_khz` has been populated from live hardware telemetry rather than
-    /// the `GpuFacts::new` architecture seed.
+    /// True once `live_mclk_khz` has been populated from a successful live hardware sample.
     pub live_mclk_observed: bool,
     /// True while the idle P-state governor is holding a P8 low-power state (`<= 555 MHz`).
     pub live_pstate_low_power: bool,
@@ -13156,7 +13155,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if count == 0 || count > 31 || 8 + count * 48 > params.len() {
                     return NvStatus(0x3a);
                 }
-                if count == 1 && get(params, 12) == 0x0000_0010 && gpu.live_mclk_khz == 0 {
+                let mclk_khz = crate::gpu::telemetry_validity::reported_mclk_khz(
+                    entry.gpu_id,
+                    gpu.live_mclk_khz,
+                );
+                if count == 1 && get(params, 12) == 0x0000_0010 && mclk_khz.is_none() {
                     return status::NOT_SUPPORTED;
                 }
                 for i in 0..count {
@@ -13172,7 +13175,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         0x0000_0001 => (0x0, gpu.live_gpc_khz, 0x00), // GPCCLK
                         0x0000_0002 => (0x0, gpu.live_xbar_khz, 0x00), // XBARCLK
                         0x0000_0004 => (0x0, gpu.live_sys_khz, 0x00), // SYSCLK
-                        0x0000_0010 => (0x5, gpu.live_mclk_khz, 0x0b), // MCLK
+                        0x0000_0010 => (0x5, mclk_khz.unwrap_or(0), 0x0b), // MCLK
                         0x0000_0020 => (0x0, 0x0008_b678, 0x15),      // HOSTCLK 571 MHz
                         0x0004_0000 => (0x8, 0x0001_a5e0, 0x11),      // UTILSCLK 108 MHz
                         0x0008_0000 => (0x8, 0x0008_3d60, 0x07),      // PWRCLK 540 MHz

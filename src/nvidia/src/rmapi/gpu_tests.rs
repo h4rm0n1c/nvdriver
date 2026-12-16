@@ -7197,7 +7197,7 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
     //    temp_celsius starts at 0 (unknown) so fan daemons fail safe until live 0x20400 succeeds.
     let gp100 = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
     assert_eq!(gp100.temp_celsius, 0);
-    // GP100 (Tesla P100) stock defaults: 715.5 MHz HBM2, 1189.5 MHz base / 1328 MHz boost.
+    // Preserve the architecture-seeded MCLK that existing raw consumers and RM replies use.
     assert_eq!(gp100.live_mclk_khz, 715_500);
     assert_eq!(gp100.live_gpc_khz, 1_189_500);
     assert_eq!(
@@ -13556,6 +13556,7 @@ struct Gp100Subdevice {
     who: Caller,
     client: u32,
     subdevice: u32,
+    gpu_id: u32,
 }
 
 impl Gp100Subdevice {
@@ -13568,9 +13569,14 @@ impl Gp100Subdevice {
     /// The same node for another chip (`boot0`, PCI device/vendor word), for the
     /// "other chips unchanged" checks.
     fn with_chip(boot0: u32, pci: u32) -> Self {
+        Self::with_gpu_id(boot0, pci, Self::GPU_ID)
+    }
+
+    fn with_gpu_id(boot0: u32, pci: u32, gpu_id: u32) -> Self {
         const BAD: u32 = 0xbadf_5040;
         let mut node = Box::new(Node::new());
         let mut gpu = v100(0);
+        gpu.card.gpu_id = gpu_id;
         gpu.card.pci_info.device_id = (pci >> 16) as u16;
         gpu.facts = Some(GpuFacts::new(boot0, pci, 0x118f_10de, 0xa1));
         node.gpus.add(gpu).unwrap();
@@ -13590,11 +13596,12 @@ impl Gp100Subdevice {
             who,
             client,
             subdevice,
+            gpu_id,
         }
     }
 
     fn facts(&mut self) -> &mut GpuFacts {
-        self.node.gpus.facts_mut(Self::GPU_ID).unwrap()
+        self.node.gpus.facts_mut(self.gpu_id).unwrap()
     }
 
     /// Runs one subdevice control; returns its RM status.
@@ -13832,6 +13839,10 @@ fn gp100_answers_the_doubled_clock_domains() {
         facts.live_gpc_khz = 1_189_500;
         facts.live_sys_khz = 1_075_000;
         facts.live_mclk_khz = 715_000;
+        crate::gpu::telemetry_validity::set_mclk_state(
+            Gp100Subdevice::GPU_ID,
+            crate::gpu::telemetry_validity::State::Valid,
+        );
     };
 
     let mut p100 = Gp100Subdevice::new();
@@ -25021,6 +25032,10 @@ fn clk_get_info_v2_populates_result_freq_for_all_domains() {
         facts.live_mclk_khz = 405_000;
         facts.live_nvd_khz = 540_000;
     }
+    crate::gpu::telemetry_validity::set_mclk_state(
+        Gp100Subdevice::GPU_ID,
+        crate::gpu::telemetry_validity::State::Valid,
+    );
     let domains: [(u32, u32); 6] = [
         (0x0000_0001, 1_126_500),
         (0x0000_0002, 1_080_000),
@@ -25056,6 +25071,42 @@ fn clk_get_info_v2_populates_result_freq_for_all_domains() {
     assert_eq!(p100.control(CMD_CLK_GET_INFO_V2, &mut p2), 0);
     assert_eq!(word(&p2, 8 + 0x14), 2_379_000);
     assert_eq!(word(&p2, 56 + 0x14), 2_150_000);
+}
+
+#[test]
+fn clk_get_info_v2_preserves_unread_default_and_rejects_failed_mclk() {
+    use crate::gpu::telemetry_validity::{set_mclk_state, State};
+
+    const GPU_ID: u32 = 0xb3ff;
+    let mut sub = Gp100Subdevice::with_gpu_id(0x1300_00a1, 0x15f8_10de, GPU_ID);
+    let mut params = std::vec![0xaau8; 1544];
+    params[4..8].copy_from_slice(&1u32.to_le_bytes());
+    params[12..16].copy_from_slice(&0x10u32.to_le_bytes());
+
+    // Unread keeps master behavior: answer from the architecture-seeded value.
+    assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut params), status::OK.0);
+    assert_eq!(word(&params, 8 + 0x08), 715_500);
+    assert_eq!(word(&params, 8 + 0x0c), 715_500);
+    assert_eq!(word(&params, 8 + 0x14), 715_500);
+
+    sub.facts().live_mclk_khz = 715_000;
+    set_mclk_state(GPU_ID, State::Valid);
+    assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut params), status::OK.0);
+    assert_eq!(word(&params, 8 + 0x08), 715_000);
+    assert_eq!(word(&params, 8 + 0x0c), 715_000);
+    assert_eq!(word(&params, 8 + 0x14), 715_000);
+
+    set_mclk_state(GPU_ID, State::Failed);
+    params.fill(0xaa);
+    params[4..8].copy_from_slice(&1u32.to_le_bytes());
+    params[12..16].copy_from_slice(&0x10u32.to_le_bytes());
+    assert_eq!(
+        sub.control(CMD_CLK_GET_INFO_V2, &mut params),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(word(&params, 8 + 0x08), 0xaaaa_aaaa);
+    assert_eq!(sub.facts().live_mclk_khz, 715_000);
+    set_mclk_state(GPU_ID, State::Unread);
 }
 
 /// Pins `Node`'s native answer to `0x0080_180d` (OK, caps byte 0x19) on an AD106-shaped device under the 580 tables and
