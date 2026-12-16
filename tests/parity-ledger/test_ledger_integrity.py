@@ -279,6 +279,27 @@ class ParityLedgerIntegrityTest(unittest.TestCase):
         self.assertIn("## Open PR Mapping Table", text)
 
 
+class MmioBusLossAuditTest(unittest.TestCase):
+    def test_hbm_quiescence_poll_exits_on_bus_loss(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("ledger", ROOT / "tools/build_parity_ledger.py")
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        rows = [
+            entry
+            for entry in module.audit_mmio_bus_loss_guards()
+            if entry["rust_location"].startswith("src/nvidia/kernel/pmu_bringup.rs:")
+        ]
+        self.assertTrue(rows, "PMU bring-up HBM quiescence poll missing from bus-loss audit")
+        self.assertTrue(
+            all(entry["status"] == "PORTED" for entry in rows),
+            f"PMU bring-up poll lacks a bus-loss exit: {rows}",
+        )
+
+
 class SemanticDiffTest(unittest.TestCase):
     """`--semantic-diff` separates source-line drift from changes in what the ledger claims."""
 

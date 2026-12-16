@@ -3438,10 +3438,17 @@ fn run_runtime_engines(
                                                     };
                                                 let mut ok = false;
                                                 for _ in 0..max_polls {
-                                                    if regs
+                                                    let status = match regs
                                                         .read32(nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS)
-                                                        == Ok(0)
                                                     {
+                                                        Ok(status) => status,
+                                                        Err(_) => break,
+                                                    };
+                                                    // A removed PCI function reads as all ones; stop polling and keep HBM writes disabled.
+                                                    if status == u32::MAX {
+                                                        break;
+                                                    }
+                                                    if status == 0 {
                                                         ok = true;
                                                         break;
                                                     }
