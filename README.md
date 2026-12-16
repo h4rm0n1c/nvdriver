@@ -269,6 +269,7 @@ Key module parameters:
 - `force_p2p=0x11` *(default)*: Enables PCIe P2P Read+Write (`0x211` adds PCIe P2P Atomics).
 - `force_pcie_gen=0` *(opt-in, runtime-writable `0644`; plus `force_pcie_gen_map`)*: Overrides target PCIe link generation, clamped to upstream bridge `LNKCAP`.
 - `vram_limit_mb=0` *(opt-in)*: Caps exposed VRAM size in MiB (useful for testing or isolating bad memory regions).
+- `pascal_ri_inforom=0` *(opt-in)*: On Pascal boards other than the P100 PCIe 16 GB (`10de:15f8`), mounts the InfoROM that the VBIOS `RI` record locates, so the OEM board info, image version and object version controls (`0x2080013f`, `0x20800156`, `0x2080014b`) read it. Stock also requires an SPI flag and an SPI device that `nvidia_rs` does not model yet, so the mount stays off by default.
 - `idle_pstate=0` *(opt-in, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Activity-wake idle clock governor.
 - `hwmon_poll_ms` *(runtime-writable `0644`)*: Cache TTL in ms for on-demand GSP-RM `hwmon` telemetry polling.
 - `gsp_abi=620` *(default)*: Selects GSP-RM `620.70.06` / `620.73.04` MCTP+NVDM framing for Turing–Blackwell–Rubin (`580` for `580.178.04` compat).
