@@ -655,10 +655,10 @@ where
         u32,
     ) -> Result<NvStatus, Error>,
 {
-    // `_nv000286rm` ignores the integer returned by its PMU+310 PREOS
-    // callback and proceeds to PMU+2e0. Keep provider failures distinct from
-    // that returned status, which is discarded on both GP104 and GV100.
-    let _ = preos(io).map_err(Error::Provider)?;
+    // `_nv000286rm` ignores the return from its PMU+310 callback and proceeds
+    // to PMU+2e0. The callback's scalar register reads have no provider-error
+    // channel in stock, so discard adapter read errors with its status too.
+    let _ = preos(io);
     let status = launch_image(
         io,
         pack,

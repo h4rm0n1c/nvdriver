@@ -5,7 +5,7 @@
 //! this is a strict no-op. If bit 1 is clear (cold PCIe FLR on VFIO attach),
 //! reads 256 KiB of PROM (`0x300000`), extracts the signed Devinit HS IMEM +
 //! DMEM/tables/scripts, packs them into two 32 KiB coherent DMA buffers, and
-//! executes them on the PMU Falcon via `acr_unload::launch_hs` (`_nv052043rm`).
+//! executes them on the PMU Falcon via `acr_unload::launch` (`_nv052043rm`).
 use core::{ffi::c_void, mem, ptr::NonNull, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -915,5 +915,30 @@ mod tests {
 
         assert_eq!(io.guard.0.get(&0x1584), Some(&0x323));
         assert_eq!(io.guard.0.get(&0x1580), None);
+    }
+
+    #[test]
+    fn kernel_devinit_timeout_uses_requested_duration_and_monotonic_checks() {
+        let mut registers = Registers(BTreeMap::new());
+        let mut io = DevinitIo {
+            guard: &mut registers,
+        };
+        let mut clock = crate::clock::LinuxClock;
+        let started = clock.monotonic_ns();
+        let tick = clock.tick_resolution_ns();
+        let mut deadline = flcn::Io::timeout_start(&mut io, 10_000, 0).unwrap();
+
+        assert!(deadline >= started + 10_000_000);
+        assert!(deadline <= started + 10_000_000 + tick + 1_000_000);
+        deadline = clock.monotonic_ns() + 1_000_000_000;
+        assert_eq!(
+            flcn::Io::timeout_check(&mut io, &mut deadline, 0),
+            Ok(NvStatus::OK)
+        );
+        deadline = 0;
+        assert_eq!(
+            flcn::Io::timeout_check(&mut io, &mut deadline, 0),
+            Ok(flcn::TIMEOUT)
+        );
     }
 }
