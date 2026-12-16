@@ -927,9 +927,12 @@ mod tests {
         let started = clock.monotonic_ns();
         let tick = clock.tick_resolution_ns();
         let mut deadline = flcn::Io::timeout_start(&mut io, 10_000, 0).unwrap();
+        let finished = clock.monotonic_ns();
 
-        assert!(deadline >= started + 10_000_000);
-        assert!(deadline <= started + 10_000_000 + tick + 1_000_000);
+        // The deadline is read between `started` and `finished`, so bound it by that
+        // interval instead of assuming the host schedules this thread promptly.
+        assert!(deadline >= started + 10_000_000 + tick);
+        assert!(deadline <= finished + 10_000_000 + tick);
         deadline = clock.monotonic_ns() + 1_000_000_000;
         assert_eq!(
             flcn::Io::timeout_check(&mut io, &mut deadline, 0),
