@@ -2631,7 +2631,7 @@ static mut RI_INFOROM_DESCRIPTORS: nv_rs_core::gpu::rom_descriptors::Descriptors
 /// Pascal InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
 /// the GPU id in `GP100_INFOROM_OWNER` (0 = free). Keyed by GPU id because the GPU instance
 /// is not assigned yet when the runtime is activated. Kept out of `GpuFacts` itself, which
-/// only holds a reference, so the 300-byte object is not copied with the facts. A failed
+/// only holds a reference, so the parsed snapshot is not copied with the facts. A failed
 /// mount releases its slot; a published mount keeps its slot while its facts can refer to it.
 #[cfg(not(nv_rs_edu_guest))]
 const GP100_INFOROM_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
@@ -2799,12 +2799,25 @@ unsafe fn mount_ri_block_fs(
         return false;
     }
     let rd32 = |addr: u64| regs.read32(addr as u32).unwrap_or(0xbad0_0000);
-    nv_rs_core::gpu::gp100_inforom::read_at_into(
+    if !nv_rs_core::gpu::gp100_inforom::read_at_into(
         rd32,
         location.offset,
         location.size,
         out,
-    )
+    ) {
+        return false;
+    }
+    let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
+    let rd32 = |addr: u64| regs.read32(addr as u32).unwrap_or(0xbad0_0000);
+    if let Some(len) = nv_rs_core::gpu::gp100_inforom::read_pbl_at_into(
+        rd32,
+        location.offset,
+        location.size,
+        &mut scratch.obj_buf,
+    ) {
+        out.parse_pbl_object(&scratch.obj_buf[..len]);
+    }
+    true
 }
 
 /// Applies any InfoROM `PBL` retired physical VRAM pages captured by the most recent

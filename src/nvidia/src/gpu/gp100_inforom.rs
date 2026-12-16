@@ -77,6 +77,16 @@ pub struct Gp100InfoRom {
     pub obd_valid: bool,
     pub versions: [ObjectVersion; MAX_OBJECTS],
     pub version_count: u8,
+    /// Parsed PBL fields needed by stock `_nv057676rm`. The arrays are updated in
+    /// place from the shared PBL parser, so no second parser or large stack temporary is
+    /// needed during the RI mount.
+    pub pbl_valid: bool,
+    pub pbl_count: u8,
+    pub pbl_ecc_on_pfns: [u32; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
+    pub pbl_ecc_off_pfns: [u32; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
+    pub pbl_sources: [u8; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
+    pub pbl_rbc: [u32; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
+    pub pbl_timestamps: [u32; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
 }
 
 impl Gp100InfoRom {
@@ -94,6 +104,13 @@ impl Gp100InfoRom {
             subversion: 0,
         }; MAX_OBJECTS],
         version_count: 0,
+        pbl_valid: false,
+        pbl_count: 0,
+        pbl_ecc_on_pfns: [0; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
+        pbl_ecc_off_pfns: [0; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
+        pbl_sources: [0; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
+        pbl_rbc: [0; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
+        pbl_timestamps: [0; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
     };
 
     /// The IMG object, if it was read intact.
@@ -118,6 +135,44 @@ impl Gp100InfoRom {
             i += 1;
         }
         None
+    }
+
+    /// Persists a complete block-FS PBL through the shared stock-layout parser. A parsed
+    /// empty list is valid; malformed objects clear validity so RM keeps its previous reply.
+    pub fn parse_pbl_object(&mut self, raw: &[u8]) -> bool {
+        self.clear_pbl();
+        match crate::gpu::vbios_devinit::parse_inforom_pbl_reply_with_checksum(
+            raw,
+            false,
+            &mut self.pbl_ecc_on_pfns,
+            &mut self.pbl_ecc_off_pfns,
+            &mut self.pbl_sources,
+            Some(&mut self.pbl_rbc),
+            Some(&mut self.pbl_timestamps),
+        ) {
+            Ok((_, count)) => {
+                self.pbl_count = count as u8;
+                self.pbl_valid = true;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn clear_pbl(&mut self) {
+        self.pbl_valid = false;
+        self.pbl_count = 0;
+        // Keep these stores explicit: without black_box LLVM combines the array writes into
+        // a `memset`, which the kernel-object gate rejects.
+        let mut i = 0usize;
+        while i < crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES {
+            self.pbl_ecc_on_pfns[i] = core::hint::black_box(0);
+            self.pbl_ecc_off_pfns[i] = core::hint::black_box(0);
+            self.pbl_sources[i] = core::hint::black_box(0);
+            self.pbl_rbc[i] = core::hint::black_box(0);
+            self.pbl_timestamps[i] = core::hint::black_box(0);
+            i += 1;
+        }
     }
 
     /// Writes the IMG version string (15 characters, as nvidia-smi prints it as "Image
@@ -152,6 +207,7 @@ impl Gp100InfoRom {
             v.subversion = 0;
         }
         self.version_count = 0;
+        self.clear_pbl();
     }
 }
 
@@ -160,12 +216,25 @@ use crate::le::idx::eq as same_bytes;
 
 impl PartialEq for Gp100InfoRom {
     fn eq(&self, other: &Self) -> bool {
+        let mut pbl_eq = true;
+        let mut i = 0usize;
+        while i < crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES {
+            pbl_eq &= self.pbl_ecc_on_pfns[i] == other.pbl_ecc_on_pfns[i]
+                && self.pbl_ecc_off_pfns[i] == other.pbl_ecc_off_pfns[i]
+                && self.pbl_sources[i] == other.pbl_sources[i]
+                && self.pbl_rbc[i] == other.pbl_rbc[i]
+                && self.pbl_timestamps[i] == other.pbl_timestamps[i];
+            i += 1;
+        }
         self.found == other.found
             && self.area == other.area
             && self.area_size == other.area_size
             && self.img_valid == other.img_valid
             && self.obd_valid == other.obd_valid
             && self.version_count == other.version_count
+            && self.pbl_valid == other.pbl_valid
+            && self.pbl_count == other.pbl_count
+            && pbl_eq
             && self
                 .versions
                 .iter()
@@ -497,9 +566,32 @@ fn pick_chunk_covering<F: FnMut(u64) -> u32>(
 pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Option<usize> {
     let mut prom = Prom { rd32 };
     let (base, size) = prom.find_area()?;
+    read_pbl_area_into(&mut prom, base, size, buf)
+}
+
+/// Reads a PBL object from an already located and validated block-FS area, such as the
+/// Pascal RI mount. The object reassembly is shared with [`read_pbl_into`].
+#[inline(never)]
+pub fn read_pbl_at_into(
+    rd32: impl FnMut(u64) -> u32,
+    base: u32,
+    size: u32,
+    buf: &mut [u8; 1536],
+) -> Option<usize> {
+    let mut prom = Prom { rd32 };
+    prom.validate_area(base, size)?;
+    read_pbl_area_into(&mut prom, base, size, buf)
+}
+
+fn read_pbl_area_into<F: FnMut(u64) -> u32>(
+    prom: &mut Prom<F>,
+    base: u32,
+    size: u32,
+    buf: &mut [u8; 1536],
+) -> Option<usize> {
     let mut fill_up_to = |buf: &mut [u8; 1536], pos: &mut usize, limit: usize| -> Option<()> {
         while *pos < limit {
-            let chunk = pick_chunk_covering(&mut prom, base, size, b"PBL", *pos as u16)??;
+            let chunk = pick_chunk_covering(prom, base, size, b"PBL", *pos as u16)??;
             let start = usize::from(chunk.offset);
             let end = start.saturating_add(usize::from(chunk.len));
             if end <= *pos || end > buf.len() {

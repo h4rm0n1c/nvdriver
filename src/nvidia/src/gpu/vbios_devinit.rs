@@ -1112,13 +1112,37 @@ pub fn parse_inforom_pbl_entries_with_checksum(
     out_ecc_off: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
     out_sources: &mut [u8; INFOROM_PBL_MAX_ENTRIES],
 ) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
+    parse_inforom_pbl_reply_with_checksum(
+        raw,
+        verify_checksum,
+        out_ecc_on,
+        out_ecc_off,
+        out_sources,
+        None,
+        None,
+    )
+}
+
+/// Parses the same PBL records as [`parse_inforom_pbl_entries_with_checksum`] and also
+/// returns the ECC-off qword's upper dword (RBC) and the v3 timestamp array when requested.
+/// Optional outputs let mounted block-FS callers persist the complete RM control response
+/// without maintaining a second PBL parser.
+pub fn parse_inforom_pbl_reply_with_checksum(
+    raw: &[u8],
+    verify_checksum: bool,
+    out_ecc_on: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
+    out_ecc_off: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
+    out_sources: &mut [u8; INFOROM_PBL_MAX_ENTRIES],
+    mut out_rbc: Option<&mut [u32; INFOROM_PBL_MAX_ENTRIES]>,
+    mut out_timestamps: Option<&mut [u32; INFOROM_PBL_MAX_ENTRIES]>,
+) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
     let header = parse_inforom_header_with_checksum(raw, verify_checksum)?;
     if !crate::le::idx::eq(&header.object_type, b"PBL") || header.size < 16 {
         return Err(NvStatus(0x25));
     }
-    let (array_slots, max_valid) = match (header.version, header.subversion) {
-        (2, 0) => (64usize, 64usize),
-        (2, 1) => (20usize, 20usize),
+    let (array_slots, max_valid, expected_size) = match (header.version, header.subversion) {
+        (2, 0) => (64usize, 64usize, 1040usize),
+        (2, 1) => (20usize, 20usize, 336usize),
         (3, 0) => {
             let v3_cap = usize::from(raw[10]);
             let eff_cap = if v3_cap == 0 || v3_cap > 64 {
@@ -1126,32 +1150,38 @@ pub fn parse_inforom_pbl_entries_with_checksum(
             } else {
                 v3_cap
             };
-            (64usize, eff_cap)
+            (64usize, eff_cap, 1292usize)
         }
         _ => return Err(NvStatus(0x56)),
     };
+    if usize::from(header.size) != expected_size {
+        return Err(NvStatus(0x25));
+    }
     let ecc_on_base = 11usize;
     let ecc_off_base = ecc_on_base + array_slots * 8;
     let count = usize::from(raw[9])
         .min(max_valid)
         .min(INFOROM_PBL_MAX_ENTRIES);
-    let mut valid = 0usize;
     let mut i = 0usize;
     while i < count {
         let on_off = ecc_on_base + i * 8;
         let off_off = ecc_off_base + i * 8;
-        if off_off + 8 > raw.len() {
-            break;
-        }
         let on_lo = crate::le::idx::u32(raw, on_off);
         let off_lo = crate::le::idx::u32(raw, off_off);
-        out_ecc_on[valid] = on_lo & 0x0fff_ffff;
-        out_ecc_off[valid] = off_lo & 0x0fff_ffff;
-        out_sources[valid] = (off_lo >> 29) as u8;
-        valid += 1;
+        out_ecc_on[i] = on_lo & 0x0fff_ffff;
+        out_ecc_off[i] = off_lo & 0x0fff_ffff;
+        out_sources[i] = (off_lo >> 29) as u8;
+        if let Some(rbc) = out_rbc.as_deref_mut() {
+            rbc[i] = crate::le::idx::u32(raw, off_off + 4);
+        }
+        if header.version == 3 {
+            if let Some(timestamps) = out_timestamps.as_deref_mut() {
+                timestamps[i] = crate::le::idx::u32(raw, 1035 + i * 4);
+            }
+        }
         i += 1;
     }
-    Ok((header, valid))
+    Ok((header, count))
 }
 
 /// Parses an InfoROM `PBL` page-blacklist object (v2.00 `"3s2bwb3b128q5b"`,

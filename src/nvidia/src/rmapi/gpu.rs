@@ -3422,6 +3422,37 @@ impl Default for SystemProps {
     }
 }
 
+/// Serializes `_nv057676rm`'s 0x808-byte FB_GET_OFFLINED_PAGES result from a parsed mounted
+/// Pascal PBL. The pending-state fields have no serialized PBL source; the mounted snapshot
+/// represents a freshly parsed object and initializes those stock retirement flags to zero.
+fn fb_get_offlined_pages(
+    inforom: &crate::gpu::gp100_inforom::Gp100InfoRom,
+    params: &mut [u8],
+) -> NvStatus {
+    const ENTRY_BYTES: usize = 32;
+    const MAX_ENTRIES: usize = crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES;
+    if params.len() < 0x808 {
+        clear(params);
+        return status::OK;
+    }
+    clear(params);
+    let count = usize::from(inforom.pbl_count).min(MAX_ENTRIES);
+    let mut i = 0usize;
+    while i < count {
+        let base = i * ENTRY_BYTES;
+        put(params, base, inforom.pbl_ecc_on_pfns[i]);
+        put(params, base + 8, inforom.pbl_ecc_off_pfns[i]);
+        put(params, base + 16, inforom.pbl_rbc[i]);
+        put(params, base + 20, u32::from(inforom.pbl_sources[i]));
+        put(params, base + 28, inforom.pbl_timestamps[i]);
+        i += 1;
+    }
+    put(params, 0x800, count as u32);
+    // +0x804 is state[+0x679]; +0x805 packs state[+0x67a..+0x67c]. A PBL-only
+    // mount has no live retirement updates, so the cleared reply carries all zeroes.
+    status::OK
+}
+
 fn put(params: &mut [u8], offset: usize, value: u32) {
     params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -12800,7 +12831,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let dev_id = if dev_id != 0 { dev_id } else { 0x1db5 };
                 crate::rmapi::nvml_ctrl::gpu_part_number(dev_id, params)
             }
-            CMD_FB_GET_OFFLINED_PAGES | CMD_NVLINK_GET_PLATFORM_INFO => {
+            CMD_FB_GET_OFFLINED_PAGES => match gpu.block_fs_inforom() {
+                Some(inforom) if inforom.pbl_valid => fb_get_offlined_pages(inforom, params),
+                _ => {
+                    clear(params);
+                    status::OK
+                }
+            },
+            CMD_NVLINK_GET_PLATFORM_INFO => {
                 clear(params);
                 status::OK
             }

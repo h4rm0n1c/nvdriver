@@ -13646,6 +13646,92 @@ fn gp100_test_inforom() -> &'static crate::gpu::gp100_inforom::Gp100InfoRom {
     Box::leak(Box::new(ir))
 }
 
+fn pbl_v3_object(count: u8) -> [u8; 1292] {
+    let mut raw = [0u8; 1292];
+    raw[0..3].copy_from_slice(b"PBL");
+    raw[3] = 3;
+    raw[5..7].copy_from_slice(&1292u16.to_le_bytes());
+    raw[8] = 12;
+    raw[9] = count;
+    raw[10] = 64;
+    raw
+}
+
+fn mounted_pbl(raw: &[u8]) -> &'static crate::gpu::gp100_inforom::Gp100InfoRom {
+    let mut ir = crate::gpu::gp100_inforom::Gp100InfoRom::EMPTY;
+    ir.found = true;
+    ir.parse_pbl_object(raw);
+    Box::leak(Box::new(ir))
+}
+
+/// Tesla P40's 0x20801322 PBL producer reply: distinct PFNs, the upper ECC-off qword,
+/// source bits and v3 timestamp all come from the mounted PBL. Missing/malformed PBLs and
+/// no mount retain the previous clear-and-OK answer.
+#[test]
+fn pascal_offlined_pages_uses_mounted_pbl_and_preserves_old_fallback() {
+    let mut raw = pbl_v3_object(1);
+    raw[11..19].copy_from_slice(&0x0000_0000_0027_a4ddu64.to_le_bytes());
+    raw[523..531].copy_from_slice(&0xd0e1_86a7_802a_4971u64.to_le_bytes());
+    raw[1035..1039].copy_from_slice(&0x64c9_25a9u32.to_le_bytes());
+    let mounted = mounted_pbl(&raw);
+    assert!(mounted.pbl_valid);
+    let mut p40 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b38_10de);
+    p40.facts().gp100_inforom = Some(mounted);
+    let mut reply = std::vec![0xa5; 0x808];
+    assert_eq!(
+        p40.control(CMD_FB_GET_OFFLINED_PAGES, &mut reply),
+        status::OK.0
+    );
+    assert_eq!(word(&reply, 0), 0x0027_a4dd);
+    assert_eq!(word(&reply, 8), 0x002a_4971);
+    assert_eq!(word(&reply, 16), 0xd0e1_86a7);
+    assert_eq!(word(&reply, 20), 4);
+    assert_eq!(word(&reply, 24), 0);
+    assert_eq!(word(&reply, 28), 0x64c9_25a9);
+    assert_eq!(
+        &reply[..32],
+        &[
+            0xdd, 0xa4, 0x27, 0x00, 0x00, 0x00, 0x00, 0x00, 0x71, 0x49, 0x2a, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0xa7, 0x86, 0xe1, 0xd0, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xa9, 0x25, 0xc9, 0x64,
+        ]
+    );
+    assert_eq!(word(&reply, 0x800), 1);
+    assert_eq!(&reply[0x804..0x806], &[0, 0]);
+    assert!(reply[32..0x800].iter().all(|&byte| byte == 0));
+
+    let empty = mounted_pbl(&pbl_v3_object(0));
+    let mut empty_p40 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b38_10de);
+    empty_p40.facts().gp100_inforom = Some(empty);
+    let mut empty_reply = std::vec![0xa5; 0x808];
+    assert_eq!(
+        empty_p40.control(CMD_FB_GET_OFFLINED_PAGES, &mut empty_reply),
+        status::OK.0
+    );
+    assert_eq!(word(&empty_reply, 0x800), 0);
+
+    let mut malformed_raw = pbl_v3_object(1);
+    malformed_raw[0] = b'X';
+    let malformed = mounted_pbl(&malformed_raw);
+    assert!(!malformed.pbl_valid);
+    let mut malformed_p40 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b38_10de);
+    malformed_p40.facts().gp100_inforom = Some(malformed);
+    let mut malformed_reply = std::vec![0xa5; 0x808];
+    assert_eq!(
+        malformed_p40.control(CMD_FB_GET_OFFLINED_PAGES, &mut malformed_reply),
+        status::OK.0
+    );
+    assert!(malformed_reply.iter().all(|&byte| byte == 0));
+
+    let mut unmounted_p40 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b38_10de);
+    let mut old_reply = std::vec![0xa5; 0x808];
+    assert_eq!(
+        unmounted_p40.control(CMD_FB_GET_OFFLINED_PAGES, &mut old_reply),
+        status::OK.0
+    );
+    assert!(old_reply.iter().all(|&byte| byte == 0));
+}
+
 /// `0x2080013f`, `0x20800156` and `0x2080014b` on a Tesla P100 PCIe 16 GB: stock 580.178.04
 /// prints the board part number, serial number, InfoROM image version and "ECC Object 4.1"
 /// from the InfoROM, which sits in a flash file system on these cards [O]; master printed
