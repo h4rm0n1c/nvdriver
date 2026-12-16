@@ -2622,6 +2622,10 @@ pub(crate) fn pci_dma_retained_on_exit(gpu_id: u32) -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 static mut INFOROM_SCAN_SCRATCH: nv_rs_core::gpu::inforom_spi::InfoRomScanScratch =
     nv_rs_core::gpu::inforom_spi::InfoRomScanScratch::new();
+/// Descriptor storage for the RI locator walk, reused under the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+static mut RI_INFOROM_DESCRIPTORS: nv_rs_core::gpu::rom_descriptors::Descriptors<8> =
+    nv_rs_core::gpu::rom_descriptors::Descriptors::EMPTY;
 
 /// GP100 InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
 /// the GPU id in `GP100_INFOROM_OWNER` (0 = free). Keyed by GPU id because the GPU instance
@@ -2703,6 +2707,55 @@ unsafe fn populate_live_inforom(
     let mut regs = PciPromRegs { pci };
     let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
     props.populate_inforom_from_prom(&mut regs, scratch);
+}
+
+/// Locates and mounts the VBIOS RI block filesystem for Pascal and GV100. The
+/// P100 15f8 board keeps its existing magic scan because its VBIOS has no RI record.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn mount_ri_block_fs(
+    facts: &nv_rs_core::rmapi::gpu::GpuFacts,
+    pci: *mut core::ffi::c_void,
+    out: &mut nv_rs_core::gpu::gp100_inforom::Gp100InfoRom,
+) -> bool {
+    let [architecture, implementation, _] = facts.arch();
+    if !matches!(architecture, 0x130 | 0x140)
+        || (architecture == 0x130 && facts.pci_device_id >> 16 == 0x15f8)
+    {
+        return false;
+    }
+    let runtime = nv_rs_core::gpu::RuntimeVariant::PfMonolithic;
+    let Ok(selection) = nv_rs_core::gpu::rom::PromSelection::select_for_inforom(
+        architecture >> 4,
+        implementation,
+        runtime,
+    ) else {
+        return false;
+    };
+    let mut regs = PciPromRegs { pci };
+    let mut reader = nv_rs_core::gpu::rom_prom::Reader::new(selection, &mut regs);
+    let descriptors = unsafe { &mut *ptr::addr_of_mut!(RI_INFOROM_DESCRIPTORS) };
+    if reader.descriptors_into(descriptors).is_err() {
+        return false;
+    }
+    let location = nv_rs_core::gpu::inforom_locate::locate(
+        descriptors.entries(),
+        &mut |offset, width| reader.read(offset, width),
+    );
+    drop(reader);
+    let Ok(Some(location)) = location else {
+        return false;
+    };
+    let rd32 = |addr: u64| {
+        use nv_rs_core::gpu::registers::RegisterIo;
+        regs.read32(addr as u32).unwrap_or(0xbad0_0000)
+    };
+    nv_rs_core::gpu::gp100_inforom::read_at_into(
+        rd32,
+        location.offset,
+        location.size,
+        out,
+    )
 }
 
 /// Applies any InfoROM `PBL` retired physical VRAM pages captured by the most recent
@@ -3509,20 +3562,27 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.clear_vbios_pwr_limits(has_user_override);
                 clear_gpu_vbios_power_limits(gpu_id, facts.arch(), facts.pci_device_id);
             }
-            if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
-                // Set on every activation: an unreadable SKU must not keep the one an earlier
-                // activation of this record read, so it falls back to "896".
-                facts.vbios_chip_sku =
-                    nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
+            let [arch, _, _] = facts.arch();
+            if matches!(arch, 0x130 | 0x140) {
                 facts.gp100_inforom = None;
+                if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
+                    // An unreadable SKU must not keep the one an earlier activation of this
+                    // record read, so it falls back to "896".
+                    facts.vbios_chip_sku =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
+                }
                 // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
                 // and is only written here.
                 if let Some(slot) = gp100_inforom_slot(gpu_id) {
                     let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
-                    // A failed PCI read gives a priv error word, which stops the reader,
-                    // instead of the zero `rd` would give.
-                    let inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
-                    if nv_rs_core::gpu::gp100_inforom::read_into(inforom_rd, ir) {
+                    let mounted = if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
+                        // This Dell VBIOS has no RI record, so retain the established P100 scan.
+                        let inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
+                        nv_rs_core::gpu::gp100_inforom::read_into(inforom_rd, ir)
+                    } else {
+                        mount_ri_block_fs(facts, pci, ir)
+                    };
+                    if mounted {
                         facts.gp100_inforom = Some(&*ir);
                     }
                 }

@@ -17,6 +17,17 @@ pub struct Descriptors<const N: usize> {
     pub(super) count: usize,
 }
 impl<const N: usize> Descriptors<N> {
+    pub const EMPTY: Self = Self {
+        image_base: 0,
+        entries: [Descriptor {
+            relative_offset: 0,
+            bytes: 0,
+            extension_offset: 0,
+            code_type: 0,
+        }; N],
+        count: 0,
+    };
+
     pub fn entries(&self) -> &[Descriptor] {
         &self.entries[..self.count]
     }
