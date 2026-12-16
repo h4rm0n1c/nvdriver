@@ -1437,7 +1437,7 @@ unsafe extern "C" {
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
     fn nv_rs_uvm_pma_window_enabled() -> bool;
-    fn nv_rs_pascal_ri_inforom() -> bool;
+    fn nv_rs_ri_inforom() -> bool;
 }
 
 /// Records a newly allocated `0xa06c` TSG in `gpu_nice` using the caller's active `Node` borrow
@@ -2727,7 +2727,7 @@ unsafe fn populate_live_inforom(
 ///
 /// Stock's gates (`inforom_locate::Gates`): `gpu+0x898` is evaluated from `NV_PMC_BOOT_1`.
 /// The SPI flag and SPI device come from stock's board-object init, which is not
-/// modelled, so the mount runs only with `nvidia_rs.pascal_ri_inforom=1`. Pmgr presence
+/// modelled, so the mount runs only with `nvidia_rs.ri_inforom=1`. Pmgr presence
 /// is not checked separately either; the module parameter stands for these gates.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -2743,7 +2743,7 @@ unsafe fn mount_ri_block_fs(
         return false;
     }
     // SAFETY: reads a module parameter.
-    if !unsafe { nv_rs_pascal_ri_inforom() } {
+    if !unsafe { nv_rs_ri_inforom() } {
         return false;
     }
     let mut regs = PciPromRegs { pci };
