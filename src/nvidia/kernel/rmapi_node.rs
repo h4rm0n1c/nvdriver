@@ -2627,13 +2627,11 @@ static mut INFOROM_SCAN_SCRATCH: nv_rs_core::gpu::inforom_spi::InfoRomScanScratc
 static mut RI_INFOROM_DESCRIPTORS: nv_rs_core::gpu::rom_descriptors::Descriptors<8> =
     nv_rs_core::gpu::rom_descriptors::Descriptors::EMPTY;
 
-/// GP100 InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
+/// Pascal InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
 /// the GPU id in `GP100_INFOROM_OWNER` (0 = free). Keyed by GPU id because the GPU instance
 /// is not assigned yet when the runtime is activated. Kept out of `GpuFacts` itself, which
-/// only holds a reference, so the 300-byte object is not copied with the facts.
-/// One slot per GPU the node can hold (`MAX_GPUS`), not per runtime engine: a slot is never
-/// freed (a `GpuFacts` may still refer to it), and the GPU id is the PCI domain, bus and
-/// slot, so a GPU that comes back gets its own slot again.
+/// only holds a reference, so the 300-byte object is not copied with the facts. A failed
+/// mount releases its slot; a published mount keeps its slot while its facts can refer to it.
 #[cfg(not(nv_rs_edu_guest))]
 const GP100_INFOROM_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
 #[cfg(not(nv_rs_edu_guest))]
@@ -2642,19 +2640,33 @@ static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_I
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
 
-/// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
+/// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). The flag is true when
+/// this call claimed the slot. Runs under the RM API lock.
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
+unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<(usize, bool)> {
     if gpu_id == 0 {
         return None;
     }
     let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
-    let slot = owners
-        .iter()
-        .position(|&o| o == gpu_id)
-        .or_else(|| owners.iter().position(|&o| o == 0))?;
+    if let Some(slot) = owners.iter().position(|&o| o == gpu_id) {
+        return Some((slot, false));
+    }
+    let slot = owners.iter().position(|&o| o == 0)?;
     owners[slot] = gpu_id;
-    Some(slot)
+    Some((slot, true))
+}
+
+/// Releases a Pascal InfoROM slot that the current activation claimed and never published.
+/// A slot that an earlier activation published stays with its GPU id even when a remount
+/// fails, because a copy of the earlier facts may still refer to it, and a slot reused by
+/// another GPU would then answer with that GPU's board data. Runs under the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
+    let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
+    if owners.get(slot) == Some(&gpu_id) {
+        owners[slot] = 0;
+        unsafe { (&mut *ptr::addr_of_mut!(GP100_INFOROM))[slot].clear() };
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2709,7 +2721,7 @@ unsafe fn populate_live_inforom(
     props.populate_inforom_from_prom(&mut regs, scratch);
 }
 
-/// Locates and mounts the VBIOS RI block filesystem for Pascal and GV100. The
+/// Locates and mounts the VBIOS RI block filesystem for Pascal. The
 /// P100 15f8 board keeps its existing magic scan because its VBIOS has no RI record.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -2719,9 +2731,7 @@ unsafe fn mount_ri_block_fs(
     out: &mut nv_rs_core::gpu::gp100_inforom::Gp100InfoRom,
 ) -> bool {
     let [architecture, implementation, _] = facts.arch();
-    if !matches!(architecture, 0x130 | 0x140)
-        || (architecture == 0x130 && facts.pci_device_id >> 16 == 0x15f8)
-    {
+    if architecture != 0x130 || facts.pci_device_id >> 16 == 0x15f8 {
         return false;
     }
     let runtime = nv_rs_core::gpu::RuntimeVariant::PfMonolithic;
@@ -2738,6 +2748,11 @@ unsafe fn mount_ri_block_fs(
     if reader.descriptors_into(descriptors).is_err() {
         return false;
     }
+    if !descriptors.is_zero_based() {
+        // The Tesla P40 dump and #1454 trace evidence only the zero-based default PROM view.
+        // Until a nonzero image base is translated through both RI reads and the mount, refuse it.
+        return false;
+    }
     let location = nv_rs_core::gpu::inforom_locate::locate(
         descriptors.entries(),
         &mut |offset, width| reader.read(offset, width),
@@ -2746,6 +2761,18 @@ unsafe fn mount_ri_block_fs(
     let Ok(Some(location)) = location else {
         return false;
     };
+    let Ok(e208) = nv_rs_core::gpu::registers::RegisterIo::read32(
+        &mut regs,
+        nv_rs_core::gpu::inforom_locate::IFR_OFFSET_REGISTER,
+    ) else {
+        return false;
+    };
+    if location
+        .flash_offset(nv_rs_core::gpu::inforom_locate::ifr_prefix(e208))
+        .is_err()
+    {
+        return false;
+    }
     let rd32 = |addr: u64| {
         use nv_rs_core::gpu::registers::RegisterIo;
         regs.read32(addr as u32).unwrap_or(0xbad0_0000)
@@ -3563,7 +3590,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 clear_gpu_vbios_power_limits(gpu_id, facts.arch(), facts.pci_device_id);
             }
             let [arch, _, _] = facts.arch();
-            if matches!(arch, 0x130 | 0x140) {
+            if arch == 0x130 {
                 facts.gp100_inforom = None;
                 if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
                     // An unreadable SKU must not keep the one an earlier activation of this
@@ -3573,7 +3600,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
                 // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
                 // and is only written here.
-                if let Some(slot) = gp100_inforom_slot(gpu_id) {
+                if let Some((slot, claimed)) = gp100_inforom_slot(gpu_id) {
                     let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
                     let mounted = if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
                         // This Dell VBIOS has no RI record, so retain the established P100 scan.
@@ -3584,6 +3611,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     };
                     if mounted {
                         facts.gp100_inforom = Some(&*ir);
+                    } else if claimed {
+                        // Claimed by this activation and never published: free it, so a
+                        // failed probe does not hold one of the `MAX_GPUS` slots.
+                        gp100_inforom_release_slot(gpu_id, slot);
                     }
                 }
             }
@@ -9402,6 +9433,33 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
         #[cfg(nv_rs_edu_guest)]
         if !node.classes.memory.has_backing_ref(gpu, backing) {
             node.classes.memory.release_video_scatter(backing);
+        }
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod gp100_inforom_slot_tests {
+    use super::{gp100_inforom_release_slot, gp100_inforom_slot, GP100_INFOROM_OWNER};
+    use core::ptr;
+
+    #[test]
+    fn failed_mount_releases_the_slot_for_another_gpu() {
+        const FIRST_GPU: u32 = 0xfeed_1771;
+        const SECOND_GPU: u32 = 0xfeed_1772;
+
+        unsafe {
+            let (first_slot, claimed) = gp100_inforom_slot(FIRST_GPU).unwrap();
+            assert!(claimed);
+            assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[first_slot], FIRST_GPU);
+            // A second activation of the same GPU finds its own slot, not a fresh claim.
+            assert_eq!(gp100_inforom_slot(FIRST_GPU), Some((first_slot, false)));
+            gp100_inforom_release_slot(FIRST_GPU, first_slot);
+
+            let (second_slot, claimed) = gp100_inforom_slot(SECOND_GPU).unwrap();
+            assert!(claimed);
+            assert_eq!(second_slot, first_slot);
+            assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[second_slot], SECOND_GPU);
+            gp100_inforom_release_slot(SECOND_GPU, second_slot);
         }
     }
 }

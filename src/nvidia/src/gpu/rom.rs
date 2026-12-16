@@ -111,6 +111,9 @@ impl PromSelection {
         implementation: u32,
         runtime: RuntimeVariant,
     ) -> Result<Self, NvStatus> {
+        if architecture != 0x13 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         Self::select(architecture, implementation, runtime)?;
         Ok(Self {
             max_bytes: GV100_VBIOS_CAPACITY,
@@ -277,23 +280,14 @@ mod tests {
     }
     #[test]
     fn inforom_descriptor_walk_is_bounded_by_the_prom_window() {
-        for (architecture, implementation) in [(0x13, 0), (0x14, 0)] {
-            let ordinary =
-                PromSelection::select(architecture, implementation, RuntimeVariant::PfMonolithic)
-                    .unwrap();
-            let inforom = PromSelection::select_for_inforom(
-                architecture,
-                implementation,
-                RuntimeVariant::PfMonolithic,
-            )
-            .unwrap();
-            assert!(ordinary.max_bytes() < GV100_VBIOS_CAPACITY);
-            if architecture == 0x13 {
-                assert!(ordinary.max_bytes() < 0x45000);
-            }
-            assert_eq!(inforom.max_bytes(), GV100_VBIOS_CAPACITY);
-        }
+        let ordinary = PromSelection::select(0x13, 0, RuntimeVariant::PfMonolithic).unwrap();
+        let inforom =
+            PromSelection::select_for_inforom(0x13, 0, RuntimeVariant::PfMonolithic).unwrap();
+        assert!(ordinary.max_bytes() < GV100_VBIOS_CAPACITY);
+        assert!(ordinary.max_bytes() < 0x45000);
+        assert_eq!(inforom.max_bytes(), GV100_VBIOS_CAPACITY);
         assert!(PromSelection::select_for_inforom(0x16, 2, RuntimeVariant::PfMonolithic).is_err());
+        assert!(PromSelection::select_for_inforom(0x14, 0, RuntimeVariant::PfMonolithic).is_err());
     }
     #[test]
     fn chips_outside_the_recorded_hal_indexes_are_not_admitted() {

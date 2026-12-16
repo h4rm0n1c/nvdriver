@@ -2731,7 +2731,7 @@ pub struct GpuFacts {
     pub uuid: [u8; 16],
     /// Marketing GPU name populated from GSP-RM static config (NUL-terminated ASCII).
     pub gpu_name: [u8; 64],
-    /// Mounted block-filesystem InfoROM (`gpu::gp100_inforom`), read during Pascal/GV100
+    /// Mounted block-filesystem InfoROM (`gpu::gp100_inforom`), read during Pascal
     /// activation. The Tesla P100 PCIe 16 GB uses its existing magic scan; RI-bearing boards
     /// use the VBIOS descriptor locator. The object lives in a per-GPU kernel static; facts
     /// only hold the reference. `None` preserves the existing control answers.
@@ -3250,9 +3250,10 @@ impl GpuFacts {
             .filter(|_| self.is_gp100() && self.pci_device_id >> 16 == 0x15f8)
     }
     /// A mounted block-filesystem InfoROM, supplied by activation only after its
-    /// VBIOS RI location and JFFS header have both been validated.
+    /// Pascal VBIOS RI location and JFFS header have both been validated.
     pub fn block_fs_inforom(&self) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
-        self.gp100_inforom.filter(|ir| ir.found)
+        self.gp100_inforom
+            .filter(|ir| self.arch()[0] == 0x130 && ir.found)
     }
     /// The board's power policy envelope: VBIOS `PWR_POLICY` limits when captured,
     /// falling back to `nvml_ctrl::pwr_limits_for_board`.

@@ -319,6 +319,14 @@ mod tests {
     }
 
     #[test]
+    fn ri_mount_view_accepts_only_zero_based_descriptors() {
+        let mut descriptors = rom_descriptors::Descriptors::<8>::EMPTY;
+        assert!(descriptors.is_zero_based());
+        descriptors.image_base = 0x600;
+        assert!(!descriptors.is_zero_based());
+    }
+
+    #[test]
     fn nvgi_first_window_without_an_image_at_the_base_has_no_copy_base() {
         static WORDS: [(u32, u32); 3] = [IFR[0], IFR[1], IFR[2]];
         let mut io = View {

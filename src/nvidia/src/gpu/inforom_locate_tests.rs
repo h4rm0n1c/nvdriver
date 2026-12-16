@@ -304,3 +304,14 @@ fn the_translation_masks_the_register_field_and_wraps() {
     };
     assert_eq!(high.flash_offset(0xa00), Ok(0));
 }
+
+#[test]
+fn pascal_mount_refuses_when_stock_e208_offset_is_misaligned() {
+    let location = Location {
+        record: 0x38000,
+        offset: 0x39600,
+        size: 0x8000,
+    };
+    assert_eq!(location.flash_offset(ifr_prefix(0x401)), Err(MISALIGNED));
+    assert_eq!(location.flash_offset(ifr_prefix(0xa01)), Ok(0x3a000));
+}

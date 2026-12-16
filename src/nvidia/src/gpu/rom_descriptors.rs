@@ -31,6 +31,11 @@ impl<const N: usize> Descriptors<N> {
     pub fn entries(&self) -> &[Descriptor] {
         &self.entries[..self.count]
     }
+
+    /// Whether descriptor offsets are already relative to the default PROM window.
+    pub const fn is_zero_based(&self) -> bool {
+        self.image_base == 0
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

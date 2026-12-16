@@ -13725,10 +13725,11 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
     );
 
     // Unmounted Pascal, GV100 and GP102 keep the old answers. A validated RI mount
-    // supplies the block-FS answers on Pascal/GV100.
+    // supplies the block-FS answers on Pascal only; a manually supplied GV100 reference
+    // must not change its previous dispatch behavior.
     for (boot0, pci, uses_ri) in [
         (0x1300_00a1, 0x15f7_10de, true),
-        (0x1400_00a1, 0x1db5_10de, true),
+        (0x1400_00a1, 0x1db5_10de, false),
         (0x1320_00a1, 0x1b06_10de, false),
     ] {
         let before = answers(&mut Gp100Subdevice::with_chip(boot0, pci));
@@ -13743,6 +13744,15 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
                 object(&mut Gp100Subdevice::with_chip(boot0, pci), b"ECC").1,
                 5
             );
+            if boot0 == 0x1400_00a1 {
+                let mut injected = Gp100Subdevice::with_chip(boot0, pci);
+                injected.facts().gp100_inforom = Some(gp100_test_inforom());
+                assert_eq!(
+                    answers(&mut injected),
+                    before,
+                    "GV100 dispatch remains unchanged"
+                );
+            }
         }
     }
 }
