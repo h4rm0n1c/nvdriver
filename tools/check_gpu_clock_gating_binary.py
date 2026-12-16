@@ -1,29 +1,32 @@
 #!/usr/bin/env python3
-"""Run the original GV100 clock-gating table loaders and write an oracle.
+"""Run the original GV100 or GM200 clock-gating loaders and generate data/oracles.
 
 Executed original code: the Graphics routine _nv033505rm that the Graphics
 PreInitLocked body _nv033667rm calls, the Graphics functions it reaches at
 +d10 (_nv033245rm), +1478 (_nv033738rm) and +1480 (_nv033764rm), the table
 loaders _nv030976rm and _nv030310rm, the GPU-object loader at GPU+5c8
-(_nv030977rm), and the GPU-object functions they call at +740 (_nv030423rm
-with _nv030556rm), +748 (_nv030728rm with _nv030732rm), +750 (_nv030519rm),
-+758 (_nv030891rm), +760 (_nv030902rm) and +768 (_nv030894rm). The function
-pointers are stored by the original binders: _nv005980rm and _nv005982rm for
-the GPU object, _nv005887rm, _nv005888rm and _nv005890rm for Graphics, chip HAL
-0x23 and RM HAL 2. The tables are read by the original instructions from the
-object's .data and .rodata images with their relocations applied.
+(_nv030977rm), and the GPU table lookups selected by the original binders.
+GV100 HAL 0x23 selects +740 (_nv030423rm with _nv030556rm), +748
+(_nv030728rm with _nv030732rm), +750 (_nv030519rm), +758 (_nv030891rm),
++760 (_nv030902rm) and +768 (_nv030894rm). GM200 HAL 0x1a selects +740
+(_nv030418rm), +748 (_nv030723rm), +750 (_nv030517rm), +758 (_nv030890rm),
++760 (_nv030901rm) and +768 (_nv030894rm). The binders are _nv005980rm and
+_nv005982rm for the GPU object, and _nv005887rm, _nv005888rm and _nv005890rm
+for Graphics. The tables are read from the original object's .data and .rodata
+images with relocations applied.
 
 Fixture-supplied services: register read _nv053907rm and write _nv053912rm,
 the feature query _nv031034rm and record _nv031133rm, the Graphics lookup
 _nv000333rm with the function at +40 of the vtable of its +17a8 object, the
 routines _nv042890rm, _nv042924rm and _nv042925rm, the functions at +118 and
 +178 of the object at +11d8 of the GPU+22c8 object, and the Graphics functions
-at +c78 (GV100 _nv032989rm) and +1038 (GV100 _nv031785rm). No hardware is
-involved.
+at +c78 (_nv032989rm) and +1038 (_nv031785rm). No hardware is involved.
 
-The same data is compared with the Rust constants in
-src/nvidia/src/gpu/clock_gating_tables.rs; --write-tables regenerates them.
+The selected data is compared with the corresponding Rust table constants;
+--write-tables regenerates them. GM200's --write-vectors output pins the stock
+loader oracle for a test-only data comparison and does not enable GM200 loaders.
 """
+import argparse
 import bisect
 from _binary_path import resolve_580_binary
 import hashlib
@@ -41,9 +44,20 @@ from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RAX, UC_
                                UC_X86_REG_RSI, UC_X86_REG_RSP)
 
 ROOT = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--chip-hal", type=lambda value: int(value, 0), default=0x23,
+                    choices=(0x1a, 0x23), help="chip HAL: GM200 (0x1a) or GV100 (0x23)")
+parser.add_argument("--check", action="store_true", help="compare generated outputs without writing")
+parser.add_argument("--write-tables", action="store_true", help="regenerate the selected Rust tables")
+parser.add_argument("--write-vectors", action="store_true", help="pin the GM200 loader vectors")
+args = parser.parse_args()
+CHIP_HAL = args.chip_hal
 ORIGINAL = resolve_580_binary()
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
-TABLES = ROOT / "src/nvidia/src/gpu/clock_gating_tables.rs"
+TABLES = ROOT / ("src/nvidia/src/gpu/clock_gating_tables.rs" if CHIP_HAL == 0x23 else
+                 "src/nvidia/src/gpu/clock_gating_gm200_tables.rs")
+CHIP_NAME = "GV100" if CHIP_HAL == 0x23 else "GM200"
+VECTOR_FILE = ROOT / "src/nvidia/src/gpu/clock_gating_gm200_vectors.txt" if CHIP_HAL == 0x1a else None
 TEXT, SDATA, DATA, STACK, STOP, RODATA = (0x10000000, 0x20000000, 0x30000000, 0x40000000,
                                           0x50000000, 0x60000000)
 (GPU, GR, CHIP, RM, OWNER, CHILD, CONTEXT, KGR, REGISTERS, VTABLE) = (
@@ -53,26 +67,40 @@ TEXT, SDATA, DATA, STACK, STOP, RODATA = (0x10000000, 0x20000000, 0x30000000, 0x
     STOP + 0x100, STOP + 0x110, STOP + 0x200, STOP + 0x210, STOP + 0x220, STOP + 0x230,
     STOP + 0x240)
 # Section offsets of the descriptor arrays the three lookups walk, and lengths.
-BLCG_AT, BLCG_COUNT = 0x46c40, 0x15  # _nv030423rm
-SLCG_AT, SLCG_COUNT = 0x47720, 0x1e  # _nv030728rm
-ENGINES_AT, ENGINES_COUNT = 0x4ce0f00, 0x12  # _nv030519rm, .rodata
+if CHIP_HAL == 0x23:
+    BLCG_AT, BLCG_COUNT = 0x46c40, 0x15  # _nv030423rm
+    SLCG_AT, SLCG_COUNT = 0x47720, 0x1e  # _nv030728rm
+    ENGINES_AT, ENGINES_COUNT = 0x4ce0f00, 0x12  # _nv030519rm, .rodata
+    BLCG_GHIDRA, SLCG_GHIDRA, ENGINES_GHIDRA = 0, 0, 0
+else:
+    # Section-relative positions of GM200's binder-selected data at HAL 0x1a.
+    BLCG_AT, BLCG_COUNT = 0x42000, 0x13  # _nv030418rm, GPU+740
+    SLCG_AT, SLCG_COUNT = 0x43940, 0x17  # _nv030723rm, GPU+748
+    ENGINES_AT, ENGINES_COUNT = 0x4ce0dc0, 0x12  # _nv030517rm, GPU+750
 # The binders only store pointers, so the functions they select are listed.
+TABLE_LOOKUPS = ("_nv030423rm", "_nv030728rm", "_nv030519rm", "_nv030891rm",
+                 "_nv030902rm") if CHIP_HAL == 0x23 else (
+                     "_nv030418rm", "_nv030723rm", "_nv030517rm", "_nv030890rm",
+                     "_nv030901rm")
+TABLE_HELPERS = ("_nv030556rm", "_nv030732rm")
 ROOTS = ("_nv033505rm", "_nv005980rm", "_nv005982rm", "_nv005887rm", "_nv005888rm",
-         "_nv005890rm",
-         "_nv033245rm", "_nv033738rm", "_nv033764rm", "_nv030977rm", "_nv030976rm",
-         "_nv030310rm", "_nv030423rm", "_nv030728rm", "_nv030519rm", "_nv030891rm",
-         "_nv030902rm", "_nv030894rm")
+         "_nv005890rm", "_nv033245rm", "_nv033738rm", "_nv033764rm", "_nv030977rm",
+         "_nv030976rm", "_nv030310rm", *TABLE_LOOKUPS, *TABLE_HELPERS, "_nv030894rm")
 HOOKED = ("_nv053907rm", "_nv053912rm", "_nv031034rm", "_nv031133rm", "_nv000333rm",
           "_nv042890rm", "_nv042924rm", "_nv042925rm")
-GPU_SLOTS = {0x5c8: "_nv030977rm", 0x740: "_nv030423rm", 0x748: "_nv030728rm",
-             0x750: "_nv030519rm", 0x758: "_nv030891rm", 0x760: "_nv030902rm",
-             0x768: "_nv030894rm"}
+GPU_SLOTS = ({0x5c8: "_nv030977rm", 0x740: "_nv030423rm", 0x748: "_nv030728rm",
+              0x750: "_nv030519rm", 0x758: "_nv030891rm", 0x760: "_nv030902rm",
+              0x768: "_nv030894rm"} if CHIP_HAL == 0x23 else
+             {0x5c8: "_nv030977rm", 0x740: "_nv030418rm", 0x748: "_nv030723rm",
+              0x750: "_nv030517rm", 0x758: "_nv030890rm", 0x760: "_nv030901rm",
+              0x768: "_nv030894rm"})
 GR_SLOTS = {0xd10: "_nv033245rm", 0x1478: "_nv033738rm", 0x1480: "_nv033764rm",
             0xc78: "_nv032989rm", 0x1038: "_nv031785rm"}
 
 assert hashlib.sha256(ORIGINAL.read_bytes()).hexdigest() == DIGEST
-bindings = json.loads((ROOT / "reports/gv100-engine-hal-bindings.json").read_text())
-assert bindings["original_sha256"] == DIGEST
+if CHIP_HAL == 0x23:
+    bindings = json.loads((ROOT / "reports/gv100-engine-hal-bindings.json").read_text())
+    assert bindings["original_sha256"] == DIGEST
 
 with ORIGINAL.open("rb") as stream:
     elf = ELFFile(stream)
@@ -121,7 +149,10 @@ table_bytes = (bytes(data[BLCG_AT:BLCG_AT + 24 * BLCG_COUNT])
                           for tables in (BLCG, SLCG) for _id, rows, _at in tables for row in rows))
 TABLE_DIGEST = hashlib.sha256(table_bytes).hexdigest()
 # Descriptor arrays as stored (pointers unrelocated), engine pairs, then entries.
-assert TABLE_DIGEST == "29abc8da7db58c5d000e11a2eb65a3acab6b5054792ac6a8e0fbfa6d33dcf072"
+if CHIP_HAL == 0x23:
+    assert TABLE_DIGEST == "29abc8da7db58c5d000e11a2eb65a3acab6b5054792ac6a8e0fbfa6d33dcf072"
+else:
+    assert TABLE_DIGEST == "b6c795d15cdd35d3b3ed6d6def41c34773275f923682cad36e21cb96d3f48bd0"
 
 
 def rust_tables():
@@ -131,31 +162,34 @@ def rust_tables():
                 "            (" + ", ".join(f"{word:#x}" for word in row) + "),\n"
                 for row in entries) + "        ],\n    ),\n"
             for ident, entries, _at in tables)
+    table_type = ("use super::clock_gating_tables::Table;\n\n" if CHIP_HAL == 0x1a else
+                  "/// A table identifier and its entries.\npub type Table<E> = (u32, &'static [E]);\n\n")
     return (
-        "//! Clock-gating tables of the GV100 GPU object, copied from the .data and\n"
+        f"//! Clock-gating tables of the {'GV100' if CHIP_HAL == 0x23 else 'GM200'} GPU object, copied from the .data and\n"
         "//! .rodata of the original object by tools/check_gpu_clock_gating_binary.py\n"
         "//! (--write-tables). The same tool compares every number below with the\n"
         "//! object on each run. Do not edit by hand.\n\n"
-        "/// A table identifier and its entries.\n"
-        "pub type Table<E> = (u32, &'static [E]);\n\n"
-        f"/// The {BLCG_COUNT:#x} descriptors _nv030423rm (GPU+740) searches: table identifier, then\n"
+        + table_type
+        + f"/// The {BLCG_COUNT:#x} descriptors {'_nv030423rm' if CHIP_HAL == 0x23 else '_nv030418rm'} (GPU+740) searches: table identifier, then\n"
         "/// (register, value) pairs.\n"
         "#[rustfmt::skip]\n"
         "pub const BLCG: &[Table<(u32, u32)>] = &[\n" + rows(BLCG) + "];\n\n"
-        f"/// The {SLCG_COUNT:#x} descriptors _nv030728rm (GPU+748) searches: table identifier, then\n"
+        f"/// The {SLCG_COUNT:#x} descriptors {'_nv030728rm' if CHIP_HAL == 0x23 else '_nv030723rm'} (GPU+748) searches: table identifier, then\n"
         "/// (register, first value, second value) triples.\n"
         "#[rustfmt::skip]\n"
         "pub const SLCG: &[Table<(u32, u32, u32)>] = &[\n" + rows(SLCG) + "];\n\n"
-        f"/// The {ENGINES_COUNT:#x} (table identifier, engine descriptor) pairs _nv030519rm (GPU+750)\n"
+        f"/// The {ENGINES_COUNT:#x} (table identifier, engine descriptor) pairs {'_nv030519rm' if CHIP_HAL == 0x23 else '_nv030517rm'} (GPU+750)\n"
         "/// searches.\n"
         "#[rustfmt::skip]\n"
         "pub const ENGINE_DESCRIPTORS: &[(u32, u32)] = &[\n" + "".join(
             f"    ({ident:#x}, {descriptor:#x}),\n" for ident, descriptor in ENGINES) + "];\n")
 
 
-if "--write-tables" in sys.argv:
+if args.write_tables:
+    if args.check:
+        parser.error("--check and --write-tables cannot be combined")
     TABLES.write_text(rust_tables())
-source = TABLES.read_text()
+source = TABLES.read_text() if TABLES.exists() else ""
 for name, expected in (
         ("BLCG", [w for ident, rows, _at in BLCG for w in (ident, *itertools.chain(*rows))]),
         ("SLCG", [w for ident, rows, _at in SLCG for w in (ident, *itertools.chain(*rows))]),
@@ -164,7 +198,10 @@ for name, expected in (
     found = [int(word.replace("_", ""), 16) for word in re.findall(r"0x[0-9a-f_]+", block)]
     assert found == expected, f"{TABLES} {name} differs from the original object"
 # The nesting must match too, so the full text is compared as generated.
-assert source == rust_tables(), f"{TABLES} is not the generated text"
+if args.check:
+    assert source == rust_tables(), f"{TABLES} is not the generated text"
+elif source and source != rust_tables():
+    assert source == rust_tables(), f"{TABLES} is not the generated text; run with --write-tables"
 
 # Relocate the executed code. Data references go to the section images below.
 offsets = [entry[0] for entry in relocations]
@@ -315,7 +352,7 @@ def pointer(address):
     return struct.unpack("<Q", cpu.mem_read(address, 8))[0]
 
 
-cpu.mem_write(CHIP + 0x10, struct.pack("<H", 0x23))
+cpu.mem_write(CHIP + 0x10, struct.pack("<H", CHIP_HAL))
 cpu.mem_write(RM + 0x10, struct.pack("<H", 2))
 q(GPU + 0x80, CHIP)
 q(GPU + 0x88, RM)
@@ -421,12 +458,15 @@ if transcript.exists():
             in (line.split() for line in lines)] == PHYSICAL
 # Writes through the Graphics register object appear as plain BAR0 writes. The
 # GPU+22c8 object is present: without it the original faults on table 0x400002.
-observed = run("gr_clock_gating", owner=1, gr_160c=1, c78=1, reads=(0x1fecdff1,))
-assert [("w" + entry[1:]) if entry[0] == "g" else entry for entry in observed
-        if entry[0] in "rwg"] == PHYSICAL, observed
+if CHIP_HAL == 0x23:
+    observed = run("gr_clock_gating", owner=1, gr_160c=1, c78=1, reads=(0x1fecdff1,))
+    assert [("w" + entry[1:]) if entry[0] == "g" else entry for entry in observed
+            if entry[0] in "rwg"] == PHYSICAL, observed
 
 IDENTS = sorted({ident for ident, _rows, _at in BLCG + SLCG} | {0x999000, 0x400004, 0x3fffff})
-KEY = (0x400000, 0x400002, 0x9a0000, 0x240000, 0x13b000, 0x100000, 0x999000)
+KEY = ((0x400000, 0x400002, 0x9a0000, 0x240000, 0x13b000, 0x100000, 0x999000)
+       if CHIP_HAL == 0x23 else
+       (0x400000, 0x400002, 0x1b0000, 0x1c8000, 0x13b000, 0x100000, 0x999000))
 OWNERS = ((0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1))  # owner, child, byte 183 or 184
 STATES = (0, 1, 2, 0x101)
 
@@ -484,15 +524,31 @@ table_rows = [f"T;{kind};{ident:x};" + " ".join(f"{word:x}" for row in entries f
               for kind, tables in (("B", BLCG), ("S", SLCG)) for ident, entries, _at in tables]
 table_rows += [f"T;E;{ident:x};{descriptor:x}" for ident, descriptor in ENGINES]
 oracle = "\n".join(table_rows + rows) + "\n"
-(out / "original-clock-gating.txt").write_text(oracle)
+oracle_path = out / ("original-clock-gating.txt" if CHIP_HAL == 0x23 else
+                     f"original-clock-gating-{CHIP_NAME.lower()}.txt")
+oracle_path.write_text(oracle)
+if args.write_vectors:
+    if VECTOR_FILE is None:
+        parser.error("--write-vectors is only supported for GM200")
+    if args.check:
+        parser.error("--check and --write-vectors cannot be combined")
+    VECTOR_FILE.write_text(
+        "// Generated by tools/check_gpu_clock_gating_binary.py --chip-hal 0x1a --write-vectors; do not edit.\n"
+        + oracle)
+if args.check and VECTOR_FILE is not None:
+    generated_vectors = (
+        "// Generated by tools/check_gpu_clock_gating_binary.py --chip-hal 0x1a --write-vectors; do not edit.\n"
+        + oracle)
+    assert VECTOR_FILE.read_text() == generated_vectors, f"{VECTOR_FILE} differs from the stock loader oracle"
 report = {
-    "original_sha256": DIGEST, "chip_hal": "0x23", "rm_hal": 2, "executed": sorted(executed),
+    "original_sha256": DIGEST, "chip_hal": f"{CHIP_HAL:#x}", "rm_hal": 2,
+    "chip": CHIP_NAME, "executed": sorted(executed),
     "fixture_supplied": list(HOOKED) + [
         "function at +40 of the vtable of the +17a8 object of the Graphics object "
         "_nv000333rm returns (register, value)",
         "functions at +118 and +178 of the +11d8 object of the GPU+22c8 object",
-        "Graphics function at +c78 (GV100 _nv032989rm)",
-        "Graphics function at +1038 (GV100 _nv031785rm)"],
+        f"Graphics function at +c78 ({CHIP_NAME} _nv032989rm)",
+        f"Graphics function at +1038 ({CHIP_NAME} _nv031785rm)"],
     "bindings": bound,
     "tables": {"blcg_descriptors": f".data+{BLCG_AT:#x} x {BLCG_COUNT}",
                "slcg_descriptors": f".data+{SLCG_AT:#x} x {SLCG_COUNT}",
@@ -502,13 +558,16 @@ report = {
                "rust_constants": str(TABLES.relative_to(ROOT)),
                "rust_constants_sha256": hashlib.sha256(source.encode()).hexdigest()},
     "cases": len(rows), "cases_by_entry": counts, "table_rows": len(table_rows),
-    "oracle": "target/gpu-stage/original-clock-gating.txt",
+    "oracle": str(oracle_path.relative_to(ROOT)),
     "oracle_sha256": hashlib.sha256(oracle.encode()).hexdigest(),
-    "physical_sequence_reproduced": PHYSICAL,
-    "scope": "Original GV100 clock-gating table loaders with the binder-selected function "
+    "physical_sequence_reproduced": PHYSICAL if CHIP_HAL == 0x23 else None,
+    "scope": f"Original {CHIP_NAME} clock-gating table loaders with the binder-selected function "
              "tables and the object's own table data. Register values, the feature state, "
              "the Graphics register object, the GPU+22c8 object's functions and the two "
              "Graphics functions are fixture-supplied; no hardware executed."}
-(ROOT / "reports/gpu-clock-gating-original.json").write_text(json.dumps(report, indent=1) + "\n")
+report_path = ROOT / ("reports/gpu-clock-gating-original.json" if CHIP_HAL == 0x23 else
+                      f"reports/gpu-clock-gating-{CHIP_NAME.lower()}-original.json")
+if not args.check:
+    report_path.write_text(json.dumps(report, indent=1) + "\n")
 print(f"{len(rows)} original clock-gating cases {counts}; {len(table_rows)} table rows; "
       f"executed {len(executed)} functions")

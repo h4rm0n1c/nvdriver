@@ -59,6 +59,10 @@ optional_step() {
     fi
 }
 STOCK_KMODS_DIR=${NV_RS_STOCK_KMODS_DIR:-target/stock-580-kmods}
+ORACLE_PYTHON=${REA_PYTHON:-python3}
+if [ "$ORACLE_PYTHON" = "python3" ] && [ -x "$HOME/.local/opt/rea-python/bin/python" ]; then
+    ORACLE_PYTHON="$HOME/.local/opt/rea-python/bin/python"
+fi
 if [ -f "$STOCK_KMODS_DIR/nvidia/nv-kernel.o_binary" ]; then
     step parity_ledger_strict python3 tools/build_parity_ledger.py --strict --check || exit "$rc"
 else
@@ -67,6 +71,8 @@ fi
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
+step gpu_clock_gating_gv100 "$ORACLE_PYTHON" tools/check_gpu_clock_gating_binary.py --chip-hal 0x23 --check
+step gpu_clock_gating_gm200 "$ORACLE_PYTHON" tools/check_gpu_clock_gating_binary.py --chip-hal 0x1a --check
 step dev_health_module_state python3 tests/offline/test_dev_health_module_state.py
 step generation_integration env NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
