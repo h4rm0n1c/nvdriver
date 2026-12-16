@@ -3553,7 +3553,12 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
         let hsz = u32::from(prom_u8(&mut rd32, ptr + 1));
         let esz = u32::from(prom_u8(&mut rd32, ptr + 2));
         let ecnt = u32::from(prom_u8(&mut rd32, ptr + 3));
-        if ver < 0x20 || hsz < 4 || esz < 13 || ecnt == 0 || ecnt > 32 {
+        if ver != 0x20
+            || !crate::gpu::rom_bit::BitPowerSensorTable::supports_v10_v20_header(
+                ver, hsz as u8, esz as u8, ecnt as u8,
+            )
+            || ecnt == 0
+        {
             return None;
         }
 

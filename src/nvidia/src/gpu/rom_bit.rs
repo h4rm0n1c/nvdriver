@@ -322,6 +322,93 @@ pub struct BitPerfPtrs {
     pub power_capping_ptr: u32,
 }
 
+/// Checked zero-copy view of a BIT `P` power-sensor table (`_nv000252rm`).
+///
+/// The table header is `version, header_size, entry_size, entry_count`; this order differs
+/// from DCB's GPIO header. This view covers the observed stock `0x10` and `0x20` layouts.
+/// Their minimum entry sizes are 11 and 13 bytes respectively, and both decoders cap the
+/// entry count at 32. Stock has a separate `0x30` decoder that is not modeled here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitPowerSensorTable<'a> {
+    pub version: u8,
+    pub header_size: u8,
+    pub entry_size: u8,
+    pub entry_count: u8,
+    entries: &'a [u8],
+}
+
+impl<'a> BitPowerSensorTable<'a> {
+    /// Whether a v1.0 or v2.0 sensor-table header passes stock's size and count gates.
+    pub const fn supports_v10_v20_header(
+        version: u8,
+        header_size: u8,
+        entry_size: u8,
+        entry_count: u8,
+    ) -> bool {
+        let minimum_entry_size = match version {
+            0x10 => 11,
+            0x20 => 13,
+            _ => return false,
+        };
+        header_size >= 4 && entry_size >= minimum_entry_size && entry_count <= 32
+    }
+
+    /// Return one full entry, or `None` when `index` is outside the advertised count.
+    pub fn entry(&self, index: usize) -> Option<&'a [u8]> {
+        if index >= usize::from(self.entry_count) {
+            return None;
+        }
+        let start = index.checked_mul(usize::from(self.entry_size))?;
+        let end = start.checked_add(usize::from(self.entry_size))?;
+        self.entries.get(start..end)
+    }
+}
+
+/// Parse the header and bounds of a BIT `P` power-sensor table.
+///
+/// Stock `_nv000252rm` selects `_nv013042rm` for `0x10` and `_nv013043rm` for `0x20`;
+/// it selects a separate decoder for `0x30`, which this view does not model. The v1.0/v2.0
+/// decoders require header sizes of at least four bytes, entry sizes of at least 11 / 13 bytes
+/// respectively, and at most 32 entries. This view retains complete entries without
+/// interpreting their sensor-specific fields.
+pub fn parse_bit_power_sensor_table(
+    data: &[u8],
+    offset: u32,
+) -> Result<BitPowerSensorTable<'_>, NvStatus> {
+    let offset = offset as usize;
+    let header = data
+        .get(offset..offset.checked_add(4).ok_or(NvStatus(0x37))?)
+        .ok_or(NvStatus(0x37))?;
+    let version = header[0];
+    let header_size = header[1];
+    let entry_size = header[2];
+    let entry_count = header[3];
+    if !BitPowerSensorTable::supports_v10_v20_header(version, header_size, entry_size, entry_count)
+    {
+        return Err(NvStatus(0x40));
+    }
+    let table = table_slice(
+        data,
+        offset,
+        usize::from(header_size),
+        usize::from(entry_size),
+        usize::from(entry_count),
+    )
+    .ok_or(NvStatus(0x37))?;
+    let entries_start = usize::from(header_size);
+    let entries_end = table.len();
+    let entries = table
+        .get(entries_start..entries_end)
+        .ok_or(NvStatus(0x37))?;
+    Ok(BitPowerSensorTable {
+        version,
+        header_size,
+        entry_size,
+        entry_count,
+        entries,
+    })
+}
+
 /// Decoded BIT `'C'` (`0x43`) CLOCK token. The layout depends on the data version
 /// (`reports/bit-clock-token-rea/versions.md`). Field names are those of NVIDIA's public
 /// BIOS Information Table document; which fields exist, and where, is what stock 580.178.04
@@ -1590,5 +1677,46 @@ mod tests {
         let p = parse_bit_perf_ptrs(&data, &tok).unwrap();
         assert_eq!(p.thermal_table_ptr, 0x5000);
         assert_eq!(p.voltage_table_ptr, 0x4000);
+    }
+
+    #[test]
+    fn power_sensor_tables_accept_stock_versions_and_entry_sizes() {
+        for (version, entry_size) in [(0x10, 11), (0x10, 19), (0x20, 13), (0x20, 17), (0x20, 21)] {
+            let header_size = 5usize;
+            let count = 2usize;
+            let mut data = [0u8; 64];
+            let total_size = header_size + entry_size * count;
+            data[..4].copy_from_slice(&[version, header_size as u8, entry_size as u8, count as u8]);
+            data[header_size] = 0x5a;
+            data[header_size + entry_size] = 0xa5;
+            let table = parse_bit_power_sensor_table(&data[..total_size], 0).unwrap();
+            assert_eq!(table.version, version);
+            assert_eq!(table.header_size, header_size as u8);
+            assert_eq!(table.entry_size, entry_size as u8);
+            assert_eq!(table.entry_count, count as u8);
+            assert_eq!(table.entry(0).unwrap()[0], 0x5a);
+            assert_eq!(table.entry(1).unwrap()[0], 0xa5);
+            assert_eq!(table.entry(2), None);
+        }
+    }
+
+    #[test]
+    fn power_sensor_tables_refuse_stock_invalid_versions_sizes_counts_and_extents() {
+        let mut data = [0u8; 32];
+        data[..4].copy_from_slice(&[0x30, 4, 21, 1]);
+        assert_eq!(parse_bit_power_sensor_table(&data, 0), Err(NvStatus(0x40)));
+
+        data[..4].copy_from_slice(&[0x10, 4, 10, 1]);
+        assert_eq!(parse_bit_power_sensor_table(&data, 0), Err(NvStatus(0x40)));
+        data[..4].copy_from_slice(&[0x20, 4, 12, 1]);
+        assert_eq!(parse_bit_power_sensor_table(&data, 0), Err(NvStatus(0x40)));
+        data[..4].copy_from_slice(&[0x20, 4, 13, 33]);
+        assert_eq!(parse_bit_power_sensor_table(&data, 0), Err(NvStatus(0x40)));
+        data[..4].copy_from_slice(&[0x20, 4, 21, 2]);
+        assert_eq!(parse_bit_power_sensor_table(&data, 0), Err(NvStatus(0x37)));
+        assert_eq!(
+            parse_bit_power_sensor_table(&data, u32::MAX),
+            Err(NvStatus(0x37))
+        );
     }
 }
