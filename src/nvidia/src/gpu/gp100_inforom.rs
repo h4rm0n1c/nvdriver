@@ -58,9 +58,10 @@ pub struct ObjectVersion {
 }
 
 /// What the GP100 InfoROM gives `nvidia-smi`: the IMG and OBD objects and the
-/// header versions of every object. `PartialEq` is written out so that comparing two
-/// (inside `GpuFacts`) never becomes a `memcmp`/`bcmp` call in the kernel object.
-#[derive(Clone, Copy, Debug, Eq)]
+/// header versions of every object, plus a compact copy of the PBL response. Its PBL
+/// storage adds about 1 KiB, so do not copy this snapshot by value. `PartialEq` is written out so comparing
+/// two (inside `GpuFacts`) never becomes a `memcmp`/`bcmp` call in the kernel object.
+#[derive(Debug, Eq)]
 pub struct Gp100InfoRom {
     /// The file system was found.
     pub found: bool,
@@ -77,16 +78,12 @@ pub struct Gp100InfoRom {
     pub obd_valid: bool,
     pub versions: [ObjectVersion; MAX_OBJECTS],
     pub version_count: u8,
-    /// Parsed PBL fields needed by stock `_nv057676rm`. The arrays are updated in
-    /// place from the shared PBL parser, so no second parser or large stack temporary is
-    /// needed during the RI mount.
+    /// Parsed 16-byte PBL reply records: ECC-on low word, ECC-off low word, RBC and
+    /// timestamp. The byte buffer is filled by the shared parser and cleared with
+    /// `le::idx::zero`, avoiding typed-array fills that LLVM can turn into `memset`.
     pub pbl_valid: bool,
     pub pbl_count: u8,
-    pub pbl_ecc_on_pfns: [u32; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
-    pub pbl_ecc_off_pfns: [u32; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
-    pub pbl_sources: [u8; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
-    pub pbl_rbc: [u32; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
-    pub pbl_timestamps: [u32; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
+    pub pbl_entries: [u8; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES * 16],
 }
 
 impl Gp100InfoRom {
@@ -106,11 +103,7 @@ impl Gp100InfoRom {
         version_count: 0,
         pbl_valid: false,
         pbl_count: 0,
-        pbl_ecc_on_pfns: [0; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
-        pbl_ecc_off_pfns: [0; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
-        pbl_sources: [0; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
-        pbl_rbc: [0; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
-        pbl_timestamps: [0; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES],
+        pbl_entries: [0; crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES * 16],
     };
 
     /// The IMG object, if it was read intact.
@@ -141,14 +134,10 @@ impl Gp100InfoRom {
     /// empty list is valid; malformed objects clear validity so RM keeps its previous reply.
     pub fn parse_pbl_object(&mut self, raw: &[u8]) -> bool {
         self.clear_pbl();
-        match crate::gpu::vbios_devinit::parse_inforom_pbl_reply_with_checksum(
+        match crate::gpu::vbios_devinit::parse_inforom_pbl_response_with_checksum(
             raw,
             false,
-            &mut self.pbl_ecc_on_pfns,
-            &mut self.pbl_ecc_off_pfns,
-            &mut self.pbl_sources,
-            Some(&mut self.pbl_rbc),
-            Some(&mut self.pbl_timestamps),
+            &mut self.pbl_entries,
         ) {
             Ok((_, count)) => {
                 self.pbl_count = count as u8;
@@ -162,17 +151,7 @@ impl Gp100InfoRom {
     fn clear_pbl(&mut self) {
         self.pbl_valid = false;
         self.pbl_count = 0;
-        // Keep these stores explicit: without black_box LLVM combines the array writes into
-        // a `memset`, which the kernel-object gate rejects.
-        let mut i = 0usize;
-        while i < crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES {
-            self.pbl_ecc_on_pfns[i] = core::hint::black_box(0);
-            self.pbl_ecc_off_pfns[i] = core::hint::black_box(0);
-            self.pbl_sources[i] = core::hint::black_box(0);
-            self.pbl_rbc[i] = core::hint::black_box(0);
-            self.pbl_timestamps[i] = core::hint::black_box(0);
-            i += 1;
-        }
+        crate::le::idx::zero(&mut self.pbl_entries);
     }
 
     /// Writes the IMG version string (15 characters, as nvidia-smi prints it as "Image
@@ -216,16 +195,6 @@ use crate::le::idx::eq as same_bytes;
 
 impl PartialEq for Gp100InfoRom {
     fn eq(&self, other: &Self) -> bool {
-        let mut pbl_eq = true;
-        let mut i = 0usize;
-        while i < crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES {
-            pbl_eq &= self.pbl_ecc_on_pfns[i] == other.pbl_ecc_on_pfns[i]
-                && self.pbl_ecc_off_pfns[i] == other.pbl_ecc_off_pfns[i]
-                && self.pbl_sources[i] == other.pbl_sources[i]
-                && self.pbl_rbc[i] == other.pbl_rbc[i]
-                && self.pbl_timestamps[i] == other.pbl_timestamps[i];
-            i += 1;
-        }
         self.found == other.found
             && self.area == other.area
             && self.area_size == other.area_size
@@ -234,7 +203,7 @@ impl PartialEq for Gp100InfoRom {
             && self.version_count == other.version_count
             && self.pbl_valid == other.pbl_valid
             && self.pbl_count == other.pbl_count
-            && pbl_eq
+            && same_bytes(&self.pbl_entries, &other.pbl_entries)
             && self
                 .versions
                 .iter()
@@ -655,6 +624,31 @@ pub fn read_at_into(
     true
 }
 
+/// Reads the located block-FS metadata and PBL using one PROM reader and one validated
+/// JFFS area. A complete PBL is parsed into `out`; an absent or malformed PBL leaves
+/// its validity clear while a valid filesystem mount still succeeds.
+#[inline(never)]
+pub fn read_at_and_pbl_into(
+    rd32: impl FnMut(u64) -> u32,
+    area: u32,
+    size: u32,
+    out: &mut Gp100InfoRom,
+    pbl_buf: &mut [u8; 1536],
+) -> bool {
+    out.clear();
+    let mut prom = Prom { rd32 };
+    if prom.validate_area(area, size).is_none()
+        || read_area_validated(&mut prom, area, size, out).is_none()
+    {
+        out.clear();
+        return false;
+    }
+    if let Some(len) = read_pbl_area_into(&mut prom, area, size, pbl_buf) {
+        out.parse_pbl_object(&pbl_buf[..len]);
+    }
+    true
+}
+
 /// [`read_into`] without the final clear: `None` when the area is not found or a
 /// read fails. `Some(false)` from `assemble` is a complete but invalid object, and
 /// the read goes on after it.
@@ -670,6 +664,15 @@ fn read_area_at<F: FnMut(u64) -> u32>(
     out: &mut Gp100InfoRom,
 ) -> Option<()> {
     prom.validate_area(base, size)?;
+    read_area_validated(prom, base, size, out)
+}
+
+fn read_area_validated<F: FnMut(u64) -> u32>(
+    prom: &mut Prom<F>,
+    base: u32,
+    size: u32,
+    out: &mut Gp100InfoRom,
+) -> Option<()> {
     out.found = true;
     out.area = base;
     out.area_size = size;
@@ -1061,5 +1064,50 @@ mod tests {
         );
         assert_eq!(sgot, Some(1292));
         assert_eq!(&sbuf[..1292], &pbl[..]);
+
+        // The Pascal RI mount validates this area once, then reuses the same PROM reader
+        // to reassemble and parse PBL instead of injecting a prebuilt snapshot.
+        let mut mounted = Gp100InfoRom::EMPTY;
+        let mut mount_buf = [0u8; 1536];
+        let mounted_ok = read_at_and_pbl_into(
+            |addr| {
+                let at = (addr - PROM_BASE) as usize;
+                u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+            },
+            im.base as u32,
+            0x8000,
+            &mut mounted,
+            &mut mount_buf,
+        );
+        assert!(mounted_ok);
+        assert!(mounted.found && mounted.pbl_valid);
+        assert_eq!(mounted.pbl_count, 2);
+        assert_eq!(crate::le::idx::u32(&mounted.pbl_entries, 0), 0x12345);
+        assert_eq!(crate::le::idx::u32(&mounted.pbl_entries, 16), 0x34567);
+    }
+
+    #[test]
+    fn legacy_pbl_parser_keeps_accepting_short_v201_prom_object() {
+        // inforom_spi's flat-PROM scan historically accepted a short header-sized object,
+        // yielding the zero complete records available in it. Exact stock layout sizing
+        // applies only to the new mounted Pascal RM reply path.
+        let mut pbl = std::vec![0u8; 64];
+        pbl[..3].copy_from_slice(b"PBL");
+        pbl[3] = 2;
+        pbl[4] = 1;
+        pbl[5..7].copy_from_slice(&64u16.to_le_bytes());
+        pbl[9] = 1;
+        let (header, count) = crate::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
+            &pbl,
+            false,
+            &mut [0; 64],
+            &mut [0; 64],
+            &mut [0; 64],
+        )
+        .expect("legacy flat parser accepts short versioned object");
+        assert_eq!(
+            (header.version, header.subversion, header.size, count),
+            (2, 1, 64, 0)
+        );
     }
 }

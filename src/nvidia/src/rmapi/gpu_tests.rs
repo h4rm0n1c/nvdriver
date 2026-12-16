@@ -13657,6 +13657,21 @@ fn pbl_v3_object(count: u8) -> [u8; 1292] {
     raw
 }
 
+fn pbl_v2_object(subversion: u8) -> std::vec::Vec<u8> {
+    let size = if subversion == 0 { 1040 } else { 336 };
+    let mut raw = std::vec![0u8; size];
+    raw[0..3].copy_from_slice(b"PBL");
+    raw[3] = 2;
+    raw[4] = subversion;
+    raw[5..7].copy_from_slice(&(size as u16).to_le_bytes());
+    raw[8] = 12;
+    raw[9] = 1;
+    let off = if subversion == 0 { 523 } else { 171 };
+    raw[11..19].copy_from_slice(&0x0102_0304_0001_2345u64.to_le_bytes());
+    raw[off..off + 8].copy_from_slice(&0x89ab_cdef_8002_3456u64.to_le_bytes());
+    raw
+}
+
 fn mounted_pbl(raw: &[u8]) -> &'static crate::gpu::gp100_inforom::Gp100InfoRom {
     let mut ir = crate::gpu::gp100_inforom::Gp100InfoRom::EMPTY;
     ir.found = true;
@@ -13732,6 +13747,75 @@ fn pascal_offlined_pages_uses_mounted_pbl_and_preserves_old_fallback() {
     assert!(old_reply.iter().all(|&byte| byte == 0));
 }
 
+#[test]
+fn mounted_pbl_v3_two_entry_stride_and_pending_tail() {
+    let mut raw = pbl_v3_object(2);
+    raw[11..19].copy_from_slice(&0x0000_1111_0000_aaaa_u64.to_le_bytes());
+    raw[523..531].copy_from_slice(&0x1122_3344_8000_bbbbu64.to_le_bytes());
+    raw[19..27].copy_from_slice(&0x0000_2222_0000_cccc_u64.to_le_bytes());
+    raw[531..539].copy_from_slice(&0x5566_7788_2000_ddddu64.to_le_bytes());
+    raw[1035..1039].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    raw[1039..1043].copy_from_slice(&0x8765_4321u32.to_le_bytes());
+    let mounted = mounted_pbl(&raw);
+    assert!(mounted.pbl_valid);
+    let mut p40 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b38_10de);
+    p40.facts().gp100_inforom = Some(mounted);
+    let mut reply = std::vec![0xa5; 0x808];
+    assert_eq!(
+        p40.control(CMD_FB_GET_OFFLINED_PAGES, &mut reply),
+        status::OK.0
+    );
+    assert_eq!(word(&reply, 0), 0xaaaa);
+    assert_eq!(word(&reply, 8), 0xbbbb);
+    assert_eq!(word(&reply, 16), 0x1122_3344);
+    assert_eq!(word(&reply, 20), 4);
+    assert_eq!(word(&reply, 28), 0x1234_5678);
+    assert_eq!(word(&reply, 32), 0xcccc);
+    assert_eq!(word(&reply, 40), 0xdddd);
+    assert_eq!(word(&reply, 48), 0x5566_7788);
+    assert_eq!(word(&reply, 52), 1);
+    assert_eq!(word(&reply, 60), 0x8765_4321);
+    assert_eq!(word(&reply, 0x800), 2);
+    assert_eq!(&reply[0x806..0x808], &[0, 0]);
+}
+
+#[test]
+fn mounted_pbl_v2_versions_use_rbc_and_zero_timestamps() {
+    for subversion in [0, 1] {
+        let mounted = mounted_pbl(&pbl_v2_object(subversion));
+        assert!(mounted.pbl_valid, "v2.{subversion:02}");
+        let mut p40 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b38_10de);
+        p40.facts().gp100_inforom = Some(mounted);
+        let mut reply = std::vec![0xa5; 0x808];
+        assert_eq!(
+            p40.control(CMD_FB_GET_OFFLINED_PAGES, &mut reply),
+            status::OK.0
+        );
+        assert_eq!(word(&reply, 0), 0x0001_2345);
+        assert_eq!(word(&reply, 8), 0x0002_3456);
+        assert_eq!(word(&reply, 16), 0x89ab_cdef);
+        assert_eq!(word(&reply, 20), 4);
+        assert_eq!(word(&reply, 28), 0);
+        assert_eq!(word(&reply, 0x800), 1);
+    }
+}
+
+#[test]
+fn mounted_pbl_rejects_wrong_header_size_and_uses_old_answer() {
+    let mut raw = pbl_v3_object(1);
+    raw[5..7].copy_from_slice(&1040u16.to_le_bytes());
+    let mounted = mounted_pbl(&raw);
+    assert!(!mounted.pbl_valid);
+    let mut p40 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b38_10de);
+    p40.facts().gp100_inforom = Some(mounted);
+    let mut reply = std::vec![0xa5; 0x808];
+    assert_eq!(
+        p40.control(CMD_FB_GET_OFFLINED_PAGES, &mut reply),
+        status::OK.0
+    );
+    assert!(reply.iter().all(|&byte| byte == 0));
+}
+
 /// `0x2080013f`, `0x20800156` and `0x2080014b` on a Tesla P100 PCIe 16 GB: stock 580.178.04
 /// prints the board part number, serial number, InfoROM image version and "ECC Object 4.1"
 /// from the InfoROM, which sits in a flash file system on these cards [O]; master printed
@@ -13795,7 +13879,10 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
     assert_eq!(object(&mut p100, b"PWR").0, status::OBJECT_NOT_FOUND.0);
 
     // Without IMG and OBD, the file system still gives the object versions.
-    let mut partial = *gp100_test_inforom();
+    let mut partial = crate::gpu::gp100_inforom::Gp100InfoRom::EMPTY;
+    partial.found = true;
+    partial.versions = gp100_test_inforom().versions;
+    partial.version_count = gp100_test_inforom().version_count;
     partial.img_valid = false;
     partial.obd_valid = false;
     let partial: &'static _ = Box::leak(Box::new(partial));

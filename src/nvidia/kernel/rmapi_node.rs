@@ -2637,7 +2637,7 @@ static mut RI_INFOROM_DESCRIPTORS: nv_rs_core::gpu::rom_descriptors::Descriptors
 const GP100_INFOROM_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_INFOROM_SLOTS] =
-    [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY; GP100_INFOROM_SLOTS];
+    [const { nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY }; GP100_INFOROM_SLOTS];
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
 
@@ -2798,24 +2798,16 @@ unsafe fn mount_ri_block_fs(
     {
         return false;
     }
+    let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
     let rd32 = |addr: u64| regs.read32(addr as u32).unwrap_or(0xbad0_0000);
-    if !nv_rs_core::gpu::gp100_inforom::read_at_into(
+    if !nv_rs_core::gpu::gp100_inforom::read_at_and_pbl_into(
         rd32,
         location.offset,
         location.size,
         out,
-    ) {
-        return false;
-    }
-    let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
-    let rd32 = |addr: u64| regs.read32(addr as u32).unwrap_or(0xbad0_0000);
-    if let Some(len) = nv_rs_core::gpu::gp100_inforom::read_pbl_at_into(
-        rd32,
-        location.offset,
-        location.size,
         &mut scratch.obj_buf,
     ) {
-        out.parse_pbl_object(&scratch.obj_buf[..len]);
+        return false;
     }
     true
 }

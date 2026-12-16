@@ -1136,6 +1136,50 @@ pub fn parse_inforom_pbl_reply_with_checksum(
     mut out_rbc: Option<&mut [u32; INFOROM_PBL_MAX_ENTRIES]>,
     mut out_timestamps: Option<&mut [u32; INFOROM_PBL_MAX_ENTRIES]>,
 ) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
+    parse_inforom_pbl_core(
+        raw,
+        verify_checksum,
+        false,
+        Some(out_ecc_on),
+        Some(out_ecc_off),
+        Some(out_sources),
+        out_rbc.take(),
+        out_timestamps.take(),
+        None,
+    )
+}
+
+/// Parses PBL records directly into compact 16-byte records: ECC-on low word, ECC-off low
+/// word, ECC-off upper dword and timestamp. The ECC-off low word retains its source bits.
+pub fn parse_inforom_pbl_response_with_checksum(
+    raw: &[u8],
+    verify_checksum: bool,
+    out_entries: &mut [u8; INFOROM_PBL_MAX_ENTRIES * 16],
+) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
+    parse_inforom_pbl_core(
+        raw,
+        verify_checksum,
+        true,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(out_entries),
+    )
+}
+
+fn parse_inforom_pbl_core(
+    raw: &[u8],
+    verify_checksum: bool,
+    require_exact_size: bool,
+    mut out_ecc_on: Option<&mut [u32; INFOROM_PBL_MAX_ENTRIES]>,
+    mut out_ecc_off: Option<&mut [u32; INFOROM_PBL_MAX_ENTRIES]>,
+    mut out_sources: Option<&mut [u8; INFOROM_PBL_MAX_ENTRIES]>,
+    mut out_rbc: Option<&mut [u32; INFOROM_PBL_MAX_ENTRIES]>,
+    mut out_timestamps: Option<&mut [u32; INFOROM_PBL_MAX_ENTRIES]>,
+    mut out_entries: Option<&mut [u8; INFOROM_PBL_MAX_ENTRIES * 16]>,
+) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
     let header = parse_inforom_header_with_checksum(raw, verify_checksum)?;
     if !crate::le::idx::eq(&header.object_type, b"PBL") || header.size < 16 {
         return Err(NvStatus(0x25));
@@ -1154,7 +1198,7 @@ pub fn parse_inforom_pbl_reply_with_checksum(
         }
         _ => return Err(NvStatus(0x56)),
     };
-    if usize::from(header.size) != expected_size {
+    if require_exact_size && usize::from(header.size) != expected_size {
         return Err(NvStatus(0x25));
     }
     let ecc_on_base = 11usize;
@@ -1163,25 +1207,52 @@ pub fn parse_inforom_pbl_reply_with_checksum(
         .min(max_valid)
         .min(INFOROM_PBL_MAX_ENTRIES);
     let mut i = 0usize;
+    let mut valid = 0usize;
     while i < count {
         let on_off = ecc_on_base + i * 8;
         let off_off = ecc_off_base + i * 8;
+        if !require_exact_size && off_off + 8 > raw.len() {
+            break;
+        }
         let on_lo = crate::le::idx::u32(raw, on_off);
         let off_lo = crate::le::idx::u32(raw, off_off);
-        out_ecc_on[i] = on_lo & 0x0fff_ffff;
-        out_ecc_off[i] = off_lo & 0x0fff_ffff;
-        out_sources[i] = (off_lo >> 29) as u8;
-        if let Some(rbc) = out_rbc.as_deref_mut() {
-            rbc[i] = crate::le::idx::u32(raw, off_off + 4);
+        let timestamp =
+            if header.version == 3 && (out_timestamps.is_some() || out_entries.is_some()) {
+                crate::le::idx::u32(raw, 1035 + i * 4)
+            } else {
+                0
+            };
+        if let Some(values) = out_ecc_on.as_mut() {
+            values[valid] = on_lo & 0x0fff_ffff;
         }
-        if header.version == 3 {
-            if let Some(timestamps) = out_timestamps.as_deref_mut() {
-                timestamps[i] = crate::le::idx::u32(raw, 1035 + i * 4);
-            }
+        if let Some(values) = out_ecc_off.as_mut() {
+            values[valid] = off_lo & 0x0fff_ffff;
         }
+        if let Some(values) = out_sources.as_mut() {
+            values[valid] = (off_lo >> 29) as u8;
+        }
+        if let Some(rbc) = out_rbc.as_mut() {
+            rbc[valid] = crate::le::idx::u32(raw, off_off + 4);
+        }
+        if let Some(timestamps) = out_timestamps.as_mut() {
+            timestamps[valid] = timestamp;
+        }
+        if let Some(entries) = out_entries.as_mut() {
+            let entries = &mut entries[..];
+            let packed_at = valid * 16;
+            crate::le::idx::put_u32(entries, packed_at, on_lo & 0x0fff_ffff);
+            crate::le::idx::put_u32(entries, packed_at + 4, off_lo);
+            crate::le::idx::put_u32(
+                entries,
+                packed_at + 8,
+                crate::le::idx::u32(raw, off_off + 4),
+            );
+            crate::le::idx::put_u32(entries, packed_at + 12, timestamp);
+        }
+        valid += 1;
         i += 1;
     }
-    Ok((header, count))
+    Ok((header, valid))
 }
 
 /// Parses an InfoROM `PBL` page-blacklist object (v2.00 `"3s2bwb3b128q5b"`,

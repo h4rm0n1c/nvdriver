@@ -3440,17 +3440,44 @@ fn fb_get_offlined_pages(
     let mut i = 0usize;
     while i < count {
         let base = i * ENTRY_BYTES;
-        put(params, base, inforom.pbl_ecc_on_pfns[i]);
-        put(params, base + 8, inforom.pbl_ecc_off_pfns[i]);
-        put(params, base + 16, inforom.pbl_rbc[i]);
-        put(params, base + 20, u32::from(inforom.pbl_sources[i]));
-        put(params, base + 28, inforom.pbl_timestamps[i]);
+        let parsed_at = i * 16;
+        let off_word = crate::le::idx::u32(&inforom.pbl_entries, parsed_at + 4);
+        crate::le::idx::put_u32(
+            params,
+            base,
+            crate::le::idx::u32(&inforom.pbl_entries, parsed_at),
+        );
+        crate::le::idx::put_u32(params, base + 8, off_word & 0x0fff_ffff);
+        crate::le::idx::put_u32(
+            params,
+            base + 16,
+            crate::le::idx::u32(&inforom.pbl_entries, parsed_at + 8),
+        );
+        crate::le::idx::put_u32(params, base + 20, off_word >> 29);
+        crate::le::idx::put_u32(
+            params,
+            base + 28,
+            crate::le::idx::u32(&inforom.pbl_entries, parsed_at + 12),
+        );
         i += 1;
     }
-    put(params, 0x800, count as u32);
+    crate::le::idx::put_u32(params, 0x800, count as u32);
     // +0x804 is state[+0x679]; +0x805 packs state[+0x67a..+0x67c]. A PBL-only
     // mount has no live retirement updates, so the cleared reply carries all zeroes.
     status::OK
+}
+
+#[cfg(test)]
+mod fb_get_offlined_pages_tests {
+    use super::*;
+
+    #[test]
+    fn short_reply_buffer_is_cleared_without_writing_past_its_end() {
+        let inforom = crate::gpu::gp100_inforom::Gp100InfoRom::EMPTY;
+        let mut params = std::vec![0xa5; 0x807];
+        assert_eq!(fb_get_offlined_pages(&inforom, &mut params), status::OK);
+        assert!(params.iter().all(|&byte| byte == 0));
+    }
 }
 
 fn put(params: &mut [u8], offset: usize, value: u32) {
