@@ -2835,7 +2835,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // session's own boost; an earlier unconfirmed session was checked before the
             // first engine stage (`gm107_boost_precheck`). An unconfirmed clock state ends
             // the bring-up through the teardown below.
-            let mut gm107_boost = gm107_boost_start(lease);
+            let mut gm107_boost = gm107_boost_start(lease, profile);
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let init_power_mw = match legacy_ina3221 {
                 None => {
@@ -3068,8 +3068,13 @@ fn gm107_boost_restore(
 /// may have been reset or powered down in between, and the old entry state must not be
 /// written to hardware it no longer describes. So automatic recovery is limited: a device
 /// whose restore failed stays refused until it presents an admitted entry state by itself.
-/// Reloading the module drops the record without restoring or verifying anything; it is not
-/// a recovery.
+/// The record lives in a module-lifetime table and pins the module while it is pending, so it
+/// survives device removal and re-probe and the module cannot be unloaded under it. Only host
+/// power loss, a panic or a reboot drop it, and those restore or verify nothing.
+///
+/// The record is matched by fuse UUID, `PMC_BOOT_0` and PCI BDF together. A UUID match whose
+/// `PMC_BOOT_0` or BDF differs, or an unreadable UUID while any record is pending, refuses the
+/// bring-up the same way, without a check: GM107 fuse-UUID uniqueness is not established.
 ///
 /// This runs for every bring-up of the device, whatever the `gm107_p0_boost` parameter says
 /// and whoever opens it. That includes a direct diagnostic open, deliberately: it is the same
@@ -3078,10 +3083,13 @@ fn gm107_boost_restore(
 /// state this driver left unconfirmed. It gets no other authority: only `gm107_boost_start`
 /// boosts, and only on the runtime thread.
 ///
-/// The check needs BAR0 access only: the GPC/HUBK clock and voltage PWM registers, none of
-/// the engines brought up below. Without a record (always, unless a boost was used and its
-/// restore was not confirmed) no register is read, no further lock is taken and nothing is
-/// logged.
+/// The check needs BAR0 access only: the fuse UUID and the GPC/HUBK clock and voltage PWM
+/// registers, none of the engines brought up below. While the module-lifetime table holds no
+/// GM107 record (always, unless a boost was used and its restore was not confirmed, or a boost
+/// session is in flight) no register is read, no register lock beyond the caller's is taken
+/// and nothing is logged. The fuse UUID is read only from a device that is neither removed nor
+/// suspend-revoked (`nv_rs_pci_read32_unless_suspend_revoked`); a lost device's UUID reads as
+/// unknown.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn gm107_boost_precheck(
@@ -3132,14 +3140,19 @@ fn gm107_boost_precheck(
 ///
 /// The entry state this boost saves lives in the session's `Attachment` only, for the one
 /// restore in `gm107_boost_stop`. The module-lifetime record carries only pending status,
-/// identity and owner generation across probes. A
-/// runtime thread that never retires never reaches its restore.
+/// identity and owner generation across probes. A runtime thread that never retires never
+/// reaches its restore.
 ///
-/// With the parameter off no boost reservation or boost register read is performed; the
-/// retained-record precheck still runs earlier for every GM107 bring-up.
+/// With the parameter off no reservation is made, no register is read and nothing is logged
+/// here; the retained-record precheck still runs earlier for every GM107 bring-up.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn gm107_boost_start(lease: &GpuLease) -> nv_rs_core::gpu::gm107_p0_attach::Attachment {
+fn gm107_boost_start(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+) -> nv_rs_core::gpu::gm107_p0_attach::Attachment {
+    use nv_rs_core::gpu::gm107_p0_attach::State;
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     let pci = lease.pci_token();
     let enabled = unsafe { nv_rs_gm107_p0_boost() && nv_rs_is_runtime_kthread() };
     let mut attachment = nv_rs_core::gpu::gm107_p0_attach::Attachment::new(enabled);
@@ -3162,9 +3175,11 @@ fn gm107_boost_start(lease: &GpuLease) -> nv_rs_core::gpu::gm107_p0_attach::Atta
             return attachment;
         }
     };
-    // Reserve capacity and the module pin before Attachment::start can perform its first
-    // hardware write. If identity or capacity cannot be established, leave the board as found.
-    if !lease.reserve_gm107_recovery_slot() {
+    // On the GM107, reserve capacity and the module pin before Attachment::start can perform
+    // its first hardware write; if identity or capacity cannot be established, leave the board
+    // as found. Every other Maxwell/Pascal board takes no reservation: the library refuses it
+    // (`UnsupportedBoard`) before any write.
+    if profile.id == ChipId::Gm107 && !lease.reserve_gm107_recovery_slot() {
         attachment.no_access();
         gm107_boost_report(pci, attachment.state(), attachment.cause());
         return attachment;
@@ -3180,7 +3195,7 @@ fn gm107_boost_start(lease: &GpuLease) -> nv_rs_core::gpu::gm107_p0_attach::Atta
         subsystem,
         |us| unsafe { nv_rs_os_busy_us(us) },
     );
-    if !attachment.ends_unconfirmed() && attachment.state() != nv_rs_core::gpu::gm107_p0_attach::State::Boosted {
+    if !attachment.ends_unconfirmed() && attachment.state() != State::Boosted {
         lease.finish_gm107_recovery(false);
     }
     gm107_boost_report(pci, attachment.state(), attachment.cause());

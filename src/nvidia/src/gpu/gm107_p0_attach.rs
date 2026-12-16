@@ -33,10 +33,11 @@
 //! (parameter off, or a direct diagnostic open by the owner). Only `enabled` decides whether
 //! a session may start a new boost.
 //!
-//! Limits: the caller's record exists only in memory. It is lost when the device's driver
-//! state is freed (device removal, module unload), on a surprise removal, and on host power
-//! loss or panic; losing the record does not restore or verify the hardware. A session that
-//! never ends never reaches its restore.
+//! Limits: the caller's record exists only in memory, in a module-lifetime table that keeps
+//! the module pinned while the record is pending. It survives device removal and re-probe,
+//! and the module cannot be unloaded under it; it is lost on host power loss, panic or
+//! reboot, and losing it does not restore or verify the hardware. A session that never ends
+//! never reaches its restore.
 
 use super::gm107_p0_boost::{
     boost_gm107_p0, restore_gm107_p0, verify_gm107_p0_entry, BoostError, ClockError,
