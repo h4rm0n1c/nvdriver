@@ -1419,6 +1419,7 @@ fn pmu_halted<S: Services>(io: &mut S) -> Result<bool, Error> {
 /// halted. A wait that ends by time calls the PMU class function at vtable
 /// +508 and returns 0x65; a time check that returns another status does not
 /// end the wait, and that status is returned once the PMU reads as halted.
+/// `_nv052403rm` sets scratch 1 before the wait without a CPUCTL precondition.
 pub fn pmu_slot_2f0<S: Services>(io: &mut S) -> Result<NvStatus, Error> {
     let word = io.vbios_slot_238(SCRATCH_PMU_REQUEST)?;
     io.vbios_slot_240(SCRATCH_PMU_REQUEST, word | PMU_STOP_REQUEST)?;

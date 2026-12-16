@@ -597,6 +597,7 @@ pub fn gp104_devinit_on_pmu<S: Services>(
         inputs,
         descriptor,
         super::vbios_devinit::gp104_preos,
+        launch,
     )
 }
 
@@ -623,11 +624,12 @@ pub fn gv100_devinit_on_pmu<S: Services>(
         inputs,
         descriptor,
         super::vbios_devinit::gv100_preos,
+        launch,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn devinit_on_pmu<S: Services>(
+fn devinit_on_pmu<S, L>(
     io: &mut S,
     pack: &Pack<'_>,
     workspace: &mut Workspace,
@@ -637,18 +639,27 @@ fn devinit_on_pmu<S: Services>(
     inputs: &Inputs,
     descriptor: &[u8; 0x54],
     preos: impl FnOnce(&mut S) -> Result<NvStatus, NvStatus>,
-) -> Result<NvStatus, Error> {
-    // Stock returns a PREOS timeout without starting the PMU image. The
-    // launcher still checks POST after every completed launch call.
-    let preos_status = match preos(io) {
-        Ok(status) => status,
-        Err(status) => return Err(Error::Provider(status)),
-    };
-    if preos_status != NvStatus::OK {
-        pmu_state.word_f60 = NO_IMAGE;
-        return Ok(preos_status);
-    }
-    let status = launch(
+    launch_image: L,
+) -> Result<NvStatus, Error>
+where
+    S: Services,
+    L: FnOnce(
+        &mut S,
+        &Pack<'_>,
+        &mut Workspace,
+        &mut [u8],
+        &mut PmuFalcon,
+        &mut PmuState,
+        &Inputs,
+        &[u8; 0x54],
+        u32,
+    ) -> Result<NvStatus, Error>,
+{
+    // `_nv000286rm` ignores the integer returned by its PMU+310 PREOS
+    // callback and proceeds to PMU+2e0. Keep provider failures distinct from
+    // that returned status, which is discarded on both GP104 and GV100.
+    let _ = preos(io).map_err(Error::Provider)?;
+    let status = launch_image(
         io,
         pack,
         workspace,

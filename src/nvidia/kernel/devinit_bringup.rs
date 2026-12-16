@@ -41,7 +41,6 @@ const NOTE_STATUS: u32 = 0x4449_0004;
 const DMA_BUF_BYTES: usize = 0x8000;
 const SCRATCH_BYTES: usize = 0x2000;
 const MAX_IMEM_WORDS: u32 = 0x4000;
-const TIMEOUT_POLLS: u64 = 1_000_000;
 const PCI_COMMAND: u32 = 0x8_8004;
 
 pub(crate) struct HeapBuf {
@@ -73,23 +72,22 @@ impl Drop for HeapBuf {
     }
 }
 
-struct DevinitIo<'a> {
-    guard: &'a mut LockedGpuRegisters,
-    monotonic_timeout: bool,
+struct DevinitIo<'a, R = LockedGpuRegisters> {
+    guard: &'a mut R,
 }
 
-impl RegisterIo for DevinitIo<'_> {
+impl<R: RegisterIo> RegisterIo for DevinitIo<'_, R> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.guard.read(offset).map_err(|_| NvStatus(0xffff))
+        self.guard.read32(offset).map_err(|_| NvStatus(0xffff))
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.guard
-            .write(offset, value)
+            .write32(offset, value)
             .map_err(|_| NvStatus(0xffff))
     }
 }
 
-impl clock_gating::Services for DevinitIo<'_> {
+impl<R: RegisterIo> clock_gating::Services for DevinitIo<'_, R> {
     fn feature_state(&mut self, _feature: u32, _descriptor: u32) -> Result<u32, NvStatus> {
         Ok(0)
     }
@@ -130,7 +128,7 @@ impl clock_gating::Services for DevinitIo<'_> {
     }
 }
 
-impl flcn::Io for DevinitIo<'_> {
+impl<R: RegisterIo> flcn::Io for DevinitIo<'_, R> {
     type Timeout = u64;
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
         unsafe { nv_rs_os_busy_us(microseconds) };
@@ -140,9 +138,6 @@ impl flcn::Io for DevinitIo<'_> {
         Ok(())
     }
     fn timeout_start(&mut self, microseconds: u32, _flags: u32) -> Result<u64, NvStatus> {
-        if !self.monotonic_timeout {
-            return Ok(0);
-        }
         let mut clock = crate::clock::LinuxClock;
         // Default pre-compute Linux timeout from _nv049687.
         let duration = if microseconds == 0 {
@@ -153,16 +148,7 @@ impl flcn::Io for DevinitIo<'_> {
         Ok(clock.monotonic_ns().saturating_add(duration))
     }
     fn timeout_check(&mut self, token: &mut u64, _line: u32) -> Result<NvStatus, NvStatus> {
-        if self.monotonic_timeout {
-            return Ok(if crate::clock::LinuxClock.monotonic_ns() >= *token {
-                flcn::TIMEOUT
-            } else {
-                NvStatus::OK
-            });
-        }
-        *token = token.saturating_add(1);
-        unsafe { nv_rs_os_busy_us(1) };
-        if *token >= TIMEOUT_POLLS {
+        if crate::clock::LinuxClock.monotonic_ns() >= *token {
             Ok(flcn::TIMEOUT)
         } else {
             Ok(NvStatus::OK)
@@ -188,7 +174,7 @@ impl flcn::Io for DevinitIo<'_> {
     }
 }
 
-impl acr_wpr_region::Services for DevinitIo<'_> {
+impl<R: RegisterIo> acr_wpr_region::Services for DevinitIo<'_, R> {
     fn nv031156(&mut self) -> Result<NvStatus, NvStatus> {
         Ok(NvStatus::OK)
     }
@@ -197,7 +183,7 @@ impl acr_wpr_region::Services for DevinitIo<'_> {
     }
 }
 
-impl acr_load::Services for DevinitIo<'_> {
+impl<R: RegisterIo> acr_load::Services for DevinitIo<'_, R> {
     type Descriptor = usize;
     fn descriptor_create(
         &mut self,
@@ -277,13 +263,16 @@ impl acr_load::Services for DevinitIo<'_> {
     fn lpwr_slot_178(&mut self) -> Result<(), NvStatus> {
         Ok(())
     }
-    fn vbios_slot_238(&mut self, _: u32) -> Result<u32, NvStatus> {
-        Ok(0)
+    fn vbios_slot_238(&mut self, index: u32) -> Result<u32, NvStatus> {
+        nv_rs_core::gpu::acr_inputs::vbios_slot_238(self, index)
     }
-    fn vbios_slot_240(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
-        Ok(())
+    fn vbios_slot_240(&mut self, index: u32, value: u32) -> Result<(), NvStatus> {
+        nv_rs_core::gpu::acr_inputs::vbios_slot_240(self, index, value)
     }
     fn pmu_slot_508(&mut self) -> Result<(), NvStatus> {
+        // `_nv009524rm` -> `_nv028796rm` is the Falcon debug capture. The
+        // existing PMU bring-up adapter records CPUCTL only; this cold path
+        // has no capture sink, so preserve the documented no-op behavior.
         Ok(())
     }
     fn pmu_slot_2f8_status(&mut self, _: NvStatus) -> Result<(), NvStatus> {
@@ -294,7 +283,7 @@ impl acr_load::Services for DevinitIo<'_> {
     }
 }
 
-impl acr_unload::Services for DevinitIo<'_> {
+impl<R: RegisterIo> acr_unload::Services for DevinitIo<'_, R> {
     fn power_slot_160(&mut self) -> Result<NvStatus, NvStatus> {
         Ok(NvStatus::OK)
     }
@@ -565,7 +554,6 @@ pub(crate) fn cold_post_if_needed(
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
     let mut io = DevinitIo {
         guard,
-        monotonic_timeout: false,
     };
     let res = acr_unload::gv100_devinit_on_pmu(
         &mut io,
@@ -634,7 +622,6 @@ fn run_gp104_devinit(
     let pci = guard.pci_token();
     let mut io = DevinitIo {
         guard,
-        monotonic_timeout: true,
     };
     io.guard.devinit_progress().set(DevinitProgress::LaunchIncomplete);
     // The chip was validated against PMC_BOOT_0 by gp104_runtime_vram before any
@@ -896,4 +883,37 @@ pub(crate) fn gp104_runtime_vram(
         reconcile_gp104_bus(guard)?;
     }
     vbios_devinit::gp104_posted_vram_bytes(guard).map(Some).ok_or(-5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    struct Registers(BTreeMap<u32, u32>);
+
+    impl RegisterIo for Registers {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(*self.0.get(&offset).unwrap_or(&0))
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.0.insert(offset, value);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn kernel_devinit_io_uses_vbios_scratch_accessors_for_pmu_request() {
+        let mut registers = Registers(BTreeMap::from([(0x1584, 0x123)]));
+        let mut io = DevinitIo {
+            guard: &mut registers,
+        };
+
+        let word = acr_load::Services::vbios_slot_238(&mut io, 1).unwrap();
+        acr_load::Services::vbios_slot_240(&mut io, 1, word | 0x200).unwrap();
+
+        assert_eq!(io.guard.0.get(&0x1584), Some(&0x323));
+        assert_eq!(io.guard.0.get(&0x1580), None);
+    }
 }
