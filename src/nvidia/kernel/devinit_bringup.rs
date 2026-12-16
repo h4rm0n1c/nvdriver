@@ -514,26 +514,6 @@ pub(crate) fn cold_post_if_needed(
     let _ = guard.write(0x1100, 0xe);
     let _ = guard.write(0x9084, 0);
 
-    // _nv051954rm (PMU+0x310) -> _nv052402rm (PMU+0x2f0): on a cold-reset GV100,
-    // PREOS runs in Level-3 HS mode on PMU until NV_PBUS_VBIOS_SCRATCH(1) (0x1584)
-    // bit 9 (0x200) is set and PMU halts (CPUCTL 0x10a100 bit 4).
-    let s5 = (guard.read(0x1594).unwrap_or(0) >> 12) & 0xf;
-    let s6 = (guard.read(0x1598).unwrap_or(0) >> 12) & 0xf;
-    let pmu_cpuctl = guard.read(0x10_a100).unwrap_or(u32::MAX);
-    if (s5 == 5 || s5 == 8) && s6 == 1 && pmu_cpuctl != u32::MAX && (pmu_cpuctl & 0x10) == 0 {
-        let s1 = guard.read(0x1584).unwrap_or(u32::MAX);
-        if s1 != u32::MAX {
-            let _ = guard.write(0x1584, s1 | 0x200);
-            for _ in 0..50_000u32 {
-                let ctl = guard.read(0x10_a100).unwrap_or(u32::MAX);
-                if ctl == u32::MAX || (ctl & 0x10) != 0 {
-                    break;
-                }
-                unsafe { nv_rs_os_busy_us(1) };
-            }
-        }
-    }
-
     let inputs = acr_unload::Inputs {
         acr: acr_unload::AcrBytes::GV100,
         gpu: GpuFlags {
@@ -587,7 +567,7 @@ pub(crate) fn cold_post_if_needed(
         guard,
         monotonic_timeout: false,
     };
-    let res = acr_unload::launch_hs(
+    let res = acr_unload::gv100_devinit_on_pmu(
         &mut io,
         &pack,
         ws,

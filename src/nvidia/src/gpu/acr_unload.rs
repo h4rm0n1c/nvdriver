@@ -587,10 +587,67 @@ pub fn gp104_devinit_on_pmu<S: Services>(
     inputs: &Inputs,
     descriptor: &[u8; 0x54],
 ) -> Result<NvStatus, Error> {
-    // Stock discards the PREOS status and checks the POST bit after every
-    // completed launch call, including a nonzero launch status. The GP104
-    // diagnostic callback at VBIOS+220 returns immediately.
-    super::vbios_devinit::gp104_preos(io)?;
+    devinit_on_pmu(
+        io,
+        pack,
+        workspace,
+        scratch,
+        state,
+        pmu_state,
+        inputs,
+        descriptor,
+        super::vbios_devinit::gp104_preos,
+    )
+}
+
+/// `_nv000286rm` on a cold GV100. Its PMU+2f0 callback is the GV100
+/// `_nv052403rm` hook, unlike the no-op GP104 callback.
+#[allow(clippy::too_many_arguments)]
+pub fn gv100_devinit_on_pmu<S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    state: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+    descriptor: &[u8; 0x54],
+) -> Result<NvStatus, Error> {
+    devinit_on_pmu(
+        io,
+        pack,
+        workspace,
+        scratch,
+        state,
+        pmu_state,
+        inputs,
+        descriptor,
+        super::vbios_devinit::gv100_preos,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn devinit_on_pmu<S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    state: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+    descriptor: &[u8; 0x54],
+    preos: impl FnOnce(&mut S) -> Result<NvStatus, NvStatus>,
+) -> Result<NvStatus, Error> {
+    // Stock returns a PREOS timeout without starting the PMU image. The
+    // launcher still checks POST after every completed launch call.
+    let preos_status = match preos(io) {
+        Ok(status) => status,
+        Err(status) => return Err(Error::Provider(status)),
+    };
+    if preos_status != NvStatus::OK {
+        pmu_state.word_f60 = NO_IMAGE;
+        return Ok(preos_status);
+    }
     let status = launch(
         io,
         pack,

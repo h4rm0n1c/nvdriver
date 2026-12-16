@@ -211,6 +211,42 @@ fn gp104_cold_pmu() -> Model {
 }
 
 #[test]
+fn gv100_devinit_preos_timeout_skips_the_image_launch() {
+    let mut firmware = vec![0; 112];
+    firmware[..8].copy_from_slice(&crate::gpu::firmware_pack::MAGIC);
+    firmware[8..12].copy_from_slice(&1u32.to_le_bytes());
+    firmware[12..16].copy_from_slice(&1u32.to_le_bytes());
+    firmware[48..52].copy_from_slice(&1u32.to_le_bytes());
+    firmware[72..76].copy_from_slice(&112u32.to_le_bytes());
+    let pack = Pack::parse(&firmware).unwrap();
+
+    let mut io = gp104_cold_pmu();
+    io.reads.insert(0x1728, vec![0]);
+    io.reads.insert(0x1724, vec![1 << 30]);
+    io.reads.insert(0x1594, vec![0]);
+    io.checks.push(0x65);
+    let inputs = inputs_of(&io);
+    let mut workspace = Box::new(Workspace::new());
+    let mut state = PmuFalcon::default();
+    let mut pmu = PmuState::default();
+    assert_eq!(
+        gv100_devinit_on_pmu(
+            &mut io,
+            &pack,
+            &mut workspace,
+            &mut [],
+            &mut state,
+            &mut pmu,
+            &inputs,
+            &[0; 0x54],
+        ),
+        Ok(NvStatus(0x65))
+    );
+    assert_eq!(pmu.word_f60, NO_IMAGE);
+    assert!(!io.trace.iter().any(|entry| entry.starts_with("w:10a")));
+}
+
+#[test]
 fn gp104_halt_checks_post_before_requesting_a_stop() {
     let mut io = gp104_cold_pmu();
     let inputs = inputs_of(&io);
