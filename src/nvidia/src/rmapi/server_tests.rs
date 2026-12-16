@@ -844,7 +844,6 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
         0x0080_1401,
         0x0080_1402,
         0x0080_180d,
-        0x2080_8165,
         0x2080_183c,
         0x2080_0195,
         0x2080_01a3,
@@ -861,6 +860,8 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
     );
     // DMA_GET_CAPS is a CPU-RM control too (`_nv022162rm`): stock answers 0x19 on AD106M, GSP-RM 0x18
     assert_eq!(control_info(0x0080_180d).unwrap().flags & 0x40, 0);
+    assert_eq!(control_info(0x2080_8165).unwrap().flags & 0x40, 0x40);
+    assert!(!gsp_host_side_control(0x2080_8165));
     assert!(!gsp_host_side_control(0x2080_1303));
     assert!(!gsp_host_side_control(0x90e6_0102));
 
@@ -880,6 +881,13 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
     }
     let normal_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_0102, 0, 0, 0, 0, 0]);
     assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &normal_top));
+    let route_to_physical_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_8165, 0, 0, 0, 0, 0]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &route_to_physical_top));
+    assert!(escape_forwards_flat(
+        GspAbiVersion::R580,
+        0x2a,
+        &route_to_physical_top
+    ));
     let short_top = escape_top(&[mine, 0xcaf0_0001]);
     assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &short_top));
 
