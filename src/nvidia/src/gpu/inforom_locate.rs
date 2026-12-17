@@ -30,11 +30,14 @@
 //!   nonzero InfoROM HAL result only, which these chips never take. The lost and reset
 //!   flags that matter are `gpu+0x917`, `+0x918`, `+0x919`, `+0x926`, read by
 //!   `_nv051772rm` before `0xe208` (status 0x10, reported as 0x40).
-//! - The SPI flag `inforom+0x670` is set by `_nv037150rm`, called only from
-//!   `_nv059935rm` once the SPI framework is constructed; the SPI device is registered
-//!   in the same function. `_nv059935rm` runs from the board-object init `_nv000057rm`
-//!   after the VBIOS DCB header parse (`_nv000066rm`, signature `0x4edcbdcb`). That
-//!   chain is not modelled here.
+//! - GP102..GP108 and GM10x..GV100 child tables contain Pmgr (`0x894574`, `gpu+0x22e8`)
+//!   and Spi (`0x824313`, `gpu+0x20f0`); for example `_nv030449rm` returns the GP102/GP104
+//!   table at `0x05d804a0` with 0x48 records. `_nv057316rm` (SPI child init) returns zero
+//!   on P40 and GP107. `_nv037150rm` sets `inforom+0x670`; `_nv051519rm` constructs the SPI
+//!   device with a fixed descriptor, and `_nv059935rm` requires only non-null Pmgr and Spi.
+//!   These static stock gates are treated as present for normal first open by the caller.
+//!   The remaining lost/reset runtime flags are not modelled by nvdriver at this activation
+//!   point.
 use super::rom_descriptors::{Descriptor, Descriptors};
 use super::rom_validate::{byte, dword, SafetyError};
 use nv_rs_abi::NvStatus;
