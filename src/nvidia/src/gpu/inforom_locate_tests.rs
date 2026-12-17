@@ -364,3 +364,23 @@ fn boot1_closes_the_vbios_path_gate_only_for_field_value_one() {
     assert!(!boot1_admits_vbios_path(0x0001_0000));
     assert!(!boot1_admits_vbios_path(0xfffd_ffff));
 }
+
+#[test]
+fn mount_admission_rejects_bus_loss_and_pri_faults_before_the_walk() {
+    let gates = Gates {
+        pmgr: true,
+        vbios_path: true,
+        spi_flag: true,
+        spi_device: true,
+    };
+    for boot1 in [0xffff_ffff, 0xbad1_2345] {
+        assert!(!boot1_admits_mount(boot1, &gates), "{boot1:#010x}");
+    }
+    assert!(boot1_admits_mount(0x0002_0000, &gates));
+
+    let closed = Gates {
+        pmgr: false,
+        ..gates
+    };
+    assert!(!boot1_admits_mount(0x0002_0000, &closed));
+}

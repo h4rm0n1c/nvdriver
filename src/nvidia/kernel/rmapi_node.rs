@@ -2738,8 +2738,9 @@ unsafe fn populate_live_inforom(
 /// software-reset and lost-GPU paths (for example `_nv039110rm`: `0x8c300` bit 4, config
 /// `0x718 | 1`, then `+0x917 = 1`) and are never cleared; no OBJGPU writer of `+0x919` or
 /// `+0x926` exists in 580.178.04. nvdriver never performs that reset, so the remaining case
-/// is a lost GPU: a PRI-fault readback of `NV_PMC_BOOT_1` refuses the mount. Allocation
-/// failure remains a normal failure path.
+/// is a lost GPU: a PRI-fault readback of `NV_PMC_BOOT_1` refuses the mount as a proxy for
+/// stock's lost/reset latch; equivalence is unverified. SPI initialization is modelled only
+/// for normal first open. Allocation failure remains a normal failure path.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn mount_ri_block_fs(
@@ -2747,7 +2748,7 @@ unsafe fn mount_ri_block_fs(
     pci: *mut core::ffi::c_void,
     out: &mut nv_rs_core::gpu::gp100_inforom::Gp100InfoRom,
 ) -> bool {
-    use nv_rs_core::gpu::inforom_locate::{boot1_admits_vbios_path, Gates, PMC_BOOT_1};
+    use nv_rs_core::gpu::inforom_locate::{boot1_admits_mount, Gates, PMC_BOOT_1};
     use nv_rs_core::gpu::registers::RegisterIo;
     let [architecture, implementation, _] = facts.arch();
     if architecture != 0x130 || facts.pci_device_id >> 16 == 0x15f8 {
@@ -2761,19 +2762,15 @@ unsafe fn mount_ri_block_fs(
     let Ok(boot1) = regs.read32(PMC_BOOT_1) else {
         return false;
     };
-    // Stock's lost/reset latch (`gpu+0x917`/`+0x918`): a lost GPU reads back a PRI fault.
-    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(boot1) {
-        return false;
-    }
     // Pmgr, the Spi child and its initialized flag are available in stock's board-object
     // tables for these chips. Model their normal first-open admission as present.
     let gates = Gates {
         pmgr: true,
-        vbios_path: boot1_admits_vbios_path(boot1),
+        vbios_path: true,
         spi_flag: true,
         spi_device: true,
     };
-    if !gates.admit_walk() {
+    if !boot1_admits_mount(boot1, &gates) {
         return false;
     }
     let runtime = nv_rs_core::gpu::RuntimeVariant::PfMonolithic;

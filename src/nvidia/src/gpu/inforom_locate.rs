@@ -97,6 +97,15 @@ pub const fn boot1_admits_vbios_path(boot1: u32) -> bool {
     (boot1 >> 16) & 3 != 1
 }
 
+/// Mount admission after a successful `NV_PMC_BOOT_1` read. The PRI-fault
+/// rejection is a proxy for stock's lost/reset latch; their equivalence is
+/// unverified. SPI setup is modelled only for normal first open.
+pub const fn boot1_admits_mount(boot1: u32, gates: &Gates) -> bool {
+    !crate::gpu::bar0_poll::is_pri_fault_word(boot1)
+        && gates.admit_walk()
+        && boot1_admits_vbios_path(boot1)
+}
+
 /// One located InfoROM file system, as `_nv037083rm` writes it to its out-parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Location {
