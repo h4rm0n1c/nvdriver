@@ -755,6 +755,10 @@ STAGE_FIXTURES = {"os_delay_us": lambda a: 0,
                   "os_get_monotonic_tick_resolution_ns": lambda a: 1000000}
 BAR0 = 0x7000000000
 TRANSCRIPT = ROOT / "target/trace/b3-bar0.txt"
+if not TRANSCRIPT.is_file():
+    # Source checkouts keep the sealed input under reports; target/ is an optional
+    # local-worktree copy used by earlier oracle runs.
+    TRANSCRIPT = ROOT / "reports/original-mmiotrace-b3-first/b3-bar0.txt"
 # Registers the attach reads, by reader (see the implementation notes, slice 2).
 ATTACH_REGISTERS = (0x0, 0x4, 0xa00, 0x88000, 0x88008, 0x8802c, 0x88084, 0x1373a0, 0x21c04,
                     0x21434, 0x10ac08, 0x15f8, 0x140)
