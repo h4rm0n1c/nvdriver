@@ -2663,9 +2663,13 @@ unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<(usize, bool)> {
 /// another GPU would then answer with that GPU's board data. Runs under the RM API lock.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
+    // SAFETY: callers hold the RM API lock (activation), so no other reference to the owner
+    // table exists while this one is live.
     let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
     if owners.get(slot) == Some(&gpu_id) {
         owners[slot] = 0;
+        // SAFETY: same RM API lock; the slot was owned by this GPU id, so no published facts
+        // of another GPU refer to it.
         unsafe { (&mut *ptr::addr_of_mut!(GP100_INFOROM))[slot].clear() };
     }
 }
@@ -2782,6 +2786,8 @@ unsafe fn mount_ri_block_fs(
         return false;
     };
     let mut reader = nv_rs_core::gpu::rom_prom::Reader::new(selection, &mut regs);
+    // SAFETY: mount_ri_block_fs runs only from activation under the RM API lock, which
+    // serialises every use of this scratch descriptor table.
     let descriptors = unsafe { &mut *ptr::addr_of_mut!(RI_INFOROM_DESCRIPTORS) };
     if reader.descriptors_into(descriptors).is_err() {
         return false;
@@ -9742,6 +9748,8 @@ mod gp100_inforom_slot_tests {
         const FIRST_GPU: u32 = 0xfeed_1771;
         const SECOND_GPU: u32 = 0xfeed_1772;
 
+        // SAFETY: this is the only test that touches the InfoROM slot statics, so no other
+        // test thread accesses them while it runs.
         unsafe {
             let (first_slot, claimed) = gp100_inforom_slot(FIRST_GPU).unwrap();
             assert!(claimed);
