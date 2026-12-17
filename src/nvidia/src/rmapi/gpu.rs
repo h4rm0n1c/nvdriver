@@ -3519,31 +3519,40 @@ fn uses_pre_volta_clock_domains(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() || gpu.maxwell_pascal_chip_index().is_some()
 }
 
-/// The live samples behind the 2x model, returned only when they are usable together: the trim
-/// registers (`0x137f20/24/28`) decide which domains `0x20809001` lists, and `0x137198` bit 27
-/// decides whether VIDEO maps to SYS2CLK or NVDCLK. A sample is usable only when the ALL list it
-/// produces holds every domain the 2x mapping names (GPC2CLK for GRAPHICS, MCLK for MEMORY, and
-/// SYS2CLK or NVDCLK for VIDEO). Every board observed so far passes this check. A sample that fails it (for
-/// example an all-zero read) is treated like a missing one, so no control can name a domain the
-/// list does not hold.
-fn pre_volta_live_clock_sample(gpu: &GpuFacts) -> Option<[u32; 3]> {
+/// The 2x model's `0x20809001` masks `(ALL, PROGRAMMABLE_ONLY)` from the live samples, returned
+/// only when the samples are usable together: the trim registers (`0x137f20/24/28`) decide which
+/// domains are listed, and `0x137198` bit 27 decides whether VIDEO maps to SYS2CLK or NVDCLK. The
+/// masks are computed once, with every input the reply uses (RAM type, simulation flags, VBIOS
+/// programmable domains), and the sample is usable only when that ALL list holds every domain the
+/// 2x mapping names (GPC2CLK for GRAPHICS, MCLK for MEMORY, and SYS2CLK or NVDCLK for VIDEO).
+/// Every board observed so far passes this check. A sample that fails it (for example an
+/// all-zero read) is treated like a missing one, so no control can name a domain the list does
+/// not hold.
+fn pre_volta_live_clock_masks(gpu: &GpuFacts) -> Option<(u32, u32)> {
     let registers = gpu.live_pre_volta_clock_registers?;
     let video_sys2clk = gpu.live_video_sys2clk?;
     let pascal = gpu.is_gp100()
         || gpu
             .maxwell_pascal_chip()
             .is_some_and(|profile| profile.id.is_pascal());
-    let (all, _) = pre_volta_clock_domain_masks(registers, pascal, 0, false, None);
+    let (all, programmable) = pre_volta_clock_domain_masks(
+        registers,
+        pascal,
+        gpu.fb_geo.map_or(0, |geo| geo.ram_type),
+        gpu.props.simulation[3] || gpu.props.simulation[4],
+        gpu.vbios_programmable_clock_domains,
+    );
     let video_domain = if video_sys2clk { SYS2CLK } else { 0x0010_0000 };
     // GRAPHICS, MEMORY (MCLK 0x10) and VIDEO must all be listed.
-    (all & GPC2CLK != 0 && all & 0x10 != 0 && all & video_domain != 0).then_some(registers)
+    (all & GPC2CLK != 0 && all & 0x10 != 0 && all & video_domain != 0)
+        .then_some((all, programmable))
 }
 
 /// Whether the clock controls use the 2x model. GM107 through GP108 need a usable live sample
-/// ([`pre_volta_live_clock_sample`]); without one every clock control keeps master's 1x answers.
+/// ([`pre_volta_live_clock_masks`]); without one every clock control keeps master's 1x answers.
 /// GP100 retains its observed P100 masks and mapping as the explicit fallback.
 fn pre_volta_clock_domains_active(gpu: &GpuFacts) -> bool {
-    gpu.is_gp100() || pre_volta_live_clock_sample(gpu).is_some()
+    gpu.is_gp100() || pre_volta_live_clock_masks(gpu).is_some()
 }
 
 pub fn pre_volta_sys2clk_from_ptrim(word: u32) -> Option<bool> {
@@ -3686,7 +3695,7 @@ fn pre_volta_public_clock_domain(gpu: &GpuFacts, public: u32) -> Option<(u32, u3
         // the selected domain. Without one (reachable only on GP100, whose model is always
         // active) VIDEO keeps the observed P100 SYS2CLK, which the P100 fallback list holds.
         0x8 => Some(
-            match pre_volta_live_clock_sample(gpu).and(gpu.live_video_sys2clk) {
+            match pre_volta_live_clock_masks(gpu).and(gpu.live_video_sys2clk) {
                 Some(false) => (0x0010_0000, 1, 100),
                 Some(true) | None => (SYS2CLK, 0, 50),
             },
@@ -13377,22 +13386,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return NvStatus(0x3a);
                 }
                 let dom_type = get(params, 4);
+                let live_masks = pre_volta_live_clock_masks(gpu);
                 let mask = match dom_type {
-                    _ if uses_pre_volta_clock_domains(gpu)
-                        && pre_volta_live_clock_sample(gpu).is_some() =>
-                    {
-                        let registers = pre_volta_live_clock_sample(gpu).unwrap_or([0; 3]);
-                        let ram_type = gpu.fb_geo.map_or(0, |geo| geo.ram_type);
-                        let pascal = gpu
-                            .maxwell_pascal_chip()
-                            .is_some_and(|profile| profile.id.is_pascal());
-                        let (all, programmable) = pre_volta_clock_domain_masks(
-                            registers,
-                            pascal,
-                            ram_type,
-                            gpu.props.simulation[3] || gpu.props.simulation[4],
-                            gpu.vbios_programmable_clock_domains,
-                        );
+                    _ if uses_pre_volta_clock_domains(gpu) && live_masks.is_some() => {
+                        let (all, programmable) = live_masks.unwrap_or((0, 0));
                         match dom_type {
                             0 => all,
                             1 => programmable,

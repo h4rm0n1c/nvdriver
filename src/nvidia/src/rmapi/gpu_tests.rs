@@ -14008,6 +14008,12 @@ fn pre_volta_answers_the_doubled_clock_domains() {
     p100.facts().live_pre_volta_clock_registers = Some([0x130f_d987, 0x3, 0x3]);
     assert_eq!(public_map(&mut p100)[2], (0x10_0000, 1, 100));
     assert_ne!(domains(&mut p100)[0] & 0x10_0000, 0);
+    // A present but unusable sample (an all-zero 0x137f20 trims GPC2CLK) is treated as missing:
+    // VIDEO keeps SYS2CLK and the observed P100 lists stay.
+    p100.facts().live_pre_volta_clock_registers = Some([0, 0x3, 0x3]);
+    p100.facts().live_video_sys2clk = Some(false);
+    assert_eq!(public_map(&mut p100)[2], (0x8000, 0, 50));
+    assert_eq!(domains(&mut p100), [0x002d_f030, 0x0029_f000]);
     p100.facts().live_pre_volta_clock_registers = None;
     p100.facts().live_video_sys2clk = None;
 
@@ -14017,6 +14023,18 @@ fn pre_volta_answers_the_doubled_clock_domains() {
         let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a1, 0x13c2_10de);
         gm107.facts().live_pre_volta_clock_registers = Some([0x130f_9985, 0x2, 0x3]);
         gm107.facts().live_video_sys2clk = Some(true);
+        assert_eq!(public_map(&mut gm107)[0], (0x1, 1, 100));
+        assert_eq!(domains(&mut gm107), [0x003c_0037, 0x0038_0037]);
+    }
+
+    // Stock clears MCLK from both lists when the GPU's simulation properties are set; the gate
+    // uses the same inputs as the reply, so such a sample is not usable either.
+    {
+        let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a1, 0x13c2_10de);
+        gm107.facts().live_pre_volta_clock_registers = Some([0x130f_9985, 0x3, 0x3]);
+        gm107.facts().live_video_sys2clk = Some(true);
+        assert_eq!(domains(&mut gm107), [0x000d_d030, 0x0009_d030]);
+        gm107.facts().props.simulation[3] = true;
         assert_eq!(public_map(&mut gm107)[0], (0x1, 1, 100));
         assert_eq!(domains(&mut gm107), [0x003c_0037, 0x0038_0037]);
     }
@@ -14059,7 +14077,7 @@ fn pre_volta_answers_the_doubled_clock_domains() {
     gp102.facts().vbios_programmable_clock_domains = Some(PASCAL_GDDR5_CLOCK_DOMAIN_IDS);
     gp102.facts().fb_geo = Some(super::gpu::FbGeometry {
         bus_width: 256,
-        ram_type: 8, // NV2080_CTRL_FB_INFO_RAM_TYPE_GDDR5
+        ram_type: 0x10, // NV2080_CTRL_FB_INFO_RAM_TYPE_GDDR5X (GTX 1080 Ti)
         fbp_count: 1,
         fbp_mask: 1,
         l2_cache_bytes: 1,
