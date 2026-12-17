@@ -14057,11 +14057,27 @@ fn pre_volta_answers_the_doubled_clock_domains() {
         public_map(&mut gp102),
         [(0x1000, 1, 50), (0x10, 1, 100), (0x8000, 0, 50)]
     );
+    // VIDEO would name NVDCLK, which this sample trims (0x137f20 bit 14 clear): the sample is
+    // not usable, so every control keeps the 1x answers.
     gp102.facts().live_video_sys2clk = Some(false);
+    assert_eq!(
+        public_map(&mut gp102),
+        [(0x1, 1, 100), (0x10, 1, 100), (0x10_0000, 1, 100)]
+    );
+    assert_eq!(domains(&mut gp102), [0x003c_0037, 0x0038_0037]);
+    // With NVDCLK present (bit 14 set), stock's VIDEO -> NVDCLK mapping is used and listed.
+    gp102.facts().live_pre_volta_clock_registers = Some([0x130f_d985, 0x3, 0x3]);
     assert_eq!(
         public_map(&mut gp102),
         [(0x1000, 1, 50), (0x10, 1, 100), (0x10_0000, 1, 100)]
     );
+    assert_ne!(domains(&mut gp102)[0] & 0x10_0000, 0);
+    // An all-zero 0x137f20 read would trim GPC2CLK: not usable, 1x everywhere.
+    gp102.facts().live_pre_volta_clock_registers = Some([0, 0x3, 0x3]);
+    gp102.facts().live_video_sys2clk = Some(true);
+    assert_eq!(public_map(&mut gp102)[0], (0x1, 1, 100));
+    assert_eq!(domains(&mut gp102), [0x003c_0037, 0x0038_0037]);
+    gp102.facts().live_pre_volta_clock_registers = Some([0x130f_9985, 0x3, 0x3]);
     let mut issue_371 = std::vec![0u8; 1544];
     issue_371[4] = 1;
     issue_371[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
