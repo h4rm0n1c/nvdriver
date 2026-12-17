@@ -25,7 +25,8 @@ Two things are written per case:
 
 2. Per live callback, a `live` block:
      live <descriptor> <slot> <wrapper> <body> <locked>
-     r <offset> <value> <source>     register read at body level
+     r <offset> <value> <provenance> <detail>
+                                     register read and the exact transcript/fixture source
      w <offset> <value>              register write at body level
      call <name> <args> = <result>   a callee the body reaches that is not part of the body
      registry <key> = <status>       _nv049786rm; the fixture has no key
@@ -42,14 +43,13 @@ Two things are written per case:
    from the body or from a transparent function is a callee: it runs as original code (or as
    the fixture the emulator has for it), and is recorded with its result.
 
-Register values. A read is answered from the physical transcript of 0000:b3:00.0
-(target/trace/b3-bar0.txt). When the callback has a transcript window (`WINDOWS`, from
-reports/original-trace-b3-segment-map.json and the lines themselves), the n-th read of a
-register inside the callback gets the n-th read of that register inside the window (source
-`t<line>`); a register the window does not read, or a callback without a window, gets the
-last read before the window or the pass (source `p<line>`), else the first read in the
-transcript (source `f<line>`). A register the transcript never read stops the harness.
-Writes are recorded and not applied.
+Register values. A read is answered from the physical transcript of 0000:b3:00.0 when a
+matching transcript value exists. Window matches carry `transcript:<line>` provenance;
+fallback transcript reads carry `transcript-fallback:<line>` and identify whether the value
+was the last read before the pass/window or the first transcript read. Code-supplied values
+carry `fixture:<name>` and are listed with their literal or derivation below. A register the
+transcript never read and that has no declared fixture stops the harness. Writes are recorded
+and not applied.
 
 What this proves: on the GPU the original constructs in emulation, with the earlier
 callbacks of the surveyed class run in stock order and all other non-default callbacks
@@ -108,6 +108,45 @@ E.cpu.mem_map(R.BAR0 + 0x1000, BAR0_SIZE - 0x1000)
 E.cpu.mem_map(BAR2_VA, BAR2_SIZE)
 BAR2_VRAM = {}
 BAR0_WIN = [0x7fff0 << 16]
+READ_FIXTURES = {
+    "ptimer_hi": {"offset": 0x9410, "value": 0x0,
+                  "source": "tools/check_gpu_engine_live_binary.py::READ_FIXTURES"},
+    "ptimer_lo": {"offset": 0x9400, "value": 0x1000,
+                  "source": "tools/check_gpu_engine_live_binary.py::READ_FIXTURES"},
+    "untraced_8b980": {"offset": 0x8b980, "value": 0x0,
+                        "source": "tools/check_gpu_engine_live_binary.py::READ_FIXTURES"},
+    # V100 per-GPC TPC values were forced in the known lost-event gap; see the
+    # original trace references in reports/gpu-graphics-load-original.json.
+    "v100_tpc_0x502608": {"offset": 0x502608, "value": 0x40007,
+                           "source": "tools/check_gpu_engine_live_binary.py::READ_FIXTURES"},
+    "v100_tpc_0x50a608": {"offset": 0x50a608, "value": 0x40007,
+                           "source": "tools/check_gpu_engine_live_binary.py::READ_FIXTURES"},
+    "v100_tpc_0x512608": {"offset": 0x512608, "value": 0x40007,
+                           "source": "tools/check_gpu_engine_live_binary.py::READ_FIXTURES"},
+    "v100_tpc_0x51a608": {"offset": 0x51a608, "value": 0x40006,
+                           "source": "tools/check_gpu_engine_live_binary.py::READ_FIXTURES"},
+    "v100_tpc_0x522608": {"offset": 0x522608, "value": 0x40007,
+                           "source": "tools/check_gpu_engine_live_binary.py::READ_FIXTURES"},
+    "v100_tpc_0x52a608": {"offset": 0x52a608, "value": 0x40006,
+                           "source": "tools/check_gpu_engine_live_binary.py::READ_FIXTURES"},
+    # Late Graphics InitLocked reads from the same lost-event gap; see
+    # tools/check_gpu_graphics_init_binary.py.
+    "gr_init_0x1070": {"offset": 0x1070, "value": 0x0,
+                        "source": "tools/check_gpu_engine_live_binary.py::READ_FIXTURES"},
+    "gr_init_0x40960c": {"offset": 0x40960c, "value": 0x0,
+                          "source": "tools/check_gpu_engine_live_binary.py::READ_FIXTURES"},
+    "gr_init_0x500920": {"offset": 0x500920, "value": 0x0,
+                          "source": "tools/check_gpu_engine_live_binary.py::READ_FIXTURES"},
+}
+READ_FIXTURES_BY_OFFSET = {item["offset"]: (name, item["value"])
+                           for name, item in READ_FIXTURES.items()}
+READ_FIXTURE_SOURCES = {
+    "bar2_vram_state": {
+        "source": "tools/check_gpu_engine_live_binary.py::_bar2_mem_write/register_write",
+        "value": "dynamic: value previously written by the instruction emulator",
+    },
+    **READ_FIXTURES,
+}
 
 
 def _bar2_mem_write(uc, access, addr, size, val, user):
@@ -717,28 +756,13 @@ class Registers:
         if 0x700000 <= offset < 0x800000:
             fb = BAR0_WIN[0] + (offset - 0x700000)
             if fb in BAR2_VRAM:
-                return BAR2_VRAM[fb], "vram"
+                return BAR2_VRAM[fb], "fixture:bar2_vram_state", "emulator-derived"
         history = self.reads.get(offset)
         if not history:
-            if offset == 0x9410:
-                return 0, "ptimer_hi"
-            if offset == 0x9400:
-                return 0x1000, "ptimer_lo"
-            if offset == 0x8b980:
-                return 0, "untraced_8b980"
-            # V100 per-GPC TPC count/config registers (lost-event gap in b3-bar0.txt;
-            # values forced by transcript lines 157093-157110, see gr_init.rs &
-            # reports/gpu-graphics-load-original.json).
-            v100_tpc = {
-                0x502608: 0x40007, 0x50a608: 0x40007, 0x512608: 0x40007,
-                0x51a608: 0x40006, 0x522608: 0x40007, 0x52a608: 0x40006,
-            }
-            if offset in v100_tpc:
-                return v100_tpc[offset], f"v100_tpc_{offset:x}"
-            # Late reads of Graphics InitLocked (_nv033662rm) in the same lost-event gap
-            # (tools/check_gpu_graphics_init_binary.py).
-            if offset in (0x1070, 0x40960c, 0x500920):
-                return 0, f"gr_init_{offset:x}"
+            fixture = READ_FIXTURES_BY_OFFSET.get(offset)
+            if fixture:
+                name, value = fixture
+                return value, f"fixture:{name}", "constant"
         require(history, f"register {offset:#x} has no transcript value")
         start = self.floor
         if self.window:
@@ -747,14 +771,18 @@ class Registers:
             position = self.used.get(offset, 0)
             if position < len(inside):
                 self.used[offset] = position + 1
-                return inside[position][1], f"t{inside[position][0]}"
+                return (inside[position][1], f"transcript:{inside[position][0]}",
+                        "window-match")
             if inside:
-                return inside[-1][1], f"t{inside[-1][0]}"
+                return (inside[-1][1], f"transcript:{inside[-1][0]}",
+                        "last-window-value")
             start = first
         before = [entry for entry in history if entry[0] < start]
         if before:
-            return before[-1][1], f"p{before[-1][0]}"
-        return history[0][1], f"f{history[0][0]}"
+            return (before[-1][1], f"transcript-fallback:{before[-1][0]}",
+                    "last-before-pass-or-window")
+        return (history[0][1], f"transcript-fallback:{history[0][0]}",
+                "first-in-transcript")
 
 
 def objects():
@@ -870,10 +898,11 @@ def function_entry(emu, address, size, unused):
 
 def register_read(a):
     offset = a[2] & 0xffffffff
-    value, source = live["registers"].read(offset)
+    value, provenance, detail = live["registers"].read(offset)
     if live.get("active") is not None:
-        live["accesses"].append(("R", offset, value))
-        emit(("in " if live["callee"] else "") + f"r {offset:x} {value:x} {source}")
+        live["accesses"].append(("R", offset, value, provenance, detail))
+        emit(("in " if live["callee"] else "")
+             + f"r {offset:x} {value:x} {provenance} {detail}")
     return value
 
 
@@ -902,12 +931,12 @@ def compare_with_transcript(key):
     physical = [(kind, offset, value) for number, kind, offset, value in load_transcript()
                 if window[0] <= number <= window[1]]
     emulated = live["accesses"]
-    mine = [f"{kind}{offset:x}" for kind, offset, _value in emulated]
+    mine = [f"{item[0]}{item[1]:x}" for item in emulated]
     theirs = [f"{kind}{offset:x}" for kind, offset, _value in physical]
     if mine == theirs:
-        differing = [f"{offset:x}:{value:x}/{other:x}"
-                     for (_kind, offset, value), (_k, _o, other) in zip(emulated, physical)
-                     if value != other]
+        differing = [f"{mine_item[1]:x}:{mine_item[2]:x}/{other[2]:x}"
+                     for mine_item, other in zip(emulated, physical)
+                     if mine_item[2] != other[2]]
         verdict = ("same-accesses-other-values " + " ".join(differing) if differing
                    else "equal")
     else:
@@ -1153,24 +1182,32 @@ def survey_one(class_id, slot, stage_alone=False):
     target_blocks = [item for item in selected_class_blocks
                      if item[0].split(" ")[2] == slot]
     lines = [line for item in target_blocks for line in item]
-    result["completed"] = bool(lines)
-    if not lines and "stopped" not in result:
-        result["stopped"] = pass_stop or "target callback was not dispatched in the three stock passes"
-
     def callback_record(callback):
         header = callback[0].split(" ")
         callback_reads, callback_writes, callback_accesses = [], [], []
+        provenance_counts = {"transcript": 0, "transcript-fallback": 0,
+                             "fixture": 0, "other": 0}
         callback_status = None
         for line in callback[1:]:
             access = line.split(" ")
             if access[0] == "in":
                 access = access[1:]
             if access[0] == "r":
-                callback_reads.append([access[1], access[2]])
-                callback_accesses.append(["R", access[1], access[2]])
+                provenance = access[3]
+                detail = access[4] if len(access) > 4 else "unspecified"
+                category = provenance.split(":", 1)[0]
+                if category not in provenance_counts:
+                    category = "other"
+                provenance_counts[category] = provenance_counts.get(category, 0) + 1
+                callback_reads.append({"offset": access[1], "value": access[2],
+                                       "provenance": provenance, "detail": detail})
+                callback_accesses.append({"op": "R", "offset": access[1],
+                                          "value": access[2], "provenance": provenance,
+                                          "detail": detail})
             elif access[0] == "w":
                 callback_writes.append([access[1], access[2]])
-                callback_accesses.append(["W", access[1], access[2]])
+                callback_accesses.append({"op": "W", "offset": access[1],
+                                          "value": access[2]})
             elif access[0] == "status":
                 callback_status = access[1]
         return {"descriptor": header[1], "slot": header[2],
@@ -1178,17 +1215,35 @@ def survey_one(class_id, slot, stage_alone=False):
                 "locked": header[5], "status": callback_status,
                 "reads": len(callback_reads), "writes": len(callback_writes),
                 "register_reads": callback_reads, "register_writes": callback_writes,
-                "register_accesses": callback_accesses}
+                "register_accesses": callback_accesses,
+                "read_provenance_counts": provenance_counts}
 
     target_records = [callback_record(item) for item in target_blocks]
-    reads, writes, callees, ordered_writes, ordered_accesses = [], [], [], [], []
+    result["completed"] = bool(target_records) and all(
+        record["status"] is not None for record in target_records)
+    if not target_records and "stopped" not in result:
+        result["stopped"] = pass_stop or "target callback was not dispatched in the three stock passes"
+    elif not result["completed"] and "stopped" not in result:
+        result["stopped"] = "target callback did not return a status"
+    reads, writes, callees, ordered_writes, ordered_accesses, detailed_reads = [], [], [], [], [], []
+    provenance_counts = {"transcript": 0, "transcript-fallback": 0,
+                         "fixture": 0, "other": 0}
     for line in lines:
         fields = line.split(" ")
         if fields[0] == "in":
             fields = fields[1:]
         if fields[0] == "r":
             reads.append(int(fields[1], 16))
-            ordered_accesses.append({"op": "R", "offset": fields[1], "value": fields[2]})
+            provenance = fields[3]
+            detail = fields[4] if len(fields) > 4 else "unspecified"
+            category = provenance.split(":", 1)[0]
+            if category not in provenance_counts:
+                category = "other"
+            provenance_counts[category] = provenance_counts.get(category, 0) + 1
+            read_record = {"offset": fields[1], "value": fields[2],
+                           "provenance": provenance, "detail": detail}
+            detailed_reads.append(read_record)
+            ordered_accesses.append({"op": "R", **read_record})
         elif fields[0] == "w":
             writes.append(int(fields[1], 16))
             ordered_writes.append([int(fields[1], 16), int(fields[2], 16)])
@@ -1202,6 +1257,8 @@ def survey_one(class_id, slot, stage_alone=False):
         reads=len(reads), writes=len(writes),
         registers_read=[f"{offset:x}" for offset in sorted(set(reads))][:400],
         registers_written=[f"{offset:x}" for offset in sorted(set(writes))][:400],
+        register_reads=detailed_reads,
+        read_provenance_counts=provenance_counts,
         register_accesses=ordered_accesses,
         register_writes=[[f"{offset:x}", f"{value:x}"] for offset, value in ordered_writes],
         callee_calls=len(callees), callees=sorted(set(callees))[:60],
@@ -1250,10 +1307,28 @@ def survey():
     for entry in results:
         entry["class"] = names.get(int(entry["class_id"], 16))
         entry["hardware_comparison"] = trace_comparison(entry) if entry["completed"] else None
+        comparison = entry["hardware_comparison"] or {}
+        reads = entry.get("read_provenance_counts", {})
+        only_transcript_reads = reads.get("fixture", 0) == 0 and reads.get("other", 0) == 0
+        writes_compared = comparison.get("writes_classification") not in (
+            None, "no_matching_segment")
+        entry["trace_backed"] = bool(entry["completed"] and only_transcript_reads
+                                     and writes_compared)
+        entry["completed_with_fixtures"] = bool(
+            entry["completed"] and reads.get("fixture", 0) > 0)
     comparisons = [entry["hardware_comparison"]["classification"] for entry in results
                    if entry["hardware_comparison"]]
     from collections import Counter
     comparison_totals = dict(sorted(Counter(comparisons).items()))
+    provenance_totals = {kind: sum(entry.get("read_provenance_counts", {}).get(kind, 0)
+                                   for entry in results if entry["completed"])
+                         for kind in ("transcript", "transcript-fallback", "fixture", "other")}
+    completion_totals = {
+        "callbacks": len(results),
+        "completed": sum(entry["completed"] for entry in results),
+        "completed_and_trace_backed": sum(entry["trace_backed"] for entry in results),
+        "completed_with_fixtures": sum(entry["completed_with_fixtures"] for entry in results),
+    }
     report = {
         "evidence_category": "instruction emulation of the original object; planning evidence",
         "tool": "tools/check_gpu_engine_live_binary.py SURVEY",
@@ -1270,6 +1345,16 @@ def survey():
                   "a completed callback with no register access is not thereby a constant; "
                   "`stopped` names what ended the emulation (a register the transcript never "
                   "read, an open-layer symbol without a fixture, an unmapped access, a wait).",
+        "read_provenance_policy": "transcript:<line> means a read matched the callback's "
+                  "physical transcript window; transcript-fallback:<line> means the existing "
+                  "fallback selected a transcript read outside that match (last before the "
+                  "pass/window or first read in the transcript). fixture:<name> means a "
+                  "code-supplied value; register_read_fixture_sources lists each constant or "
+                  "the dynamic emulator-state path. trace_backed requires a completed target, "
+                  "no fixture/other reads, and a mapped trace comparison for its writes.",
+        "register_read_fixture_sources": READ_FIXTURE_SOURCES,
+        "read_provenance_totals_completed": provenance_totals,
+        "completion_totals": completion_totals,
         "stage_order_evidence": "tools/check_gpu_engine_dispatch_binary.py identifies "
                   "_nv031220rm as PreInit, _nv031215rm as Init and _nv031217rm as Load; "
                   "the dispatcher events put those passes in that order, and the Load pass "
