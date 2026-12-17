@@ -2098,6 +2098,7 @@
     "completed": false,
     "statuses": null,
     "stopped": "no end within 240 s (a wait the fixtures never satisfy)",
+    "earlier_callbacks_context": null,
     "reads": null,
     "writes": null,
     "callee_calls": null,
@@ -2400,6 +2401,46 @@
     "completed": false,
     "statuses": [],
     "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x10662dfb _nv032933rm",
+    "earlier_callbacks_context": [
+     {
+      "descriptor": "ea3fa900",
+      "slot": "InitLocked",
+      "wrapper": 3845,
+      "body": 41066,
+      "locked": "1",
+      "status": "0",
+      "reads": 0,
+      "writes": 0,
+      "register_reads": [],
+      "register_writes": [],
+      "register_accesses": [],
+      "read_provenance_counts": {
+       "transcript": 0,
+       "transcript-fallback": 0,
+       "fixture": 0,
+       "other": 0
+      }
+     },
+     {
+      "descriptor": "ea3fa900",
+      "slot": "Load",
+      "wrapper": 3846,
+      "body": 41067,
+      "locked": "1",
+      "status": "0",
+      "reads": 0,
+      "writes": 0,
+      "register_reads": [],
+      "register_writes": [],
+      "register_accesses": [],
+      "read_provenance_counts": {
+       "transcript": 0,
+       "transcript-fallback": 0,
+       "fixture": 0,
+       "other": 0
+      }
+     }
+    ],
     "reads": 41,
     "writes": 0,
     "callee_calls": 1,

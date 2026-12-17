@@ -82,7 +82,8 @@
  "completion_totals": {
   "callbacks": 146,
   "completed": 105,
-  "completed_and_trace_backed": 14,
+  "completed_ok": 98,
+  "completed_and_trace_backed": 8,
   "completed_with_fixtures": 4
  },
  "stage_order_evidence": "tools/check_gpu_engine_dispatch_binary.py identifies _nv031220rm as PreInit, _nv031215rm as Init and _nv031217rm as Load; the dispatcher events put those passes in that order, and the Load pass runs PreLoad, Load, then PostLoad. The spine stage_slots maps available class callbacks. InitUnlocked and InitLocked share one pass, so the survey does not infer a prerequisite edge between them.",
@@ -111,6 +112,7 @@
    "class_id": "5dc772",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -179,6 +181,7 @@
    "class_id": "d1c956",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -247,6 +250,7 @@
    "class_id": "d1c956",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -517,6 +521,7 @@
    "class_id": "d1c956",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -3803,6 +3808,7 @@
    "class_id": "d1c956",
    "slot": "PostLoad",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -5381,6 +5387,7 @@
    "class_id": "dbe523",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -5547,6 +5554,7 @@
    "class_id": "dbe523",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -7070,13 +7078,14 @@
     "boundary_adjacent_trace_operations": [],
     "boundary_adjacent_candidates": []
    },
-   "trace_backed": true,
+   "trace_backed": false,
    "completed_with_fixtures": false
   },
   {
    "class_id": "dbe523",
    "slot": "PostLoad",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -7259,6 +7268,7 @@
    "class_id": "7e80a2",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -7328,6 +7338,7 @@
    "class_id": "bcadd3",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -7623,6 +7634,7 @@
    "class_id": "bcadd3",
    "slot": "InitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -7912,6 +7924,7 @@
    "class_id": "bcadd3",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -8188,6 +8201,7 @@
    "class_id": "894574",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -8260,6 +8274,7 @@
    "class_id": "894574",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -9384,6 +9399,7 @@
    "class_id": "894574",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -9667,6 +9683,7 @@
    "class_id": "a68120",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "ffff"
@@ -9742,7 +9759,12 @@
    "class_id": "a68120",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "earlier pass 31215 returned 0xffff",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 60807
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -9795,6 +9817,7 @@
    "class_id": "9aad0e",
    "slot": "PreInitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -9864,6 +9887,7 @@
    "class_id": "9aad0e",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -10506,6 +10530,7 @@
    "class_id": "9aad0e",
    "slot": "InitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -10598,6 +10623,7 @@
    "class_id": "9aad0e",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -11082,6 +11108,7 @@
    "class_id": "3827ff",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -11154,6 +11181,7 @@
    "class_id": "3827ff",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -11311,6 +11339,7 @@
    "class_id": "c06e44",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -11407,6 +11436,7 @@
    "class_id": "c06e44",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -11497,6 +11527,7 @@
    "class_id": "c06e44",
    "slot": "InitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -11590,6 +11621,7 @@
    "class_id": "c06e44",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -11717,6 +11749,7 @@
    "class_id": "9ddede",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -11783,6 +11816,7 @@
    "class_id": "9ddede",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -11975,6 +12009,7 @@
    "class_id": "9ddede",
    "slot": "InitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -12065,6 +12100,7 @@
    "class_id": "9ddede",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -12259,13 +12295,14 @@
     "boundary_adjacent_trace_operations": [],
     "boundary_adjacent_candidates": []
    },
-   "trace_backed": true,
+   "trace_backed": false,
    "completed_with_fixtures": false
   },
   {
    "class_id": "6c1e56",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -13057,6 +13094,7 @@
    "class_id": "6c1e56",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -13868,6 +13906,7 @@
    "class_id": "bb32b9",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -13934,6 +13973,7 @@
    "class_id": "5b3331",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -14008,6 +14048,7 @@
    "class_id": "5b3331",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -14096,6 +14137,7 @@
    "class_id": "174e21",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -15989,6 +16031,7 @@
    "class_id": "174e21",
    "slot": "PreInitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -16190,6 +16233,7 @@
    "class_id": "174e21",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -20773,13 +20817,14 @@
      }
     ]
    },
-   "trace_backed": true,
+   "trace_backed": false,
    "completed_with_fixtures": false
   },
   {
    "class_id": "174e21",
    "slot": "InitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -21668,6 +21713,7 @@
    "class_id": "174e21",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "no end within 240 s (a wait the fixtures never satisfy)",
    "class": "MemorySystem",
    "hardware_comparison": null,
@@ -21678,6 +21724,7 @@
    "class_id": "174e21",
    "slot": "PostLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "no end within 240 s (a wait the fixtures never satisfy)",
    "class": "MemorySystem",
    "hardware_comparison": null,
@@ -21688,6 +21735,7 @@
    "class_id": "7faff1",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -23161,6 +23209,7 @@
    "class_id": "7faff1",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -23916,6 +23965,7 @@
    "class_id": "7faff1",
    "slot": "PreLoad",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -24715,6 +24765,7 @@
    "class_id": "7faff1",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -25492,6 +25543,7 @@
    "class_id": "7faff1",
    "slot": "PostLoad",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -26288,7 +26340,12 @@
    "class_id": "22ad47",
    "slot": "PreInitLocked",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x104cc795 _nv044123rm",
+   "stopped_in": {
+    "slot": "PreInitLocked",
+    "body": 44123
+   },
    "instances": 1,
    "statuses": [],
    "body": 44123,
@@ -26579,7 +26636,12 @@
    "class_id": "22ad47",
    "slot": "InitLocked",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x104cc795 _nv044123rm",
+   "stopped_in": {
+    "slot": "PreInitLocked",
+    "body": 44123
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -26744,7 +26806,12 @@
    "class_id": "22ad47",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x104cc795 _nv044123rm",
+   "stopped_in": {
+    "slot": "PreInitLocked",
+    "body": 44123
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -26909,7 +26976,12 @@
    "class_id": "22ad47",
    "slot": "PostLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x104cc795 _nv044123rm",
+   "stopped_in": {
+    "slot": "PreInitLocked",
+    "body": 44123
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -27074,6 +27146,7 @@
    "class_id": "790a3c",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -27145,6 +27218,7 @@
    "class_id": "790a3c",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -28891,6 +28965,7 @@
    "class_id": "790a3c",
    "slot": "PostLoad",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -29677,6 +29752,7 @@
    "class_id": "a576e2",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -29745,6 +29821,7 @@
    "class_id": "a576e2",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -29862,6 +29939,7 @@
    "class_id": "d7a41d",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -29940,6 +30018,7 @@
    "class_id": "d7a41d",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -30102,6 +30181,7 @@
    "class_id": "d7a41d",
    "slot": "PostLoad",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -30384,6 +30464,7 @@
    "class_id": "29362f",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -30720,7 +30801,12 @@
    "class_id": "29362f",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1014d3e1 _nv039500rm",
+   "stopped_in": {
+    "slot": "Load",
+    "body": 40958
+   },
    "instances": 1,
    "statuses": [],
    "body": 40958,
@@ -30903,7 +30989,12 @@
    "class_id": "29362f",
    "slot": "PostLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1014d3e1 _nv039500rm",
+   "stopped_in": {
+    "slot": "Load",
+    "body": 40958
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -31083,6 +31174,7 @@
    "class_id": "cc4c31",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -31584,6 +31676,7 @@
    "class_id": "cc4c31",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -32285,6 +32378,7 @@
    "class_id": "cc4c31",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -33213,6 +33307,7 @@
    "class_id": "cc4c31",
    "slot": "PostLoad",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -33848,6 +33943,7 @@
    "class_id": "d2ac57",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -34054,7 +34150,12 @@
    "class_id": "d2ac57",
    "slot": "InitLocked",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1014e859 _nv039592rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 39595
+   },
    "instances": 1,
    "statuses": [],
    "body": 39595,
@@ -34184,7 +34285,12 @@
    "class_id": "d2ac57",
    "slot": "PreLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1014e859 _nv039592rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 39595
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -34310,7 +34416,12 @@
    "class_id": "d2ac57",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1014e859 _nv039592rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 39595
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -34436,7 +34547,12 @@
    "class_id": "d2ac57",
    "slot": "PostLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1014e859 _nv039592rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 39595
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -34562,6 +34678,7 @@
    "class_id": "8a20bf",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -34628,6 +34745,7 @@
    "class_id": "8a20bf",
    "slot": "InitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -34701,6 +34819,7 @@
    "class_id": "8a20bf",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "40"
@@ -35700,14 +35819,19 @@
     "boundary_adjacent_trace_operations": [],
     "boundary_adjacent_candidates": []
    },
-   "trace_backed": true,
+   "trace_backed": false,
    "completed_with_fixtures": false
   },
   {
    "class_id": "8a20bf",
    "slot": "PostLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "earlier pass 31217 returned 0x40",
+   "stopped_in": {
+    "slot": "Load",
+    "body": 27311
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -35975,6 +36099,7 @@
    "class_id": "899e48",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -36043,6 +36168,7 @@
    "class_id": "899e48",
    "slot": "PostLoad",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -36129,6 +36255,7 @@
    "class_id": "55952e",
    "slot": "PreInitLocked",
    "completed": false,
+   "mode": "context",
    "stopped": "target callback was not dispatched in the three stock passes",
    "instances": 0,
    "statuses": [],
@@ -36162,6 +36289,7 @@
    "class_id": "55952e",
    "slot": "InitLocked",
    "completed": false,
+   "mode": "context",
    "stopped": "target callback was not dispatched in the three stock passes",
    "instances": 0,
    "statuses": [],
@@ -36195,6 +36323,7 @@
    "class_id": "55952e",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "target callback was not dispatched in the three stock passes",
    "instances": 0,
    "statuses": [],
@@ -36228,6 +36357,7 @@
    "class_id": "add018",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -36307,6 +36437,7 @@
    "class_id": "add018",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -36397,6 +36528,7 @@
    "class_id": "2f465a",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -36490,6 +36622,7 @@
    "class_id": "2f465a",
    "slot": "PostLoad",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -36581,6 +36714,7 @@
    "class_id": "fd75d0",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -36649,6 +36783,7 @@
    "class_id": "1c1bf",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -36717,6 +36852,7 @@
    "class_id": "d334df",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -37996,6 +38132,7 @@
    "class_id": "d334df",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -38538,7 +38675,12 @@
    "class_id": "d334df",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1048d877 _nv045272rm",
+   "stopped_in": {
+    "slot": "Load",
+    "body": 33665
+   },
    "instances": 1,
    "statuses": [],
    "body": 33665,
@@ -39061,6 +39203,7 @@
    "class_id": "ea3fa9",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -39132,6 +39275,7 @@
    "class_id": "ea3fa9",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -39227,7 +39371,12 @@
    "class_id": "ea3fa9",
    "slot": "PostLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x10662dfb _nv032933rm",
+   "stopped_in": {
+    "slot": "PostLoad",
+    "body": 41068
+   },
    "instances": 1,
    "statuses": [],
    "body": 41068,
@@ -40436,6 +40585,7 @@
    "class_id": "9a25e4",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -40572,6 +40722,7 @@
    "class_id": "9a25e4",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -41097,7 +41248,12 @@
    "class_id": "9a25e4",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x105c3a67 _nv043696rm",
+   "stopped_in": {
+    "slot": "Load",
+    "body": 43238
+   },
    "instances": 1,
    "statuses": [],
    "body": 43238,
@@ -41394,6 +41550,7 @@
    "class_id": "db32a1",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -41687,6 +41844,7 @@
    "class_id": "db32a1",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -41942,6 +42100,7 @@
    "class_id": "db32a1",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "no end within 240 s (a wait the fixtures never satisfy)",
    "class": "OBJACR",
    "hardware_comparison": null,
@@ -41952,6 +42111,7 @@
    "class_id": "e1639",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "56"
@@ -82844,14 +83004,19 @@
     "boundary_adjacent_trace_operations": [],
     "boundary_adjacent_candidates": []
    },
-   "trace_backed": true,
+   "trace_backed": false,
    "completed_with_fixtures": false
   },
   {
    "class_id": "e1639",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "target callback was not dispatched in the three stock passes",
+   "stopped_in": {
+    "slot": "PreInitLocked",
+    "body": 37356
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -82904,7 +83069,12 @@
    "class_id": "e1639",
    "slot": "PostLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "target callback was not dispatched in the three stock passes",
+   "stopped_in": {
+    "slot": "PreInitLocked",
+    "body": 37356
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -82957,6 +83127,7 @@
    "class_id": "f3d722",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -83023,7 +83194,12 @@
    "class_id": "f3d722",
    "slot": "InitLocked",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1004b483 _nv034563rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 51858
+   },
    "instances": 1,
    "statuses": [],
    "body": 51858,
@@ -83098,7 +83274,12 @@
    "class_id": "f3d722",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1004b483 _nv034563rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 51858
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -83170,7 +83351,12 @@
    "class_id": "f3d722",
    "slot": "PostLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1004b483 _nv034563rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 51858
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -83242,6 +83428,7 @@
    "class_id": "ab9d7d",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -83308,6 +83495,7 @@
    "class_id": "112230",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -83376,7 +83564,12 @@
    "class_id": "112230",
    "slot": "InitLocked",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x109cb34b _nv060963rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 43150
+   },
    "instances": 1,
    "statuses": [],
    "body": 43150,
@@ -83451,7 +83644,12 @@
    "class_id": "112230",
    "slot": "PreLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x109cb34b _nv060963rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 43150
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -83523,7 +83721,12 @@
    "class_id": "112230",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x109cb34b _nv060963rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 43150
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -83595,7 +83798,12 @@
    "class_id": "112230",
    "slot": "PostLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x109cb34b _nv060963rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 43150
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -83667,7 +83875,12 @@
    "class_id": "4507c4",
    "slot": "InitLocked",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory fetch (UC_ERR_FETCH_UNMAPPED) at 0x0 None",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 29250
+   },
    "instances": 1,
    "statuses": [],
    "body": 29250,
@@ -83725,7 +83938,12 @@
    "class_id": "4507c4",
    "slot": "PreLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory fetch (UC_ERR_FETCH_UNMAPPED) at 0x0 None",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 29250
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -83778,7 +83996,12 @@
    "class_id": "4507c4",
    "slot": "PostLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory fetch (UC_ERR_FETCH_UNMAPPED) at 0x0 None",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 29250
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -83831,7 +84054,12 @@
    "class_id": "ed0b65",
    "slot": "InitLocked",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1085237f _nv050980rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 50986
+   },
    "instances": 1,
    "statuses": [],
    "body": 50986,
@@ -83897,7 +84125,12 @@
    "class_id": "ed0b65",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1085237f _nv050980rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 50986
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -83950,7 +84183,12 @@
    "class_id": "ed0b65",
    "slot": "PostLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1085237f _nv050980rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 50986
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -84003,6 +84241,7 @@
    "class_id": "c53a57",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -84074,6 +84313,7 @@
    "class_id": "c53a57",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -84163,6 +84403,7 @@
    "class_id": "8f99e1",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -84371,6 +84612,7 @@
    "class_id": "8f99e1",
    "slot": "InitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -84449,6 +84691,7 @@
    "class_id": "8f99e1",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -84938,13 +85181,14 @@
     "boundary_adjacent_trace_operations": [],
     "boundary_adjacent_candidates": []
    },
-   "trace_backed": true,
+   "trace_backed": false,
    "completed_with_fixtures": false
   },
   {
    "class_id": "8dd911",
    "slot": "PreInitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -85014,6 +85258,7 @@
    "class_id": "793ceb",
    "slot": "PreInitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 9,
    "statuses": [
     "0"
@@ -86371,6 +86616,7 @@
    "class_id": "793ceb",
    "slot": "InitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 9,
    "statuses": [
     "0"
@@ -87193,6 +87439,7 @@
    "class_id": "793ceb",
    "slot": "PreLoad",
    "completed": true,
+   "mode": "context",
    "instances": 9,
    "statuses": [
     "0"
@@ -88763,6 +89010,7 @@
    "class_id": "242aca",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 9,
    "statuses": [
     "0"
@@ -88983,6 +89231,7 @@
    "class_id": "242aca",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "1a"
@@ -89235,6 +89484,7 @@
    "class_id": "e97b6c",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 3,
    "statuses": [
     "0"
@@ -89541,6 +89791,7 @@
    "class_id": "e97b6c",
    "slot": "InitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 3,
    "statuses": [
     "0"
@@ -89657,6 +89908,7 @@
    "class_id": "e97b6c",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 3,
    "statuses": [
     "0"
@@ -90626,6 +90878,7 @@
    "class_id": "28c408",
    "slot": "InitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -90701,6 +90954,7 @@
    "class_id": "28c408",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "40"
@@ -92556,7 +92810,12 @@
    "class_id": "28c408",
    "slot": "PostLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "earlier pass 31217 returned 0x40",
+   "stopped_in": {
+    "slot": "Load",
+    "body": 55933
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -93177,6 +93436,7 @@
    "class_id": "f3e155",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -93293,6 +93553,7 @@
    "class_id": "f3e155",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -93397,6 +93658,7 @@
    "class_id": "f3e155",
    "slot": "PostLoad",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "40"
@@ -93524,7 +93786,12 @@
    "class_id": "b02365",
    "slot": "InitLocked",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x105112d1 _nv040234rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 28307
+   },
    "instances": 1,
    "statuses": [],
    "body": 28307,
@@ -93655,7 +93922,12 @@
    "class_id": "b02365",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x105112d1 _nv040234rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 28307
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -93742,7 +94014,12 @@
    "class_id": "b02365",
    "slot": "PostLoad",
    "completed": false,
+   "mode": "context",
    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x105112d1 _nv040234rm",
+   "stopped_in": {
+    "slot": "InitLocked",
+    "body": 28307
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
@@ -93829,6 +94106,7 @@
    "class_id": "fd2ab9",
    "slot": "InitLocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -93947,6 +94225,7 @@
    "class_id": "fd2ab9",
    "slot": "Load",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -94053,6 +94332,7 @@
    "class_id": "f9a17d",
    "slot": "InitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -94126,6 +94406,7 @@
    "class_id": "c8c00f",
    "slot": "InitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "0"
@@ -94199,6 +94480,7 @@
    "class_id": "97e43b",
    "slot": "InitUnlocked",
    "completed": true,
+   "mode": "context",
    "instances": 1,
    "statuses": [
     "51"
@@ -94285,7 +94567,12 @@
    "class_id": "97e43b",
    "slot": "Load",
    "completed": false,
+   "mode": "context",
    "stopped": "earlier pass 31215 returned 0x51",
+   "stopped_in": {
+    "slot": "InitUnlocked",
+    "body": 36573
+   },
    "instances": 0,
    "statuses": [],
    "body": null,
