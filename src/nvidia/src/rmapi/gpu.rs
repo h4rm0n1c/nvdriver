@@ -5064,67 +5064,25 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// Device-aware `0x20802a0a` (`NV2080_CTRL_CMD_CE_GET_ALL_CAPS`, 136 bytes).
-///
-/// Physical `Tesla P40` (`10de:1b38`, `GP102` PCIe-only, `active_nvlink_mask == 0`):
-/// `[A]` `_nv018882rm` (`0x16d969 -> 0x16d9e0/0x16d9ea`, `OBJCE+0x45e == 0`) sets both
-/// `0x0100` and `0x0200`, while `_nv039699rm` (`0x179fc4`, `KernelNvlink == NULL`) skips
-/// `0x04`/`0x08`, yielding `GRCE0/1 = 0x03e3` (shared) / `0x03e1` (unshared) and async
-/// `CE2/CE3 = 0x03e0` (`[O]` stock `580.178.04` on `10de:1b38`: `e303 e303 e003 e003`,
-/// `present = 0x0f`). All other GPUs delegate to [`ce_all_caps_for_arch`].
-pub fn ce_all_caps_for_gpu(
-    arch: [u32; 3],
-    pci_device_id: u32,
-    active_nvlink_mask: u32,
-    mapping: &CeMapping,
-    params: &mut [u8],
-) -> NvStatus {
-    if arch[0] == 0x130
-        && arch[1] == 2
-        && (pci_device_id >> 16) == 0x1b38
-        && active_nvlink_mask == 0
-    {
-        clear(params);
-        let mut present = (!mapping.stubbed()) & 0x0f;
-        if present == 0 {
-            present = 0x0f;
-        }
-        for lce in 0..4usize {
-            if (present >> lce) & 1 == 0 {
-                continue;
-            }
-            let cap: u16 = match lce {
-                0 | 1 => {
-                    if mapping.grce_shared(lce) {
-                        0x03e3
-                    } else {
-                        0x03e1
-                    }
-                }
-                _ => 0x03e0,
-            };
-            if 2 * lce + 1 < params.len() {
-                params[2 * lce] = (cap & 0xff) as u8;
-                params[2 * lce + 1] = (cap >> 8) as u8;
-            }
-        }
-        if params.len() >= 0x84 {
-            params[0x80] = present as u8;
-        }
-        return status::OK;
-    }
-    ce_all_caps_for_arch(arch, active_nvlink_mask, mapping, params)
-}
-
 /// Architecture-aware `0x20802a0a` (`NV2080_CTRL_CMD_CE_GET_ALL_CAPS`, 136 bytes):
 /// - Maxwell (`0x110`/`0x120`): matches stock 580.178.04 `NV2080_CTRL_CE_CAPS` (no
 ///   `BL_SIZE_GT_64K`): async CE = `0x0360` (`SYSMEM | P2P | NONPIPELINED_BL | PIPELINED_BL`),
 ///   GRCE (CE2) = `0x0361` (`GRCE | 0x0360`), `present` from `mapping` (`0x05` on GM10x/GM206,
 ///   `0x07` on GM200/GM204; verified against bare-metal Tesla M10 recording in #245).
-/// - Pascal (`0x130`): `BL_SIZE_GT_64K` (`0x80`) supported; GRCE0/1 = `0x01e3` (shared) or
-///   `0x01e1`, async CE2 = `0x03e4` (`SYSMEM_READ`), async CE3 = `0x03e8` (`SYSMEM_WRITE`),
-///   GP100 NVLink CEs 4..5 = `0x03f0`, `present` from `mapping` (#177).
-///   For physical `Tesla P40` (`10de:1b38`, `GP102` PCIe-only), use [`ce_all_caps_for_gpu`].
+/// - Pascal GP102..GP108 (`0x130`, implementation != 0), the same rule on every board:
+///   GRCE0/1 = `0x03e3` (shared) or `0x03e1`, every async CE = `0x03e0`, `present` from
+///   `mapping`. Stock 580.178.04 [D]/[E]: the control (`_nv057478rm` -> `_nv057479rm`) takes the
+///   physical caps from `0x20802a0b` (`_nv057481rm` -> `_nv018962rm` per CE): `GRCE` (`0x01`,
+///   `_nv018998rm`), `SHARED` (`0x02`, CE slot `+0x2a0` = `_nv019004rm`), `0x60`, and
+///   `BL_SIZE_GT_64K` (`0x80`, CE property `+0x45b`, 1 on GP10x except GP100); CE slot `+0x278`
+///   is `_nv018881rm` on GM10x..GP108, which sets both `0x0100` and `0x0200` unconditionally
+///   (`_nv018882rm`, the variant that reads `+0x45e`, is bound only on GV100). The KernelCE slot
+///   `+0x160` that adds `SYSMEM_READ`/`SYSMEM_WRITE`/`NVLINK_P2P` (`_nv039699rm` ->
+///   `_nv039741rm`) is bound only on GP100 and GV100; GP102..GP108 get the empty `_nv039700rm`.
+///   [O] Tesla P40 (`10de:1b38`) and GTX 1080 Ti (`10de:1b06`, #371): `e303 e303 e003 e003`.
+/// - Pascal GP100: PCIe (no NVLink) as recorded on the Tesla P100 PCIe (#286); with active
+///   NVLink GRCE0/1 = `0x01e3` (shared) or `0x01e1`, CE2 = `0x03e4` (`SYSMEM_READ`),
+///   CE3 = `0x03e8` (`SYSMEM_WRITE`), NVLink CEs 4..5 = `0x03f0`, `present` from `mapping` (#177).
 /// - Volta (`0x140`, GV100) and default: delegates verbatim to [`ce_all_caps`].
 pub fn ce_all_caps_for_arch(
     arch: [u32; 3],
@@ -5192,6 +5150,19 @@ pub fn ce_all_caps_for_arch(
                             }
                         }
                         _ => 0x0360,
+                    }
+                } else if arch[1] != 0 {
+                    // GP102..GP108: `_nv018881rm` sets 0x0100|0x0200 and no KernelCE
+                    // SYSMEM_READ/WRITE bits are added (see the doc comment).
+                    match lce {
+                        0 | 1 => {
+                            if mapping.grce_shared(lce) {
+                                0x03e3
+                            } else {
+                                0x03e1
+                            }
+                        }
+                        _ => 0x03e0,
                     }
                 } else {
                     match lce {
@@ -13479,21 +13450,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_CE_ALL_CAPS => match gpu.ce {
-                CeState::Loaded(mapping) => ce_all_caps_for_gpu(
-                    gpu.arch(),
-                    gpu.pci_device_id,
-                    gpu.active_nvlink_mask,
-                    &mapping,
-                    params,
-                ),
+                CeState::Loaded(mapping) => {
+                    ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
+                }
                 CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
-                    Some(mapping) => ce_all_caps_for_gpu(
-                        gpu.arch(),
-                        gpu.pci_device_id,
-                        gpu.active_nvlink_mask,
-                        &mapping,
-                        params,
-                    ),
+                    Some(mapping) => {
+                        ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
+                    }
                     None => status::NOT_SUPPORTED,
                 },
                 CeState::NotLoaded => status::NOT_SUPPORTED,

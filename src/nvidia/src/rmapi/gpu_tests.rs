@@ -3017,13 +3017,7 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     p40_regs[10] = (1 << 30) | 3;
     let p40_map = CeMapping::from_registers_for_arch([0x130, 2, 0xa1], &p40_regs).unwrap();
     assert_eq!(
-        crate::rmapi::gpu::ce_all_caps_for_gpu(
-            [0x130, 2, 0xa1],
-            0x1b38_10de,
-            0,
-            &p40_map,
-            &mut params
-        ),
+        crate::rmapi::gpu::ce_all_caps_for_arch([0x130, 2, 0xa1], 0, &p40_map, &mut params),
         status::OK
     );
     assert_eq!(params[0x80], 0x0f);
@@ -3031,23 +3025,6 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x03e3);
     assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e0);
     assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e0);
-
-    // Negative non-P40 GP102 (e.g. GTX 1080 Ti 10de:1b06): keeps existing fallback unchanged.
-    assert_eq!(
-        crate::rmapi::gpu::ce_all_caps_for_gpu(
-            [0x130, 2, 0xa1],
-            0x1b06_10de,
-            0,
-            &p40_map,
-            &mut params
-        ),
-        status::OK
-    );
-    assert_eq!(params[0x80], 0x0f);
-    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x01e3);
-    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x01e3);
-    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e4);
-    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e8);
 
     // Tesla P40 (10de:1b38) unshared GRCE0 -> 0x03e1, shared GRCE1 -> 0x03e3, async CE2/CE3 -> 0x03e0.
     let mut p40_unshared_regs = bad;
@@ -3060,9 +3037,8 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     let p40_unshared_map =
         CeMapping::from_registers_for_arch([0x130, 2, 0xa1], &p40_unshared_regs).unwrap();
     assert_eq!(
-        crate::rmapi::gpu::ce_all_caps_for_gpu(
+        crate::rmapi::gpu::ce_all_caps_for_arch(
             [0x130, 2, 0xa1],
-            0x1b38_10de,
             0,
             &p40_unshared_map,
             &mut params
@@ -3075,7 +3051,8 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e0);
     assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e0);
 
-    // Other 0x130 implementations (e.g. GP107/GP108 3-LCE) retain their existing fallback.
+    // GP107/GP108 (3 LCEs) follow the same stock rule as GP102 (`_nv018881rm`, no KernelCE
+    // SYSMEM bits): unshared GRCE0 = 0x03e1, async CE2 = 0x03e0.
     let mut gp107_regs = bad;
     gp107_regs[0] = 0;
     gp107_regs[1] = 2;
@@ -3087,9 +3064,9 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
         status::OK
     );
     assert_eq!(params[0x80], 0x05);
-    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x01e1);
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x03e1);
     assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x0000);
-    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e4);
+    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e0);
 
     // GP100 default fallback stubs CE4/CE5: even with active_nvlink_mask != 0,
     // CE_GET_ALL_CAPS must not advertise unallocatable stubbed engines.
@@ -11591,19 +11568,82 @@ fn tesla_m60_and_p40_stock_580_captures_match_byte_for_byte() {
     let p40_ce = CeMapping::from_registers_for_arch([0x130, 2, 0xa1], &p40_regs).unwrap();
     let mut p40_ce_params = [0xaau8; 136];
     assert_eq!(
-        crate::rmapi::gpu::ce_all_caps_for_gpu(
-            [0x130, 2, 0xa1],
-            0x1b38_10de,
-            0,
-            &p40_ce,
-            &mut p40_ce_params
-        ),
+        crate::rmapi::gpu::ce_all_caps_for_arch([0x130, 2, 0xa1], 0, &p40_ce, &mut p40_ce_params),
         status::OK
     );
     let mut expected_p40_ce = [0u8; 136];
     expected_p40_ce[0..8].copy_from_slice(&[0xe3, 0x03, 0xe3, 0x03, 0xe0, 0x03, 0xe0, 0x03]);
     expected_p40_ce[0x80] = 0x0f;
     assert_eq!(p40_ce_params, expected_p40_ce);
+}
+
+/// `0x20802a0a` on GP102..GP108 follows one stock rule, with no PCI-ID gate (#371).
+/// [O] GTX 1080 Ti (`10de:1b06`, GP102, stock 580.196.07, #371) answers the same words as the
+/// Tesla P40: `03e3 03e3 03e0 03e0`, present `0x0f`. [E] 580.178.04 binders run in Unicorn per
+/// chip tag (GP102 0x1e .. GP108 0x22): CE slot `+0x278` = `_nv018881rm` (both BL bits set) and
+/// KernelCE slot `+0x160` = `_nv039700rm` (no SYSMEM_READ/WRITE bits) on every one of them.
+#[test]
+fn gp10x_ce_all_caps_follow_stock_rule_without_pci_id_gate() {
+    use crate::rmapi::gpu::ce_all_caps_for_arch;
+    use crate::rmapi::providers::kernel_ce::{CeMapping, GRCE_COUNT, PCE_COUNT};
+
+    let bad = [0xbadf_1000u32; PCE_COUNT + GRCE_COUNT];
+    let caps = |arch: [u32; 3], nvlink: u32, map: &CeMapping| {
+        let mut params = [0xaau8; 136];
+        assert_eq!(
+            ce_all_caps_for_arch(arch, nvlink, map, &mut params),
+            status::OK
+        );
+        params
+    };
+
+    // GTX 1080 Ti recording (#371), same PCE/GRCE layout as the P40 recording.
+    let mut gp102_regs = bad;
+    gp102_regs[0] = 2;
+    gp102_regs[1] = 3;
+    gp102_regs[2] = 0xf;
+    gp102_regs[3] = 0xf;
+    gp102_regs[9] = (1 << 30) | 2;
+    gp102_regs[10] = (1 << 30) | 3;
+    let gp102 = CeMapping::from_registers_for_arch([0x130, 2, 0xa1], &gp102_regs).unwrap();
+    let mut expected = [0u8; 136];
+    expected[0..8].copy_from_slice(&[0xe3, 0x03, 0xe3, 0x03, 0xe0, 0x03, 0xe0, 0x03]);
+    expected[0x80] = 0x0f;
+    assert_eq!(caps([0x130, 2, 0xa1], 0, &gp102), expected);
+    // GP102..GP108 have no NVLink object in stock; the reply does not read the mask.
+    assert_eq!(caps([0x130, 2, 0xa1], 0x3f, &gp102), expected);
+
+    // Every 4-LCE GP10x (GP102/GP104/GP106) with the arch default mapping.
+    for imp in [2u32, 4, 6] {
+        let map = CeMapping::from_registers_for_arch([0x130, imp, 0xa1], &bad).unwrap();
+        let p = caps([0x130, imp, 0xa1], 0, &map);
+        let present = p[0x80];
+        for lce in 0..4usize {
+            let word = u16::from_le_bytes([p[2 * lce], p[2 * lce + 1]]);
+            if (present >> lce) & 1 == 0 {
+                assert_eq!(word, 0, "imp {imp} lce {lce}");
+                continue;
+            }
+            let want = match lce {
+                0 | 1 if map.grce_shared(lce) => 0x03e3,
+                0 | 1 => 0x03e1,
+                _ => 0x03e0,
+            };
+            assert_eq!(word, want, "imp {imp} lce {lce}");
+        }
+    }
+
+    // GP108 (3 LCEs): the same words as GP107.
+    let mut gp108_regs = bad;
+    gp108_regs[0] = 0;
+    gp108_regs[1] = 2;
+    gp108_regs[9] = 0;
+    gp108_regs[10] = 0;
+    let gp108 = CeMapping::from_registers_for_arch([0x130, 8, 0xa1], &gp108_regs).unwrap();
+    let p = caps([0x130, 8, 0xa1], 0, &gp108);
+    assert_eq!(p[0x80], 0x05);
+    assert_eq!(u16::from_le_bytes([p[0], p[1]]), 0x03e1);
+    assert_eq!(u16::from_le_bytes([p[4], p[5]]), 0x03e0);
 }
 
 /// `0x20800111` on the Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers "GP100GL-A"
