@@ -981,7 +981,8 @@ def live_hook(emu, address, size, unused):
     live["registers"].enter(WINDOWS.get(key), PASS_START[live["pass"]])
     live["transparent"] = PLUMBING | set(TRANSPARENT.get(number, ())) | {D.symbol(body),
                                                                 D.symbol(target)}
-    live.update(active=key, callee=None, scope="body", accesses=[], snapshot=snapshot())
+    live.update(active=key, active_body=number, callee=None, scope="body", accesses=[],
+                snapshot=snapshot())
     world["events"].append(["callback", descriptor, slot, D.symbol(target), D.symbol(body),
                             int(world["locked"]), None])
     event = world["events"][-1]
@@ -992,7 +993,9 @@ def live_hook(emu, address, size, unused):
         emit(compare_with_transcript(key))
         emit(f"status {value & 0xffffffff:x}")
         event[6] = value & 0xffffffff
+        live["last_callback"] = {"slot": slot, "body": number}
         live["active"] = None
+        live["active_body"] = None
         return value
 
     E.nested(target, [emu.reg_read(register) for register in ARGS], after)
@@ -1172,6 +1175,7 @@ def survey_one(class_id, slot, stage_alone=False):
         construct(selected)
         R.state["diag"].clear()
         pass_stop = None
+        live["last_callback"] = None
         for entry, arguments in (("_nv031220rm", ()), ("_nv031215rm", ()),
                                  ("_nv031217rm", (0,))):
             live["pass"] = entry
@@ -1181,6 +1185,9 @@ def survey_one(class_id, slot, stage_alone=False):
                 break
     except Exception as error:  # the reason is the result
         result["stopped"] = str(error).split(" after [")[0][:300]
+        if live.get("active") is not None:
+            result["stopped_in"] = {"slot": live["active"][1],
+                                    "body": live.get("active_body")}
     all_lines = live.get("lines", [])
     blocks, block = [], []
     for line in all_lines:
@@ -1238,6 +1245,9 @@ def survey_one(class_id, slot, stage_alone=False):
         record["status"] is not None for record in target_records)
     if not target_records and "stopped" not in result:
         result["stopped"] = pass_stop or "target callback was not dispatched in the three stock passes"
+        last_callback = live.get("last_callback")
+        if last_callback is not None and last_callback["slot"] != slot:
+            result["stopped_in"] = last_callback
     elif not result["completed"] and "stopped" not in result:
         result["stopped"] = "target callback did not return a status"
     reads, writes, callees, ordered_writes, ordered_accesses, detailed_reads = [], [], [], [], [], []
