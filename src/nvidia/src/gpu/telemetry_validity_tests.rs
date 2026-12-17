@@ -1,4 +1,16 @@
-use super::GpuSlotKey;
+use super::{GpuSlotKey, State};
+
+#[test]
+fn below_floor_sample_preserves_mclk_state() {
+    assert_eq!(
+        super::sampled_state(State::Valid, 399_999, State::Unread),
+        State::Valid
+    );
+    assert_eq!(
+        super::sampled_state(State::Failed, 399_999, State::Unread),
+        State::Failed
+    );
+}
 
 #[test]
 fn gpu_slot_keys_are_reused_for_the_same_id_and_reject_the_empty_id() {

@@ -55,6 +55,20 @@ pub enum State {
     Failed = 2,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadFailure {
+    Unreadable,
+}
+
+/// Keeps the prior validity when a supplied live sample is below the MCLK floor.
+pub const fn sampled_state(previous: State, sample_khz: u32, decoded: State) -> State {
+    if sample_khz == 0 || sample_khz >= 400_000 {
+        decoded
+    } else {
+        previous
+    }
+}
+
 #[cfg(test)]
 #[path = "telemetry_validity_tests.rs"]
 mod tests;

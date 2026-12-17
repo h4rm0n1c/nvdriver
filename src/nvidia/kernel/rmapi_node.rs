@@ -456,6 +456,7 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     temp_max_c: u32,
     temp_crit_c: u32,
 ) {
+    // GSP telemetry updates live samples; GSP memory-clock validity stays Unread.
     unsafe {
         if power_cap_mw != 0 || temp_max_c != 0 || temp_crit_c != 0 {
             #[cfg(not(test))]
@@ -3114,28 +3115,45 @@ pub(crate) unsafe fn update_live_telemetry(
             let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
             let profile =
                 profile_for_arch_impl((boot_id.boot0_arch >> 4) as u8, boot_id.boot0_impl as u8);
-            let (live_mclk_khz, decoder_attempted) = match profile.map(|p| p.id) {
+            let (decoder_attempted, live_mclk_khz) = match profile.map(|p| p.id) {
                 Some(id) if nv_rs_core::gpu::gm107_clock::uses_pll_mclk_readback(id) => (
-                    nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
-                        let mut v = 0;
-                        (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
-                    }),
                     true,
+                    nv_rs_core::gpu::gm107_clock::live_mclk_khz_status(|off| {
+                        let mut v = 0;
+                        (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0)
+                            .then_some(v)
+                            .ok_or(nv_rs_core::gpu::telemetry_validity::ReadFailure::Unreadable)
+                    }),
                 ),
                 Some(ChipId::Gp100) => (
-                    // GP100 HBM2 PLL coefficient at FBPA site 2.
-                    nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(rd(0x90_9250)),
                     true,
+                    // GP100 HBM2 PLL coefficient at FBPA site 2.
+                    {
+                        let mut coeff = 0;
+                        if nv_rs_pci_read32(pci, 0x90_9250, &mut coeff) != 0 {
+                            Err(nv_rs_core::gpu::telemetry_validity::ReadFailure::Unreadable)
+                        } else {
+                            nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz_status(coeff)
+                        }
+                    },
                 ),
-                _ => (None, false),
+                _ => (false, Ok(None)),
             };
-            if let Some(khz) = live_mclk_khz {
-                f.live_mclk_khz = khz;
-                f.live_mclk_observed = true;
-                mclk_state = nv_rs_core::gpu::telemetry_validity::State::Valid;
-            } else if decoder_attempted {
-                mclk_state = nv_rs_core::gpu::telemetry_validity::State::Failed;
-                invalidate_hwmon_mem_clk = true;
+            if decoder_attempted {
+                match live_mclk_khz {
+                    Ok(Some(khz)) => {
+                        f.live_mclk_khz = khz;
+                        f.live_mclk_observed = true;
+                        mclk_state = nv_rs_core::gpu::telemetry_validity::State::Valid;
+                    }
+                    Err(nv_rs_core::gpu::telemetry_validity::ReadFailure::Unreadable) => {
+                        mclk_state = nv_rs_core::gpu::telemetry_validity::State::Failed;
+                        invalidate_hwmon_mem_clk = true;
+                    }
+                    Ok(None) => {
+                        mclk_state = nv_rs_core::gpu::telemetry_validity::State::Unread;
+                    }
+                }
             } else if boot_id.boot0_arch == 0x140 && boot_id.boot0_impl == 0 {
                 // GV100 passes `mclk_khz == 0` when `HbmSession` is in `ClockUnknown` /
                 // `SurveyFailed` (e.g. awaiting deferred rollback): invalidate the stored
@@ -3146,7 +3164,11 @@ pub(crate) unsafe fn update_live_telemetry(
                 invalidate_hwmon_mem_clk = true;
             }
         }
-        f.mclk_state = mclk_state;
+        f.mclk_state = nv_rs_core::gpu::telemetry_validity::sampled_state(
+            f.mclk_state,
+            mclk_khz,
+            mclk_state,
+        );
         if let Some(uv) = hw_volt_uv {
             if (500_000..=1_500_000).contains(&uv) {
                 f.live_volt_uv = uv;

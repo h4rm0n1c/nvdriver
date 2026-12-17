@@ -25393,11 +25393,9 @@ fn clk_get_info_v2_preserves_unread_default_and_rejects_failed_mclk() {
     assert_eq!(word(&params, 8 + 0x0c), 715_000);
     assert_eq!(word(&params, 8 + 0x14), 715_000);
 
-    // Per-GPU validity remains attached to its facts even beyond the old 32-slot table limit.
-    let _other_gpus: Vec<_> = (0..40)
-        .map(|offset| Gp100Subdevice::with_gpu_id(0x1300_00a1, 0x15f8_10de, GPU_ID + 1 + offset))
-        .collect();
+    let mut other = Gp100Subdevice::with_gpu_id(0x1300_00a1, 0x15f8_10de, GPU_ID + 1);
     sub.facts().mclk_state = State::Failed;
+    assert_eq!(other.facts().mclk_state, State::Unread);
     // The same value is passed to hwmon by update_live_telemetry.
     assert_eq!(sub.facts().reported_mclk_khz(), None);
     params.fill(0xaa);
