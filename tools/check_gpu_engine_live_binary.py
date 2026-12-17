@@ -7,8 +7,10 @@ emulator behind it is imported unchanged too). The GPU object and every engine o
 the ones the original's core init, probe and gpumgrAttachGpu build. The original passes
 _nv031220rm (PreInit), _nv031215rm (Init) and _nv031217rm (Load with PostLoad) then run
 from their entries. As in the dispatch oracle every non-default stage slot is a recorder
-that returns 0, except the callbacks listed in `LIVE`: those run as original instructions,
-in their place in the walk, with the lock state the original dispatcher gives them.
+that returns 0, except the callbacks selected for a case: those run as original instructions,
+in their place in the walk, with the lock state the original dispatcher gives them. Survey
+cases select the target callback and its earlier non-default callbacks of the same class in
+stock lifecycle order.
 
 Two things are written per case:
 
@@ -50,8 +52,9 @@ transcript (source `f<line>`). A register the transcript never read stops the ha
 Writes are recorded and not applied.
 
 What this proves: on the GPU the original constructs in emulation, with the earlier
-callbacks that have no Rust body replaced by recorders, what these original bodies read,
-write, call and store, and their status. What it does not prove: that a recorded callee
+callbacks of the surveyed class run in stock order and all other non-default callbacks
+replaced by recorders, what the target body reads, writes, calls and stores, and its status.
+What it does not prove: that a recorded callee
 has a Rust producer (the Rust comparison answers each callee with the recorded result);
 that the state these bodies see equals a physical first open's, where the earlier callbacks
 and the pre-stage steps of _nv000790rm ran (the `transcript` lines show where the two
@@ -78,6 +81,10 @@ ROOT = D.ROOT
 OUT = ROOT / "target/gpu-stage"
 SPINE = json.loads((ROOT / "analysis/closed-driver-580/first-open-spine.json").read_text())
 CHILDREN = {child["class_id"]: child for child in SPINE["children"]}
+STAGE_ORDER = ("PreInitUnlocked", "PreInitLocked", "InitUnlocked", "InitLocked",
+               "PreLoad", "Load", "PostLoad")
+TRACE_SEGMENTS = json.loads(
+    (ROOT / "reports/original-trace-b3-segment-map.json").read_text())["segments"]
 LIVE_STUBS = 0x09200000
 BAR0_PHYS, BAR0_SIZE = 0xa9000000, 0x1000000
 BAR2_PHYS, BAR2_SIZE = 0x387400000000, 0x2000000
@@ -571,6 +578,60 @@ def load_transcript():
     return transcript
 
 
+def trace_comparison(entry):
+    """Compare emulated body writes with the matching mapped hardware segment(s)."""
+    slot, class_name = entry["slot"], entry.get("class")
+    stage = {"PreInitUnlocked": "PreInit", "PreInitLocked": "PreInit",
+             "InitUnlocked": "Init", "InitLocked": "Init", "PreLoad": "PreLoad",
+             "Load": "Load", "PostLoad": "PostLoad"}.get(slot)
+    matches = [segment for segment in TRACE_SEGMENTS
+               if stage and class_name
+               and segment.get("stage", "").lower().startswith(stage.lower())
+               and slot.lower() in segment.get("engine", "").lower()
+               and class_name.lower() in segment.get("engine", "").lower()]
+    ambiguous = [segment for segment in matches
+                 if any(mark in segment.get("engine", "") for mark in ("/", ",", "+"))
+                 or (slot in ("InitUnlocked", "InitLocked")
+                     and slot.replace("Unlocked", "").replace("Locked", "")
+                     in segment.get("engine", "")
+                     and "Unlocked/InitLocked" in segment.get("engine", ""))]
+    if ambiguous:
+        return {"classification": "no_matching_segment", "segments": [],
+                "candidate_segments": [segment["id"] for segment in ambiguous],
+                "unavailable_reason": "mapped trace segment combines multiple engines or "
+                                     "stage callbacks; callback-specific ordered writes "
+                                     "cannot be isolated",
+                "emulation_writes": entry.get("register_writes", []),
+                "trace_writes": []}
+    if not matches:
+        return {"classification": "no_matching_segment", "segments": [],
+                "unavailable_reason": "segment map has no class-and-stage-specific segment",
+                "emulation_writes": entry.get("register_writes", []),
+                "trace_writes": []}
+    lines = load_transcript()
+    physical = []
+    for segment in sorted(matches, key=lambda item: item["first_line"]):
+        physical.extend([[f"{offset:x}", f"{value:x}"] for number, kind, offset, value in lines
+                         if kind == "W" and segment["first_line"] <= number <= segment["last_line"]])
+    emulated = entry.get("register_writes", [])
+    from collections import Counter
+    emu_count, trace_count = Counter(map(tuple, emulated)), Counter(map(tuple, physical))
+    if emulated == physical:
+        classification = "exact_order_match"
+    elif emu_count == trace_count:
+        classification = "same_set_different_order"
+    else:
+        extras = []
+        if emu_count - trace_count:
+            extras.append("emulation_extra")
+        if trace_count - emu_count:
+            extras.append("trace_extra")
+        classification = "+".join(extras)
+    return {"classification": classification,
+            "segments": [segment["id"] for segment in matches],
+            "emulation_writes": emulated, "trace_writes": physical}
+
+
 class Registers:
     """Answers reads from the transcript as the module text describes."""
 
@@ -974,31 +1035,51 @@ def case(name, selected):
     return lines
 
 
-def survey_one(class_id, slot):
-    """One callback (every instance of the class) as original code with nothing declared
-    transparent: its direct callees, every register access under it, its status. Prints one
-    JSON object. Planning evidence: the other callbacks are recorders, so the state it runs
-    on is the constructed one, not that of a first open."""
+def survey_one(class_id, slot, stage_alone=False):
+    """One target callback (every instance of the class) and, by default, its earlier
+    same-class callbacks as original code. Prints the target callback's accesses and status.
+    The constructed state still differs from a physical first open."""
     result = {"class_id": f"{class_id:x}", "slot": slot, "completed": False}
     try:
         selected = {(class_id, slot): None}
-        # MemorySystem InitLocked's comptag sizing divides by +0x1394. The stock
-        # MemorySystem PreInitLocked callback populates that field from LTC +0x3f4.
-        # Preserve the class's InitUnlocked-before-InitLocked ordering in this survey.
-        if class_id == MEMORY_SYSTEM and slot == "InitLocked":
-            selected[(class_id, "InitUnlocked")] = None
-            selected[(class_id, "PreInitLocked")] = None
+        if not stage_alone:
+            # _nv031220rm, _nv031215rm and _nv031217rm are the PreInit, Init and
+            # Load passes respectively (dispatch oracle header). Within each class,
+            # the stage table supplies the ordered callback slots; run earlier
+            # non-default callbacks in stock lifecycle order before the target.
+            available = CHILDREN[class_id].get("stage_slots", {})
+            target_order = STAGE_ORDER.index(slot)
+            for prior in STAGE_ORDER[:target_order]:
+                if prior in available:
+                    selected[(class_id, prior)] = None
         construct(selected)
         R.state["diag"].clear()
+        pass_stop = None
         for entry, arguments in (("_nv031220rm", ()), ("_nv031215rm", ()),
                                  ("_nv031217rm", (0,))):
             live["pass"] = entry
-            if D.run_pass(entry, *arguments) != 0:
+            status = D.run_pass(entry, *arguments)
+            if status != 0:
+                pass_stop = f"earlier pass {D.number(entry)} returned {status:#x}"
                 break
-        result["completed"] = True
     except Exception as error:  # the reason is the result
         result["stopped"] = str(error).split(" after [")[0][:300]
-    lines = live.get("lines", [])
+    all_lines = live.get("lines", [])
+    lines, block, target_seen = [], [], False
+    for line in all_lines:
+        if line.startswith("live "):
+            if block and target_seen:
+                lines.extend(block)
+            block = [line]
+            fields = line.split(" ")
+            target_seen = (fields[2] == slot and int(fields[1], 16) >> 8 == class_id)
+        elif block:
+            block.append(line)
+    if block and target_seen:
+        lines.extend(block)
+    result["completed"] = bool(lines)
+    if not lines and "stopped" not in result:
+        result["stopped"] = pass_stop or "target callback was not dispatched in the three stock passes"
     reads, writes, callees, ordered_writes = [], [], [], []
     for line in lines:
         fields = line.split(" ")
@@ -1061,10 +1142,16 @@ def survey():
     names = {child["class_id"]: child["name"] for child in SPINE["children"]}
     for entry in results:
         entry["class"] = names.get(int(entry["class_id"], 16))
+        entry["hardware_comparison"] = trace_comparison(entry) if entry["completed"] else None
+    comparisons = [entry["hardware_comparison"]["classification"] for entry in results
+                   if entry["hardware_comparison"]]
+    from collections import Counter
+    comparison_totals = dict(sorted(Counter(comparisons).items()))
     report = {
         "evidence_category": "instruction emulation of the original object; planning evidence",
         "tool": "tools/check_gpu_engine_live_binary.py SURVEY",
-        "method": "per (class, slot): the original passes _nv031220rm, _nv031215rm, "
+        "method": "per (class, slot): earlier non-default callbacks of that class run first "
+                  "in stock stage order, then the original passes _nv031220rm, _nv031215rm, "
                   "_nv031217rm over the GPU the original constructs, with that one callback "
                   "(every instance) executed as original code and every other non-default "
                   "callback a recorder returning 0. Register reads: last read before the "
@@ -1073,6 +1160,12 @@ def survey():
                   "a completed callback with no register access is not thereby a constant; "
                   "`stopped` names what ended the emulation (a register the transcript never "
                   "read, an open-layer symbol without a fixture, an unmapped access, a wait).",
+        "stage_order_evidence": "tools/check_gpu_engine_dispatch_binary.py identifies "
+                  "_nv031220rm as PreInit, _nv031215rm as Init and _nv031217rm as Load; "
+                  "the spine stage_slots supplies each class's non-default callbacks. "
+                  "Within the lifecycle, PreInitUnlocked precedes PreInitLocked, "
+                  "InitUnlocked precedes InitLocked, then PreLoad, Load, PostLoad.",
+        "hardware_comparison_totals": comparison_totals,
         "callbacks": results,
     }
     write_or_check_json(
@@ -1089,7 +1182,8 @@ def survey():
 def main():
     if "SURVEY-ONE" in sys.argv:
         position = sys.argv.index("SURVEY-ONE")
-        return survey_one(int(sys.argv[position + 1], 16), sys.argv[position + 2])
+        return survey_one(int(sys.argv[position + 1], 16), sys.argv[position + 2],
+                          "--stage-alone" in sys.argv)
     if "SURVEY" in sys.argv:
         return survey()
     lines = case("first-open-live", dict(LIVE))

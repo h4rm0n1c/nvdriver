@@ -2397,9 +2397,9 @@
     ]
    },
    "survey": {
-    "completed": false,
+    "completed": true,
     "statuses": [],
-    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x10662df1 _nv032933rm",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x10662dfb _nv032933rm",
     "reads": 41,
     "writes": 0,
     "callee_calls": 1,
