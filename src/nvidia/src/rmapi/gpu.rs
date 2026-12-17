@@ -3497,29 +3497,32 @@ const fn gp100_utilization_v2_extra(domain: u32) -> Option<(u32, u32)> {
     }
 }
 
-/// GP100's doubled ("2x") clock domains (`NV2080_CTRL_CLK_DOMAIN_*` legacy bits, as in
-/// nvgpu's public `include/nvgpu/pmu/clk/clk.h`). Stock 580.178.04 maps a Tesla P100's public
-/// graphics clock to GPC2CLK at 50 % and video to SYS2CLK at 50 %, and NVML scales by that
-/// map: nvidia-smi shows half of every GPC2CLK / SYS2CLK value it reads [O].
-const GP100_GPC2CLK: u32 = 0x1000;
-const GP100_SYS2CLK: u32 = 0x8000;
+/// Doubled ("2x") legacy clock domains used by stock before Volta. Public graphics maps to
+/// GPC2CLK at 50%; public video maps to SYS2CLK at 50% where the SYS2CLK source is present.
+const GPC2CLK: u32 = 0x1000;
+const SYS2CLK: u32 = 0x8000;
 
-/// `0x20809064` on GP100: (clock domain, flags, percent) for a public domain, as stock
-/// answers on a Tesla P100 [O]. Memory is MCLK, 1, 100 as on every chip.
-const fn gp100_public_clock_domain(public: u32) -> Option<(u32, u32, u32)> {
+/// GP100 already uses the 2x model. Maxwell/Pascal stock also uses it; GV100 has the 1x model.
+fn uses_pre_volta_clock_domains(gpu: &GpuFacts) -> bool {
+    gpu.is_gp100() || gpu.maxwell_pascal_chip_index().is_some()
+}
+
+/// `0x20809064`: stock's public-domain tuple for the pre-Volta 2x clock model.
+const fn pre_volta_public_clock_domain(public: u32) -> Option<(u32, u32, u32)> {
     match public {
-        0x1 => Some((GP100_GPC2CLK, 1, 50)),
+        0x1 => Some((GPC2CLK, 1, 50)),
         0x4 => Some((0x10, 1, 100)),
-        0x8 => Some((GP100_SYS2CLK, 0, 50)),
+        0x8 => Some((SYS2CLK, 0, 50)),
         _ => None,
     }
 }
 
-/// `0x20809001` on GP100. ALL is stock's answer on a Tesla P100 [O]: MCLK, HOSTCLK, GPC2CLK,
+/// `0x20809001` on pre-Volta chips using the 2x model. The documented P100 ALL list is MCLK,
+/// HOSTCLK, GPC2CLK,
 /// LTC2CLK, XBAR2CLK, SYS2CLK, HUB2CLK, UTILSCLK, PWRCLK, PCIEGENCLK. PROGRAMMABLE_ONLY is the
 /// word stock's `0x20809019` answer carries after ALL (offset 0x14, ALL at 0x10) [O]; the
 /// control itself was not recorded with type 1.
-const fn gp100_clock_domains(dom_type: u32) -> u32 {
+const fn pre_volta_clock_domains(dom_type: u32) -> u32 {
     match dom_type {
         0 => 0x002d_f030,
         1 => 0x0029_f000,
@@ -3527,13 +3530,13 @@ const fn gp100_clock_domains(dom_type: u32) -> u32 {
     }
 }
 
-/// `0x20809004` on GP100: GPC2CLK and SYS2CLK, the 2x domains nvidia-smi reads for the
+/// `0x20809004` on pre-Volta chips using the 2x model: GPC2CLK and SYS2CLK, the 2x domains nvidia-smi reads for the
 /// graphics and video clocks [O], are twice the live 1x clock (kHz), so that the shown value
 /// is the live clock. The other 2x domains are answered 0 like any domain nothing measures.
-fn gp100_doubled_clock_khz(gpu: &GpuFacts, domain: u32) -> Option<u32> {
+fn pre_volta_doubled_clock_khz(gpu: &GpuFacts, domain: u32) -> Option<u32> {
     let live_khz = match domain {
-        GP100_GPC2CLK => gpu.live_gpc_khz,
-        GP100_SYS2CLK => gpu.live_sys_khz,
+        GPC2CLK => gpu.live_gpc_khz,
+        SYS2CLK => gpu.live_sys_khz,
         _ => return None,
     };
     Some(live_khz.saturating_mul(2))
@@ -13197,7 +13200,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 let dom_type = get(params, 4);
                 let mask = match dom_type {
-                    _ if gpu.is_gp100() => gp100_clock_domains(dom_type),
+                    _ if uses_pre_volta_clock_domains(gpu) => pre_volta_clock_domains(dom_type),
                     0 => 0x003c_0037, // ALL
                     1 => 0x0038_0037, // PROGRAMMABLE_ONLY
                     _ => 0,
@@ -13221,7 +13224,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 48;
                     let dom = get(params, base + 4);
-                    let doubled = gp100_doubled_clock_khz(gpu, dom).filter(|_| gpu.is_gp100());
+                    let doubled = pre_volta_doubled_clock_khz(gpu, dom)
+                        .filter(|_| uses_pre_volta_clock_domains(gpu));
                     // Stock `_nv057542rm` (`0x188eb0..0x188ebb`) writes the domain frequency to
                     // actualFreq (+0x08), targetFreq (+0x0c), and resultFreq (+0x14). On pre-Volta
                     // GPUs libnvidia-ml (`0x10fd93..0x10fde7`) computes
@@ -13277,9 +13281,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 16;
                     let pub_dom = get(params, base);
-                    let gp100 = gp100_public_clock_domain(pub_dom).filter(|_| gpu.is_gp100());
+                    let doubled = pre_volta_public_clock_domain(pub_dom)
+                        .filter(|_| uses_pre_volta_clock_domains(gpu));
                     let (clk_dom, flags, pct) = match pub_dom {
-                        _ if gp100.is_some() => gp100.unwrap_or((0, 0, 0)),
+                        _ if doubled.is_some() => doubled.unwrap_or((0, 0, 0)),
                         0x1 => (0x0000_0001, 1, 100), // GRAPHICS -> GPCCLK
                         0x4 => (0x0000_0010, 1, 100), // MEMORY -> MCLK
                         0x8 => (0x0010_0000, 1, 100), // VIDEO -> NVDCLK
@@ -13367,7 +13372,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     // graphics (GPC2CLK) and reports half of it as the clock rate (stock:
                     // 2657000 kHz, clock rate 1328500) [O]; twice GPCCLK keeps that rate.
                     let freq = match dom {
-                        GP100_GPC2CLK if gpu.is_gp100() => gpc_khz.saturating_mul(2),
+                        GPC2CLK if uses_pre_volta_clock_domains(gpu) => gpc_khz.saturating_mul(2),
                         0x0000_0001 => gpc_khz,  // GPCCLK
                         0x0000_0010 => mclk_khz, // MCLK
                         _ => 0,

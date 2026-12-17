@@ -13938,9 +13938,9 @@ fn gp100_utilization_v2_answers_the_domains_nvidia_smi_asks() {
 /// GPC2CLK (`0x1000`) at 50 %, memory to MCLK, video to SYS2CLK (`0x8000`) at 50 % with flags
 /// 0, lists the 2x domains in `0x20809001`, and answers GPC2CLK at twice the clock nvidia-smi
 /// shows [O]. The node answers twice its live 1x clocks there, and twice its GPCCLK rating in
-/// `0x2080a026`. GV100 and GP102 keep their answers.
+/// `0x2080a026`. GV100 keeps its existing 1x answers.
 #[test]
-fn gp100_answers_the_doubled_clock_domains() {
+fn pre_volta_answers_the_doubled_clock_domains() {
     let public_map = |sub: &mut Gp100Subdevice| {
         let mut p = std::vec![0u8; 520];
         p[4] = 3;
@@ -13998,7 +13998,7 @@ fn gp100_answers_the_doubled_clock_domains() {
     // Arch rating (no VBIOS table in the fixture): boost 1328 MHz.
     assert_eq!(vpstate_boost(&mut p100), (2_656_000, 1_328_000));
 
-    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1320_00a1, 0x1b06_10de)] {
+    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de)] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         set_live(&mut other);
         assert_eq!(
@@ -14014,6 +14014,34 @@ fn gp100_answers_the_doubled_clock_domains() {
         assert_eq!(clock_info(&mut other), [0, 715_000, 0], "{boot0:#x}");
         let boost = GpuFacts::arch_clock_defaults(boot0).1;
         assert_eq!(vpstate_boost(&mut other), (0, boost), "{boot0:#x}");
+    }
+
+    // Issue #371's GTX 1080 Ti (GP102): stock maps GRAPHICS to GPC2CLK, and at
+    // 139 MHz returns 278 MHz from 0x20809004.
+    let mut gp102 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b06_10de);
+    set_live(&mut gp102);
+    assert_eq!(
+        public_map(&mut gp102),
+        [(0x1000, 1, 50), (0x10, 1, 100), (0x8000, 0, 50)]
+    );
+    assert_eq!(domains(&mut gp102), [0x002d_f030, 0x0029_f000]);
+    let mut issue_371 = std::vec![0u8; 1544];
+    issue_371[4] = 1;
+    issue_371[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
+    gp102.facts().live_gpc_khz = 139_000;
+    assert_eq!(gp102.control(CMD_CLK_GET_INFO_V2, &mut issue_371), 0);
+    assert_eq!(word(&issue_371, 16), 278_000);
+    assert_eq!(word(&issue_371, 20), 278_000);
+    assert_eq!(word(&issue_371, 28), 278_000);
+
+    // Maxwell GM107 and Pascal GP106 use the same public 2x mapping.
+    for (boot0, pci) in [(0x1170_00a1, 0x13c2_10de), (0x1260_00a1, 0x1c03_10de)] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(
+            public_map(&mut other),
+            [(0x1000, 1, 50), (0x10, 1, 100), (0x8000, 0, 50)]
+        );
+        assert_eq!(domains(&mut other), [0x002d_f030, 0x0029_f000]);
     }
 }
 
