@@ -2154,8 +2154,9 @@ pub(crate) fn pre(
         wr(top, 28, 0);
         return Some(0);
     }
-    // the host-only controls below (`gsp_host_side_control`) stay on nvdriver's host Node on the GMCAPI path too:
-    // 0x2080_8165 has bit 15 set, so the GSS-legacy rule of `pass_through_gmc` would otherwise send it to GSP-RM
+    // the host-only controls (`gsp_host_side_control`) stay on nvdriver's host Node on the GMCAPI path too; every
+    // other control, including GSS-legacy 0x2080_8165 (bit 15, ROUTE_TO_PHYSICAL as in stock), goes through
+    // `pass_through_gmc` to GSP-RM
     if g.gmc() && !nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {
         if let Some(mut st) = pass_through_gmc(g, m.class, client, object, cmd, params) {
             if st == 0x69 && try_unlock_nvenc_acquire(g, m.class, client, object, cmd, params) {
