@@ -34,6 +34,13 @@ class EngineLiveSurveyTests(unittest.TestCase):
         self.assertEqual([segment["id"] for segment in matches], [30])
         self.assertEqual(ambiguous, [])
 
+    def test_object_offset_plus_is_not_a_combined_envelope(self) -> None:
+        segments = [{"id": 29, "stage": "Init", "engine": "KernelGmmu+368 InitLocked"}]
+        matches, ambiguous = survey.select_trace_segments(
+            segments, "Init", "KernelGmmu", "InitLocked")
+        self.assertEqual([segment["id"] for segment in matches], [29])
+        self.assertEqual(ambiguous, [])
+
     def test_modified_selected_transcript_fails_binding(self) -> None:
         sealed = b"R 1373a0 0xa\n"
         digest = hashlib.sha256(sealed).hexdigest()

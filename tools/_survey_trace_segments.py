@@ -4,7 +4,7 @@ Kept separate so the offline tests can import them without unicorn or the stock 
 """
 import hashlib
 
-COMBINED_SEGMENT_MARKS = ("/", ",", "+")
+COMBINED_SEGMENT_MARKS = ("/", ",")
 # Labels that name one callback but say the envelope runs on into others, e.g. segment 74
 # "KernelBus PostLoad and following engines" in map_trace_segments.py.
 COMBINED_SEGMENT_PHRASES = ("and following", "and other")
@@ -13,6 +13,7 @@ COMBINED_SEGMENT_PHRASES = ("and following", "and other")
 def _is_combined(engine):
     lowered = engine.lower()
     return (any(mark in engine for mark in COMBINED_SEGMENT_MARKS)
+            or " + " in engine
             or any(phrase in lowered for phrase in COMBINED_SEGMENT_PHRASES))
 
 
