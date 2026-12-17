@@ -448,7 +448,11 @@ def markdown(report):
         if not observed:
             outcome = "not a stage callback" if entry["slot"] == "ConstructEngine" else "-"
         elif observed.get("completed"):
-            outcome = "completes, status " + ",".join(observed.get("statuses") or [])
+            context = observed.get("earlier_callbacks_context") or []
+            qualifier = (" with earlier same-class callbacks as context" if context else
+                         " without earlier same-class callbacks")
+            outcome = "completes" + qualifier + ", status " + ",".join(
+                observed.get("statuses") or [])
         else:
             outcome = "stops: " + (observed.get("stopped") or "")[:70]
         lines.append(

@@ -4,6 +4,9 @@
  "method": "per (class, slot): callbacks of that class from earlier stock passes run as context in dispatcher order; unlocked/locked callbacks in the same PreInit or Init pass are not promoted ahead of the target. Then the original passes _nv031220rm, _nv031215rm, _nv031217rm over the GPU the original constructs, with that one callback and its earlier-pass same-class context callbacks executed as original code and every remaining non-default callback a recorder returning 0. Register reads: last read before the pass in the physical transcript, else the first read; writes not applied.",
  "limits": "the state each callback sees is the constructed one, not a first open's; a completed callback with no register access is not thereby a constant; `stopped` names what ended the emulation (a register the transcript never read, an open-layer symbol without a fixture, an unmapped access, a wait).",
  "read_provenance_policy": "transcript:<line> means a read matched the callback's physical transcript window; transcript-fallback:<line> means the existing fallback selected a transcript read outside that match (last before the pass/window or first read in the transcript). fixture:<name> means a code-supplied value; register_read_fixture_sources lists each constant or the dynamic emulator-state path. trace_backed requires a completed target, no fixture/other reads, and a mapped trace comparison for its writes.",
+ "trace_segment_map_transcript_sha256": "348f232f9604a06b86b9d8574e6a3883e4cecc2e727ee3cf25aa593d76c055be",
+ "selected_transcript_sha256": "348f232f9604a06b86b9d8574e6a3883e4cecc2e727ee3cf25aa593d76c055be",
+ "selected_transcript_matches_segment_map": true,
  "register_read_fixture_sources": {
   "bar2_vram_state": {
    "source": "tools/check_gpu_engine_live_binary.py::_bar2_mem_write/register_write",
@@ -473,7 +476,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     18
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "8c1c0",
@@ -5507,7 +5513,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     18
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "88488",
@@ -7569,7 +7578,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     19
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "2243c",
@@ -7855,7 +7867,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     19
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "137f20",
@@ -11266,7 +11281,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     49
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "8800c",
@@ -11679,7 +11697,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     49
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [],
     "trace_reads": [],
     "reads_classification": "no_matching_segment",
@@ -13768,7 +13789,11 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     49,
+     51
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "9410",
@@ -15707,7 +15732,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     11
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "12006c",
@@ -21620,7 +21648,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     30
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [],
     "trace_reads": [],
     "reads_classification": "no_matching_segment",
@@ -22925,7 +22956,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     11
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "120074",
@@ -24651,7 +24685,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     45
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "100c10",
@@ -25435,7 +25472,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     53
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [],
     "trace_reads": [],
     "reads_classification": "no_matching_segment",
@@ -28605,7 +28645,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     54
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "15f8",
@@ -30618,7 +30661,11 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     32,
+     33
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "100e48",
@@ -31459,7 +31506,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     13
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "100a0c",
@@ -33967,7 +34017,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     13
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "8860c",
@@ -39154,7 +39207,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     66
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [],
     "trace_reads": [],
     "reads_classification": "no_matching_segment",
@@ -84278,7 +84334,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     43
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "1373a0",
@@ -88602,7 +88661,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     45
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "104414",
@@ -89153,7 +89215,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     69
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [],
     "trace_reads": [],
     "reads_classification": "no_matching_segment",
@@ -89431,7 +89496,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     43
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "1373a0",
@@ -93200,7 +93268,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     43
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [
      [
       "2008",
@@ -93306,7 +93377,10 @@
    "hardware_comparison": {
     "classification": "no_matching_segment",
     "segments": [],
-    "unavailable_reason": "segment map has no class-and-stage-specific segment",
+    "candidate_segments": [
+     72
+    ],
+    "unavailable_reason": "mapped trace segment combines multiple engines or stage callbacks; callback-specific ordered writes cannot be isolated",
     "emulation_reads": [],
     "trace_reads": [],
     "reads_classification": "no_matching_segment",

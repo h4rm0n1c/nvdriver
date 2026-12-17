@@ -61,6 +61,7 @@ and the pre-stage steps of _nv000790rm ran (the `transcript` lines show where th
 differ); anything about hardware.
 """
 import difflib
+import functools
 import hashlib
 import json
 import sys
@@ -91,6 +92,9 @@ STAGE_PASSES = (
 )
 TRACE_SEGMENTS = json.loads(
     (ROOT / "reports/original-trace-b3-segment-map.json").read_text())["segments"]
+TRACE_TRANSCRIPT_SHA256 = json.loads(
+    (ROOT / "reports/original-trace-b3-segment-map.json").read_text()
+)["inputs"]["transcript_sha256"]
 # The mapped MemorySystem Init segment ends on the first access of the next callback.
 # It is a likely boundary, not a proven attribution; the actual operations are loaded below.
 TRACE_BOUNDARY_CANDIDATES = {
@@ -631,27 +635,57 @@ def load_transcript():
     return transcript
 
 
+@functools.lru_cache(maxsize=None)
+def transcript_binding(path):
+    """Return whether selected bytes are the transcript sealed by the segment map (hashed once per path)."""
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return digest, digest == TRACE_TRANSCRIPT_SHA256
+
+
+def transcript_matches_digest(data, expected):
+    return hashlib.sha256(data).hexdigest() == expected
+
+
+def select_trace_segments(segments, stage, class_name, slot):
+    matches = [segment for segment in segments
+               if stage and class_name
+               and segment.get("stage", "").lower().startswith(stage.lower())
+               and slot.lower() in segment.get("engine", "").lower()
+               and class_name.lower() in segment.get("engine", "").lower()]
+    ambiguous = [segment for segment in matches
+                 if any(mark in segment.get("engine", "") for mark in ("/", ",", "+"))
+                 and not (segment["id"] == 30 and class_name == "MemorySystem"
+                          and slot == "InitLocked")]
+    single = [segment for segment in matches
+              if segment["id"] == 30 and class_name == "MemorySystem" and slot == "InitLocked"
+              or not any(mark in segment.get("engine", "") for mark in ("/", ",", "+"))]
+    return single, ambiguous
+
+
 def trace_comparison(entry):
     """Compare ordered body register accesses with its mapped hardware segment."""
     slot, class_name = entry["slot"], entry.get("class")
     stage = {"PreInitUnlocked": "PreInit", "PreInitLocked": "PreInit",
              "InitUnlocked": "Init", "InitLocked": "Init", "PreLoad": "PreLoad",
              "Load": "Load", "PostLoad": "PostLoad"}.get(slot)
-    matches = [segment for segment in TRACE_SEGMENTS
-               if stage and class_name
-               and segment.get("stage", "").lower().startswith(stage.lower())
-               and slot.lower() in segment.get("engine", "").lower()
-               and class_name.lower() in segment.get("engine", "").lower()]
+    transcript_hash, transcript_matches_map = transcript_binding(R.TRANSCRIPT)
+    if not transcript_matches_map:
+        return {"classification": "transcript_mismatch", "segments": [],
+                "unavailable_reason": "selected transcript SHA-256 does not match the sealed "
+                                      "segment-map transcript; mapped comparisons unavailable",
+                "selected_transcript_sha256": transcript_hash,
+                "sealed_transcript_sha256": TRACE_TRANSCRIPT_SHA256,
+                "emulation_reads": [[item["offset"], item["value"]]
+                                    for item in entry.get("register_accesses", [])
+                                    if item["op"] == "R"],
+                "trace_reads": [], "reads_classification": "transcript_mismatch",
+                "emulation_writes": entry.get("register_writes", []),
+                "trace_writes": [], "writes_classification": "transcript_mismatch",
+                "boundary_adjacent_trace_operations": [], "boundary_adjacent_candidates": []}
     # Segment 30 is a known combined InitUnlocked/InitLocked envelope. It can be used
     # for MemorySystem InitLocked because the target-only log compares against the ordered
     # stream after removing the separately recorded likely next-callback boundary.
-    matches = [segment for segment in matches
-               if segment["id"] == 30 and class_name == "MemorySystem" and slot == "InitLocked"
-               or not any(mark in segment.get("engine", "") for mark in ("/", ",", "+"))]
-    ambiguous = [segment for segment in matches
-                 if any(mark in segment.get("engine", "") for mark in ("/", ",", "+"))
-                 and not (segment["id"] == 30 and class_name == "MemorySystem"
-                          and slot == "InitLocked")]
+    matches, ambiguous = select_trace_segments(TRACE_SEGMENTS, stage, class_name, slot)
     if ambiguous:
         return {"classification": "no_matching_segment", "segments": [],
                 "candidate_segments": [segment["id"] for segment in ambiguous],
@@ -1313,7 +1347,8 @@ def survey():
         writes_compared = comparison.get("writes_classification") not in (
             None, "no_matching_segment")
         entry["trace_backed"] = bool(entry["completed"] and only_transcript_reads
-                                     and writes_compared)
+                                     and writes_compared
+                                     and comparison.get("classification") != "transcript_mismatch")
         entry["completed_with_fixtures"] = bool(
             entry["completed"] and reads.get("fixture", 0) > 0)
     comparisons = [entry["hardware_comparison"]["classification"] for entry in results
@@ -1352,6 +1387,9 @@ def survey():
                   "code-supplied value; register_read_fixture_sources lists each constant or "
                   "the dynamic emulator-state path. trace_backed requires a completed target, "
                   "no fixture/other reads, and a mapped trace comparison for its writes.",
+        "trace_segment_map_transcript_sha256": TRACE_TRANSCRIPT_SHA256,
+        "selected_transcript_sha256": transcript_binding(R.TRANSCRIPT)[0],
+        "selected_transcript_matches_segment_map": transcript_binding(R.TRANSCRIPT)[1],
         "register_read_fixture_sources": READ_FIXTURE_SOURCES,
         "read_provenance_totals_completed": provenance_totals,
         "completion_totals": completion_totals,
