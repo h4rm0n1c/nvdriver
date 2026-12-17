@@ -43,6 +43,13 @@ from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RAX, UC_
                                UC_X86_REG_RCX, UC_X86_REG_RDI, UC_X86_REG_RDX, UC_X86_REG_RIP,
                                UC_X86_REG_RSI, UC_X86_REG_RSP)
 
+
+def require(condition, message="check failed"):
+    """An explicit check: unlike `assert`, it still runs under `python -O`."""
+    if not condition:
+        raise AssertionError(message)
+
+
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--chip-hal", type=lambda value: int(value, 0), default=0x23,
@@ -97,10 +104,10 @@ GPU_SLOTS = ({0x5c8: "_nv030977rm", 0x740: "_nv030423rm", 0x748: "_nv030728rm",
 GR_SLOTS = {0xd10: "_nv033245rm", 0x1478: "_nv033738rm", 0x1480: "_nv033764rm",
             0xc78: "_nv032989rm", 0x1038: "_nv031785rm"}
 
-assert hashlib.sha256(ORIGINAL.read_bytes()).hexdigest() == DIGEST
+require(hashlib.sha256(ORIGINAL.read_bytes()).hexdigest() == DIGEST)
 if CHIP_HAL == 0x23:
     bindings = json.loads((ROOT / "reports/gv100-engine-hal-bindings.json").read_text())
-    assert bindings["original_sha256"] == DIGEST
+    require(bindings["original_sha256"] == DIGEST)
 
 with ORIGINAL.open("rb") as stream:
     elf = ELFFile(stream)
@@ -132,8 +139,8 @@ def descriptors(at, count, width):
         offset = at + 24 * index
         ident, pad, pointer, length, tail = struct.unpack_from("<IIQII", data, offset)
         kind, symbol, addend = data_relocations[offset + 8]
-        assert (kind, pad, pointer, tail) == (1, 0, 0, 0), hex(offset)
-        assert symbols[symbol]["st_shndx"] == data_section and symbols[symbol]["st_value"] == 0
+        require((kind, pad, pointer, tail) == (1, 0, 0, 0), hex(offset))
+        require(symbols[symbol]["st_shndx"] == data_section and symbols[symbol]["st_value"] == 0)
         words = struct.unpack_from(f"<{length * width}I", data, addend)
         tables.append((ident, [words[i:i + width] for i in range(0, len(words), width)], addend))
     return tables
@@ -142,7 +149,7 @@ def descriptors(at, count, width):
 BLCG = descriptors(BLCG_AT, BLCG_COUNT, 2)
 SLCG = descriptors(SLCG_AT, SLCG_COUNT, 3)
 ENGINES = [struct.unpack_from("<II", engine_bytes, 8 * index) for index in range(ENGINES_COUNT)]
-assert ENGINES[0][0] == 0x400000  # _nv030519rm compares the first identifier as a constant
+require(ENGINES[0][0] == 0x400000)  # _nv030519rm compares the first identifier as a constant
 table_bytes = (bytes(data[BLCG_AT:BLCG_AT + 24 * BLCG_COUNT])
                + bytes(data[SLCG_AT:SLCG_AT + 24 * SLCG_COUNT]) + engine_bytes
                + b"".join(struct.pack(f"<{len(row)}I", *row)
@@ -150,9 +157,9 @@ table_bytes = (bytes(data[BLCG_AT:BLCG_AT + 24 * BLCG_COUNT])
 TABLE_DIGEST = hashlib.sha256(table_bytes).hexdigest()
 # Descriptor arrays as stored (pointers unrelocated), engine pairs, then entries.
 if CHIP_HAL == 0x23:
-    assert TABLE_DIGEST == "29abc8da7db58c5d000e11a2eb65a3acab6b5054792ac6a8e0fbfa6d33dcf072"
+    require(TABLE_DIGEST == "29abc8da7db58c5d000e11a2eb65a3acab6b5054792ac6a8e0fbfa6d33dcf072")
 else:
-    assert TABLE_DIGEST == "b6c795d15cdd35d3b3ed6d6def41c34773275f923682cad36e21cb96d3f48bd0"
+    require(TABLE_DIGEST == "b6c795d15cdd35d3b3ed6d6def41c34773275f923682cad36e21cb96d3f48bd0")
 
 
 def rust_tables():
@@ -196,12 +203,12 @@ for name, expected in (
         ("ENGINE_DESCRIPTORS", [w for pair in ENGINES for w in pair])):
     block = re.search(rf"pub const {name}: [^=]*= &\[\n(.*?)\n\];", source, re.S)[1]
     found = [int(word.replace("_", ""), 16) for word in re.findall(r"0x[0-9a-f_]+", block)]
-    assert found == expected, f"{TABLES} {name} differs from the original object"
+    require(found == expected, f"{TABLES} {name} differs from the original object")
 # The nesting must match too, so the full text is compared as generated.
 if args.check:
-    assert source == rust_tables(), f"{TABLES} is not the generated text"
+    require(source == rust_tables(), f"{TABLES} is not the generated text")
 elif source and source != rust_tables():
-    assert source == rust_tables(), f"{TABLES} is not the generated text; run with --write-tables"
+    require(source == rust_tables(), f"{TABLES} is not the generated text; run with --write-tables")
 
 # Relocate the executed code. Data references go to the section images below.
 offsets = [entry[0] for entry in relocations]
@@ -222,7 +229,7 @@ while pending:
         elif target.name == "__x86_indirect_thunk_r8":
             address = INDIRECT_R8
         else:
-            assert target["st_shndx"] in bases, (name, target.name)
+            require(target["st_shndx"] in bases, (name, target.name))
             address = bases[target["st_shndx"]] + target["st_value"]
             # Follow direct calls and tail calls only, not stored pointers.
             if (target["st_shndx"] == text_section and kind in (2, 4)
@@ -234,7 +241,7 @@ while pending:
         if kind in (2, 4):
             value -= TEXT + offset
         else:
-            assert kind == 11, kind
+            require(kind == 11, kind)
         struct.pack_into("<i", text, offset, value)
 # The entry pointers of the two descriptor arrays, as the linker would store them.
 for at, count in ((BLCG_AT, BLCG_COUNT), (SLCG_AT, SLCG_COUNT)):
@@ -270,48 +277,48 @@ def leaf(name):
         low = [value & 0xffffffff for value in full]
         value = 0
         if name == "_nv053907rm":
-            assert (a, low[1], low[2]) == (GPU + 0x4120, 0, 0)
+            require((a, low[1], low[2]) == (GPU + 0x4120, 0, 0))
             value = case["reads"].pop(0)
             trace.append(f"r:{low[3]:x}:{value:x}")
         elif name == "_nv053912rm":
-            assert (a, low[1], low[2], low[5]) == (GPU + 0x4120, 0, 0, 0)
+            require((a, low[1], low[2], low[5]) == (GPU + 0x4120, 0, 0, 0))
             trace.append(f"w:{low[3]:x}:{low[4]:x}")
         elif name == "_nv031034rm":
-            assert a == GPU
+            require(a == GPU)
             value = case["feature"][low[1]]
             trace.append(f"q:{low[1]:x}:{low[2]:x}:{value:x}")
         elif name == "_nv031133rm":
-            assert a == GPU and low[3] in (0, 1), full
+            require(a == GPU and low[3] in (0, 1), full)
             trace.append(f"s:{low[1]:x}:{low[2]:x}:{low[3]:x}")
         elif name == "_nv000333rm":
-            assert a == GPU
+            require(a == GPU)
             value = KGR
             trace.append("k")
         elif name == "GR_WRITE":
-            assert a == REGISTERS
+            require(a == REGISTERS)
             trace.append(f"g:{low[1]:x}:{low[2]:x}")
         elif name == "_nv042890rm":
-            assert (a, b, low[2]) == (GPU, CONTEXT, 0), full
+            require((a, b, low[2]) == (GPU, CONTEXT, 0), full)
             # The two fixture values alternate from call to call.
             value = case["gate"][case["gate_calls"] % 2]
             case["gate_calls"] += 1
             trace.append(f"p:{value:x}")
         elif name in ("_nv042924rm", "_nv042925rm"):
-            assert (a, b, low[2], low[3]) == (GPU, CONTEXT, 0, 0), full
+            require((a, b, low[2], low[3]) == (GPU, CONTEXT, 0, 0), full)
             trace.append("p+" if name == "_nv042924rm" else "p-")
         elif name == "CHILD_118":
-            assert (a, b) == (GPU, CHILD) and low[2] in (0, 1), full
+            require((a, b) == (GPU, CHILD) and low[2] in (0, 1), full)
             trace.append(f"f118:{low[2]:x}")
         elif name == "CHILD_178":
-            assert (a, b) == (GPU, CHILD), full
+            require((a, b) == (GPU, CHILD), full)
             value = (0, 1, low[2] >> 4 & 1)[case["skip"]]
             trace.append(f"f178:{low[2]:x}:{value:x}")
         elif name == "GR_C78":
-            assert (a, b) == (GPU, GR), full
+            require((a, b) == (GPU, GR), full)
             value = case["c78"]
             trace.append(f"c78:{value:x}")
         elif name == "GR_1038":
-            assert (a, b) == (GPU, GR), full
+            require((a, b) == (GPU, GR), full)
             trace.append("x1038")
         else:
             raise AssertionError(name)
@@ -340,7 +347,7 @@ def call(name, *arguments):
     cpu.reg_write(UC_X86_REG_RBP, STACK + 0x8000)
     cpu.mem_write(rsp, struct.pack("<Q", STOP))
     cpu.emu_start(TEXT + by_name[name]["st_value"], STOP, count=4000000)
-    assert cpu.reg_read(UC_X86_REG_RIP) == STOP, name
+    require(cpu.reg_read(UC_X86_REG_RIP) == STOP, name)
     return cpu.reg_read(UC_X86_REG_RAX) & 0xffffffff
 
 
@@ -364,7 +371,7 @@ call("_nv005890rm", GR, CHIP, RM)
 bound = {}
 for label, base, slots in (("GPU", GPU, GPU_SLOTS), ("Graphics", GR, GR_SLOTS)):
     for slot, function in slots.items():
-        assert entries.get(pointer(base + slot) - TEXT) == function, (label, hex(slot))
+        require(entries.get(pointer(base + slot) - TEXT) == function, (label, hex(slot)))
         bound[f"{label}+{slot:#x}"] = function
 # The two Graphics functions below are services of this oracle.
 q(GR + 0xc78, GR_C78)
@@ -417,10 +424,10 @@ def run(entry, ident=0, flag=0, owner=0, context=0, byte_269=0, byte_280=0, chil
         call("_nv033764rm", GPU, GR)
     else:
         status = f"{call('_nv033505rm', GPU, GR):x}"
-    assert not case["reads"], (entry, case["reads"])
+    require(not case["reads"], (entry, case["reads"]))
     # The routines store nothing outside their stack frames.
     for (base, size), old in zip(WATCHED, before):
-        assert bytes(cpu.mem_read(base, size)) == old, hex(base)
+        require(bytes(cpu.mem_read(base, size)) == old, hex(base))
     values = locals()
     inputs = [ENTRY[entry]] + [values[field] for field in FIELDS[1:]]
     rows.append(" ".join(f"{value:x}" for value in inputs) + ";"
@@ -450,18 +457,18 @@ w:419cac:1fffe w:419a44:8 w:419a4c:1f8 w:419a54:3c w:419a5c:c w:419a64:186 w:419
 w:419a84:c w:418504:0 w:41860c:0 w:41868c:0 w:41871c:0 w:418388:0 w:41882c:0 w:418bc0:0
 w:418974:0 w:418d74:ffffffe0 w:418f10:ffffffe0 w:418e10:fffffffe w:41986c:104
 w:41be2c:4115fc0 w:41bfec:fffffff0 w:41bed4:fffffff8""".split()
-assert len(PHYSICAL) == 104
+require(len(PHYSICAL) == 104)
 transcript = ROOT / "target/trace/b3-bar0.txt"
 if transcript.exists():
     lines = transcript.read_text().splitlines()[37608:37712]
-    assert [f"{kind.lower()}:{int(offset, 16):x}:{int(value, 16):x}" for kind, offset, value, _time
-            in (line.split() for line in lines)] == PHYSICAL
+    require([f"{kind.lower()}:{int(offset, 16):x}:{int(value, 16):x}" for kind, offset, value, _time
+            in (line.split() for line in lines)] == PHYSICAL)
 # Writes through the Graphics register object appear as plain BAR0 writes. The
 # GPU+22c8 object is present: without it the original faults on table 0x400002.
 if CHIP_HAL == 0x23:
     observed = run("gr_clock_gating", owner=1, gr_160c=1, c78=1, reads=(0x1fecdff1,))
-    assert [("w" + entry[1:]) if entry[0] == "g" else entry for entry in observed
-            if entry[0] in "rwg"] == PHYSICAL, observed
+    require([("w" + entry[1:]) if entry[0] == "g" else entry for entry in observed
+            if entry[0] in "rwg"] == PHYSICAL, observed)
 
 IDENTS = sorted({ident for ident, _rows, _at in BLCG + SLCG} | {0x999000, 0x400004, 0x3fffff})
 KEY = ((0x400000, 0x400002, 0x9a0000, 0x240000, 0x13b000, 0x100000, 0x999000)
@@ -539,7 +546,7 @@ if args.check and VECTOR_FILE is not None:
     generated_vectors = (
         "// Generated by tools/check_gpu_clock_gating_binary.py --chip-hal 0x1a --write-vectors; do not edit.\n"
         + oracle)
-    assert VECTOR_FILE.read_text() == generated_vectors, f"{VECTOR_FILE} differs from the stock loader oracle"
+    require(VECTOR_FILE.read_text() == generated_vectors, f"{VECTOR_FILE} differs from the stock loader oracle")
 report = {
     "original_sha256": DIGEST, "chip_hal": f"{CHIP_HAL:#x}", "rm_hal": 2,
     "chip": CHIP_NAME, "executed": sorted(executed),
