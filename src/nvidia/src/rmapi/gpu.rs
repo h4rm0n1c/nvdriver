@@ -2775,6 +2775,9 @@ pub struct GpuFacts {
     /// BAR0 `0x137f20/24/28`, sampled for stock's pre-Volta clock-domain trim. Any failed,
     /// PRI-error or all-ones read leaves this `None`, so all clock controls use one fallback.
     pub live_pre_volta_clock_registers: Option<[u32; 3]>,
+    /// Internal clock-domain IDs from Pascal's VBIOS Clocks Table (`_nv020311rm` rule 4).
+    /// `None` means that rule is not applied. Maxwell's P-state 4.0 source remains unresolved.
+    pub vbios_programmable_clock_domains: Option<u64>,
     pub live_mclk_khz: u32,
     /// True once `live_mclk_khz` has been populated from live hardware telemetry rather than
     /// the `GpuFacts::new` architecture seed.
@@ -3091,6 +3094,7 @@ impl GpuFacts {
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
             live_video_sys2clk: None,
             live_pre_volta_clock_registers: None,
+            vbios_programmable_clock_domains: None,
             live_mclk_khz: default_mclk_khz,
             live_mclk_observed: false,
             live_pstate_low_power: false,
@@ -3547,6 +3551,7 @@ pub const fn pre_volta_clock_domain_masks(
     pascal: bool,
     ram_type: u32,
     clear_bit5: bool,
+    pascal_programmable_ids: Option<u64>,
 ) -> (u32, u32) {
     let mut all = 0x3de060u64;
     let mut programmable = 0x39e060u64;
@@ -3598,10 +3603,12 @@ pub const fn pre_volta_clock_domain_masks(
         }
         programmable |= 1 << 26;
         all |= (1 << 26) | (1 << 5);
+        if let Some(ids) = pascal_programmable_ids {
+            programmable &= ids | (1 << 26);
+        }
     }
-    // TODO_NVX_CLOCK_DOMAIN_VBIOS_PROGRAMMABLE_MASK: `_nv020311rm` also intersects PROG with
-    // the VBIOS board-object programmable-domain mask (except bit 26). Keep that filter deferred
-    // until its source is resolved; do not approximate it from the register trim mask.
+    // Maxwell's `_nv020311rm` mask comes from P-state 4.0's header nibble map. That source is not
+    // resolved, so Maxwell intentionally keeps the pre-rule-4 PROG mask.
     (
         internal_clock_mask_to_public(all),
         internal_clock_mask_to_public(programmable),
@@ -13361,6 +13368,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             pascal,
                             ram_type,
                             gpu.props.simulation[3] || gpu.props.simulation[4],
+                            gpu.vbios_programmable_clock_domains,
                         );
                         match dom_type {
                             0 => all,

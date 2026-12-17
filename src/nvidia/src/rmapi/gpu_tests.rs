@@ -14022,6 +14022,7 @@ fn pre_volta_answers_the_doubled_clock_domains() {
     // 139 MHz returns 278 MHz from 0x20809004.
     let mut gp102 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b06_10de);
     gp102.facts().live_pre_volta_clock_registers = Some([0x130f_9985, 0x3, 0x3]);
+    gp102.facts().vbios_programmable_clock_domains = Some(PASCAL_GDDR5_CLOCK_DOMAIN_IDS);
     gp102.facts().fb_geo = Some(super::gpu::FbGeometry {
         bus_width: 256,
         ram_type: 3,
@@ -14036,7 +14037,7 @@ fn pre_volta_answers_the_doubled_clock_domains() {
         public_map(&mut gp102),
         [(0x1000, 1, 50), (0x10, 1, 100), (0x10_0000, 1, 100)]
     );
-    assert_eq!(domains(&mut gp102), [0x002d_d030, 0x0029_d030]);
+    assert_eq!(domains(&mut gp102), [0x002d_d030, 0x0029_d010]);
     gp102.facts().live_video_sys2clk = Some(true);
     assert_eq!(
         public_map(&mut gp102),
@@ -14060,12 +14061,15 @@ fn pre_volta_answers_the_doubled_clock_domains() {
     for (boot0, pci) in [(0x1170_00a1, 0x13c2_10de), (0x1360_00a1, 0x1c03_10de)] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         other.facts().live_pre_volta_clock_registers = Some([0x130f_9985, 0x3, 0x3]);
+        if boot0 == 0x1360_00a1 {
+            other.facts().vbios_programmable_clock_domains = Some(PASCAL_GDDR5_CLOCK_DOMAIN_IDS);
+        }
         assert_eq!(
             public_map(&mut other),
             [(0x1000, 1, 50), (0x10, 1, 100), (0x10_0000, 1, 100)]
         );
         let expected = if boot0 == 0x1360_00a1 {
-            [0x002d_d030, 0x0029_d020]
+            [0x002d_d030, 0x0029_d000]
         } else {
             [0x000d_d030, 0x0009_d030]
         };
@@ -14080,22 +14084,49 @@ fn pre_volta_answers_the_doubled_clock_domains() {
     assert_eq!(super::gpu::pre_volta_sys2clk_from_ptrim(u32::MAX), None);
 }
 
+const PASCAL_GDDR5_CLOCK_DOMAIN_IDS: u64 = (1 << 5)
+    | (1 << 7)
+    | (1 << 13)
+    | (1 << 14)
+    | (1 << 15)
+    | (1 << 16)
+    | (1 << 19)
+    | (1 << 20)
+    | (1 << 26);
+
 #[test]
 fn pre_volta_clock_masks_follow_stock_trim_and_fallback_together() {
     let regs = [0x130f_9985, 0x3, 0x3];
     assert_eq!(
-        super::gpu::pre_volta_clock_domain_masks(regs, false, 0, false),
+        super::gpu::pre_volta_clock_domain_masks(regs, false, 0, false, None),
         (0x000d_d030, 0x0009_d030)
     );
     assert_eq!(
-        super::gpu::pre_volta_clock_domain_masks(regs, true, 3, false),
+        super::gpu::pre_volta_clock_domain_masks(regs, true, 3, false, None),
         (0x002d_d030, 0x0029_d030)
     );
+    assert_eq!(
+        super::gpu::pre_volta_clock_domain_masks(
+            regs,
+            true,
+            3,
+            false,
+            Some(PASCAL_GDDR5_CLOCK_DOMAIN_IDS),
+        ),
+        (0x002d_d030, 0x0029_d010)
+    );
     assert_ne!(0x002d_d030 & 0x1000, 0);
+    let p100_ids = PASCAL_GDDR5_CLOCK_DOMAIN_IDS | (1u64 << 21);
+    // P100 RE inference: 0x137f20 bit 1 is set and bit 14 is clear. The synthetic
+    // 0x137f28 bit 0 keeps HOSTCLK in ALL; the observed P100 masks then follow rules 1-4.
+    assert_eq!(
+        super::gpu::pre_volta_clock_domain_masks([0x1987, 1, 1], true, 0x0f, false, Some(p100_ids)),
+        (0x002d_f030, 0x0029_f000)
+    );
     let mut fused = regs;
     fused[0] &= !1;
     assert_eq!(
-        super::gpu::pre_volta_clock_domain_masks(fused, false, 0, false).0 & 0x1000,
+        super::gpu::pre_volta_clock_domain_masks(fused, false, 0, false, None).0 & 0x1000,
         0
     );
 

@@ -2956,6 +2956,16 @@ pub(crate) unsafe fn activate_runtime(
             refresh_live_fb_geometry(f, &rd);
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
             f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
+            f.vbios_programmable_clock_domains = if f
+                .maxwell_pascal_chip()
+                .is_some_and(|profile| profile.id.is_pascal())
+            {
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pascal_clock_domain_mask_fallible(
+                    |addr| try_rd(addr),
+                )
+            } else {
+                None
+            };
             f.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
@@ -3390,11 +3400,19 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 .unwrap_or([core::hint::black_box(0u8); 16]);
             // A record from an earlier activation must not survive a failed read below.
             facts.perf_test_spec = None;
+            facts.vbios_programmable_clock_domains = None;
             let mut vbios_pwr_limits = None;
             // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
             if bios.is_some() {
                 facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
+                facts.vbios_programmable_clock_domains = if profile.id.is_pascal() {
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pascal_clock_domain_mask_fallible(
+                        |addr| try_rd(addr),
+                    )
+                } else {
+                    None
+                };
                 facts.perf_test_spec =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
                 facts.vbios_ecc_capable =
@@ -3444,6 +3462,27 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         facts.vbios_clocks = acpi_clocks.or_else(|| {
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd)
                         });
+                        let acpi_programmable_domains = if profile.id.is_pascal() {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pascal_clock_domain_mask_fallible(
+                                |addr| Some(acpi_cache.read32(addr, acpi_fetch)),
+                            )
+                        } else {
+                            None
+                        };
+                        let acpi_programmable_domains =
+                            if acpi_cache.take_read_failure() {
+                                None
+                            } else {
+                                acpi_programmable_domains
+                            };
+                        facts.vbios_programmable_clock_domains = acpi_programmable_domains
+                            .or_else(|| {
+                                profile.id.is_pascal().then(|| {
+                                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pascal_clock_domain_mask_fallible(
+                                        |addr| try_rd(addr),
+                                    )
+                                }).flatten()
+                            });
                         let acpi_ecc =
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(|addr| {
                                 acpi_cache.read32(addr, acpi_fetch)
@@ -3529,6 +3568,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 if bios.is_none() {
                     facts.vbios_clocks =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
+                    facts.vbios_programmable_clock_domains = if profile.id.is_pascal() {
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pascal_clock_domain_mask_fallible(
+                            |addr| try_rd(addr),
+                        )
+                    } else {
+                        None
+                    };
                     facts.vbios_ecc_capable =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
                     facts.vbios_volt_pwm =
