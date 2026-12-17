@@ -73,6 +73,7 @@ from _gpu_bar1_engine_oracle_check import require, write_or_check_json, write_or
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_gpu_engine_dispatch_binary as D  # noqa: E402
+from _survey_trace_segments import select_trace_segments, transcript_matches_digest  # noqa: E402,F401
 from unicorn import UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_MEM_WRITE  # noqa: E402
 from unicorn.x86_const import UC_X86_REG_RIP, UC_X86_REG_RSI, UC_X86_REG_RSP  # noqa: E402
 from rmapi_binary_emulator import ARGS, BASES, CONTINUE, EXT, STACK  # noqa: E402
@@ -640,26 +641,6 @@ def transcript_binding(path):
     """Return whether selected bytes are the transcript sealed by the segment map (hashed once per path)."""
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     return digest, digest == TRACE_TRANSCRIPT_SHA256
-
-
-def transcript_matches_digest(data, expected):
-    return hashlib.sha256(data).hexdigest() == expected
-
-
-def select_trace_segments(segments, stage, class_name, slot):
-    matches = [segment for segment in segments
-               if stage and class_name
-               and segment.get("stage", "").lower().startswith(stage.lower())
-               and slot.lower() in segment.get("engine", "").lower()
-               and class_name.lower() in segment.get("engine", "").lower()]
-    ambiguous = [segment for segment in matches
-                 if any(mark in segment.get("engine", "") for mark in ("/", ",", "+"))
-                 and not (segment["id"] == 30 and class_name == "MemorySystem"
-                          and slot == "InitLocked")]
-    single = [segment for segment in matches
-              if segment["id"] == 30 and class_name == "MemorySystem" and slot == "InitLocked"
-              or not any(mark in segment.get("engine", "") for mark in ("/", ",", "+"))]
-    return single, ambiguous
 
 
 def trace_comparison(entry):

@@ -6,7 +6,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-import check_gpu_engine_live_binary as survey  # noqa: E402
+import _survey_trace_segments as survey  # noqa: E402
+import hashlib
 
 
 class EngineLiveSurveyTests(unittest.TestCase):
@@ -27,7 +28,7 @@ class EngineLiveSurveyTests(unittest.TestCase):
 
     def test_modified_selected_transcript_fails_binding(self) -> None:
         sealed = b"R 1373a0 0xa\n"
-        digest = survey.hashlib.sha256(sealed).hexdigest()
+        digest = hashlib.sha256(sealed).hexdigest()
         self.assertTrue(survey.transcript_matches_digest(sealed, digest))
         self.assertFalse(survey.transcript_matches_digest(sealed + b"W 1373a0 0xa\n", digest))
 
