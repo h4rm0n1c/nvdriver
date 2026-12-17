@@ -52,6 +52,26 @@ impl PascalDevinitChip {
     }
 }
 
+/// GeForce GTX 1080 device IDs (desktop `0x1b80`, mobile `0x1ba0`, Max-Q `0x1be0`; one name
+/// index in stock's device-name table). #545 reports a cold GTX 1080 failing on the legacy path.
+pub const GTX_1080_DEVICES: [u16; 3] = [0x1b80, 0x1ba0, 0x1be0];
+
+/// Whether the selected unverified Pascal cold-POST path admits this device and identity.
+pub const fn cold_post_admitted(
+    device: u16,
+    chip: PascalDevinitChip,
+    allow_unverified: bool,
+) -> bool {
+    if is_gtx_1080(device) || matches!(chip, PascalDevinitChip::Gp102) {
+        return false;
+    }
+    chip.matches_verified_device(device) || allow_unverified
+}
+
+pub const fn is_gtx_1080(device: u16) -> bool {
+    device == GTX_1080_DEVICES[0] || device == GTX_1080_DEVICES[1] || device == GTX_1080_DEVICES[2]
+}
+
 /// Register polled by GP104 `_nv031120rm(gpu, 2)` and GV100 `_nv031121rm(gpu, 2)`.
 pub const REG_DEVINIT_COMPLETED: u32 = 0x2_240c;
 pub const DEVINIT_COMPLETED_BIT: u32 = 1 << 1;
@@ -1385,6 +1405,19 @@ mod tests {
         assert!(PascalDevinitChip::Gp107.matches_verified_device(0x1cb3));
         assert!(!PascalDevinitChip::Gp102.matches_verified_device(0x1b81));
         assert!(!PascalDevinitChip::Gp104.matches_verified_device(0x1cb3));
+    }
+
+    #[test]
+    fn unverified_cold_post_excludes_gp102_and_gtx_1080() {
+        for device in [0x1b06, 0x1b38, 0x1b07] {
+            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp102, true));
+        }
+        for device in GTX_1080_DEVICES {
+            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp104, true));
+        }
+        assert!(cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, true));
+        assert!(!cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, false));
+        assert!(cold_post_admitted(0x1b81, PascalDevinitChip::Gp104, false));
     }
 
     #[test]

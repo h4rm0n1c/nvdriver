@@ -2551,8 +2551,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let posted_vram = if runtime
         && matches!(
             profile.id,
-            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
-                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
                 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
                 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
                 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp108
