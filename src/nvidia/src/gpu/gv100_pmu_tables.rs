@@ -1371,9 +1371,11 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     o.u16(sub2 + 4, u16::from(vb.b(empty + 3)?)) // [O] count only
 }
 
-/// Power Policy 3.x uses this entry type's low nibble as the class. Stock combines it
-/// with a separate class nibble; class 0x0a also maps raw bit 5 to object state at +0x348
-/// (serialized at policy payload +0xc8) and bit 7 to +0x368.
+/// Power Policy 3.x uses this entry type's low nibble as the class. Stock builds the class
+/// as `high_class << 4 | raw_type & 0x0f` (`_nv013040rm`); this helper assumes the high
+/// class nibble is zero, which holds for every GV100 image in the corpus. Class 0x0a also
+/// maps raw bit 5 to object state at +0x348 (serialized at policy payload +0xc8) and bit 7
+/// to +0x368.
 fn pwr_policy_class(raw_type: u8) -> u8 {
     raw_type & 0x0f
 }

@@ -570,7 +570,10 @@ fn pwr_policy_raw_type_0x2a_uses_class_0x0a() {
     // Both rows enter the BOARDOBJGRP mask; Rust emits 0x2a through the class-0x0a branch.
     assert_eq!(u32_at(8), 0x3);
     let (_, stock_object_type, stock_object_flag, stock_payload_flag) =
-        pwr_policy_type_vectors::CASES[1];
+        *pwr_policy_type_vectors::CASES
+            .iter()
+            .find(|case| case.0 == 0x2a)
+            .expect("generated vectors include raw type 0x2a");
     assert_eq!(u32_at(0xa0), u32::from(stock_object_type));
     assert_eq!(u32_at(0xa0 + 0xe4), 0x94);
     assert_eq!(buf[0xa0 + 0xc8], stock_payload_flag);
