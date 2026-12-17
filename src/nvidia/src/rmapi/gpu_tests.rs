@@ -14033,12 +14033,15 @@ fn pre_volta_answers_the_doubled_clock_domains() {
         lts_count: 1,
     });
     set_live(&mut gp102);
+    // Trim registers known but 0x137198 not yet: every control keeps master's 1x answers, so
+    // VIDEO cannot name NVDCLK while the 2x list has trimmed it.
     assert_eq!(
         public_map(&mut gp102),
-        [(0x1000, 1, 50), (0x10, 1, 100), (0x10_0000, 1, 100)]
+        [(0x1, 1, 100), (0x10, 1, 100), (0x10_0000, 1, 100)]
     );
-    assert_eq!(domains(&mut gp102), [0x002d_d030, 0x0029_d010]);
+    assert_eq!(domains(&mut gp102), [0x003c_0037, 0x0038_0037]);
     gp102.facts().live_video_sys2clk = Some(true);
+    assert_eq!(domains(&mut gp102), [0x002d_d030, 0x0029_d010]);
     assert_eq!(
         public_map(&mut gp102),
         [(0x1000, 1, 50), (0x10, 1, 100), (0x8000, 0, 50)]
@@ -14061,12 +14064,14 @@ fn pre_volta_answers_the_doubled_clock_domains() {
     for (boot0, pci) in [(0x1170_00a1, 0x13c2_10de), (0x1360_00a1, 0x1c03_10de)] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         other.facts().live_pre_volta_clock_registers = Some([0x130f_9985, 0x3, 0x3]);
+        // Our GM107 stock trace reads 0x137198 = 0x08000003 (bit 27 set).
+        other.facts().live_video_sys2clk = Some(true);
         if boot0 == 0x1360_00a1 {
             other.facts().vbios_programmable_clock_domains = Some(PASCAL_GDDR5_CLOCK_DOMAIN_IDS);
         }
         assert_eq!(
             public_map(&mut other),
-            [(0x1000, 1, 50), (0x10, 1, 100), (0x10_0000, 1, 100)]
+            [(0x1000, 1, 50), (0x10, 1, 100), (0x8000, 0, 50)]
         );
         let expected = if boot0 == 0x1360_00a1 {
             [0x002d_d030, 0x0029_d000]

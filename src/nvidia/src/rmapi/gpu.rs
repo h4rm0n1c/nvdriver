@@ -3519,10 +3519,14 @@ fn uses_pre_volta_clock_domains(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() || gpu.maxwell_pascal_chip_index().is_some()
 }
 
-/// GM107 through GP108 need valid trim registers before exposing the 2x lists. GP100 retains its
-/// observed P100 mask and mapping as the explicit fallback when those registers are unavailable.
+/// GM107 through GP108 need both live samples before exposing the 2x model: the trim registers
+/// decide which domains `0x20809001` lists, and `0x137198` decides whether VIDEO maps to SYS2CLK
+/// or NVDCLK. With either unknown, every clock control keeps master's 1x answers, so VIDEO can
+/// never name a domain the list has trimmed (GM107 trims NVDCLK). GP100 retains its observed P100
+/// masks and mapping as the explicit fallback when those registers are unavailable.
 fn pre_volta_clock_domains_active(gpu: &GpuFacts) -> bool {
-    gpu.is_gp100() || gpu.live_pre_volta_clock_registers.is_some()
+    gpu.is_gp100()
+        || (gpu.live_pre_volta_clock_registers.is_some() && gpu.live_video_sys2clk.is_some())
 }
 
 pub fn pre_volta_sys2clk_from_ptrim(word: u32) -> Option<bool> {

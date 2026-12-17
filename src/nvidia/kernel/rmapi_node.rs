@@ -3080,28 +3080,37 @@ pub(crate) unsafe fn update_live_telemetry(
             let _ = nv_rs_pci_read32(pci, off, &mut v);
             v
         };
+        // Stock samples both sources once, when ClockManager is constructed (`_nv021154rm` stores
+        // 0x137198 bit 27; `_nv020176rm` trims by 0x137f20/24/28). Keep the first valid sample so
+        // a later failed read cannot switch the clock controls between the 2x and 1x models while
+        // a client is using them.
         if f.is_gp100() || f.maxwell_pascal_chip_index().is_some() {
-            let mut ptrim_sys_sel = 0u32;
-            f.live_video_sys2clk = (nv_rs_pci_read32(pci, 0x13_7198, &mut ptrim_sys_sel) == 0)
-                .then(|| nv_rs_core::rmapi::gpu::pre_volta_sys2clk_from_ptrim(ptrim_sys_sel))
-                .flatten();
-            let mut clock_domain_registers = [0u32; 3];
-            let addresses = [0x13_7f20, 0x13_7f24, 0x13_7f28];
-            let mut valid = true;
-            let mut index = 0;
-            while index < addresses.len() {
-                if nv_rs_pci_read32(pci, addresses[index], &mut clock_domain_registers[index]) != 0 {
-                    valid = false;
-                }
-                index += 1;
+            if f.live_video_sys2clk.is_none() {
+                let mut ptrim_sys_sel = 0u32;
+                f.live_video_sys2clk = (nv_rs_pci_read32(pci, 0x13_7198, &mut ptrim_sys_sel) == 0)
+                    .then(|| nv_rs_core::rmapi::gpu::pre_volta_sys2clk_from_ptrim(ptrim_sys_sel))
+                    .flatten();
             }
-            f.live_pre_volta_clock_registers = if valid {
-                nv_rs_core::rmapi::gpu::pre_volta_clock_registers_from_words(
-                    clock_domain_registers,
-                )
-            } else {
-                None
-            };
+            if f.live_pre_volta_clock_registers.is_none() {
+                let mut clock_domain_registers = [0u32; 3];
+                let addresses = [0x13_7f20, 0x13_7f24, 0x13_7f28];
+                let mut valid = true;
+                let mut index = 0;
+                while index < addresses.len() {
+                    if nv_rs_pci_read32(pci, addresses[index], &mut clock_domain_registers[index])
+                        != 0
+                    {
+                        valid = false;
+                    }
+                    index += 1;
+                }
+                if valid {
+                    f.live_pre_volta_clock_registers =
+                        nv_rs_core::rmapi::gpu::pre_volta_clock_registers_from_words(
+                            clock_domain_registers,
+                        );
+                }
+            }
         }
         // Fail-safe (#141): no usable reading clears a stale temperature.
         let sensor = nv_rs_core::gpu::thermal_power::DieSensor::for_pmc_boot0(f.boot0);
