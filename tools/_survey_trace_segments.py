@@ -5,6 +5,15 @@ Kept separate so the offline tests can import them without unicorn or the stock 
 import hashlib
 
 COMBINED_SEGMENT_MARKS = ("/", ",", "+")
+# Labels that name one callback but say the envelope runs on into others, e.g. segment 74
+# "KernelBus PostLoad and following engines" in map_trace_segments.py.
+COMBINED_SEGMENT_PHRASES = ("and following", "and other")
+
+
+def _is_combined(engine):
+    lowered = engine.lower()
+    return (any(mark in engine for mark in COMBINED_SEGMENT_MARKS)
+            or any(phrase in lowered for phrase in COMBINED_SEGMENT_PHRASES))
 
 
 def _usable_combined(segment, class_name, slot):
@@ -24,8 +33,7 @@ def select_trace_segments(segments, stage, class_name, slot):
                and segment.get("stage", "").lower().startswith(stage.lower())
                and slot.lower() in segment.get("engine", "").lower()
                and class_name.lower() in segment.get("engine", "").lower()]
-    combined = [segment for segment in matches
-                if any(mark in segment.get("engine", "") for mark in COMBINED_SEGMENT_MARKS)]
+    combined = [segment for segment in matches if _is_combined(segment.get("engine", ""))]
     ambiguous = [segment for segment in combined
                  if not _usable_combined(segment, class_name, slot)]
     single = [segment for segment in matches if segment not in ambiguous]

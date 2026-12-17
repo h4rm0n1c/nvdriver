@@ -19,6 +19,14 @@ class EngineLiveSurveyTests(unittest.TestCase):
         self.assertEqual(matches, [])
         self.assertEqual([segment["id"] for segment in ambiguous], [13])
 
+    def test_following_engines_envelope_is_reported_ambiguous(self) -> None:
+        segments = [{"id": 74, "stage": "PostLoad",
+                    "engine": "KernelBus PostLoad and following engines"}]
+        matches, ambiguous = survey.select_trace_segments(
+            segments, "PostLoad", "KernelBus", "PostLoad")
+        self.assertEqual(matches, [])
+        self.assertEqual([segment["id"] for segment in ambiguous], [74])
+
     def test_segment_30_memory_system_exception_remains_usable(self) -> None:
         segments = [{"id": 30, "stage": "Init", "engine": "MemorySystem InitUnlocked / InitLocked"}]
         matches, ambiguous = survey.select_trace_segments(
