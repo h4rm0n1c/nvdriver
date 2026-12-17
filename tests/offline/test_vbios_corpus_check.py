@@ -45,6 +45,13 @@ def kill_session(sid):
             fd = os.pidfd_open(int(e))       # the signal goes to this process, never to a later one with its pid
         except (ProcessLookupError, PermissionError):
             continue
+        except OSError as err:
+            # EINVAL: the pid has no task left. The whole thread group died and was released
+            # after /proc was read, and the pid survives only because another process's session
+            # or process group still names it. Nothing remains to signal, as with ESRCH.
+            if err.errno == errno.EINVAL:
+                continue
+            raise
         try:
             with open(f"/proc/{e}/stat") as f:
                 st = f.read().rsplit(")", 1)[1].split()
@@ -247,6 +254,19 @@ def parsed(base=0, ok=True, pmgr0=0, links_crt=0):
             "power_sensors": 0x450, "power_capping": 0x460}
     return {"dcb": dcb if ok else {"ok": False}, "enum": {"count": 2, "same": True},
             "bit": {"offset": base + 0x100, "tokens": [[80, 2, 0x68, 0x200]], "perf": perf}}
+
+
+class KillSessionTests(unittest.TestCase):
+    def test_einval_from_pidfd_open_counts_as_gone(self):
+        # EINVAL means the pid has no task left; the sweep must skip it, not stop.
+        einval = OSError(errno.EINVAL, "Invalid argument")
+        with mock.patch.object(os, "pidfd_open", side_effect=einval):
+            self.assertTrue(kill_session(os.getpid()))
+
+    def test_other_pidfd_open_errors_still_raise(self):
+        with mock.patch.object(os, "pidfd_open", side_effect=OSError(errno.EMFILE, "Too many open files")):
+            with self.assertRaises(OSError):
+                kill_session(os.getpid())
 
 
 class CorpusCheckTests(unittest.TestCase):
