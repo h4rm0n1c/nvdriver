@@ -3070,6 +3070,12 @@ pub(crate) unsafe fn update_live_telemetry(
             let _ = nv_rs_pci_read32(pci, off, &mut v);
             v
         };
+        if f.is_gp100() || f.maxwell_pascal_chip_index().is_some() {
+            let mut ptrim_sys_sel = 0u32;
+            f.live_video_sys2clk = (nv_rs_pci_read32(pci, 0x13_7198, &mut ptrim_sys_sel) == 0)
+                .then(|| nv_rs_core::rmapi::gpu::pre_volta_sys2clk_from_ptrim(ptrim_sys_sel))
+                .flatten();
+        }
         // Fail-safe (#141): no usable reading clears a stale temperature.
         let sensor = nv_rs_core::gpu::thermal_power::DieSensor::for_pmc_boot0(f.boot0);
         let temp_reading =

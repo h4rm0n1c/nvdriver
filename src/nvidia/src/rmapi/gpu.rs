@@ -2769,6 +2769,9 @@ pub struct GpuFacts {
     pub live_xbar_khz: u32,
     pub live_sys_khz: u32,
     pub live_nvd_khz: u32,
+    /// Stock's `ClockManager+0x1eb0`: bit 27 of BAR0 `0x137198` on pre-Volta GPUs,
+    /// `None` until that register has been sampled successfully.
+    pub live_video_sys2clk: Option<bool>,
     pub live_mclk_khz: u32,
     /// True once `live_mclk_khz` has been populated from live hardware telemetry rather than
     /// the `GpuFacts::new` architecture seed.
@@ -3083,6 +3086,7 @@ impl GpuFacts {
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
+            live_video_sys2clk: None,
             live_mclk_khz: default_mclk_khz,
             live_mclk_observed: false,
             live_pstate_low_power: false,
@@ -3507,22 +3511,34 @@ fn uses_pre_volta_clock_domains(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() || gpu.maxwell_pascal_chip_index().is_some()
 }
 
+pub fn pre_volta_sys2clk_from_ptrim(word: u32) -> Option<bool> {
+    if crate::gpu::gr_golden::is_pri_error(word) || word == u32::MAX {
+        None
+    } else {
+        Some(word & (1 << 27) != 0)
+    }
+}
+
 /// `0x20809064`: stock's public-domain tuple for the pre-Volta 2x clock model.
-const fn pre_volta_public_clock_domain(public: u32) -> Option<(u32, u32, u32)> {
+fn pre_volta_public_clock_domain(gpu: &GpuFacts, public: u32) -> Option<(u32, u32, u32)> {
     match public {
         0x1 => Some((GPC2CLK, 1, 50)),
         0x4 => Some((0x10, 1, 100)),
-        0x8 => Some((SYS2CLK, 0, 50)),
+        0x8 => Some(match gpu.live_video_sys2clk {
+            Some(true) => (SYS2CLK, 0, 50),
+            Some(false) => (0x0010_0000, 1, 100),
+            None if gpu.is_gp100() => (SYS2CLK, 0, 50),
+            None => (0x0010_0000, 1, 100),
+        }),
         _ => None,
     }
 }
 
-/// `0x20809001` on pre-Volta chips using the 2x model. The documented P100 ALL list is MCLK,
-/// HOSTCLK, GPC2CLK,
+/// `0x20809001` on GP100 only. The documented P100 ALL list is MCLK, HOSTCLK, GPC2CLK,
 /// LTC2CLK, XBAR2CLK, SYS2CLK, HUB2CLK, UTILSCLK, PWRCLK, PCIEGENCLK. PROGRAMMABLE_ONLY is the
-/// word stock's `0x20809019` answer carries after ALL (offset 0x14, ALL at 0x10) [O]; the
-/// control itself was not recorded with type 1.
-const fn pre_volta_clock_domains(dom_type: u32) -> u32 {
+/// word stock's `0x20809019` answer carries after ALL (offset 0x14, ALL at 0x10) [O]; other
+/// chips keep the prior masks because stock constructs its domain object at runtime.
+const fn gp100_clock_domains(dom_type: u32) -> u32 {
     match dom_type {
         0 => 0x002d_f030,
         1 => 0x0029_f000,
@@ -3530,9 +3546,10 @@ const fn pre_volta_clock_domains(dom_type: u32) -> u32 {
     }
 }
 
-/// `0x20809004` on pre-Volta chips using the 2x model: GPC2CLK and SYS2CLK, the 2x domains nvidia-smi reads for the
-/// graphics and video clocks [O], are twice the live 1x clock (kHz), so that the shown value
-/// is the live clock. The other 2x domains are answered 0 like any domain nothing measures.
+/// `0x20809004` on pre-Volta chips using the 2x model: GPC2CLK and SYS2CLK, the 2x domains
+/// nvidia-smi reads for the graphics and video clocks [O], are twice the live 1x clock (kHz),
+/// so that the shown value is the live clock. The other 2x domains are answered 0 like any
+/// domain nothing measures.
 fn pre_volta_doubled_clock_khz(gpu: &GpuFacts, domain: u32) -> Option<u32> {
     let live_khz = match domain {
         GPC2CLK => gpu.live_gpc_khz,
@@ -13200,7 +13217,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 let dom_type = get(params, 4);
                 let mask = match dom_type {
-                    _ if uses_pre_volta_clock_domains(gpu) => pre_volta_clock_domains(dom_type),
+                    _ if gpu.is_gp100() => gp100_clock_domains(dom_type),
                     0 => 0x003c_0037, // ALL
                     1 => 0x0038_0037, // PROGRAMMABLE_ONLY
                     _ => 0,
@@ -13281,7 +13298,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 16;
                     let pub_dom = get(params, base);
-                    let doubled = pre_volta_public_clock_domain(pub_dom)
+                    let doubled = pre_volta_public_clock_domain(gpu, pub_dom)
                         .filter(|_| uses_pre_volta_clock_domains(gpu));
                     let (clk_dom, flags, pct) = match pub_dom {
                         _ if doubled.is_some() => doubled.unwrap_or((0, 0, 0)),

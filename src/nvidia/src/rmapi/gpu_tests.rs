@@ -13998,7 +13998,9 @@ fn pre_volta_answers_the_doubled_clock_domains() {
     // Arch rating (no VBIOS table in the fixture): boost 1328 MHz.
     assert_eq!(vpstate_boost(&mut p100), (2_656_000, 1_328_000));
 
-    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de)] {
+    // GV100 (Tesla V100) keeps the 1x model.
+    {
+        let (boot0, pci) = (0x1400_00a1, 0x1db5_10de);
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         set_live(&mut other);
         assert_eq!(
@@ -14022,9 +14024,19 @@ fn pre_volta_answers_the_doubled_clock_domains() {
     set_live(&mut gp102);
     assert_eq!(
         public_map(&mut gp102),
+        [(0x1000, 1, 50), (0x10, 1, 100), (0x10_0000, 1, 100)]
+    );
+    assert_eq!(domains(&mut gp102), [0x003c_0037, 0x0038_0037]);
+    gp102.facts().live_video_sys2clk = Some(true);
+    assert_eq!(
+        public_map(&mut gp102),
         [(0x1000, 1, 50), (0x10, 1, 100), (0x8000, 0, 50)]
     );
-    assert_eq!(domains(&mut gp102), [0x002d_f030, 0x0029_f000]);
+    gp102.facts().live_video_sys2clk = Some(false);
+    assert_eq!(
+        public_map(&mut gp102),
+        [(0x1000, 1, 50), (0x10, 1, 100), (0x10_0000, 1, 100)]
+    );
     let mut issue_371 = std::vec![0u8; 1544];
     issue_371[4] = 1;
     issue_371[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
@@ -14039,10 +14051,17 @@ fn pre_volta_answers_the_doubled_clock_domains() {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         assert_eq!(
             public_map(&mut other),
-            [(0x1000, 1, 50), (0x10, 1, 100), (0x8000, 0, 50)]
+            [(0x1000, 1, 50), (0x10, 1, 100), (0x10_0000, 1, 100)]
         );
-        assert_eq!(domains(&mut other), [0x002d_f030, 0x0029_f000]);
+        assert_eq!(domains(&mut other), [0x003c_0037, 0x0038_0037]);
     }
+    assert_eq!(
+        super::gpu::pre_volta_sys2clk_from_ptrim(1 << 27),
+        Some(true)
+    );
+    assert_eq!(super::gpu::pre_volta_sys2clk_from_ptrim(0), Some(false));
+    assert_eq!(super::gpu::pre_volta_sys2clk_from_ptrim(0xbadf_0000), None);
+    assert_eq!(super::gpu::pre_volta_sys2clk_from_ptrim(u32::MAX), None);
 }
 
 /// GP100's clock tables: NVML finds a domain's P0 entry (`0x2080a0a7` / `0x2080a0a8`) and its
