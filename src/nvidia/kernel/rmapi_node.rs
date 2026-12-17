@@ -3146,7 +3146,7 @@ pub(crate) unsafe fn update_live_telemetry(
                 invalidate_hwmon_mem_clk = true;
             }
         }
-        nv_rs_core::gpu::telemetry_validity::set_mclk_state(gpu_id, mclk_state);
+        f.mclk_state = mclk_state;
         if let Some(uv) = hw_volt_uv {
             if (500_000..=1_500_000).contains(&uv) {
                 f.live_volt_uv = uv;
@@ -3191,10 +3191,7 @@ pub(crate) unsafe fn update_live_telemetry(
                 Some(f.temp_celsius.max(0) as u32),
                 Some(f.live_power_mw),
                 Some(f.live_gpc_khz),
-                nv_rs_core::gpu::telemetry_validity::reported_mclk_khz(
-                    gpu_id,
-                    f.live_mclk_khz,
-                ),
+                f.reported_mclk_khz(),
                 Some(f.live_gpu_util_pct),
                 Some(f.live_mem_util_pct),
             )

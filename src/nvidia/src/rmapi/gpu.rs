@@ -2770,6 +2770,8 @@ pub struct GpuFacts {
     pub live_sys_khz: u32,
     pub live_nvd_khz: u32,
     pub live_mclk_khz: u32,
+    /// Validity of the live memory-clock read, kept with the facts for this GPU.
+    pub mclk_state: crate::gpu::telemetry_validity::State,
     /// True once `live_mclk_khz` has been populated from a successful live hardware sample.
     pub live_mclk_observed: bool,
     /// True while the idle P-state governor is holding a P8 low-power state (`<= 555 MHz`).
@@ -3017,6 +3019,14 @@ impl GpuFacts {
         }
     }
 
+    /// MCLK value shared by RM and hwmon. Failed live reads suppress stale/default values;
+    /// unread preserves the architecture-seeded value, and zero is never reported.
+    pub fn reported_mclk_khz(&self) -> Option<u32> {
+        (self.mclk_state != crate::gpu::telemetry_validity::State::Failed
+            && self.live_mclk_khz != 0)
+            .then_some(self.live_mclk_khz)
+    }
+
     /// GV11B (Xavier) has no VBIOS P-state table: BPMP owns GPCCLK and EMC.
     /// Base and boost are the BPMP OPP ceilings of the default and maximum
     /// nvpmodel power envelopes. EMC is SoC DRAM, not a GPU MCLK, so it is
@@ -3083,6 +3093,7 @@ impl GpuFacts {
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
             live_mclk_khz: default_mclk_khz,
+            mclk_state: crate::gpu::telemetry_validity::State::Unread,
             live_mclk_observed: false,
             live_pstate_low_power: false,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
@@ -13214,10 +13225,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if count == 0 || count > 31 || 8 + count * 48 > params.len() {
                     return NvStatus(0x3a);
                 }
-                let mclk_khz = crate::gpu::telemetry_validity::reported_mclk_khz(
-                    entry.gpu_id,
-                    gpu.live_mclk_khz,
-                );
+                let mclk_khz = gpu.reported_mclk_khz();
                 if count == 1 && get(params, 12) == 0x0000_0010 && mclk_khz.is_none() {
                     return status::NOT_SUPPORTED;
                 }

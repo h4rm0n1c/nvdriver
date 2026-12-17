@@ -13992,10 +13992,7 @@ fn gp100_answers_the_doubled_clock_domains() {
         facts.live_gpc_khz = 1_189_500;
         facts.live_sys_khz = 1_075_000;
         facts.live_mclk_khz = 715_000;
-        crate::gpu::telemetry_validity::set_mclk_state(
-            Gp100Subdevice::GPU_ID,
-            crate::gpu::telemetry_validity::State::Valid,
-        );
+        facts.mclk_state = crate::gpu::telemetry_validity::State::Valid;
     };
 
     let mut p100 = Gp100Subdevice::new();
@@ -25335,10 +25332,7 @@ fn clk_get_info_v2_populates_result_freq_for_all_domains() {
         facts.live_mclk_khz = 405_000;
         facts.live_nvd_khz = 540_000;
     }
-    crate::gpu::telemetry_validity::set_mclk_state(
-        Gp100Subdevice::GPU_ID,
-        crate::gpu::telemetry_validity::State::Valid,
-    );
+    sub.facts().mclk_state = crate::gpu::telemetry_validity::State::Valid;
     let domains: [(u32, u32); 6] = [
         (0x0000_0001, 1_126_500),
         (0x0000_0002, 1_080_000),
@@ -25378,7 +25372,7 @@ fn clk_get_info_v2_populates_result_freq_for_all_domains() {
 
 #[test]
 fn clk_get_info_v2_preserves_unread_default_and_rejects_failed_mclk() {
-    use crate::gpu::telemetry_validity::{set_mclk_state, State};
+    use crate::gpu::telemetry_validity::State;
 
     const GPU_ID: u32 = 0xb3ff;
     let mut sub = Gp100Subdevice::with_gpu_id(0x1300_00a1, 0x15f8_10de, GPU_ID);
@@ -25393,13 +25387,19 @@ fn clk_get_info_v2_preserves_unread_default_and_rejects_failed_mclk() {
     assert_eq!(word(&params, 8 + 0x14), 715_500);
 
     sub.facts().live_mclk_khz = 715_000;
-    set_mclk_state(GPU_ID, State::Valid);
+    sub.facts().mclk_state = State::Valid;
     assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut params), status::OK.0);
     assert_eq!(word(&params, 8 + 0x08), 715_000);
     assert_eq!(word(&params, 8 + 0x0c), 715_000);
     assert_eq!(word(&params, 8 + 0x14), 715_000);
 
-    set_mclk_state(GPU_ID, State::Failed);
+    // Per-GPU validity remains attached to its facts even beyond the old 32-slot table limit.
+    let _other_gpus: Vec<_> = (0..40)
+        .map(|offset| Gp100Subdevice::with_gpu_id(0x1300_00a1, 0x15f8_10de, GPU_ID + 1 + offset))
+        .collect();
+    sub.facts().mclk_state = State::Failed;
+    // The same value is passed to hwmon by update_live_telemetry.
+    assert_eq!(sub.facts().reported_mclk_khz(), None);
     params.fill(0xaa);
     params[4..8].copy_from_slice(&1u32.to_le_bytes());
     params[12..16].copy_from_slice(&0x10u32.to_le_bytes());
@@ -25409,7 +25409,6 @@ fn clk_get_info_v2_preserves_unread_default_and_rejects_failed_mclk() {
     );
     assert_eq!(word(&params, 8 + 0x08), 0xaaaa_aaaa);
     assert_eq!(sub.facts().live_mclk_khz, 715_000);
-    set_mclk_state(GPU_ID, State::Unread);
 }
 
 /// Pins `Node`'s native answer to `0x0080_180d` (OK, caps byte 0x19) on an AD106-shaped device under the 580 tables and
