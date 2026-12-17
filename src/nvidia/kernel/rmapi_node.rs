@@ -3151,7 +3151,13 @@ pub(crate) unsafe fn update_live_telemetry(
                         invalidate_hwmon_mem_clk = true;
                     }
                     Ok(None) => {
-                        mclk_state = nv_rs_core::gpu::telemetry_validity::State::Unread;
+                        // Readable but undecodable: a failed read stays suppressed until a
+                        // successful sample, otherwise the architecture seed is served.
+                        mclk_state = nv_rs_core::gpu::telemetry_validity::undecodable_sample_state(
+                            f.mclk_state,
+                        );
+                        invalidate_hwmon_mem_clk = mclk_state
+                            == nv_rs_core::gpu::telemetry_validity::State::Failed;
                     }
                 }
             } else if boot_id.boot0_arch == 0x140 && boot_id.boot0_impl == 0 {

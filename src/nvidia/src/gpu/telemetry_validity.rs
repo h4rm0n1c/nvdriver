@@ -69,6 +69,16 @@ pub const fn sampled_state(previous: State, sample_khz: u32, decoded: State) -> 
     }
 }
 
+/// State after a readable sample the decoder cannot decode (unsupported route, unlocked PLL):
+/// a device whose read already failed stays `Failed` until a successful sample restores `Valid`,
+/// so a stale clock is never republished; otherwise it is `Unread` and keeps the seed.
+pub const fn undecodable_sample_state(previous: State) -> State {
+    match previous {
+        State::Failed => State::Failed,
+        _ => State::Unread,
+    }
+}
+
 #[cfg(test)]
 #[path = "telemetry_validity_tests.rs"]
 mod tests;
