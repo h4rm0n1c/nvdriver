@@ -981,7 +981,14 @@ def survey_one(class_id, slot):
     on is the constructed one, not that of a first open."""
     result = {"class_id": f"{class_id:x}", "slot": slot, "completed": False}
     try:
-        construct({(class_id, slot): None})
+        selected = {(class_id, slot): None}
+        # MemorySystem InitLocked's comptag sizing divides by +0x1394. The stock
+        # MemorySystem PreInitLocked callback populates that field from LTC +0x3f4.
+        # Preserve the class's InitUnlocked-before-InitLocked ordering in this survey.
+        if class_id == MEMORY_SYSTEM and slot == "InitLocked":
+            selected[(class_id, "InitUnlocked")] = None
+            selected[(class_id, "PreInitLocked")] = None
+        construct(selected)
         R.state["diag"].clear()
         for entry, arguments in (("_nv031220rm", ()), ("_nv031215rm", ()),
                                  ("_nv031217rm", (0,))):
@@ -992,7 +999,7 @@ def survey_one(class_id, slot):
     except Exception as error:  # the reason is the result
         result["stopped"] = str(error).split(" after [")[0][:300]
     lines = live.get("lines", [])
-    reads, writes, callees = [], [], []
+    reads, writes, callees, ordered_writes = [], [], [], []
     for line in lines:
         fields = line.split(" ")
         if fields[0] == "in":
@@ -1001,6 +1008,7 @@ def survey_one(class_id, slot):
             reads.append(int(fields[1], 16))
         elif fields[0] == "w":
             writes.append(int(fields[1], 16))
+            ordered_writes.append([int(fields[1], 16), int(fields[2], 16)])
         elif fields[0] in ("call", "registry"):
             callees.append(fields[1] if fields[0] == "call" else "registry:" + fields[1])
     result.update(
@@ -1011,6 +1019,7 @@ def survey_one(class_id, slot):
         reads=len(reads), writes=len(writes),
         registers_read=[f"{offset:x}" for offset in sorted(set(reads))][:400],
         registers_written=[f"{offset:x}" for offset in sorted(set(writes))][:400],
+        register_writes=[[f"{offset:x}", f"{value:x}"] for offset, value in ordered_writes],
         callee_calls=len(callees), callees=sorted(set(callees))[:60],
         body_state_changes=sum(line.startswith("mem body ") for line in lines),
         objects_changed=sorted({line.split(" ")[2].split("+")[0] for line in lines
