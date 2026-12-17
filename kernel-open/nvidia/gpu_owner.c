@@ -623,7 +623,7 @@ MODULE_PARM_DESC(pascal_tlb_ack, "Pascal only, the GPU TLB invalidate of client 
 u32 nv_rs_pascal_tlb_ack(void) { return READ_ONCE(pascal_tlb_ack); }
 static bool ri_inforom = true;
 module_param(ri_inforom, bool, 0444);
-MODULE_PARM_DESC(ri_inforom, "Pascal other than the P100 PCIe 16 GB (10de:15f8): mount the VBIOS RI-located InfoROM (default 1; 0 disables it; read-only 0444). Stock has Pmgr and Spi children on GP102-GP108 and GM10x-GV100 and sets the SPI flag/device on normal first open; gpu+0x917/0x918/0x919/0x926 lost/reset runtime flags are not modelled here");
+MODULE_PARM_DESC(ri_inforom, "Pascal other than the P100 PCIe 16 GB (10de:15f8): mount the VBIOS RI-located InfoROM (default 1; 0 disables it; read-only 0444). Stock has Pmgr and Spi children on GP102-GP108 and GM10x-GV100 and sets the SPI flag/device on normal first open; a lost GPU (PRI-fault NV_PMC_BOOT_1 readback) refuses the mount, standing in for stock's lost/reset latch");
 bool nv_rs_ri_inforom(void) { return ri_inforom; }
 static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);

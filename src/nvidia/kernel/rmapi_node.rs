@@ -2731,11 +2731,15 @@ unsafe fn populate_live_inforom(
 /// table returned by `_nv030449rm` has 0x48 records at 0x05d804a0. `_nv057316rm`
 /// returns success on P40 and GP107, and `_nv037150rm` sets `inforom+0x670`.
 /// `_nv059935rm` requires only non-null Pmgr and Spi objects.
-/// The module parameter defaults on to match those stock admission gates. The runtime
-/// lost/reset flags `gpu+0x917`, `+0x918`, `+0x919`, and `+0x926` checked by
-/// `_nv051772rm` have no readable nvdriver equivalent at this activation point, so they
-/// are not modelled; stock sees them clear on normal first open. Allocation failure remains
-/// a normal failure path.
+/// The module parameter defaults on to match those stock admission gates.
+///
+/// `_nv051772rm` also refuses (`0x10`) when `byte gpu+0x917`, `word gpu+0x918` or
+/// `byte gpu+0x926` is nonzero. `+0x917`/`+0x918` are set only by stock's own XVE
+/// software-reset and lost-GPU paths (for example `_nv039110rm`: `0x8c300` bit 4, config
+/// `0x718 | 1`, then `+0x917 = 1`) and are never cleared; no OBJGPU writer of `+0x919` or
+/// `+0x926` exists in 580.178.04. nvdriver never performs that reset, so the remaining case
+/// is a lost GPU: a PRI-fault readback of `NV_PMC_BOOT_1` refuses the mount. Allocation
+/// failure remains a normal failure path.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn mount_ri_block_fs(
@@ -2757,9 +2761,12 @@ unsafe fn mount_ri_block_fs(
     let Ok(boot1) = regs.read32(PMC_BOOT_1) else {
         return false;
     };
+    // Stock's lost/reset latch (`gpu+0x917`/`+0x918`): a lost GPU reads back a PRI fault.
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(boot1) {
+        return false;
+    }
     // Pmgr, the Spi child and its initialized flag are available in stock's board-object
-    // tables for these chips. Model their normal first-open admission as present. The
-    // lost/reset runtime flags checked by _nv051772rm are not available in this path.
+    // tables for these chips. Model their normal first-open admission as present.
     let gates = Gates {
         pmgr: true,
         vbios_path: boot1_admits_vbios_path(boot1),
