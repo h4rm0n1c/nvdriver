@@ -81,10 +81,24 @@ ROOT = D.ROOT
 OUT = ROOT / "target/gpu-stage"
 SPINE = json.loads((ROOT / "analysis/closed-driver-580/first-open-spine.json").read_text())
 CHILDREN = {child["class_id"]: child for child in SPINE["children"]}
-STAGE_ORDER = ("PreInitUnlocked", "PreInitLocked", "InitUnlocked", "InitLocked",
-               "PreLoad", "Load", "PostLoad")
+# Stock dispatcher sequence, as named by the pass entry points and confirmed by the
+# callback events in original-engine-live.txt. Unlocked/locked slots are dispatched within
+# the same PreInit or Init pass; they are not automatically prerequisites for one another.
+STAGE_PASSES = (
+    ("_nv031220rm", ("PreInitUnlocked", "PreInitLocked")),
+    ("_nv031215rm", ("InitUnlocked", "InitLocked")),
+    ("_nv031217rm", ("PreLoad", "Load", "PostLoad")),
+)
 TRACE_SEGMENTS = json.loads(
     (ROOT / "reports/original-trace-b3-segment-map.json").read_text())["segments"]
+# The mapped MemorySystem Init segment ends on the first access of the next callback.
+# It is a likely boundary, not a proven attribution; the actual operations are loaded below.
+TRACE_BOUNDARY_CANDIDATES = {
+    30: {"first_line": 73936, "last_line": 73937,
+         "candidate_class": "KernelMemorySystem", "candidate_slot": "InitLocked",
+         "candidate_body": "_nv041688rm", "confidence": "likely",
+         "basis": "the next stock callback has the same 0x100c10 read/write shape"},
+}
 LIVE_STUBS = 0x09200000
 BAR0_PHYS, BAR0_SIZE = 0xa9000000, 0x1000000
 BAR2_PHYS, BAR2_SIZE = 0x387400000000, 0x2000000
@@ -579,7 +593,7 @@ def load_transcript():
 
 
 def trace_comparison(entry):
-    """Compare emulated body writes with the matching mapped hardware segment(s)."""
+    """Compare ordered body register accesses with its mapped hardware segment."""
     slot, class_name = entry["slot"], entry.get("class")
     stage = {"PreInitUnlocked": "PreInit", "PreInitLocked": "PreInit",
              "InitUnlocked": "Init", "InitLocked": "Init", "PreLoad": "PreLoad",
@@ -589,31 +603,57 @@ def trace_comparison(entry):
                and segment.get("stage", "").lower().startswith(stage.lower())
                and slot.lower() in segment.get("engine", "").lower()
                and class_name.lower() in segment.get("engine", "").lower()]
+    # Segment 30 is a known combined InitUnlocked/InitLocked envelope. It can be used
+    # for MemorySystem InitLocked because the target-only log compares against the ordered
+    # stream after removing the separately recorded likely next-callback boundary.
+    matches = [segment for segment in matches
+               if segment["id"] == 30 and class_name == "MemorySystem" and slot == "InitLocked"
+               or not any(mark in segment.get("engine", "") for mark in ("/", ",", "+"))]
     ambiguous = [segment for segment in matches
                  if any(mark in segment.get("engine", "") for mark in ("/", ",", "+"))
-                 or (slot in ("InitUnlocked", "InitLocked")
-                     and slot.replace("Unlocked", "").replace("Locked", "")
-                     in segment.get("engine", "")
-                     and "Unlocked/InitLocked" in segment.get("engine", ""))]
+                 and not (segment["id"] == 30 and class_name == "MemorySystem"
+                          and slot == "InitLocked")]
     if ambiguous:
         return {"classification": "no_matching_segment", "segments": [],
                 "candidate_segments": [segment["id"] for segment in ambiguous],
                 "unavailable_reason": "mapped trace segment combines multiple engines or "
                                      "stage callbacks; callback-specific ordered writes "
                                      "cannot be isolated",
+                "emulation_reads": [[item["offset"], item["value"]]
+                                    for item in entry.get("register_accesses", [])
+                                    if item["op"] == "R"],
+                "trace_reads": [], "reads_classification": "no_matching_segment",
                 "emulation_writes": entry.get("register_writes", []),
-                "trace_writes": []}
+                "trace_writes": [], "writes_classification": "no_matching_segment",
+                "boundary_adjacent_trace_operations": [],
+                "boundary_adjacent_candidates": []}
     if not matches:
         return {"classification": "no_matching_segment", "segments": [],
                 "unavailable_reason": "segment map has no class-and-stage-specific segment",
+                "emulation_reads": [[item["offset"], item["value"]]
+                                    for item in entry.get("register_accesses", [])
+                                    if item["op"] == "R"],
+                "trace_reads": [], "reads_classification": "no_matching_segment",
                 "emulation_writes": entry.get("register_writes", []),
-                "trace_writes": []}
+                "trace_writes": [], "writes_classification": "no_matching_segment",
+                "boundary_adjacent_trace_operations": [],
+                "boundary_adjacent_candidates": []}
     lines = load_transcript()
     physical = []
+    boundary_adjacent = []
     for segment in sorted(matches, key=lambda item: item["first_line"]):
-        physical.extend([[f"{offset:x}", f"{value:x}"] for number, kind, offset, value in lines
-                         if kind == "W" and segment["first_line"] <= number <= segment["last_line"]])
-    emulated = entry.get("register_writes", [])
+        boundary = TRACE_BOUNDARY_CANDIDATES.get(segment["id"])
+        for number, kind, offset, value in lines:
+            if not (segment["first_line"] <= number <= segment["last_line"]):
+                continue
+            record = {"line": number, "op": kind, "offset": f"{offset:x}",
+                      "value": f"{value:x}"}
+            if boundary and boundary["first_line"] <= number <= boundary["last_line"]:
+                boundary_adjacent.append(record)
+            else:
+                physical.append([kind, f"{offset:x}", f"{value:x}"])
+    emulated = entry.get("register_accesses", [])
+    emulated = [[item["op"], item["offset"], item["value"]] for item in emulated]
     from collections import Counter
     emu_count, trace_count = Counter(map(tuple, emulated)), Counter(map(tuple, physical))
     if emulated == physical:
@@ -627,9 +667,34 @@ def trace_comparison(entry):
         if trace_count - emu_count:
             extras.append("trace_extra")
         classification = "+".join(extras)
+    def access_classification(mine, theirs):
+        mine_count, their_count = Counter(map(tuple, mine)), Counter(map(tuple, theirs))
+        if mine == theirs:
+            return "exact_order_match"
+        if mine_count == their_count:
+            return "same_set_different_order"
+        extras = []
+        if mine_count - their_count:
+            extras.append("emulation_extra")
+        if their_count - mine_count:
+            extras.append("trace_extra")
+        return "+".join(extras)
     return {"classification": classification,
             "segments": [segment["id"] for segment in matches],
-            "emulation_writes": emulated, "trace_writes": physical}
+            "emulation_reads": [item[1:] for item in emulated if item[0] == "R"],
+            "trace_reads": [item[1:] for item in physical if item[0] == "R"],
+            "reads_classification": access_classification(
+                [item[1:] for item in emulated if item[0] == "R"],
+                [item[1:] for item in physical if item[0] == "R"]),
+            "emulation_writes": [item[1:] for item in emulated if item[0] == "W"],
+            "trace_writes": [item[1:] for item in physical if item[0] == "W"],
+            "writes_classification": access_classification(
+                [item[1:] for item in emulated if item[0] == "W"],
+                [item[1:] for item in physical if item[0] == "W"]),
+            "boundary_adjacent_trace_operations": boundary_adjacent,
+            "boundary_adjacent_candidates": [
+                {"segment": segment["id"], **TRACE_BOUNDARY_CANDIDATES[segment["id"]]}
+                for segment in matches if segment["id"] in TRACE_BOUNDARY_CANDIDATES]}
 
 
 class Registers:
@@ -1044,12 +1109,20 @@ def survey_one(class_id, slot, stage_alone=False):
         selected = {(class_id, slot): None}
         if not stage_alone:
             # _nv031220rm, _nv031215rm and _nv031217rm are the PreInit, Init and
-            # Load passes respectively (dispatch oracle header). Within each class,
-            # the stage table supplies the ordered callback slots; run earlier
-            # non-default callbacks in stock lifecycle order before the target.
+            # Load passes respectively (dispatch oracle header). Callbacks from earlier
+            # pass stages are included as context; this does not assert they are all
+            # prerequisites. InitUnlocked shares the Init pass with InitLocked and is
+            # therefore not promoted ahead of it.
             available = CHILDREN[class_id].get("stage_slots", {})
-            target_order = STAGE_ORDER.index(slot)
-            for prior in STAGE_ORDER[:target_order]:
+            target_pass = next(i for i, (_entry, slots) in enumerate(STAGE_PASSES)
+                               if slot in slots)
+            prerequisites = [prior for _entry, prior_slots in STAGE_PASSES[:target_pass]
+                             for prior in prior_slots]
+            # The Load pass explicitly sequences PreLoad, Load and PostLoad.
+            if target_pass == 2:
+                load_slots = STAGE_PASSES[target_pass][1]
+                prerequisites.extend(load_slots[:load_slots.index(slot)])
+            for prior in prerequisites:
                 if prior in available:
                     selected[(class_id, prior)] = None
         construct(selected)
@@ -1065,47 +1138,81 @@ def survey_one(class_id, slot, stage_alone=False):
     except Exception as error:  # the reason is the result
         result["stopped"] = str(error).split(" after [")[0][:300]
     all_lines = live.get("lines", [])
-    lines, block, target_seen = [], [], False
+    blocks, block = [], []
     for line in all_lines:
         if line.startswith("live "):
-            if block and target_seen:
-                lines.extend(block)
+            if block:
+                blocks.append(block)
             block = [line]
-            fields = line.split(" ")
-            target_seen = (fields[2] == slot and int(fields[1], 16) >> 8 == class_id)
         elif block:
             block.append(line)
-    if block and target_seen:
-        lines.extend(block)
+    if block:
+        blocks.append(block)
+    selected_class_blocks = [item for item in blocks
+                             if int(item[0].split(" ")[1], 16) >> 8 == class_id]
+    target_blocks = [item for item in selected_class_blocks
+                     if item[0].split(" ")[2] == slot]
+    lines = [line for item in target_blocks for line in item]
     result["completed"] = bool(lines)
     if not lines and "stopped" not in result:
         result["stopped"] = pass_stop or "target callback was not dispatched in the three stock passes"
-    reads, writes, callees, ordered_writes = [], [], [], []
+
+    def callback_record(callback):
+        header = callback[0].split(" ")
+        callback_reads, callback_writes, callback_accesses = [], [], []
+        callback_status = None
+        for line in callback[1:]:
+            access = line.split(" ")
+            if access[0] == "in":
+                access = access[1:]
+            if access[0] == "r":
+                callback_reads.append([access[1], access[2]])
+                callback_accesses.append(["R", access[1], access[2]])
+            elif access[0] == "w":
+                callback_writes.append([access[1], access[2]])
+                callback_accesses.append(["W", access[1], access[2]])
+            elif access[0] == "status":
+                callback_status = access[1]
+        return {"descriptor": header[1], "slot": header[2],
+                "wrapper": int(header[3]), "body": int(header[4]),
+                "locked": header[5], "status": callback_status,
+                "reads": len(callback_reads), "writes": len(callback_writes),
+                "register_reads": callback_reads, "register_writes": callback_writes,
+                "register_accesses": callback_accesses}
+
+    target_records = [callback_record(item) for item in target_blocks]
+    reads, writes, callees, ordered_writes, ordered_accesses = [], [], [], [], []
     for line in lines:
         fields = line.split(" ")
         if fields[0] == "in":
             fields = fields[1:]
         if fields[0] == "r":
             reads.append(int(fields[1], 16))
+            ordered_accesses.append({"op": "R", "offset": fields[1], "value": fields[2]})
         elif fields[0] == "w":
             writes.append(int(fields[1], 16))
             ordered_writes.append([int(fields[1], 16), int(fields[2], 16)])
+            ordered_accesses.append({"op": "W", "offset": fields[1], "value": fields[2]})
         elif fields[0] in ("call", "registry"):
             callees.append(fields[1] if fields[0] == "call" else "registry:" + fields[1])
     result.update(
         instances=sum(line.startswith("live ") for line in lines),
         statuses=sorted({line.split(" ")[1] for line in lines if line.startswith("status ")}),
-        body=next((int(line.split(" ")[4]) for line in lines if line.startswith("live ")),
-                  None),
+        body=target_records[0]["body"] if target_records else None,
         reads=len(reads), writes=len(writes),
         registers_read=[f"{offset:x}" for offset in sorted(set(reads))][:400],
         registers_written=[f"{offset:x}" for offset in sorted(set(writes))][:400],
+        register_accesses=ordered_accesses,
         register_writes=[[f"{offset:x}", f"{value:x}"] for offset, value in ordered_writes],
         callee_calls=len(callees), callees=sorted(set(callees))[:60],
         body_state_changes=sum(line.startswith("mem body ") for line in lines),
         objects_changed=sorted({line.split(" ")[2].split("+")[0] for line in lines
                                 if line.startswith("mem ")}),
         diagnostics=list(R.state["diag"])[:20])
+    result["target_callbacks"] = target_records
+    result["earlier_callbacks_context"] = [callback_record(item)
+                                            for item in selected_class_blocks
+                                            if item[0].split(" ")[2] != slot]
     print("SURVEY " + json.dumps(result))
 
 
@@ -1150,11 +1257,14 @@ def survey():
     report = {
         "evidence_category": "instruction emulation of the original object; planning evidence",
         "tool": "tools/check_gpu_engine_live_binary.py SURVEY",
-        "method": "per (class, slot): earlier non-default callbacks of that class run first "
-                  "in stock stage order, then the original passes _nv031220rm, _nv031215rm, "
+        "method": "per (class, slot): callbacks of that class from earlier stock passes "
+                  "run as context in dispatcher order; unlocked/locked callbacks in the same "
+                  "PreInit or Init pass are not promoted ahead of the target. Then the original passes "
+                  "_nv031220rm, _nv031215rm, "
                   "_nv031217rm over the GPU the original constructs, with that one callback "
-                  "(every instance) executed as original code and every other non-default "
-                  "callback a recorder returning 0. Register reads: last read before the "
+                  "and its earlier-pass same-class context callbacks executed as original "
+                  "code and every remaining non-default callback a recorder returning 0. "
+                  "Register reads: last read before the "
                   "pass in the physical transcript, else the first read; writes not applied.",
         "limits": "the state each callback sees is the constructed one, not a first open's; "
                   "a completed callback with no register access is not thereby a constant; "
@@ -1162,10 +1272,17 @@ def survey():
                   "read, an open-layer symbol without a fixture, an unmapped access, a wait).",
         "stage_order_evidence": "tools/check_gpu_engine_dispatch_binary.py identifies "
                   "_nv031220rm as PreInit, _nv031215rm as Init and _nv031217rm as Load; "
-                  "the spine stage_slots supplies each class's non-default callbacks. "
-                  "Within the lifecycle, PreInitUnlocked precedes PreInitLocked, "
-                  "InitUnlocked precedes InitLocked, then PreLoad, Load, PostLoad.",
+                  "the dispatcher events put those passes in that order, and the Load pass "
+                  "runs PreLoad, Load, then PostLoad. The spine stage_slots maps available "
+                  "class callbacks. InitUnlocked and InitLocked share one pass, so the "
+                  "survey does not infer a prerequisite edge between them.",
         "hardware_comparison_totals": comparison_totals,
+        "hardware_read_comparison_totals": dict(sorted(Counter(
+            entry["hardware_comparison"]["reads_classification"] for entry in results
+            if entry["hardware_comparison"]).items())),
+        "hardware_write_comparison_totals": dict(sorted(Counter(
+            entry["hardware_comparison"]["writes_classification"] for entry in results
+            if entry["hardware_comparison"]).items())),
         "callbacks": results,
     }
     write_or_check_json(
