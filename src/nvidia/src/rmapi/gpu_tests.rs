@@ -13998,6 +13998,29 @@ fn pre_volta_answers_the_doubled_clock_domains() {
     // Arch rating (no VBIOS table in the fixture): boost 1328 MHz.
     assert_eq!(vpstate_boost(&mut p100), (2_656_000, 1_328_000));
 
+    // GP100 without a usable sample: VIDEO keeps the observed P100 SYS2CLK even when
+    // 0x137198 bit 27 reads clear, because the P100 fallback list has no NVDCLK.
+    p100.facts().live_video_sys2clk = Some(false);
+    assert_eq!(public_map(&mut p100)[2], (0x8000, 0, 50));
+    assert_eq!(domains(&mut p100), [0x002d_f030, 0x0029_f000]);
+    // With a usable sample that keeps NVDCLK (0x137f20 bit 14 set), stock's NVDCLK mapping is
+    // used and the computed list holds it.
+    p100.facts().live_pre_volta_clock_registers = Some([0x130f_d987, 0x3, 0x3]);
+    assert_eq!(public_map(&mut p100)[2], (0x10_0000, 1, 100));
+    assert_ne!(domains(&mut p100)[0] & 0x10_0000, 0);
+    p100.facts().live_pre_volta_clock_registers = None;
+    p100.facts().live_video_sys2clk = None;
+
+    // A Maxwell sample that trims MCLK (0x137f24 bit 0 clear) is not usable: MEMORY would name
+    // a domain the list omits, so every control keeps master's 1x answers.
+    {
+        let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a1, 0x13c2_10de);
+        gm107.facts().live_pre_volta_clock_registers = Some([0x130f_9985, 0x2, 0x3]);
+        gm107.facts().live_video_sys2clk = Some(true);
+        assert_eq!(public_map(&mut gm107)[0], (0x1, 1, 100));
+        assert_eq!(domains(&mut gm107), [0x003c_0037, 0x0038_0037]);
+    }
+
     // GV100 (Tesla V100) keeps the 1x model.
     {
         let (boot0, pci) = (0x1400_00a1, 0x1db5_10de);
@@ -14036,7 +14059,7 @@ fn pre_volta_answers_the_doubled_clock_domains() {
     gp102.facts().vbios_programmable_clock_domains = Some(PASCAL_GDDR5_CLOCK_DOMAIN_IDS);
     gp102.facts().fb_geo = Some(super::gpu::FbGeometry {
         bus_width: 256,
-        ram_type: 3,
+        ram_type: 8, // NV2080_CTRL_FB_INFO_RAM_TYPE_GDDR5
         fbp_count: 1,
         fbp_mask: 1,
         l2_cache_bytes: 1,
@@ -14134,7 +14157,7 @@ fn pre_volta_clock_masks_follow_stock_trim_and_fallback_together() {
         (0x000d_d030, 0x0009_d030)
     );
     assert_eq!(
-        super::gpu::pre_volta_clock_domain_masks(regs, true, 3, false, None),
+        super::gpu::pre_volta_clock_domain_masks(regs, true, 8, false, None),
         (0x002d_d030, 0x0029_d030)
     );
     assert_eq!(

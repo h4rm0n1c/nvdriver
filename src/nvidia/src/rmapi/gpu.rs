@@ -3522,8 +3522,8 @@ fn uses_pre_volta_clock_domains(gpu: &GpuFacts) -> bool {
 /// The live samples behind the 2x model, returned only when they are usable together: the trim
 /// registers (`0x137f20/24/28`) decide which domains `0x20809001` lists, and `0x137198` bit 27
 /// decides whether VIDEO maps to SYS2CLK or NVDCLK. A sample is usable only when the ALL list it
-/// produces holds every domain the 2x mapping names (GPC2CLK for GRAPHICS, and SYS2CLK or NVDCLK
-/// for VIDEO). Every board observed so far passes this check. A sample that fails it (for
+/// produces holds every domain the 2x mapping names (GPC2CLK for GRAPHICS, MCLK for MEMORY, and
+/// SYS2CLK or NVDCLK for VIDEO). Every board observed so far passes this check. A sample that fails it (for
 /// example an all-zero read) is treated like a missing one, so no control can name a domain the
 /// list does not hold.
 fn pre_volta_live_clock_sample(gpu: &GpuFacts) -> Option<[u32; 3]> {
@@ -3535,7 +3535,8 @@ fn pre_volta_live_clock_sample(gpu: &GpuFacts) -> Option<[u32; 3]> {
             .is_some_and(|profile| profile.id.is_pascal());
     let (all, _) = pre_volta_clock_domain_masks(registers, pascal, 0, false, None);
     let video_domain = if video_sys2clk { SYS2CLK } else { 0x0010_0000 };
-    (all & GPC2CLK != 0 && all & video_domain != 0).then_some(registers)
+    // GRAPHICS, MEMORY (MCLK 0x10) and VIDEO must all be listed.
+    (all & GPC2CLK != 0 && all & 0x10 != 0 && all & video_domain != 0).then_some(registers)
 }
 
 /// Whether the clock controls use the 2x model. GM107 through GP108 need a usable live sample
@@ -3681,12 +3682,15 @@ fn pre_volta_public_clock_domain(gpu: &GpuFacts, public: u32) -> Option<(u32, u3
     match public {
         0x1 => Some((GPC2CLK, 1, 50)),
         0x4 => Some((0x10, 1, 100)),
-        0x8 => Some(match gpu.live_video_sys2clk {
-            Some(true) => (SYS2CLK, 0, 50),
-            Some(false) => (0x0010_0000, 1, 100),
-            None if gpu.is_gp100() => (SYS2CLK, 0, 50),
-            None => (0x0010_0000, 1, 100),
-        }),
+        // The live `0x137198` selector applies only with a usable sample, whose list then holds
+        // the selected domain. Without one (reachable only on GP100, whose model is always
+        // active) VIDEO keeps the observed P100 SYS2CLK, which the P100 fallback list holds.
+        0x8 => Some(
+            match pre_volta_live_clock_sample(gpu).and(gpu.live_video_sys2clk) {
+                Some(false) => (0x0010_0000, 1, 100),
+                Some(true) | None => (SYS2CLK, 0, 50),
+            },
+        ),
         _ => None,
     }
 }
