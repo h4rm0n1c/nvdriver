@@ -1327,7 +1327,10 @@ def survey():
         only_transcript_reads = reads.get("fixture", 0) == 0 and reads.get("other", 0) == 0
         writes_compared = comparison.get("writes_classification") not in (
             None, "no_matching_segment")
-        entry["trace_backed"] = bool(entry["completed"] and only_transcript_reads
+        emulation_accesses = entry.get("reads", 0) + entry.get("writes", 0)
+        entry["trace_backed"] = bool(entry["completed"] and emulation_accesses
+                                     and comparison.get("classification") != "trace_extra"
+                                     and only_transcript_reads
                                      and writes_compared
                                      and comparison.get("classification") != "transcript_mismatch")
         entry["completed_with_fixtures"] = bool(
@@ -1342,6 +1345,8 @@ def survey():
     completion_totals = {
         "callbacks": len(results),
         "completed": sum(entry["completed"] for entry in results),
+        "completed_ok": sum(entry["completed"] and entry.get("statuses") == ["0"]
+                            for entry in results),
         "completed_and_trace_backed": sum(entry["trace_backed"] for entry in results),
         "completed_with_fixtures": sum(entry["completed_with_fixtures"] for entry in results),
     }
