@@ -1151,7 +1151,8 @@ def survey_one(class_id, slot, stage_alone=False):
     """One target callback (every instance of the class) and, by default, its earlier
     same-class callbacks as original code. Prints the target callback's accesses and status.
     The constructed state still differs from a physical first open."""
-    result = {"class_id": f"{class_id:x}", "slot": slot, "completed": False}
+    result = {"class_id": f"{class_id:x}", "slot": slot, "completed": False,
+              "mode": "stage-alone" if stage_alone else "context"}
     try:
         selected = {(class_id, slot): None}
         if not stage_alone:
@@ -1319,11 +1320,13 @@ def survey():
                                   capture_output=True, text=True, timeout=240)
         except subprocess.TimeoutExpired:
             return {"class_id": f"{class_id:x}", "slot": slot, "completed": False,
+                    "mode": "context",
                     "stopped": "no end within 240 s (a wait the fixtures never satisfy)"}
         for line in done.stdout.splitlines():
             if line.startswith("SURVEY "):
                 return json.loads(line[7:])
         return {"class_id": f"{class_id:x}", "slot": slot, "completed": False,
+                "mode": "context",
                 "stopped": "harness: " + done.stderr.strip().splitlines()[-1][:300]}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
