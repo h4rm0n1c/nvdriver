@@ -42,8 +42,8 @@ def _session_member_live(pid, state):
     if state not in "ZX":
         return True
     if state == "Z":
-        # Any OSError (gone, or unreadable under hidepid) means it cannot be shown alive.
-        with contextlib.suppress(OSError):
+        # Gone, or unreadable under hidepid: it cannot be shown alive. Other errors (EMFILE...) raise.
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError, PermissionError):
             return len(os.listdir(f"/proc/{pid}/task")) > 1
     return False
 
@@ -71,9 +71,10 @@ def kill_session(sid):
             if int(st[3]) == sid and _session_member_live(e, st[0]):
                 found = True
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
-        except OSError:
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
             # Gone or unreadable: skipped. A member that cannot be signalled was already counted
-            # in `found`, so the caller keeps sweeping and fails loudly if it never ends.
+            # in `found`, so the caller keeps sweeping and fails loudly if it never ends. Any
+            # other error (for example EMFILE) raises: it says nothing about the session.
             pass
         finally:
             os.close(fd)
@@ -84,7 +85,8 @@ def session_alive(sid):
     """Pids of the live (not zombie) processes of session `sid`."""
     out = []
     for e in (e for e in os.listdir("/proc") if e.isdigit()):
-        with contextlib.suppress(OSError), open(f"/proc/{e}/stat") as f:
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError, PermissionError), \
+                open(f"/proc/{e}/stat") as f:
             st = f.read().rsplit(")", 1)[1].split()
             if int(st[3]) == sid and _session_member_live(e, st[0]):
                 out.append(int(e))
@@ -309,6 +311,20 @@ class KillSessionTests(unittest.TestCase):
                 p.kill()
             p.wait(timeout=60)
             p.stdout.close()
+
+    def test_resource_errors_reading_proc_still_raise(self):
+        # EMFILE while reading /proc says nothing about the session; it must not read as empty.
+        sid = os.getpid()
+        real_open = open
+
+        def fake_open(path, *args, **kwargs):
+            if str(path).startswith("/proc/") and str(path).endswith("/stat"):
+                raise OSError(errno.EMFILE, "Too many open files")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=fake_open):
+            with self.assertRaises(OSError):
+                kill_session(sid)
 
     def test_other_pidfd_open_errors_still_raise(self):
         with mock.patch.object(os, "pidfd_open", side_effect=OSError(errno.EMFILE, "Too many open files")):
