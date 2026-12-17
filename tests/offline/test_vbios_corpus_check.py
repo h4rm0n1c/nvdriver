@@ -35,6 +35,18 @@ HOLD = ("import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR); fcntl.floc
 # whether or not a marker file was written. A process leaves a session only by setsid(), which nothing
 # here calls. A test body does not reap its child (exited() waits without reaping), so the child's pid,
 # which is the session id, cannot be given to another process before the session is killed.
+def _session_member_live(pid, state):
+    """A process counts while any of its threads runs. A zombie leader (state Z) whose
+    other threads still run keeps its thread group alive; signalling the leader's pidfd
+    kills that group."""
+    if state not in "ZX":
+        return True
+    if state == "Z":
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            return len(os.listdir(f"/proc/{pid}/task")) > 1
+    return False
+
+
 def kill_session(sid):
     """SIGKILLs every live process of session `sid`; True when none was left."""
     found = False
@@ -55,7 +67,7 @@ def kill_session(sid):
         try:
             with open(f"/proc/{e}/stat") as f:
                 st = f.read().rsplit(")", 1)[1].split()
-            if int(st[3]) == sid and st[0] not in "ZX":
+            if int(st[3]) == sid and _session_member_live(e, st[0]):
                 found = True
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
         except (FileNotFoundError, ProcessLookupError):
@@ -71,7 +83,7 @@ def session_alive(sid):
     for e in (e for e in os.listdir("/proc") if e.isdigit()):
         with contextlib.suppress(FileNotFoundError, ProcessLookupError), open(f"/proc/{e}/stat") as f:
             st = f.read().rsplit(")", 1)[1].split()
-            if int(st[3]) == sid and st[0] not in "ZX":
+            if int(st[3]) == sid and _session_member_live(e, st[0]):
                 out.append(int(e))
     return out
 
@@ -262,6 +274,38 @@ class KillSessionTests(unittest.TestCase):
         einval = OSError(errno.EINVAL, "Invalid argument")
         with mock.patch.object(os, "pidfd_open", side_effect=einval):
             self.assertTrue(kill_session(os.getpid()))
+
+    def test_zombie_leader_with_a_live_thread_is_killed(self):
+        # The leader thread exits (pthread_exit) while a worker thread keeps running: the
+        # leader shows state Z but its thread group is alive, so the session is not empty.
+        child = ("import ctypes, threading, time\n"
+                 "threading.Thread(target=lambda: time.sleep(600)).start()\n"
+                 "print('ready', flush=True)\n"
+                 "ctypes.CDLL(None).pthread_exit(None)\n")
+        p = subprocess.Popen([sys.executable, "-c", child], start_new_session=True,
+                             stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(p.stdout.readline().strip(), "ready")
+            deadline = time.monotonic() + 10
+            while True:
+                with open(f"/proc/{p.pid}/stat") as f:
+                    state = f.read().rsplit(")", 1)[1].split()[0]
+                if state == "Z" or time.monotonic() > deadline:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(state, "Z")
+            self.assertGreater(len(os.listdir(f"/proc/{p.pid}/task")), 1)
+            self.assertEqual(session_alive(p.pid), [p.pid])
+            for _ in range(600):
+                if kill_session(p.pid):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(session_alive(p.pid), [])
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                p.kill()
+            p.wait(timeout=60)
+            p.stdout.close()
 
     def test_other_pidfd_open_errors_still_raise(self):
         with mock.patch.object(os, "pidfd_open", side_effect=OSError(errno.EMFILE, "Too many open files")):
