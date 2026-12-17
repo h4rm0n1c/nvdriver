@@ -42,7 +42,8 @@ def _session_member_live(pid, state):
     if state not in "ZX":
         return True
     if state == "Z":
-        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+        # Any OSError (gone, or unreadable under hidepid) means it cannot be shown alive.
+        with contextlib.suppress(OSError):
             return len(os.listdir(f"/proc/{pid}/task")) > 1
     return False
 
@@ -70,7 +71,9 @@ def kill_session(sid):
             if int(st[3]) == sid and _session_member_live(e, st[0]):
                 found = True
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
-        except (FileNotFoundError, ProcessLookupError):
+        except OSError:
+            # Gone or unreadable: skipped. A member that cannot be signalled was already counted
+            # in `found`, so the caller keeps sweeping and fails loudly if it never ends.
             pass
         finally:
             os.close(fd)
@@ -81,7 +84,7 @@ def session_alive(sid):
     """Pids of the live (not zombie) processes of session `sid`."""
     out = []
     for e in (e for e in os.listdir("/proc") if e.isdigit()):
-        with contextlib.suppress(FileNotFoundError, ProcessLookupError), open(f"/proc/{e}/stat") as f:
+        with contextlib.suppress(OSError), open(f"/proc/{e}/stat") as f:
             st = f.read().rsplit(")", 1)[1].split()
             if int(st[3]) == sid and _session_member_live(e, st[0]):
                 out.append(int(e))
