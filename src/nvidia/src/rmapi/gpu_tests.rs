@@ -14021,12 +14021,22 @@ fn pre_volta_answers_the_doubled_clock_domains() {
     // Issue #371's GTX 1080 Ti (GP102): stock maps GRAPHICS to GPC2CLK, and at
     // 139 MHz returns 278 MHz from 0x20809004.
     let mut gp102 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b06_10de);
+    gp102.facts().live_pre_volta_clock_registers = Some([0x130f_9985, 0x3, 0x3]);
+    gp102.facts().fb_geo = Some(super::gpu::FbGeometry {
+        bus_width: 256,
+        ram_type: 3,
+        fbp_count: 1,
+        fbp_mask: 1,
+        l2_cache_bytes: 1,
+        ltc_count: 1,
+        lts_count: 1,
+    });
     set_live(&mut gp102);
     assert_eq!(
         public_map(&mut gp102),
         [(0x1000, 1, 50), (0x10, 1, 100), (0x10_0000, 1, 100)]
     );
-    assert_eq!(domains(&mut gp102), [0x003c_0037, 0x0038_0037]);
+    assert_eq!(domains(&mut gp102), [0x002d_d030, 0x0029_d030]);
     gp102.facts().live_video_sys2clk = Some(true);
     assert_eq!(
         public_map(&mut gp102),
@@ -14047,13 +14057,19 @@ fn pre_volta_answers_the_doubled_clock_domains() {
     assert_eq!(word(&issue_371, 28), 278_000);
 
     // Maxwell GM107 and Pascal GP106 use the same public 2x mapping.
-    for (boot0, pci) in [(0x1170_00a1, 0x13c2_10de), (0x1260_00a1, 0x1c03_10de)] {
+    for (boot0, pci) in [(0x1170_00a1, 0x13c2_10de), (0x1360_00a1, 0x1c03_10de)] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        other.facts().live_pre_volta_clock_registers = Some([0x130f_9985, 0x3, 0x3]);
         assert_eq!(
             public_map(&mut other),
             [(0x1000, 1, 50), (0x10, 1, 100), (0x10_0000, 1, 100)]
         );
-        assert_eq!(domains(&mut other), [0x003c_0037, 0x0038_0037]);
+        let expected = if boot0 == 0x1360_00a1 {
+            [0x002d_d030, 0x0029_d020]
+        } else {
+            [0x000d_d030, 0x0009_d030]
+        };
+        assert_eq!(domains(&mut other), expected);
     }
     assert_eq!(
         super::gpu::pre_volta_sys2clk_from_ptrim(1 << 27),
@@ -14062,6 +14078,53 @@ fn pre_volta_answers_the_doubled_clock_domains() {
     assert_eq!(super::gpu::pre_volta_sys2clk_from_ptrim(0), Some(false));
     assert_eq!(super::gpu::pre_volta_sys2clk_from_ptrim(0xbadf_0000), None);
     assert_eq!(super::gpu::pre_volta_sys2clk_from_ptrim(u32::MAX), None);
+}
+
+#[test]
+fn pre_volta_clock_masks_follow_stock_trim_and_fallback_together() {
+    let regs = [0x130f_9985, 0x3, 0x3];
+    assert_eq!(
+        super::gpu::pre_volta_clock_domain_masks(regs, false, 0, false),
+        (0x000d_d030, 0x0009_d030)
+    );
+    assert_eq!(
+        super::gpu::pre_volta_clock_domain_masks(regs, true, 3, false),
+        (0x002d_d030, 0x0029_d030)
+    );
+    assert_ne!(0x002d_d030 & 0x1000, 0);
+    let mut fused = regs;
+    fused[0] &= !1;
+    assert_eq!(
+        super::gpu::pre_volta_clock_domain_masks(fused, false, 0, false).0 & 0x1000,
+        0
+    );
+
+    // Missing/failed reads keep the master 1x list and mapping paired: graphics is public bit 1,
+    // so the listed domain remains present. Its 0x20809004 1x answer is also not doubled.
+    let mut failed = Gp100Subdevice::with_chip(0x1170_00a1, 0x13c2_10de);
+    let mut domains = std::vec![0u8; 8];
+    assert_eq!(failed.control(CMD_CLK_GET_DOMAINS, &mut domains), 0);
+    let all = word(&domains, 0);
+    let mut map = std::vec![0u8; 520];
+    map[4] = 1;
+    map[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(failed.control(CMD_CLK_GET_PUBLIC_DOMAIN_INFO, &mut map), 0);
+    assert_eq!(word(&map, 12), 1);
+    assert_ne!(all & word(&map, 12), 0);
+    failed.facts().live_gpc_khz = 139_000;
+    let mut info = std::vec![0u8; 1544];
+    info[4] = 1;
+    info[12..16].copy_from_slice(&word(&map, 12).to_le_bytes());
+    assert_eq!(failed.control(CMD_CLK_GET_INFO_V2, &mut info), 0);
+    assert_eq!(word(&info, 16), 139_000);
+    assert_eq!(
+        super::gpu::pre_volta_clock_registers_from_words([0xbadf_0000, 0, 0]),
+        None
+    );
+    assert_eq!(
+        super::gpu::pre_volta_clock_registers_from_words([0, u32::MAX, 0]),
+        None
+    );
 }
 
 /// GP100's clock tables: NVML finds a domain's P0 entry (`0x2080a0a7` / `0x2080a0a8`) and its

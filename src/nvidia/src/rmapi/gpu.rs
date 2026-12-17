@@ -2772,6 +2772,9 @@ pub struct GpuFacts {
     /// Stock's `ClockManager+0x1eb0`: bit 27 of BAR0 `0x137198` on pre-Volta GPUs,
     /// `None` until that register has been sampled successfully.
     pub live_video_sys2clk: Option<bool>,
+    /// BAR0 `0x137f20/24/28`, sampled for stock's pre-Volta clock-domain trim. Any failed,
+    /// PRI-error or all-ones read leaves this `None`, so all clock controls use one fallback.
+    pub live_pre_volta_clock_registers: Option<[u32; 3]>,
     pub live_mclk_khz: u32,
     /// True once `live_mclk_khz` has been populated from live hardware telemetry rather than
     /// the `GpuFacts::new` architecture seed.
@@ -3087,6 +3090,7 @@ impl GpuFacts {
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
             live_video_sys2clk: None,
+            live_pre_volta_clock_registers: None,
             live_mclk_khz: default_mclk_khz,
             live_mclk_observed: false,
             live_pstate_low_power: false,
@@ -3511,12 +3515,138 @@ fn uses_pre_volta_clock_domains(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() || gpu.maxwell_pascal_chip_index().is_some()
 }
 
+/// GM107 through GP108 need valid trim registers before exposing the 2x lists. GP100 retains its
+/// observed P100 mask and mapping as the explicit fallback when those registers are unavailable.
+fn pre_volta_clock_domains_active(gpu: &GpuFacts) -> bool {
+    gpu.is_gp100() || gpu.live_pre_volta_clock_registers.is_some()
+}
+
 pub fn pre_volta_sys2clk_from_ptrim(word: u32) -> Option<bool> {
     if crate::gpu::gr_golden::is_pri_error(word) || word == u32::MAX {
         None
     } else {
         Some(word & (1 << 27) != 0)
     }
+}
+
+/// Validates the three live BAR0 words used by stock `_nv020176rm` before trimming clock masks.
+pub fn pre_volta_clock_registers_from_words(words: [u32; 3]) -> Option<[u32; 3]> {
+    words
+        .iter()
+        .all(|word| !crate::gpu::gr_golden::is_pri_error(*word) && *word != u32::MAX)
+        .then_some(words)
+}
+
+/// Applies stock's `_nv020172rm` / `_nv020173rm` masks, `_nv020176rm` register trim, then
+/// `_nv021164rm` public-bit conversion. `display_present`/head count is deliberately absent:
+/// the current facts do not establish stock ClockManager's `GPU+0x1f70` object/head fields.
+/// Unknown display state therefore contributes no display-only bits. The GPC2CLK public domain
+/// remains available, as it is not one of those display-only bits.
+pub const fn pre_volta_clock_domain_masks(
+    registers: [u32; 3],
+    pascal: bool,
+    ram_type: u32,
+    clear_bit5: bool,
+) -> (u32, u32) {
+    let mut all = 0x3de060u64;
+    let mut programmable = 0x39e060u64;
+    let mut i = 0u32;
+    while i < 64 {
+        if all & (1u64 << i) != 0 {
+            let index = match i {
+                5 => 32,
+                6 => 0x4f,
+                7 => 24,
+                13 => 0,
+                14 => 2,
+                15 => 7,
+                16 => 8,
+                18 => 11,
+                19 => 12,
+                20 => 14,
+                21 => 1,
+                22..=25 => i - 6,
+                28 => 0x19,
+                29 => 0x21,
+                26 => 0x14,
+                _ => u32::MAX,
+            };
+            let present = if index < 64 {
+                let word = if index < 32 {
+                    registers[0]
+                } else {
+                    registers[1]
+                };
+                word & (1 << (index & 31)) != 0
+            } else {
+                i == 6 && registers[2] & 1 != 0
+            };
+            if !present {
+                all &= !(1u64 << i);
+                programmable &= !(1u64 << i);
+            }
+        }
+        i += 1;
+    }
+    if clear_bit5 {
+        all &= !(1 << 5);
+        programmable &= !(1 << 5);
+    }
+    if pascal {
+        if ram_type == 0 || ram_type == 0x0e || ram_type == 0x0f {
+            programmable &= !(1 << 5);
+        }
+        programmable |= 1 << 26;
+        all |= (1 << 26) | (1 << 5);
+    }
+    // TODO_NVX_CLOCK_DOMAIN_VBIOS_PROGRAMMABLE_MASK: `_nv020311rm` also intersects PROG with
+    // the VBIOS board-object programmable-domain mask (except bit 26). Keep that filter deferred
+    // until its source is resolved; do not approximate it from the register trim mask.
+    (
+        internal_clock_mask_to_public(all),
+        internal_clock_mask_to_public(programmable),
+    )
+}
+
+const fn internal_clock_mask_to_public(mask: u64) -> u32 {
+    let mut public = 0u32;
+    let mut i = 0u32;
+    while i < 64 {
+        if mask & (1u64 << i) != 0 {
+            let bit = match i {
+                1 => 0x1,
+                2 => 0x2,
+                3 => 0x4,
+                4 => 0x8,
+                5 => 0x10,
+                6 => 0x20,
+                7 => 0x40,
+                8..=11 => 0x80 << (i - 8),
+                12 => 0x800,
+                13 => 0x1000,
+                14 => 0x4000,
+                15 => 0x8000,
+                16 => 0x10000,
+                17 => 0x20000,
+                18 => 0x40000,
+                19 => 0x80000,
+                20 => 0x100000,
+                21 => 0x2000,
+                22..=25 => 0x400000 << (i - 22),
+                26 => 0x200000,
+                31 => 0x4000000,
+                32 => 0x8000000,
+                33 => 0x10000000,
+                34 => 0x20000000,
+                35 => 0x40000000,
+                36 => 0x80000000,
+                _ => 0,
+            };
+            public |= bit;
+        }
+        i += 1;
+    }
+    public
 }
 
 /// `0x20809064`: stock's public-domain tuple for the pre-Volta 2x clock model.
@@ -13217,6 +13347,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 let dom_type = get(params, 4);
                 let mask = match dom_type {
+                    _ if uses_pre_volta_clock_domains(gpu)
+                        && pre_volta_clock_domains_active(gpu)
+                        && gpu.live_pre_volta_clock_registers.is_some() =>
+                    {
+                        let registers = gpu.live_pre_volta_clock_registers.unwrap_or([0; 3]);
+                        let ram_type = gpu.fb_geo.map_or(0, |geo| geo.ram_type);
+                        let pascal = gpu
+                            .maxwell_pascal_chip()
+                            .is_some_and(|profile| profile.id.is_pascal());
+                        let (all, programmable) = pre_volta_clock_domain_masks(
+                            registers,
+                            pascal,
+                            ram_type,
+                            gpu.props.simulation[3] || gpu.props.simulation[4],
+                        );
+                        match dom_type {
+                            0 => all,
+                            1 => programmable,
+                            _ => 0,
+                        }
+                    }
                     _ if gpu.is_gp100() => gp100_clock_domains(dom_type),
                     0 => 0x003c_0037, // ALL
                     1 => 0x0038_0037, // PROGRAMMABLE_ONLY
@@ -13241,8 +13392,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 48;
                     let dom = get(params, base + 4);
-                    let doubled = pre_volta_doubled_clock_khz(gpu, dom)
-                        .filter(|_| uses_pre_volta_clock_domains(gpu));
+                    let doubled = pre_volta_doubled_clock_khz(gpu, dom).filter(|_| {
+                        uses_pre_volta_clock_domains(gpu) && pre_volta_clock_domains_active(gpu)
+                    });
                     // Stock `_nv057542rm` (`0x188eb0..0x188ebb`) writes the domain frequency to
                     // actualFreq (+0x08), targetFreq (+0x0c), and resultFreq (+0x14). On pre-Volta
                     // GPUs libnvidia-ml (`0x10fd93..0x10fde7`) computes
@@ -13298,8 +13450,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 16;
                     let pub_dom = get(params, base);
-                    let doubled = pre_volta_public_clock_domain(gpu, pub_dom)
-                        .filter(|_| uses_pre_volta_clock_domains(gpu));
+                    let doubled = pre_volta_public_clock_domain(gpu, pub_dom).filter(|_| {
+                        uses_pre_volta_clock_domains(gpu) && pre_volta_clock_domains_active(gpu)
+                    });
                     let (clk_dom, flags, pct) = match pub_dom {
                         _ if doubled.is_some() => doubled.unwrap_or((0, 0, 0)),
                         0x1 => (0x0000_0001, 1, 100), // GRAPHICS -> GPCCLK
