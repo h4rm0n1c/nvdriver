@@ -5385,6 +5385,9 @@ mod tests {
         let _ = (GfxPreemptMode::Wfi, ComputePreemptMode::Wfi);
 
         // 4. Pre-publication ring-full (0x1a) -> UnchangedFailed / Rejected (not PartialUnknown).
+        // R620 refuses a full ring at once with 0x1a. R580 waits up to 1 s per element and then
+        // returns 0x03 (stock's NV_ERR_BUSY_RETRY), so these expectations hold only for R620.
+        assert_eq!(gsp_abi(), GspAbiVersion::R620);
         host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
         // Make ring appear full by setting cmdq_tail ahead of tx_head by 1 page.
         let full_tail = (eng.indices.tx_head + 1) % eng.indices.ring_pages;
