@@ -370,6 +370,7 @@ def build():
             "survey": {"completed": observed.get("completed"),
                        "statuses": observed.get("statuses"),
                        "stopped": observed.get("stopped"),
+                       "earlier_callbacks_context": observed.get("earlier_callbacks_context"),
                        "reads": observed.get("reads"), "writes": observed.get("writes"),
                        "callee_calls": observed.get("callee_calls"),
                        "body_state_changes": observed.get("body_state_changes"),
