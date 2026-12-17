@@ -5,8 +5,8 @@
 //! (0x30-byte element, XOR checksum): it consumes what the driver publishes in the command ring,
 //! checks each element's checksum and `seqNum`, and writes scripted replies, numbered with its own
 //! element counter, into the status ring behind its own head/tail registers. It keeps a clock that
-//! only the driver's `delay_us` advances, can free the command ring at a set time, and can repair a
-//! status-ring byte on a given refresh (a transient bad read). Real firmware behaviour is NOT
+//! only the driver's `delay_us` advances, can free the command ring at a set time, can repair a
+//! status-ring byte on a given refresh (a transient bad read), and can publish status pages late. Real firmware behaviour is NOT
 //! modelled; see docs/OFFLINE_TESTING.md.
 //!
 //! The element is the 580.178.04 one (`GSP_MSG_QUEUE_ELEMENT`, message_queue_priv.h:43-51:
@@ -61,8 +61,14 @@ pub struct LegacyGsp {
     pub elapsed_us: u64,
     /// Once `elapsed_us` reaches this, GSP takes everything in the command ring.
     pub drain_cmdq_at_us: Option<u64>,
-    /// Number of `refresh_msgq` calls (one per read of a status element).
+    /// Number of `refresh_msgq` calls (one per read of a status element, plus one when a read finds
+    /// more of the element's pages queued).
     pub refreshes: u32,
+    /// Number of reads of the status queue's producer index (`NV_PGSP_QUEUE_TAIL(0)`).
+    pub head_reads: u32,
+    /// `(read, head)`: from that producer-index read (1-based) on, `msg_head` is `head` (pages the model
+    /// wrote with `msg_head` set back, published late).
+    pub late_head: Option<(u32, u32)>,
     /// `(refresh, offset, byte)`: on that refresh (1-based), store `byte` at `offset` of the status ring.
     pub repair_on_refresh: Option<(u32, usize, u8)>,
     expected_seq: Option<u32>,
@@ -82,6 +88,8 @@ impl LegacyGsp {
             elapsed_us: 0,
             drain_cmdq_at_us: None,
             refreshes: 0,
+            head_reads: 0,
+            late_head: None,
             repair_on_refresh: None,
             expected_seq: None,
         }
@@ -169,7 +177,15 @@ impl RegisterIo for LegacyGsp {
                 }
                 Ok(self.cmd_tail)
             }
-            NV_PGSP_QUEUE_TAIL_0 => Ok(self.msg_head),
+            NV_PGSP_QUEUE_TAIL_0 => {
+                self.head_reads += 1;
+                if let Some((at, head)) = self.late_head {
+                    if self.head_reads >= at {
+                        self.msg_head = head;
+                    }
+                }
+                Ok(self.msg_head)
+            }
             _ => Err(NvStatus(0x51)),
         }
     }
