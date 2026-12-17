@@ -14018,6 +14018,17 @@ fn pre_volta_answers_the_doubled_clock_domains() {
         assert_eq!(vpstate_boost(&mut other), (0, boost), "{boot0:#x}");
     }
 
+    // GM107 before any live clock sample: the 1x fallback answers GPC2CLK nowhere, including
+    // the virtual P-state (0x2080a026), because 0x20809001 does not list it.
+    {
+        let boot0 = 0x1170_00a1;
+        let mut gm107 = Gp100Subdevice::with_chip(boot0, 0x13c2_10de);
+        assert_eq!(domains(&mut gm107), [0x003c_0037, 0x0038_0037]);
+        assert_eq!(public_map(&mut gm107)[0], (0x1, 1, 100));
+        let boost = GpuFacts::arch_clock_defaults(boot0).1;
+        assert_eq!(vpstate_boost(&mut gm107), (0, boost));
+    }
+
     // Issue #371's GTX 1080 Ti (GP102): stock maps GRAPHICS to GPC2CLK, and at
     // 139 MHz returns 278 MHz from 0x20809004.
     let mut gp102 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b06_10de);

@@ -13554,7 +13554,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     // graphics (GPC2CLK) and reports half of it as the clock rate (stock:
                     // 2657000 kHz, clock rate 1328500) [O]; twice GPCCLK keeps that rate.
                     let freq = match dom {
-                        GPC2CLK if uses_pre_volta_clock_domains(gpu) => gpc_khz.saturating_mul(2),
+                        // Only while the 2x model is active: in the 1x fallback state
+                        // `0x20809001` does not list GPC2CLK, so no control may answer it.
+                        GPC2CLK
+                            if uses_pre_volta_clock_domains(gpu)
+                                && pre_volta_clock_domains_active(gpu) =>
+                        {
+                            gpc_khz.saturating_mul(2)
+                        }
                         0x0000_0001 => gpc_khz,  // GPCCLK
                         0x0000_0010 => mclk_khz, // MCLK
                         _ => 0,
