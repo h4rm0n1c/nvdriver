@@ -1265,7 +1265,9 @@ impl GspRpcEngine {
         expected_rx_len: usize,
         abi: GspAbiVersion,
     ) -> Result<(NvStatus, usize), (NvStatus, bool)> {
-        let initial_seq = self.indices.next_seq;
+        // The RPC header's sequence advances even when an R580 send fails; only the element counter
+        // tells whether a packet reached the command queue.
+        let initial_tx_seq = self.indices.tx_seq;
         let send_res = match abi {
             GspAbiVersion::R620 => gsp_transport::send_rpc_fragmented_620(
                 host,
@@ -1292,7 +1294,7 @@ impl GspRpcEngine {
         };
         let (start_seq, _packets) = match send_res {
             Ok(v) => v,
-            Err(st) => return Err((st, self.indices.next_seq != initial_seq)),
+            Err(st) => return Err((st, self.indices.tx_seq != initial_tx_seq)),
         };
         let cap = expected_rx_len.min(rx_out.len());
         let mut asm = ContinuationAssembler::new(function, start_seq, cap);
