@@ -2557,10 +2557,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp108
         )
     {
+        // SAFETY: nv_rs_pascal_cold_post_unverified (gpu_owner.c) takes no arguments and only
+        // returns a read-only (0400) module parameter that is fixed once the module is loaded.
+        let allow_unverified = unsafe { nv_rs_pascal_cold_post_unverified() };
         crate::devinit_bringup::gp104_runtime_vram(
             &mut guard,
             lease.device()?,
-            unsafe { nv_rs_pascal_cold_post_unverified() },
+            allow_unverified,
             &legacy_fw,
         )?
     } else {
