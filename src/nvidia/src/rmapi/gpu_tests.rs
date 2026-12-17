@@ -14182,7 +14182,7 @@ fn pre_volta_clock_masks_follow_stock_trim_and_fallback_together() {
         super::gpu::pre_volta_clock_domain_masks(
             regs,
             true,
-            3,
+            0x08, // NV2080_CTRL_FB_INFO_RAM_TYPE_GDDR5
             false,
             Some(PASCAL_GDDR5_CLOCK_DOMAIN_IDS),
         ),
