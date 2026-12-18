@@ -383,6 +383,8 @@ fn mount_admission_uses_stocks_lost_signal_and_refuses_pri_faults() {
         );
     }
     assert!(!gpu_lost(attach, attach));
+    // No cached identity: unknown, not lost (per-access reads still fail closed).
+    assert!(!gpu_lost(0xffff_ffff, 0));
     // A PRI-fault or all-ones BOOT_1 leaves the gpu+0x898 inference without input.
     for boot1 in [0xffff_ffff, 0xbad1_2345] {
         assert!(

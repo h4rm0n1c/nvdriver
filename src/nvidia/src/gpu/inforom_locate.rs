@@ -27,8 +27,9 @@
 //!   `NV_PMC_BOOT_1[17:16] == 1` and a further VF register says so. See
 //!   [`boot1_admits_vbios_path`].
 //! - The Pmu call of `_nv037083rm` (`gpu+0x2120`, call `+0x2f8`) is a PMU HAL call on the
-//!   path for a nonzero InfoROM HAL result only, which these chips never take; it is not a
-//!   lost check.
+//!   InfoROM HAL success path only (`+0x3a8` returning 0; a nonzero result branches to the
+//!   VBIOS walk at `0x068e664e`). These chips never take it (`_nv037079rm` returns 0x56),
+//!   and it is not a lost check.
 //! - Stock has no lost or reset gate before the walk. `_nv051772rm` (after a record has
 //!   matched) and the Spi read `_nv057303rm` check only the reset-in-progress flags
 //!   `gpu+0x917`, word `+0x918` and `+0x926` (status 0x10, reported as 0x40), not the lost
@@ -72,9 +73,10 @@ pub const PMC_BOOT_0: u32 = 0x0;
 pub const PMC_BOOT_1: u32 = 0x4;
 
 /// Stock's lost-GPU signal (`_nv049706rm`, osHandleGpuLost): `NV_PMC_BOOT_0` read now
-/// differs from the value cached at attach. An all-ones read always differs.
+/// differs from the value cached at attach (here: read at PCI probe). An all-ones read
+/// always differs. A cached 0 is not a valid identity, so it is treated as unknown, not lost.
 pub const fn gpu_lost(boot0_now: u32, boot0_attach: u32) -> bool {
-    boot0_now != boot0_attach
+    boot0_attach != 0 && boot0_now != boot0_attach
 }
 
 /// The caller state `_nv037083rm` tests on its VBIOS path, in its order.

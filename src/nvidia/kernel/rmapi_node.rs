@@ -2742,7 +2742,7 @@ unsafe fn populate_live_inforom(
 /// paths (for example `_nv039110rm`: `0x8c300` bit 4, config `0x718 | 1`, then
 /// `+0x917 = 1`); nvdriver performs no such reset, so there is no state to model. Stock
 /// handles a lost GPU per register access, not with a gate: the mount is refused when
-/// `NV_PMC_BOOT_0` differs from the value read at first open (`_nv049706rm`'s signal, see
+/// `NV_PMC_BOOT_0` differs from the value read at PCI probe (`_nv049706rm`'s signal, see
 /// `inforom_locate::admits_mount`). SPI initialization is modelled only for normal first
 /// open. Allocation failure remains a normal failure path.
 #[cfg(not(nv_rs_edu_guest))]
