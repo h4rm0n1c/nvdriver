@@ -2435,7 +2435,11 @@ fn gp100_pdi_comes_from_the_fuse_words_other_chips_unchanged() {
     );
     assert_eq!(gp100_pdi_from_fuses(0xbadf_1100, 0x0000_4567), None);
     assert_eq!(gp100_pdi_from_fuses(0x89ab_cdef, u32::MAX), None);
-    assert_eq!(gp100_pdi_from_fuses(0x89ab_cdef, 0x0001_4567), None);
+    // Stock returns the high word unmasked: bits above 16 are kept, not rejected.
+    assert_eq!(
+        gp100_pdi_from_fuses(0x89ab_cdef, 0x0001_4567),
+        Some(0x0001_4567_89ab_cdef)
+    );
     let info = |sub: &mut Gp100Subdevice| {
         let mut params = std::vec![0u8; 564];
         params[0..4].copy_from_slice(&2u32.to_le_bytes());

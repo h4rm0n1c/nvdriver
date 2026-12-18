@@ -3849,12 +3849,13 @@ pub fn pdi_fuse_offsets(facts: &GpuFacts) -> Option<(u32, u32)> {
     }
 }
 
-/// GPU PDI from the two fuse words at [`pdi_fuse_offsets`]: the low 32 bits and the high
-/// bits. `None` on a priv error or a lost device, and when the upper 16 bits of the high
-/// word are set, which was not observed (the PDI is then unknown).
+/// GPU PDI from the two fuse words at [`pdi_fuse_offsets`]: `(high << 32) | low`. Stock reads
+/// both words unmasked (shift 0, mask `0xffffffff` in `_nv029003rm` and `_nv029004rm`) and
+/// returns them as entries 0x23/0x24, so no width limit is applied to the high word. `None`
+/// on a priv error or a lost device.
 pub fn gp100_pdi_from_fuses(low: u32, high: u32) -> Option<u64> {
     let bad = |w: u32| (w >> 20) == 0xbad || w == u32::MAX;
-    if bad(low) || bad(high) || (high >> 16) != 0 {
+    if bad(low) || bad(high) {
         return None;
     }
     Some((u64::from(high) << 32) | u64::from(low))
