@@ -42,13 +42,14 @@
 //!   table at `0x05d804a0` with 0x48 records. `_nv057316rm` (SPI child init) returns zero
 //!   on P40 and GP107. `_nv037150rm` sets `inforom+0x670`; `_nv051519rm` constructs the SPI
 //!   device with a fixed descriptor, and `_nv059935rm` requires only non-null Pmgr and Spi.
-//!   Pmgr and Spi child presence comes from those tables. The SPI flag and the SPI device
-//!   are runtime state that `_nv059935rm` builds during adapter bring-up; nvdriver has no
-//!   counterpart, and the caller sets them as built. Stock's construction reads no hardware
-//!   input. It can be missing only after a stock allocation failure, a missing child
-//!   object, or when `_nv000059rm` skips `_nv000057rm` because the OBJVBIOS `+0x510`
-//!   (OBJDCB `+0x17c`) value is below 0x40. That value is taken to be the DCB version [I];
-//!   every Pascal image in a 354-image corpus has DCB 0x40 or 0x41.
+//!   Pmgr and Spi child presence comes from those tables. `_nv059940rm` (`0x063caf50`)
+//!   passes OBJVBIOS `+0x514` as the DCB table offset. `_nv000059rm` (`0x063bdeb0`)
+//!   compares the byte stored at OBJVBIOS `+0x510` (fallback OBJDCB `+0x17c`) against
+//!   `0x3f`, and calls `_nv000057rm` (`0x063bd330`) only for values >= `0x40`.
+//!   `_nv000055rm` (`0x063bdd70`) stores the byte read from image + that offset; this is
+//!   the DCB header version byte [D]. The mount applies that version gate. The later SPI
+//!   flag/device are runtime state built during adapter bring-up; allocation and
+//!   object-construction failures remain unmodelled.
 //!   The reset-in-progress flags have no nvdriver equivalent (nvdriver performs no such
 //!   reset); a lost GPU is refused by [`admits_mount`].
 use super::rom_descriptors::{Descriptor, Descriptors};
@@ -77,6 +78,11 @@ pub const PMC_BOOT_0: u32 = 0x0;
 
 /// `NV_PMC_BOOT_1`, read by `_nv031028rm` (`_nv053907rm` on BAR0 `0x4`).
 pub const PMC_BOOT_1: u32 = 0x4;
+
+/// Whether the board's DCB header version reaches stock's `_nv000059rm` SPI setup branch.
+pub const fn admits_dcb_version(version: u8) -> bool {
+    crate::gpu::rom_dcb::admits_inforom(version)
+}
 
 /// Stock's lost-GPU signal (`_nv049706rm`, osHandleGpuLost): `NV_PMC_BOOT_0` read now
 /// differs from the value cached at attach (here: read at PCI probe). An all-ones read
@@ -128,8 +134,9 @@ pub const fn boot1_admits_vbios_path(boot1: u32) -> bool {
 /// - A PRI-fault or all-ones `NV_PMC_BOOT_1` also refuses. Stock only logs a `0xbad`
 ///   read, but this module derives the `gpu+0x898` gate from `NV_PMC_BOOT_1`
 ///   ([`boot1_admits_vbios_path`]) and has no valid input then. This is stricter than stock.
-/// - SPI setup is modelled only for normal first open, as stock locates once in
-///   OBJINFOROM PreInitLocked (`_nv037356rm`) and caches the result until StateDestroy.
+/// - The DCB-version branch into stock SPI setup is modelled. Later SPI flag/device
+///   construction failures are not; stock locates once in OBJINFOROM PreInitLocked
+///   (`_nv037356rm`) and caches the result until StateDestroy.
 pub const fn admits_mount(boot0_now: u32, boot0_attach: u32, boot1: u32, gates: &Gates) -> bool {
     !gpu_lost(boot0_now, boot0_attach)
         && !crate::gpu::bar0_poll::is_pri_fault_word(boot1)

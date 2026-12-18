@@ -1,6 +1,15 @@
 //! Original DCB header decoder `_nv000066rm` and signature gate `_nv000071rm`.
 use super::rom_validate::SafetyError;
 use nv_rs_abi::NvStatus;
+
+/// Stock `_nv000059rm` enters the DCB script interpreter for header versions >= 0x40.
+pub const INFOROM_MIN_VERSION: u8 = 0x40;
+
+/// Whether stock's DCB version gate admits the InfoROM SPI setup path.
+pub const fn admits_inforom(version: u8) -> bool {
+    version >= INFOROM_MIN_VERSION
+}
+
 fn put(output: &mut [u8; 60], index: usize, value: u32) {
     output[index..index + 4].copy_from_slice(&value.to_le_bytes());
 }

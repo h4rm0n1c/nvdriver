@@ -2734,8 +2734,13 @@ unsafe fn populate_live_inforom(
 /// `gpu+0x22e8`) and Spi (`0x824313`, `gpu+0x20f0`); for example, the GP102/GP104
 /// table returned by `_nv030449rm` has 0x48 records at 0x05d804a0. `_nv057316rm`
 /// returns success on P40 and GP107, and `_nv037150rm` sets `inforom+0x670`.
-/// `_nv059935rm` requires only non-null Pmgr and Spi objects.
-/// The module parameter defaults on; the SPI gates are taken as built (see `inforom_locate`).
+/// `_nv059935rm` requires only non-null Pmgr and Spi objects. `_nv059940rm`
+/// (`0x063caf50`) passes OBJVBIOS `+0x514` as the DCB table offset. `_nv000059rm`
+/// (`0x063bdeb0`) runs `_nv000057rm` (`0x063bd330`) only when the DCB header version is
+/// at least `0x40`; `_nv000055rm` (`0x063bdd70`) stores the byte from image + that table
+/// offset into OBJVBIOS `+0x510` / OBJDCB `+0x17c`. The mount applies that version gate.
+/// The later SPI flag/device represent runtime object state with no nvdriver counterpart;
+/// allocation and object-construction failures remain unmodelled.
 ///
 /// `_nv051772rm` also refuses (`0x10`) when `byte gpu+0x917`, `word gpu+0x918` or
 /// `byte gpu+0x926` is nonzero. These are reset-in-progress flags, set by stock's own reset
@@ -2743,8 +2748,9 @@ unsafe fn populate_live_inforom(
 /// `+0x917 = 1`); nvdriver performs no such reset, so there is no state to model. Stock
 /// handles a lost GPU per register access, not with a gate: the mount is refused when
 /// `NV_PMC_BOOT_0` differs from the value read at PCI probe (`_nv049706rm`'s signal, see
-/// `inforom_locate::admits_mount`). SPI initialization is modelled only for normal first
-/// open. Allocation failure remains a normal failure path.
+/// `inforom_locate::admits_mount`). The DCB-version gate into SPI setup is modelled; later
+/// SPI object allocation/construction failures are not. Stock locates once on normal first
+/// open and caches the result.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn mount_ri_block_fs(
@@ -2770,8 +2776,8 @@ unsafe fn mount_ri_block_fs(
         return false;
     };
     // Pmgr and Spi are children of every chip admitted here. The SPI flag and device are
-    // stock runtime state with no nvdriver counterpart; they are taken as built, which is
-    // what stock's construction gives on these chips (see inforom_locate's module doc).
+    // stock runtime state with no nvdriver counterpart; those later allocation/object
+    // failures remain unmodelled (see inforom_locate's module doc).
     let gates = Gates {
         pmgr: true,
         vbios_path: true,
@@ -2799,6 +2805,22 @@ unsafe fn mount_ri_block_fs(
     if !descriptors.is_zero_based() {
         // The Tesla P40 dump and #1454 trace evidence only the zero-based default PROM view.
         // Until a nonzero image base is translated through both RI reads and the mount, refuse it.
+        return false;
+    }
+    // Stock `_nv059940rm` (`0x063caf50`) supplies OBJVBIOS+0x514 as the DCB table offset.
+    // `_nv000055rm` (`0x063bdd70`) reads the version byte at image+offset and stores it at
+    // OBJVBIOS+0x510 / OBJDCB+0x17c; `_nv000059rm` (`0x063bdeb0`) enters `_nv000057rm`
+    // (`0x063bd330`) only at >= 0x40.
+    let Ok(dcb_offset) = reader.read(0x36, 2) else {
+        return false;
+    };
+    if dcb_offset < 0x40 {
+        return false;
+    }
+    let Ok(dcb_version) = reader.read(dcb_offset, 1) else {
+        return false;
+    };
+    if !nv_rs_core::gpu::inforom_locate::admits_dcb_version(dcb_version as u8) {
         return false;
     }
     let location = nv_rs_core::gpu::inforom_locate::locate(

@@ -139,6 +139,13 @@ fn original_locate_cases_match() {
     }
 }
 
+#[test]
+fn dcb_version_gate_matches_stock_spi_setup_threshold() {
+    assert!(!admits_dcb_version(0x30));
+    assert!(admits_dcb_version(0x40));
+    assert!(admits_dcb_version(0x41));
+}
+
 /// The P40 (#1468) and V100 (b3 trace) observations as the oracle cases encode them.
 #[test]
 fn observed_tesla_layouts_give_the_observed_superblock_offsets() {
