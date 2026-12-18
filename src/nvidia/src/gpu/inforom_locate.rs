@@ -42,7 +42,13 @@
 //!   table at `0x05d804a0` with 0x48 records. `_nv057316rm` (SPI child init) returns zero
 //!   on P40 and GP107. `_nv037150rm` sets `inforom+0x670`; `_nv051519rm` constructs the SPI
 //!   device with a fixed descriptor, and `_nv059935rm` requires only non-null Pmgr and Spi.
-//!   These static stock gates are treated as present for normal first open by the caller.
+//!   Pmgr and Spi child presence comes from those tables. The SPI flag and the SPI device
+//!   are runtime state that `_nv059935rm` builds during adapter bring-up; nvdriver has no
+//!   counterpart, and the caller sets them as built. Stock's construction reads no hardware
+//!   input. It can be missing only after a stock allocation failure, a missing child
+//!   object, or when `_nv000059rm` skips `_nv000057rm` because the OBJVBIOS `+0x510`
+//!   (OBJDCB `+0x17c`) value is below 0x40. That value is taken to be the DCB version [I];
+//!   every Pascal image in a 354-image corpus has DCB 0x40 or 0x41.
 //!   The reset-in-progress flags have no nvdriver equivalent (nvdriver performs no such
 //!   reset); a lost GPU is refused by [`admits_mount`].
 use super::rom_descriptors::{Descriptor, Descriptors};

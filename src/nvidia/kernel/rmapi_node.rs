@@ -2735,7 +2735,7 @@ unsafe fn populate_live_inforom(
 /// table returned by `_nv030449rm` has 0x48 records at 0x05d804a0. `_nv057316rm`
 /// returns success on P40 and GP107, and `_nv037150rm` sets `inforom+0x670`.
 /// `_nv059935rm` requires only non-null Pmgr and Spi objects.
-/// The module parameter defaults on to match those stock admission gates.
+/// The module parameter defaults on; the SPI gates are taken as built (see `inforom_locate`).
 ///
 /// `_nv051772rm` also refuses (`0x10`) when `byte gpu+0x917`, `word gpu+0x918` or
 /// `byte gpu+0x926` is nonzero. These are reset-in-progress flags, set by stock's own reset
@@ -2769,8 +2769,9 @@ unsafe fn mount_ri_block_fs(
     let Ok(boot1) = regs.read32(PMC_BOOT_1) else {
         return false;
     };
-    // Pmgr, the Spi child and its initialized flag are available in stock's board-object
-    // tables for these chips. Model their normal first-open admission as present.
+    // Pmgr and Spi are children of every chip admitted here. The SPI flag and device are
+    // stock runtime state with no nvdriver counterpart; they are taken as built, which is
+    // what stock's construction gives on these chips (see inforom_locate's module doc).
     let gates = Gates {
         pmgr: true,
         vbios_path: true,
