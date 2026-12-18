@@ -2757,7 +2757,8 @@ pub struct GpuFacts {
     /// reads it; GV100 keeps `None` (the prior reply) although stock parses the same BIT
     /// `'i'` token there and GV100's MemorySystem ECC init (`_nv044618rm`) checks the same gate.
     pub vbios_ecc_capable: Option<bool>,
-    /// Tesla P100 PCIe 16 GB (10de:15f8) and GP102: the GPU PDI from the fuse words at
+    /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
+    /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
     /// `None` elsewhere or when not read, which keeps the UUID-derived PDI of `0x20800102`.
     pub gp100_pdi: Option<u64>,
@@ -3833,14 +3834,17 @@ pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
 /// fuse block:
 /// - GP100 (`_nv029003rm`): `0x344` and `0x358` (`0x066fef30`); the Tesla P100 PCIe 16 GB
 ///   mmiotrace shows 0x21344/0x21358 [O]. Kept to that board (10de:15f8).
-/// - GP102 (`_nv029004rm`, selected at `0x06d56e8e`): `0x344` and `0x348` (`0x066ff9d0`).
-///   The PDI a Tesla P40 prints on stock, `0x59ab9b0dace3`, is consistent with a 16-bit
-///   high word and a 32-bit low word [O, #1771 comment 7823354473].
+/// - GP102 and GP104 (`_nv029004rm`, bound at `0x06d56e8e` for ChipHal 0x1e and 0x1f by
+///   the `0xc0000000` bit test at `0x06d56e7f`): `0x344` (`0x066ff368`) and `0x348`
+///   (`0x066ff9d0`). The PDI a Tesla P40 prints on stock, `0x59ab9b0dace3`, is consistent
+///   with a 16-bit high word and a 32-bit low word [O, #1771 comment 7823354473].
+/// - GP106..GP108: not mapped here. The other table, `_nv028996rm`, also holds
+///   `0x344`/`0x348`, but which chips bind it was not traced.
 pub fn pdi_fuse_offsets(facts: &GpuFacts) -> Option<(u32, u32)> {
     let [architecture, implementation, _] = facts.arch();
     match (architecture, implementation) {
         (0x130, 0) if facts.pci_device_id >> 16 == 0x15f8 => Some((0x2_1344, 0x2_1358)),
-        (0x130, 2) => Some((0x2_1344, 0x2_1348)),
+        (0x130, 2) | (0x130, 4) => Some((0x2_1344, 0x2_1348)),
         _ => None,
     }
 }
@@ -12694,7 +12698,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(bars) => pci_bar_info(bars, params),
                 None => status::NOT_SUPPORTED,
             },
-            // Tesla P100 PCIe 16 GB and GP102: the fuse PDI stock prints, when the words were read.
+            // Tesla P100 PCIe 16 GB, GP102 and GP104: the fuse PDI stock prints, when the words were read.
             CMD_GPU_INFO_V2 if pdi_fuse_offsets(gpu).is_some() && gpu.gp100_pdi.is_some() => {
                 gpu_info_v2_for_gpu(
                     gpu.gp100_pdi.unwrap_or_default(),

@@ -3552,6 +3552,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.gp100_pdi = try_rd(u64::from(low))
                     .zip(try_rd(u64::from(high)))
                     .and_then(|(low, high)| gp100_pdi_from_fuses(low, high));
+            } else {
+                facts.gp100_pdi = None;
             }
             refresh_live_fb_geometry(facts, &rd);
             refresh_live_pcie_link_caps(facts, pci);
