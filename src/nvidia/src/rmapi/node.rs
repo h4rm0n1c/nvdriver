@@ -4378,12 +4378,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(bars) = gpu.bars else {
             return status::NOT_SUPPORTED;
         };
-        let usable_vram = if gpu.vram_total_bytes != 0 {
-            gpu.vram_total_bytes
-        } else {
-            gpu.video
-                .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000))
-        };
+        let usable_vram = gpu.usable_vram_bytes();
         let mut fb_params = [0u8; 12];
         set_word(&mut fb_params, 0, 1);
         set_word(&mut fb_params, 4, 0x09); // heap size in KiB

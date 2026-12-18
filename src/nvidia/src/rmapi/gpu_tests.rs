@@ -14018,6 +14018,20 @@ fn max_supported_page_size_is_chip_aware_through_subdevice_dispatch() {
     );
     assert_eq!(u64::from_le_bytes(reply[..8].try_into().unwrap()), 0x20000);
 
+    // Without the activation-supplied total, use the same video-region + 512 MiB
+    // fallback used by framebuffer controls. A 2 GiB region remains above the threshold.
+    let mut gm107_unset = Gp100Subdevice::with_chip(0x1170_00a1, 0x13c2_10de);
+    gm107_unset.facts().video = Some(super::memory::VideoRegion {
+        base: 0,
+        last: 2 * 1024 * 1024 * 1024 - 1,
+    });
+    let mut reply = std::vec![0xaau8; 8];
+    assert_eq!(
+        gm107_unset.control(ctrl_ext5::CMD_GPU_0188, &mut reply),
+        status::OK.0
+    );
+    assert_eq!(u64::from_le_bytes(reply[..8].try_into().unwrap()), 0x20000);
+
     let mut small_maxwell = Gp100Subdevice::with_chip(0x1170_00a1, 0x13c2_10de);
     small_maxwell.facts().vram_total_bytes = 250 * 1024 * 1024;
     let mut reply = std::vec![0xaau8; 8];
@@ -14027,15 +14041,32 @@ fn max_supported_page_size_is_chip_aware_through_subdevice_dispatch() {
     );
     assert_eq!(u64::from_le_bytes(reply[..8].try_into().unwrap()), 0x10000);
 
-    for (boot0, pci) in [(0x1320_00a1, 0x1b06_10de), (0x1400_00a1, 0x1db5_10de)] {
+    for (boot0, pci, expected) in [
+        (0x1300_00a1, 0x15f8_10de, 0x200000), // GP100
+        (0x1320_00a1, 0x1b06_10de, 0x200000), // GP102
+        // [E] GV100 stock UVM replies (`/home/harri/macbook-air-debian/wk/gm107-world.out/gm107.out/gv100-stock-replies.jsonl`):
+        // zero, nonzero_one, and boundary_ff all return 2 MiB.
+        (0x1400_00a1, 0x1db5_10de, 0x200000),
+    ] {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
         let mut reply = std::vec![0xaau8; 8];
         assert_eq!(
             sub.control(ctrl_ext5::CMD_GPU_0188, &mut reply),
             status::OK.0
         );
-        assert_eq!(u64::from_le_bytes(reply[..8].try_into().unwrap()), 0x200000);
+        assert_eq!(u64::from_le_bytes(reply[..8].try_into().unwrap()), expected);
     }
+
+    // `_nv040666rm` clears the 64-bit flag pair at `KernelGmmu+0x6728` when
+    // `GPU+0x52fc` (`RMGpuCacheOnly`) is set; GP100 then uses its default 64 KiB page.
+    let mut cache_only_gp100 = Gp100Subdevice::with_chip(0x1300_00a1, 0x15f8_10de);
+    cache_only_gp100.facts().props.cache_only_mode = true;
+    let mut reply = std::vec![0xaau8; 8];
+    assert_eq!(
+        cache_only_gp100.control(ctrl_ext5::CMD_GPU_0188, &mut reply),
+        status::OK.0
+    );
+    assert_eq!(u64::from_le_bytes(reply[..8].try_into().unwrap()), 0x10000);
 
     let mut other = Gp100Subdevice::with_chip(0x1100_00a1, 0x13c2_10de);
     let mut reply = std::vec![0xaau8; 8];

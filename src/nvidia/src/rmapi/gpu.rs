@@ -3244,10 +3244,25 @@ impl GpuFacts {
             !matches!(family, Some(ArchFamily::Maxwell1)),
         )
     }
+    /// Total usable framebuffer size, including the driver's existing 512 MiB fallback
+    /// above the managed video region when the explicit total is not known.
+    pub fn usable_vram_bytes(&self) -> u64 {
+        if self.vram_total_bytes != 0 {
+            self.vram_total_bytes
+        } else {
+            self.video
+                .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000))
+        }
+    }
     /// Stock `_nv057824rm`'s `0x20800188` answer for chips whose GMMU page properties
     /// are modeled here. The Maxwell predicate is shared with the sparse-texture
-    /// control because both use stock's `gpu+0x92c` property; other chips retain the
-    /// historical zero reply until their page-size properties are established.
+    /// control because both use stock's `gpu+0x92c` property. `_nv040666rm` is the
+    /// KernelGmmu `ConstructEngine` body; when existing `gpu+0x52fc` (`cache_only_mode`)
+    /// is set it clears the `+0x6728/+0x6729` tiers. This runs after GPU construction and
+    /// before GMMU InitLocked/Load. The dormant confidential-compute 2 MiB override and
+    /// registry `+0x4e0` page-size override are not modeled; neither are the exact
+    /// `gpu+0x965` / `kgmmu+0x4e8` bypass values. [E] GV100 returns 2 MiB in all three
+    /// stock UVM input states (`/home/harri/macbook-air-debian/wk/gm107-world.out/gm107.out/gv100-stock-replies.jsonl`).
     pub fn max_supported_page_size(&self) -> u64 {
         let [architecture, implementation, _] = self.arch();
         match (architecture, implementation) {
@@ -3255,14 +3270,15 @@ impl GpuFacts {
                 if ctrl_ext::sparse_texture_compute_default(
                     architecture,
                     implementation,
-                    self.vram_total_bytes,
+                    self.usable_vram_bytes(),
                 ) {
                     0x2_0000
                 } else {
                     0x1_0000
                 }
             }
-            (0x130, 0 | 2 | 4 | 6 | 7 | 8) | (0x140, 0) => 0x20_0000,
+            (0x130, 0 | 2 | 4 | 6 | 7 | 8) | (0x140, 0) if !self.props.cache_only_mode => 0x20_0000,
+            (0x130, 0 | 2 | 4 | 6 | 7 | 8) | (0x140, 0) => u64::from(self.default_big_page()),
             _ => 0,
         }
     }
@@ -4281,16 +4297,12 @@ fn dispatch_fb_info<A: RmAlloc>(
     };
     let (usable_vram, explicit_heap) = if gpu.vram_total_bytes != 0 {
         (
-            gpu.vram_total_bytes,
+            gpu.usable_vram_bytes(),
             gpu.video
                 .map(|v| v.last.saturating_sub(v.base).saturating_add(1)),
         )
     } else {
-        (
-            gpu.video
-                .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000)),
-            None,
-        )
+        (gpu.usable_vram_bytes(), None)
     };
     let stats = match gpu.video {
         Some(v) => memory_table
