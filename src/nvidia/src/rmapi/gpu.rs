@@ -2757,9 +2757,9 @@ pub struct GpuFacts {
     /// reads it; GV100 keeps `None` (the prior reply) although stock parses the same BIT
     /// `'i'` token there and GV100's MemorySystem ECC init (`_nv044618rm`) checks the same gate.
     pub vbios_ecc_capable: Option<bool>,
-    /// Tesla P100 PCIe 16 GB (10de:15f8) only: the GPU PDI from BAR0 0x21344/0x21358
-    /// (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation. `None` elsewhere or
-    /// when not read, which keeps the UUID-derived PDI of `0x20800102`.
+    /// Tesla P100 PCIe 16 GB (10de:15f8) and GP102: the GPU PDI from the fuse words at
+    /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
+    /// `None` elsewhere or when not read, which keeps the UUID-derived PDI of `0x20800102`.
     pub gp100_pdi: Option<u64>,
     /// Tesla P100 PCIe 16 GB (10de:15f8) only: the chip SKU from the VBIOS (BIT `'i'` data +
     /// 0x30, `nvml_ctrl::read_prom_chip_sku`), NUL-terminated; all zero while unknown.
@@ -3826,10 +3826,28 @@ pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
     gpu_info_v2_with_pdi_and_gemini(0x0000_d2c3_d23f_25ce, false, params)
 }
 
-/// GP100 GPU PDI from the two BAR0 words (in the 0x21000 fuse block) NVIDIA's 580.178.04
-/// driver reads while answering `nvidia-smi -q` on a Tesla P100 PCIe 16 GB (mmiotrace):
-/// 0x21344 is the low 32 bits, 0x21358 the high bits. `None` on a priv error or a lost device, and when the upper 16 bits of
-/// 0x21358 are set, which was not observed (the PDI is then unknown).
+/// BAR0 offsets of the GPU PDI fuse words `(low, high)`, where nvdriver reads them.
+///
+/// Stock 580.178.04 reads fuse ids `0xff00008e` (low) and `0xff00008f` (high) through the
+/// per-chip OBJFUSE table at `OBJFUSE+0x118` (bound in `_nv005974rm`), on the 0x21000
+/// fuse block:
+/// - GP100 (`_nv029003rm`): `0x344` and `0x358` (`0x066fef30`); the Tesla P100 PCIe 16 GB
+///   mmiotrace shows 0x21344/0x21358 [O]. Kept to that board (10de:15f8).
+/// - GP102 (`_nv029004rm`, selected at `0x06d56e8e`): `0x344` and `0x348` (`0x066ff9d0`).
+///   The PDI a Tesla P40 prints on stock, `0x59ab9b0dace3`, is consistent with a 16-bit
+///   high word and a 32-bit low word [O, #1771 comment 7823354473].
+pub fn pdi_fuse_offsets(facts: &GpuFacts) -> Option<(u32, u32)> {
+    let [architecture, implementation, _] = facts.arch();
+    match (architecture, implementation) {
+        (0x130, 0) if facts.pci_device_id >> 16 == 0x15f8 => Some((0x2_1344, 0x2_1358)),
+        (0x130, 2) => Some((0x2_1344, 0x2_1348)),
+        _ => None,
+    }
+}
+
+/// GPU PDI from the two fuse words at [`pdi_fuse_offsets`]: the low 32 bits and the high
+/// bits. `None` on a priv error or a lost device, and when the upper 16 bits of the high
+/// word are set, which was not observed (the PDI is then unknown).
 pub fn gp100_pdi_from_fuses(low: u32, high: u32) -> Option<u64> {
     let bad = |w: u32| (w >> 20) == 0xbad || w == u32::MAX;
     if bad(low) || bad(high) || (high >> 16) != 0 {
@@ -12676,12 +12694,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(bars) => pci_bar_info(bars, params),
                 None => status::NOT_SUPPORTED,
             },
-            // Tesla P100 PCIe 16 GB: the PDI stock prints there [O], when the words were read.
-            CMD_GPU_INFO_V2
-                if gpu.is_gp100()
-                    && gpu.pci_device_id >> 16 == 0x15f8
-                    && gpu.gp100_pdi.is_some() =>
-            {
+            // Tesla P100 PCIe 16 GB and GP102: the fuse PDI stock prints, when the words were read.
+            CMD_GPU_INFO_V2 if pdi_fuse_offsets(gpu).is_some() && gpu.gp100_pdi.is_some() => {
                 gpu_info_v2_for_gpu(
                     gpu.gp100_pdi.unwrap_or_default(),
                     is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
