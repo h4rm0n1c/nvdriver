@@ -3254,16 +3254,9 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
     }
-    /// The InfoROM read from the flash file system, on a Tesla P100 PCIe 16 GB (GP100,
-    /// 10de:15f8) only; `None` on every other chip and board, or when it was not found.
-    pub fn gp100_pcie_16gb_inforom(
-        &self,
-    ) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
-        self.gp100_inforom
-            .filter(|_| self.is_gp100() && self.pci_device_id >> 16 == 0x15f8)
-    }
-    /// A mounted block-filesystem InfoROM, supplied by activation only after its
-    /// Pascal VBIOS RI location and JFFS header have both been validated.
+    /// A found Pascal InfoROM in the shared slot. RI-backed GP10x boards use the validated
+    /// VBIOS RI location and block-filesystem reader; P100 (`10de:15f8`) retains its existing
+    /// PROM magic scan. `None` on other architectures or when the reader found no InfoROM.
     pub fn block_fs_inforom(&self) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
         self.gp100_inforom
             .filter(|ir| self.arch()[0] == 0x130 && ir.found)
@@ -12749,10 +12742,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)
             }
-            // Tesla P100 PCIe 16 GB: board info, InfoROM image and object versions from the
-            // InfoROM flash file system [O], which the flat-object scan below does not read.
-            // Other chips and boards, and a P100 whose file system was not found, keep the
-            // answers below.
+            // RI-backed GP10x boards and P100 (`10de:15f8`) use these Pascal InfoROM controls;
+            // P100 keeps its existing PROM magic scan. Other chips and boards, or a reader that
+            // found no InfoROM, keep the fallback answers below.
             CMD_GPU_GET_OEM_BOARD_INFO if gpu.block_fs_inforom().is_some() => {
                 crate::rmapi::nvml_ctrl::gp100_oem_board_info(gpu.block_fs_inforom(), params)
             }

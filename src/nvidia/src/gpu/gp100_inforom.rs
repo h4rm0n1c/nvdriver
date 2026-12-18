@@ -270,18 +270,30 @@ impl<F: FnMut(u64) -> u32> Prom<F> {
         Some(w.to_le_bytes()[(off & 3) as usize])
     }
 
+    /// Reads and validates one area header. `None` means a PROM read failed; `Some(None)` means
+    /// this candidate is malformed. A scan must stop on read failure but continue past invalid
+    /// headers, while a caller-located area rejects either result.
+    fn area_header_size(&mut self, base: u32, expected_size: Option<u32>) -> Option<Option<u32>> {
+        if expected_size.is_some_and(|size| !area_bounds_valid(base, size)) {
+            return Some(None);
+        }
+        if self.word(base)? != MAGIC || self.word(base + 4)? != 2 {
+            return Some(None);
+        }
+        let size = self.word(base + 8)?;
+        if !area_bounds_valid(base, size) || expected_size.is_some_and(|expected| expected != size)
+        {
+            return Some(None);
+        }
+        Some(Some(size))
+    }
+
     /// Looks for the area header on a block boundary.
     fn find_area(&mut self) -> Option<(u32, u32)> {
         let mut off = 0u32;
         while off + BLOCK <= PROM_WINDOW {
-            if self.word(off)? == MAGIC && self.word(off + 4)? == 2 {
-                let size = self.word(off + 8)?;
-                if size % BLOCK == 0
-                    && (2 * BLOCK..=MAX_AREA).contains(&size)
-                    && off + size <= PROM_WINDOW
-                {
-                    return Some((off, size));
-                }
+            if let Some(size) = self.area_header_size(off, None)? {
+                return Some((off, size));
             }
             off += BLOCK;
         }
@@ -290,19 +302,17 @@ impl<F: FnMut(u64) -> u32> Prom<F> {
 
     /// Validates a caller located area without scanning the PROM window.
     fn validate_area(&mut self, base: u32, expected_size: u32) -> Option<(u32, u32)> {
-        let end = base.checked_add(expected_size)?;
-        if !base.is_multiple_of(BLOCK)
-            || !expected_size.is_multiple_of(BLOCK)
-            || !(2 * BLOCK..=MAX_AREA).contains(&expected_size)
-            || end > PROM_WINDOW
-            || self.word(base)? != MAGIC
-            || self.word(base + 4)? != 2
-            || self.word(base + 8)? != expected_size
-        {
-            return None;
-        }
+        self.area_header_size(base, Some(expected_size))??;
         Some((base, expected_size))
     }
+}
+
+/// The shared geometry rule for scanned and caller-located areas.
+fn area_bounds_valid(base: u32, size: u32) -> bool {
+    base.is_multiple_of(BLOCK)
+        && size.is_multiple_of(BLOCK)
+        && (2 * BLOCK..=MAX_AREA).contains(&size)
+        && base.checked_add(size).is_some_and(|end| end <= PROM_WINDOW)
 }
 
 /// Picks the newest current chunk per offset for `tag`, keeping only blocks whose

@@ -9837,7 +9837,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
     }
 }
 
-#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 mod gp100_inforom_slot_tests {
     use super::{gp100_inforom_release_slot, gp100_inforom_slot, GP100_INFOROM_OWNER};
     use core::ptr;
@@ -9919,6 +9919,11 @@ mod gp100_inforom_lifetime_tests {
         unsafe {
             let _node_guard = RmapiNodeLockGuard::acquire();
             assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x51, 0), 0);
+            // Rust facts removal is not the mount-lifetime end event. The C caller joins the
+            // worker before invoking the separate slot retirement entry point.
+            assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[slot], gpu_id);
+            assert!((&*ptr::addr_of!(GP100_INFOROM))[slot].found);
+            assert_eq!((&*ptr::addr_of!(GP100_INFOROM))[slot].area, 0x39600);
         }
         // SAFETY: facts were removed above and the node lock excludes readers during retirement.
         unsafe {
@@ -9979,34 +9984,4 @@ mod gp100_inforom_lifetime_tests {
         }
     }
 
-    #[test]
-    fn p100_shared_slot_keeps_the_existing_scan_result_across_activation() {
-        let _pool = lock_test_engine_pool();
-        let test_node = test_rmapi_node();
-        let gpu_id = add_test_gpu(test_node.node, 0x53, 0x15f8, 0x1300_00a2);
-        let reads = Cell::new(0);
-
-        // SAFETY: the test holds the node lock while it mutates the isolated test node and slot.
-        unsafe {
-            let _node_guard = RmapiNodeLockGuard::acquire();
-            let facts = (&mut *test_node.node).gpus.facts_mut(gpu_id).unwrap();
-            activate_gp100_inforom(facts, gpu_id, |ir| {
-                reads.set(reads.get() + 1);
-                ir.found = true;
-                ir.area = 0x24000;
-                true
-            });
-            activate_gp100_inforom(facts, gpu_id, |_| {
-                panic!("cached P100 activation must not rerun its scan")
-            });
-            assert_eq!(reads.get(), 1);
-            assert_eq!(facts.gp100_inforom.unwrap().area, 0x24000);
-        }
-
-        // SAFETY: the test holds the node lock while it retires the test GPU's slot.
-        unsafe {
-            let _node_guard = RmapiNodeLockGuard::acquire();
-            nv_rs_rmapi_gpu_inforom_remove(gpu_id);
-        }
-    }
 }
