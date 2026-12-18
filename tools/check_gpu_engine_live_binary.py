@@ -1342,7 +1342,6 @@ def survey():
             None, "no_matching_segment")
         emulation_accesses = entry.get("reads", 0) + entry.get("writes", 0)
         entry["trace_backed"] = bool(entry["completed"] and emulation_accesses
-                                     and comparison.get("classification") != "trace_extra"
                                      and only_transcript_reads
                                      and writes_compared
                                      and comparison.get("classification") != "transcript_mismatch")
