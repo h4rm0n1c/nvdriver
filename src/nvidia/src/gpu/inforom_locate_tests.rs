@@ -141,9 +141,43 @@ fn original_locate_cases_match() {
 
 #[test]
 fn dcb_version_gate_matches_stock_spi_setup_threshold() {
-    assert!(!admits_dcb_version(0x30));
-    assert!(admits_dcb_version(0x40));
-    assert!(admits_dcb_version(0x41));
+    assert!(!crate::gpu::rom_dcb::admits_inforom(0x3f));
+    assert!(!crate::gpu::rom_dcb::admits_inforom(0x30));
+    assert!(crate::gpu::rom_dcb::admits_inforom(0x40));
+    assert!(crate::gpu::rom_dcb::admits_inforom(0x41));
+}
+
+#[test]
+fn inforom_dcb_pointer_and_version_reader_fails_closed() {
+    use crate::gpu::rom_dcb::inforom_version;
+
+    let check = |image: &[u8]| {
+        inforom_version(&mut |offset, width| {
+            let start = offset as usize;
+            let end = start.checked_add(width as usize).ok_or(())?;
+            let bytes = image.get(start..end).ok_or(())?;
+            Ok(bytes.iter().enumerate().fold(0u32, |value, (n, byte)| {
+                value | (u32::from(*byte) << (n * 8))
+            }))
+        })
+    };
+
+    let mut image = std::vec![0; 0x50];
+    image[0x36..0x38].copy_from_slice(&0x40u16.to_le_bytes());
+    image[0x40] = 0x3f;
+    assert_eq!(check(&image), Ok(None));
+    image[0x40] = 0x40;
+    assert_eq!(check(&image), Ok(Some(0x40)));
+    image[0x40] = 0x41;
+    assert_eq!(check(&image), Ok(Some(0x41)));
+
+    image[0x36..0x38].copy_from_slice(&0u16.to_le_bytes());
+    assert_eq!(check(&image), Ok(None));
+    image[0x36..0x38].copy_from_slice(&0x20u16.to_le_bytes());
+    assert_eq!(check(&image), Ok(None));
+    image[0x36..0x38].copy_from_slice(&0x80u16.to_le_bytes());
+    assert_eq!(check(&image), Err(()));
+    assert_eq!(check(&image[..0x37]), Err(()));
 }
 
 /// The P40 (#1468) and V100 (b3 trace) observations as the oracle cases encode them.

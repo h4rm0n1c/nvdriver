@@ -45,11 +45,14 @@
 //!   Pmgr and Spi child presence comes from those tables. `_nv059940rm` (`0x063caf50`)
 //!   passes OBJVBIOS `+0x514` as the DCB table offset. `_nv000059rm` (`0x063bdeb0`)
 //!   compares the byte stored at OBJVBIOS `+0x510` (fallback OBJDCB `+0x17c`) against
-//!   `0x3f`, and calls `_nv000057rm` (`0x063bd330`) only for values >= `0x40`.
-//!   `_nv000055rm` (`0x063bdd70`) stores the byte read from image + that offset; this is
-//!   the DCB header version byte [D]. The mount applies that version gate. The later SPI
-//!   flag/device are runtime state built during adapter bring-up; allocation and
-//!   object-construction failures remain unmodelled.
+//!   `0x3f`, and calls `_nv000057rm` (`0x063bd330`) only for values >= `0x40`. Static
+//!   disassembly [D]: `_nv000063rm` reads the byte at image+DCB offset, and
+//!   `_nv000055rm` (`0x063bdd70`) stores it as the DCB header version. There is no
+//!   dynamic confirmation of the parsed value. The mount applies that version gate. The
+//!   Pascal corpus check found 347/354 images at DCB version 0x41 and 7/354 at 0x40
+//!   [I/corpus]; this is corpus context, not stock execution evidence. The
+//!   later InfoROM SPI setup path's flag/device are runtime state built during adapter
+//!   bring-up; allocation and object-construction failures remain unmodelled.
 //!   The reset-in-progress flags have no nvdriver equivalent (nvdriver performs no such
 //!   reset); a lost GPU is refused by [`admits_mount`].
 use super::rom_descriptors::{Descriptor, Descriptors};
@@ -78,11 +81,6 @@ pub const PMC_BOOT_0: u32 = 0x0;
 
 /// `NV_PMC_BOOT_1`, read by `_nv031028rm` (`_nv053907rm` on BAR0 `0x4`).
 pub const PMC_BOOT_1: u32 = 0x4;
-
-/// Whether the board's DCB header version reaches stock's `_nv000059rm` SPI setup branch.
-pub const fn admits_dcb_version(version: u8) -> bool {
-    crate::gpu::rom_dcb::admits_inforom(version)
-}
 
 /// Stock's lost-GPU signal (`_nv049706rm`, osHandleGpuLost): `NV_PMC_BOOT_0` read now
 /// differs from the value cached at attach (here: read at PCI probe). An all-ones read

@@ -2736,9 +2736,17 @@ unsafe fn populate_live_inforom(
 /// returns success on P40 and GP107, and `_nv037150rm` sets `inforom+0x670`.
 /// `_nv059935rm` requires only non-null Pmgr and Spi objects. `_nv059940rm`
 /// (`0x063caf50`) passes OBJVBIOS `+0x514` as the DCB table offset. `_nv000059rm`
-/// (`0x063bdeb0`) runs `_nv000057rm` (`0x063bd330`) only when the DCB header version is
-/// at least `0x40`; `_nv000055rm` (`0x063bdd70`) stores the byte from image + that table
-/// offset into OBJVBIOS `+0x510` / OBJDCB `+0x17c`. The mount applies that version gate.
+/// Static disassembly [D]: `_nv005958rm` assigns OBJDCB slot `+0x100` to `_nv021800rm`
+/// before its chip-tag branches, so GP102..GP108 use the same legacy DCB offset read at
+/// image `+0x36`;
+/// `_nv000063rm` reads the byte at image+offset; `_nv000055rm` (`0x063bdd70`) stores it
+/// into OBJVBIOS `+0x510` / OBJDCB `+0x17c`; `_nv000059rm` (`0x063bdeb0`) compares it
+/// with `0x3f` and calls `_nv000057rm` (`0x063bd330`, the InfoROM SPI setup path) only
+/// when greater. The Pascal corpus decoder found 347/354 DCB headers at 0x41 and 7/354
+/// at 0x40 [I/corpus]. This static result has no dynamic confirmation of the parsed value.
+/// The mount applies the same version threshold. Its low-pointer floor and read-error
+/// refusals are nvdriver's fail-closed choices; stock behavior for absent, malformed,
+/// or truncated DCB data is not established.
 /// The later SPI flag/device represent runtime object state with no nvdriver counterpart;
 /// allocation and object-construction failures remain unmodelled.
 ///
@@ -2807,20 +2815,16 @@ unsafe fn mount_ri_block_fs(
         // Until a nonzero image base is translated through both RI reads and the mount, refuse it.
         return false;
     }
-    // Stock `_nv059940rm` (`0x063caf50`) supplies OBJVBIOS+0x514 as the DCB table offset.
-    // `_nv000055rm` (`0x063bdd70`) reads the version byte at image+offset and stores it at
-    // OBJVBIOS+0x510 / OBJDCB+0x17c; `_nv000059rm` (`0x063bdeb0`) enters `_nv000057rm`
-    // (`0x063bd330`) only at >= 0x40.
-    let Ok(dcb_offset) = reader.read(0x36, 2) else {
-        return false;
-    };
-    if dcb_offset < 0x40 {
-        return false;
-    }
-    let Ok(dcb_version) = reader.read(dcb_offset, 1) else {
-        return false;
-    };
-    if !nv_rs_core::gpu::inforom_locate::admits_dcb_version(dcb_version as u8) {
+    // Static stock disassembly [D]: `_nv005958rm` assigns slot +0x100 to `_nv021800rm`
+    // before its chip-tag branches, and `_nv021800rm` reads image+0x36 into OBJVBIOS+0x514;
+    // `_nv000063rm` reads image+offset, `_nv000055rm` stores the byte into +0x510/+0x17c,
+    // and `_nv000059rm` compares > 0x3f before the InfoROM SPI setup path. The helper's
+    // low-pointer floor and bounded-read errors are nvdriver fail-closed choices because
+    // stock behavior for absent, malformed, or truncated DCB data is not established.
+    let dcb_version = nv_rs_core::gpu::rom_dcb::inforom_version(&mut |offset, width| {
+        reader.read(offset, width)
+    });
+    if !matches!(dcb_version, Ok(Some(_))) {
         return false;
     }
     let location = nv_rs_core::gpu::inforom_locate::locate(
