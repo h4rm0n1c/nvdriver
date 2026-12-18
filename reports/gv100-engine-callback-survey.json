@@ -83,7 +83,7 @@
   "callbacks": 146,
   "completed": 105,
   "completed_ok": 98,
-  "completed_and_trace_backed": 8,
+  "completed_and_trace_backed": 12,
   "completed_with_fixtures": 4
  },
  "stage_order_evidence": "tools/check_gpu_engine_dispatch_binary.py identifies _nv031220rm as PreInit, _nv031215rm as Init and _nv031217rm as Load; the dispatcher events put those passes in that order, and the Load pass runs PreLoad, Load, then PostLoad. The spine stage_slots maps available class callbacks. InitUnlocked and InitLocked share one pass, so the survey does not infer a prerequisite edge between them.",
@@ -7078,7 +7078,7 @@
     "boundary_adjacent_trace_operations": [],
     "boundary_adjacent_candidates": []
    },
-   "trace_backed": false,
+   "trace_backed": true,
    "completed_with_fixtures": false
   },
   {
@@ -20817,7 +20817,7 @@
      }
     ]
    },
-   "trace_backed": false,
+   "trace_backed": true,
    "completed_with_fixtures": false
   },
   {
@@ -35819,7 +35819,7 @@
     "boundary_adjacent_trace_operations": [],
     "boundary_adjacent_candidates": []
    },
-   "trace_backed": false,
+   "trace_backed": true,
    "completed_with_fixtures": false
   },
   {
@@ -85181,7 +85181,7 @@
     "boundary_adjacent_trace_operations": [],
     "boundary_adjacent_candidates": []
    },
-   "trace_backed": false,
+   "trace_backed": true,
    "completed_with_fixtures": false
   },
   {
