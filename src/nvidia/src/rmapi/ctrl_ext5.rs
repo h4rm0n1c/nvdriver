@@ -573,7 +573,15 @@ fn internal_0abf(params: &mut [u8]) -> NvStatus {
 ///   (`0x6d41915`); both are 0 on GP100..GP108 (`0x6d418a8`, `0x6d418af`, `0x6d419a9`).
 ///
 /// The attach-only Unicorn worlds answer `[0x06, 0x10]` (GM107) and `[0x06, 0x20]` (GV100).
-/// Architectures other than Maxwell and Pascal keep the GV100 answer.
+/// The mask evidence covers ChipHal 0x18..0x23 (GM107..GV100); any other architecture
+/// keeps the previous GV100 answer, which is not verified for it (e.g. GV11B, Kepler).
+///
+/// Not modelled (bare-metal values assumed): byte 0 is `0x02` instead of `0x06` when
+/// `gpu+0x52f7` is set, and gains `0x80` on a virtual function (`gpu+0xe00`) unless
+/// `gpu+0x53f8` is set; `kfifo+0x453` adds byte 0 `0x40`; `kfifo+0x454` and `kfifo+0x452` add
+/// byte 1 `0x01` and `0x40` (`_nv005792rm` writes neither). Only the device method
+/// (`gpu.rs`) answers this control, with the chip's architecture; the batch dispatch has no
+/// arm for it, so no caller can get a chip-blind answer.
 #[inline(never)]
 pub(super) fn fifo_caps_v2(architecture: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 2 {
@@ -759,7 +767,6 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     let st = match cmd {
         CMD_DEV_GPU_0294 | CMD_GPU_0140 => zero_and_return(params, 4, status::OK),
         CMD_DEV_FIFO17_1707 => dev_fifo_1707(params),
-        CMD_DEV_FIFO17_1713 => fifo_caps_v2(0x140, params),
         CMD_DEV_FIFO17_1714 => dev_fifo_1714(params),
         CMD_DEV_INTERNAL_2007 => {
             if params.is_empty() {

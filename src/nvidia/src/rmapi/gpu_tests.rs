@@ -283,6 +283,11 @@ fn fifo_caps_follow_stocks_per_chip_kernel_fifo_flags() {
         );
         assert_eq!(table, expected, "legacy, boot0 {boot0:#010x}");
     }
+    // The batch dispatch must not answer it chip-blind.
+    assert_eq!(
+        super::ctrl_ext5::dispatch(super::ctrl_ext5::CMD_DEV_FIFO17_1713, &mut [0u8; 2]),
+        None
+    );
 }
 
 #[test]
