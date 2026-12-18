@@ -1,9 +1,8 @@
 # Pascal InfoROM mount lifetime
 
-This record derives the lifetime rule used by nvdriver's Pascal InfoROM slot from the accepted
-stage 1 write-up in `UNDERSTANDING.md` (the coordinator's file at
-`/home/harri/macbook-air-debian/wk/val/A/UNDERSTANDING.md`). Evidence tags below keep stock
-static analysis separate from nvdriver source and replacement tests.
+This record derives the lifetime rule that nvdriver's Pascal InfoROM slot follows. Evidence tags
+keep stock static analysis [D] separate from nvdriver source reading and inference [I]. No
+hardware run is part of this record.
 
 ## Stock rule [D]
 
@@ -44,13 +43,13 @@ returns a newly claimed slot so a later activation can retry.
 The PBL retired-page step runs after the mount operation and may fail. Activation drops the
 node lock before calling `deactivate_runtime`; this failure path leaves the mounted slot
 published/cached. This matches the evidence that stock `PostLoad` failure does not itself
-destroy the child, but the stock write-up establishes persistence only conditional on the
-object surviving generic state-manager rollback.
+destroy the child, but the stock methods traced here establish persistence only on condition that the
+object survives generic state-manager rollback.
 
 ## Reach and validation limits
 
 The Rust branch is the shared `arch == 0x130` path, covering GP10x and the existing P100
 magic scan. It does not widen support to GV100, Maxwell, NVGI nonzero-base images or another
-family. GP106 hardware evidence in `HARDWARE-REPORTS.md` is from commit `2f8aaaaca`, not this
-head; no P100 hardware run of this lifetime change exists. The lifetime change is supported
+family. The GP106 hardware comparison posted on the pull request (#1771) is from commit `2f8aaaaca`,
+before this lifetime change; no P100 hardware run of this lifetime change exists. The lifetime change is supported
 here by stock static evidence and host/offline tests, not by a new physical-card run.
