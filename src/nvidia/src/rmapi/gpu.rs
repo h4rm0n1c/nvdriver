@@ -3244,6 +3244,28 @@ impl GpuFacts {
             !matches!(family, Some(ArchFamily::Maxwell1)),
         )
     }
+    /// Stock `_nv057824rm`'s `0x20800188` answer for chips whose GMMU page properties
+    /// are modeled here. The Maxwell predicate is shared with the sparse-texture
+    /// control because both use stock's `gpu+0x92c` property; other chips retain the
+    /// historical zero reply until their page-size properties are established.
+    pub fn max_supported_page_size(&self) -> u64 {
+        let [architecture, implementation, _] = self.arch();
+        match (architecture, implementation) {
+            (0x110, 7 | 8) | (0x120, 0 | 4 | 6) => {
+                if ctrl_ext::sparse_texture_compute_default(
+                    architecture,
+                    implementation,
+                    self.vram_total_bytes,
+                ) {
+                    0x2_0000
+                } else {
+                    0x1_0000
+                }
+            }
+            (0x130, 0 | 2 | 4 | 6 | 7 | 8) | (0x140, 0) => 0x20_0000,
+            _ => 0,
+        }
+    }
     /// The space a device of VA mode 0 or 1 is constructed with on this chip.
     pub fn default_space(&self) -> VaSpace {
         VaSpace::device_default(self.mmu_format(), self.default_big_page())
@@ -14327,9 +14349,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         params: &mut [u8],
     ) -> NvStatus {
         let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {
+            if method_id == ctrl_ext5::CMD_GPU_0188 {
+                return max_supported_page_size_control(params, 0);
+            }
             return super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED);
         };
         match method_id {
+            // `_nv057824rm` (`0x20800188`, u64): maximum GMMU page size exposed by the GPU.
+            ctrl_ext5::CMD_GPU_0188 => {
+                max_supported_page_size_control(params, gpu.max_supported_page_size())
+            }
             // `_nv058407rm` (`0x2080a034`, 20 bytes): the VBIOS PERF TEST SPEC record.
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
                 ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())
@@ -14690,6 +14719,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             _ => super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED),
         }
     }
+}
+
+#[inline(never)]
+fn max_supported_page_size_control(params: &mut [u8], value: u64) -> NvStatus {
+    if params.len() < 8 {
+        return NvStatus(0x3a);
+    }
+    crate::le::idx::put_u64(params, 0, value);
+    status::OK
 }
 
 #[inline(never)]

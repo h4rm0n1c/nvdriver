@@ -13996,6 +13996,56 @@ impl Gp100Subdevice {
     }
 }
 
+#[test]
+fn max_supported_page_size_is_chip_aware_through_subdevice_dispatch() {
+    use crate::rmapi::ctrl_ext5;
+
+    // The batch-only dispatcher has no GPU facts and must leave this control for the
+    // subdevice handler that can inspect the chip and its framebuffer size.
+    let mut batch_only = [0xaau8; 8];
+    assert_eq!(
+        ctrl_ext5::dispatch(ctrl_ext5::CMD_GPU_0188, &mut batch_only),
+        None
+    );
+    assert_eq!(batch_only, [0xaau8; 8]);
+
+    let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a1, 0x13c2_10de);
+    gm107.facts().vram_total_bytes = 2 * 1024 * 1024 * 1024;
+    let mut reply = std::vec![0xaau8; 8];
+    assert_eq!(
+        gm107.control(ctrl_ext5::CMD_GPU_0188, &mut reply),
+        status::OK.0
+    );
+    assert_eq!(u64::from_le_bytes(reply[..8].try_into().unwrap()), 0x20000);
+
+    let mut small_maxwell = Gp100Subdevice::with_chip(0x1170_00a1, 0x13c2_10de);
+    small_maxwell.facts().vram_total_bytes = 250 * 1024 * 1024;
+    let mut reply = std::vec![0xaau8; 8];
+    assert_eq!(
+        small_maxwell.control(ctrl_ext5::CMD_GPU_0188, &mut reply),
+        status::OK.0
+    );
+    assert_eq!(u64::from_le_bytes(reply[..8].try_into().unwrap()), 0x10000);
+
+    for (boot0, pci) in [(0x1320_00a1, 0x1b06_10de), (0x1400_00a1, 0x1db5_10de)] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let mut reply = std::vec![0xaau8; 8];
+        assert_eq!(
+            sub.control(ctrl_ext5::CMD_GPU_0188, &mut reply),
+            status::OK.0
+        );
+        assert_eq!(u64::from_le_bytes(reply[..8].try_into().unwrap()), 0x200000);
+    }
+
+    let mut other = Gp100Subdevice::with_chip(0x1100_00a1, 0x13c2_10de);
+    let mut reply = std::vec![0xaau8; 8];
+    assert_eq!(
+        other.control(ctrl_ext5::CMD_GPU_0188, &mut reply),
+        status::OK.0
+    );
+    assert_eq!(u64::from_le_bytes(reply[..8].try_into().unwrap()), 0);
+}
+
 /// A GP100 InfoROM as `gp100_inforom::read_into` leaves it (made-up values, no card data).
 fn gp100_test_inforom() -> &'static crate::gpu::gp100_inforom::Gp100InfoRom {
     use crate::gpu::gp100_inforom::{Gp100InfoRom, ObjectVersion};
