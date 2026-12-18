@@ -13724,9 +13724,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             ctrl_ext3::CMD_DEV_FIFO_1701 => match legacy_caps_table(params, self.nested, 2) {
-                Some(table) => ctrl_ext5::fifo_caps_v2(table),
+                Some(table) => ctrl_ext5::fifo_caps_v2(gpu.arch()[0], table),
                 None => status::INVALID_ARGUMENT,
             },
+            ctrl_ext5::CMD_DEV_FIFO17_1713 => ctrl_ext5::fifo_caps_v2(gpu.arch()[0], params),
             // 0x801308 `_nv022261rm` [A]: stores ZBC reference mode (< 4) at Device+0x1dc.
             CMD_FB_SET_ZBC_REFERENCED => {
                 if get(params, 0) < 4 {

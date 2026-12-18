@@ -226,6 +226,66 @@ fn legacy_device_capability_tables_match_the_inline_controls() {
 }
 
 #[test]
+fn fifo_caps_follow_stocks_per_chip_kernel_fifo_flags() {
+    use super::{channel::NoEngine, ctrl_ext3};
+
+    // _nv040294rm byte 1: kfifo+0x44c (0x10) on GM10x/GM20x, kfifo+0x44d (0x20) on GV100,
+    // neither on GP100..GP108 (property initializer _nv005792rm).
+    for (boot0, device, expected) in [
+        (0x1170_00a2, 0x1380_10de, [0x06, 0x10]),
+        (0x1200_00a1, 0x17c8_10de, [0x06, 0x10]),
+        (0x1340_00a1, 0x1bb3_10de, [0x06, 0x00]),
+        (0x1400_00a1, 0x1db5_10de, [0x06, 0x20]),
+    ] {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.facts = Some(GpuFacts::new(boot0, device, 0, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, false, 1);
+        let owner = root(&mut node, &who);
+        let (rc, device_handle) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+        assert_eq!(rc, 0);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut inline = [0u8; 2];
+        assert_eq!(
+            capability_control(
+                &mut node,
+                &mut NoEngine,
+                &call,
+                [owner, device_handle],
+                super::ctrl_ext5::CMD_DEV_FIFO17_1713,
+                &mut inline,
+                &mut [],
+            ),
+            0
+        );
+        assert_eq!(inline, expected, "boot0 {boot0:#010x}");
+        let mut params = [0; 16];
+        params[..4].copy_from_slice(&2u32.to_le_bytes());
+        params[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mut table = [0xa5u8; 2];
+        assert_eq!(
+            capability_control(
+                &mut node,
+                &mut NoEngine,
+                &call,
+                [owner, device_handle],
+                ctrl_ext3::CMD_DEV_FIFO_1701,
+                &mut params,
+                &mut table,
+            ),
+            0
+        );
+        assert_eq!(table, expected, "legacy, boot0 {boot0:#010x}");
+    }
+}
+
+#[test]
 fn vulkan_framebuffer_list_reports_the_per_gpu_cache_only_mode() {
     let mut gpu = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
     gpu.facts().bars = Some(PciBars {
