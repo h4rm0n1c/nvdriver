@@ -366,21 +366,35 @@ fn boot1_closes_the_vbios_path_gate_only_for_field_value_one() {
 }
 
 #[test]
-fn mount_admission_rejects_bus_loss_and_pri_faults_before_the_walk() {
+fn mount_admission_uses_stocks_lost_signal_and_refuses_pri_faults() {
     let gates = Gates {
         pmgr: true,
         vbios_path: true,
         spi_flag: true,
         spi_device: true,
     };
-    for boot1 in [0xffff_ffff, 0xbad1_2345] {
-        assert!(!boot1_admits_mount(boot1, &gates), "{boot1:#010x}");
+    let attach = 0x1320_00a1;
+    // _nv049706rm: BOOT_0 differs from the attach value -> lost (all ones always differs).
+    for now in [0xffff_ffff, 0xbad0_0100, 0x1340_00a1] {
+        assert!(gpu_lost(now, attach), "{now:#010x}");
+        assert!(
+            !admits_mount(now, attach, 0x0002_0000, &gates),
+            "{now:#010x}"
+        );
     }
-    assert!(boot1_admits_mount(0x0002_0000, &gates));
+    assert!(!gpu_lost(attach, attach));
+    // A PRI-fault or all-ones BOOT_1 leaves the gpu+0x898 inference without input.
+    for boot1 in [0xffff_ffff, 0xbad1_2345] {
+        assert!(
+            !admits_mount(attach, attach, boot1, &gates),
+            "{boot1:#010x}"
+        );
+    }
+    assert!(admits_mount(attach, attach, 0x0002_0000, &gates));
 
     let closed = Gates {
         pmgr: false,
         ..gates
     };
-    assert!(!boot1_admits_mount(0x0002_0000, &closed));
+    assert!(!admits_mount(attach, attach, 0x0002_0000, &closed));
 }

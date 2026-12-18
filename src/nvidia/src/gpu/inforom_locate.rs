@@ -26,18 +26,24 @@
 //!   `_nv030703rm`, `-1`, and the OS fallback `_nv049679rm` returns 0), or when
 //!   `NV_PMC_BOOT_1[17:16] == 1` and a further VF register says so. See
 //!   [`boot1_admits_vbios_path`].
-//! - The lost check of `_nv037083rm` (`gpu+0x2120`, call `+0x2f8`) is on the path for a
-//!   nonzero InfoROM HAL result only, which these chips never take. The lost and reset
-//!   flags that matter are `gpu+0x917`, `+0x918`, `+0x919`, `+0x926`, read by
-//!   `_nv051772rm` before `0xe208` (status 0x10, reported as 0x40).
+//! - The Pmu call of `_nv037083rm` (`gpu+0x2120`, call `+0x2f8`) is a PMU HAL call on the
+//!   path for a nonzero InfoROM HAL result only, which these chips never take; it is not a
+//!   lost check.
+//! - Stock has no lost or reset gate before the walk. `_nv051772rm` (after a record has
+//!   matched) and the Spi read `_nv057303rm` check only the reset-in-progress flags
+//!   `gpu+0x917`, word `+0x918` and `+0x926` (status 0x10, reported as 0x40), not the lost
+//!   flag `+0x91d`. A lost GPU is handled per register access: `_nv031156rm` returns all
+//!   ones without access once lost is latched, and after an all-ones read `_nv031155rm`
+//!   reads `NV_PMC_BOOT_0` and `_nv049706rm` latches lost when it differs from the value
+//!   cached at attach. See [`gpu_lost`].
 //! - GP102..GP108 and GM10x..GV100 child tables contain Pmgr (`0x894574`, `gpu+0x22e8`)
 //!   and Spi (`0x824313`, `gpu+0x20f0`); for example `_nv030449rm` returns the GP102/GP104
 //!   table at `0x05d804a0` with 0x48 records. `_nv057316rm` (SPI child init) returns zero
 //!   on P40 and GP107. `_nv037150rm` sets `inforom+0x670`; `_nv051519rm` constructs the SPI
 //!   device with a fixed descriptor, and `_nv059935rm` requires only non-null Pmgr and Spi.
 //!   These static stock gates are treated as present for normal first open by the caller.
-//!   The remaining lost/reset runtime flags are not modelled by nvdriver at this activation
-//!   point.
+//!   The reset-in-progress flags have no nvdriver equivalent (nvdriver performs no such
+//!   reset); a lost GPU is refused by [`admits_mount`].
 use super::rom_descriptors::{Descriptor, Descriptors};
 use super::rom_validate::{byte, dword, SafetyError};
 use nv_rs_abi::NvStatus;
@@ -59,8 +65,17 @@ pub const IFR_OFFSET_REGISTER: u32 = 0xe208;
 pub const IFR_OFFSET_MASK: u32 = 0x00ff_fffc;
 /// `_nv037083rm` returns this when the translated offset is not 4 KiB aligned.
 pub const MISALIGNED: NvStatus = NvStatus(0x40);
+/// `NV_PMC_BOOT_0`, compared by `_nv049706rm` with the value cached at attach.
+pub const PMC_BOOT_0: u32 = 0x0;
+
 /// `NV_PMC_BOOT_1`, read by `_nv031028rm` (`_nv053907rm` on BAR0 `0x4`).
 pub const PMC_BOOT_1: u32 = 0x4;
+
+/// Stock's lost-GPU signal (`_nv049706rm`, osHandleGpuLost): `NV_PMC_BOOT_0` read now
+/// differs from the value cached at attach. An all-ones read always differs.
+pub const fn gpu_lost(boot0_now: u32, boot0_attach: u32) -> bool {
+    boot0_now != boot0_attach
+}
 
 /// The caller state `_nv037083rm` tests on its VBIOS path, in its order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,11 +112,19 @@ pub const fn boot1_admits_vbios_path(boot1: u32) -> bool {
     (boot1 >> 16) & 3 != 1
 }
 
-/// Mount admission after a successful `NV_PMC_BOOT_1` read. The PRI-fault
-/// rejection is a proxy for stock's lost/reset latch; their equivalence is
-/// unverified. SPI setup is modelled only for normal first open.
-pub const fn boot1_admits_mount(boot1: u32, gates: &Gates) -> bool {
-    !crate::gpu::bar0_poll::is_pri_fault_word(boot1)
+/// Mount admission before the walk.
+///
+/// - Lost GPU: stock's signal, [`gpu_lost`] on `NV_PMC_BOOT_0`. Stock then reads all ones
+///   for the whole walk and returns 0x56; refusing first gives the same result without
+///   the reads.
+/// - A PRI-fault or all-ones `NV_PMC_BOOT_1` also refuses. Stock only logs a `0xbad`
+///   read, but this module derives the `gpu+0x898` gate from `NV_PMC_BOOT_1`
+///   ([`boot1_admits_vbios_path`]) and has no valid input then. This is stricter than stock.
+/// - SPI setup is modelled only for normal first open, as stock locates once in
+///   OBJINFOROM PreInitLocked (`_nv037356rm`) and caches the result until StateDestroy.
+pub const fn admits_mount(boot0_now: u32, boot0_attach: u32, boot1: u32, gates: &Gates) -> bool {
+    !gpu_lost(boot0_now, boot0_attach)
+        && !crate::gpu::bar0_poll::is_pri_fault_word(boot1)
         && gates.admit_walk()
         && boot1_admits_vbios_path(boot1)
 }
