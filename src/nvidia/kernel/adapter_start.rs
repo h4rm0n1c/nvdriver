@@ -1244,15 +1244,17 @@ impl<'a> StageOwner<'a> {
         // 3. Engine reset (_nv043609rm, step 15 A.4).
         #[cfg(not(nv_rs_edu_guest))]
         {
+            // Stock _nv060180rm reads VBIOS scratch 0 (BAR0 0x1580) before
+            // _nv031121rm tests 0x2240c. The helper below mirrors only the
+            // scratch bit: OBJVBIOS+0x1728's cached GPU+0x929 branch and the
+            // display-object refinement are not modelled here. No hardware
+            // report has observed 0x1580 on a cold card.
+            let scratch0 = guard.read(crate::devinit_bringup::GV100_DEVINIT_SCRATCH0);
             let pre_devinit = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED);
             let verified_cold_reset =
                 matches!(pre_devinit, Ok(w) if crate::gpu::is_verified_cold_reset_word(w));
-            let needs_cold_post = matches!(
-                pre_devinit
-                    .ok()
-                    .and_then(nv_rs_core::gpu::vbios_devinit::decode_devinit_posted_word),
-                Some(false)
-            );
+            let needs_cold_post =
+                crate::devinit_bringup::cold_post_needed(scratch0, pre_devinit);
             if needs_cold_post {
                 let _ = timer_init_locked(self.lease, guard);
                 crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref());

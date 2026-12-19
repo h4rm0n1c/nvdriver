@@ -42,6 +42,28 @@ const DMA_BUF_BYTES: usize = 0x8000;
 const SCRATCH_BYTES: usize = 0x2000;
 const MAX_IMEM_WORDS: u32 = 0x4000;
 const PCI_COMMAND: u32 = 0x8_8004;
+pub(crate) const GV100_DEVINIT_SCRATCH0: u32 = 0x1580;
+
+/// Match the two register bits that admit stock's cold-devinit path.
+///
+/// The caller reads scratch 0 before 0x2240c, matching stock's order. A BAR
+/// read error fails closed because this path has no stock-equivalent error
+/// channel; all-ones also has bit 0 set and therefore refuses the launch.
+/// Stock's OBJVBIOS+0x1728 cached branch and display-object refinement are not
+/// modelled; no hardware report has observed 0x1580 on a cold card.
+#[inline]
+pub(crate) fn cold_post_needed(
+    scratch0: Result<u32, i32>,
+    post_reg: Result<u32, i32>,
+) -> bool {
+    matches!(scratch0, Ok(word) if word & 1 == 0)
+        && matches!(
+            post_reg
+                .ok()
+                .and_then(vbios_devinit::decode_devinit_posted_word),
+            Some(false)
+        )
+}
 
 pub(crate) struct HeapBuf {
     ptr: NonNull<u8>,
@@ -349,7 +371,10 @@ pub(crate) fn cold_post_if_needed(
     let Ok(post_reg) = guard.read(vbios_devinit::REG_DEVINIT_COMPLETED) else {
         return;
     };
-    // Only launch cold-POST Devinit when `0x2240c` is a valid non-PRI-error word with bit 1 clear.
+    // Keep the existing stricter-than-stock refusal for failed reads and
+    // all-ones/0xbad PRI-error words at 0x2240c: stock's helper exposes no read
+    // error channel and tests bit 1 without filtering those words. No hardware
+    // report has observed a 0xbad word at 0x2240c.
     if vbios_devinit::decode_devinit_posted_word(post_reg) != Some(false) {
         return;
     }
@@ -901,6 +926,20 @@ mod tests {
             self.0.insert(offset, value);
             Ok(())
         }
+    }
+
+    #[test]
+    fn cold_post_gate_matches_scratch0_then_devinit_bits_and_fails_closed() {
+        assert!(cold_post_needed(Ok(0), Ok(0)));
+        assert!(cold_post_needed(Ok(0x1580), Ok(0x10)));
+        assert!(!cold_post_needed(Ok(1), Ok(0)));
+        assert!(!cold_post_needed(Ok(u32::MAX), Ok(0)));
+        assert!(!cold_post_needed(Err(-5), Ok(0)));
+        assert!(!cold_post_needed(Ok(0), Err(-5)));
+        assert!(!cold_post_needed(Ok(0), Ok(u32::MAX)));
+        assert!(!cold_post_needed(Ok(0), Ok(0xbadf_3000)));
+        assert!(!cold_post_needed(Ok(1), Ok(2)));
+        assert!(!cold_post_needed(Ok(0), Ok(2)));
     }
 
     #[test]
