@@ -51,10 +51,14 @@ fn legacy_ring_send_recv_wraps_and_validates_checksum_and_sequence() {
             &legacy_rpc(func::GSP_RM_CONTROL, seq, &payload),
             &payload,
         );
-        let (rseq, rpc, len) = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+        let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
             .unwrap()
             .unwrap();
+        let rseq = received.seq;
+        let rpc = received.rpc;
+        let len = received.declared_payload_len;
         assert_eq!((rseq, rpc.sequence, len), (seq, seq, payload.len()));
+        assert_eq!(received.payload.len(), payload.len());
         assert!(recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
             .unwrap()
             .is_none());
@@ -96,9 +100,11 @@ fn legacy_ring_bad_checksum_is_read_three_times_then_consumed() {
         .is_none());
     // The next element is numbered after the bad one and is received.
     gsp.reply(&mut msgq, &rpc, &[1; 16]);
-    let (seq, _, len) = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
         .unwrap()
         .unwrap();
+    let seq = received.seq;
+    let len = received.declared_payload_len;
     assert_eq!((seq, len, idx.rx_seq), (1, 16, 2));
 
     // A bad read that the next read no longer sees (the data was still in flight) succeeds on the
@@ -108,9 +114,11 @@ fn legacy_ring_bad_checksum_is_read_three_times_then_consumed() {
     let good = frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES] ^ 0x10;
     gsp.write_raw(&mut msgq, &frame[..total]);
     gsp.repair_on_refresh = Some((2, MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES, good));
-    let (seq, _, len) = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
         .unwrap()
         .unwrap();
+    let seq = received.seq;
+    let len = received.declared_payload_len;
     assert_eq!((seq, len, gsp.refreshes), (0, 16, 2));
     assert_eq!((gsp.msg_tail, idx.rx_seq), (1, 1));
 }
@@ -146,9 +154,10 @@ fn legacy_ring_recv_checks_element_sequence() {
         .unwrap();
     gsp.reply_numbered(&mut msgq, 0, &rpc, &[2; 8]);
     gsp.reply(&mut msgq, &rpc, &[2; 8]);
-    let (seq, _, _) = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
         .unwrap()
         .unwrap();
+    let seq = received.seq;
     assert_eq!((seq, idx.rx_seq), (1, 2));
     assert_eq!(gsp.msg_tail, gsp.msg_head);
 
@@ -186,6 +195,49 @@ fn reseal(frame: &mut [u8], covered: usize) {
     frame[0x20..0x24].fill(0);
     let sum = message_checksum(&frame[..covered.div_ceil(8) * 8]);
     frame[0x20..0x24].copy_from_slice(&sum.to_le_bytes());
+}
+
+#[test]
+fn legacy_reply_assembly_does_not_complete_from_residual_staging_bytes() {
+    const PAGES: u32 = 8;
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    let mut msgq = vec![0u8; PAGES as usize * MSG_PAGE_BYTES];
+    let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+
+    // The previous two-page element leaves a known suffix in scratch's second page.
+    let mut previous = vec![0x11; 0x1000 - RPC_HEADER_BYTES];
+    previous[0x1000 - RPC_HEADER_BYTES - 48..].fill(0xA7);
+    let prev_rpc = legacy_rpc(0x1003, 10, &previous);
+    gsp.reply_numbered(&mut msgq, 0, &prev_rpc, &previous);
+
+    // This one-page element declares 4064 payload bytes; only 4016 came from this element.
+    let mut payload = vec![0x55; 0x1000 - RPC_HEADER_BYTES];
+    payload[0x1000 - RPC_HEADER_BYTES - 48..].fill(0xA7);
+    let rpc = legacy_rpc(func::GSP_RM_CONTROL, 10, &payload);
+    let mut frame = vec![0u8; 2 * MSG_PAGE_BYTES];
+    let (total, _) = pack_message(&mut frame, 1, &rpc, &payload).unwrap();
+    frame[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
+    reseal(&mut frame, total);
+    gsp.write_raw(&mut msgq, &frame[..MSG_PAGE_BYTES]);
+
+    let mut out = vec![0xEE; payload.len()];
+    assert_eq!(
+        recv_rpc_reassembled(
+            &mut gsp,
+            &mut idx,
+            0,
+            &mut msgq,
+            &mut scratch,
+            func::GSP_RM_CONTROL,
+            10,
+            &mut out,
+        ),
+        Err(NvStatus(0x65))
+    );
+    assert!(out[..0x1000 - 0x50].iter().all(|&byte| byte == 0x55));
+    assert!(out[0x1000 - 0x50..].iter().all(|&byte| byte == 0xEE));
+    assert_eq!((gsp.msg_tail, idx.rx_seq), (3, 2));
 }
 
 /// A failed consumer-index write is not returned as itself. Stock logs a failed `msgqRxMarkConsumed`
@@ -269,6 +321,17 @@ fn legacy_ring_element_count_past_queued_pages() {
     );
     assert_eq!((gsp.msg_tail, idx.rx_seq), (3, 1));
 
+    // Once the delayed head publishes page 3, a later reply advances beyond it and remains visible.
+    let later = legacy_rpc(func::GSP_RM_CONTROL, 1, &[9; 8]);
+    gsp.reply_numbered(&mut msgq, 1, &later, &[9; 8]);
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (received.seq, gsp.msg_head, gsp.msg_tail, idx.rx_seq),
+        (1, 4, 4, 2)
+    );
+
     // A three-page reply whose last two pages arrive during the second read is received.
     let payload: Vec<u8> = (0..9000u32).map(|i| i as u8).collect();
     let rpc = legacy_rpc(func::GSP_RM_CONTROL, 0, &payload);
@@ -279,9 +342,11 @@ fn legacy_ring_element_count_past_queued_pages() {
     gsp.write_raw(&mut msgq, &frame[..total]);
     gsp.msg_head = 1;
     gsp.late_head = Some((3, 3));
-    let (seq, _, len) = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
         .unwrap()
         .unwrap();
+    let seq = received.seq;
+    let len = received.declared_payload_len;
     assert_eq!((seq, len, gsp.msg_tail, idx.rx_seq), (0, 9000, 3, 1));
     // Two reads, the second pulling the ring in again once the new pages are queued.
     assert_eq!(gsp.refreshes, 3);
@@ -305,9 +370,12 @@ fn legacy_ring_element_count_zero_is_never_consumed() {
     frame[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
     reseal(&mut frame, total);
     gsp.write_raw(&mut msgq, &frame[..total]);
-    let (seq, got, len) = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
         .unwrap()
         .unwrap();
+    let seq = received.seq;
+    let got = received.rpc;
+    let len = received.declared_payload_len;
     assert_eq!((seq, got.function, len), (0, func::GSP_RM_CONTROL, 16));
     assert_eq!((gsp.msg_tail, idx.rx_seq), (0, 1));
     for rx_seq in 2..4 {
@@ -336,9 +404,12 @@ fn legacy_ring_recv_ignores_rpc_version_and_signature() {
         ..legacy_rpc(func::GSP_RM_CONTROL, 0, &[5; 8])
     };
     gsp.reply(&mut msgq, &rpc, &[5; 8]);
-    let (seq, got, len) = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
         .unwrap()
         .unwrap();
+    let seq = received.seq;
+    let got = received.rpc;
+    let len = received.declared_payload_len;
     assert_eq!((seq, got, len), (0, rpc, 8));
     assert_eq!((gsp.msg_tail, idx.rx_seq), (1, 1));
 }
@@ -406,10 +477,16 @@ fn legacy_ring_rpc_length_out_of_range() {
     let mut idx = RingIndices::new(PAGES);
     scratch.fill(0);
     gsp.write_raw(&mut msgq, &long[..total]);
-    let (_, got, len) = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
         .unwrap()
         .unwrap();
+    let got = received.rpc;
+    let len = received.declared_payload_len;
     assert_eq!((got.length, len), (0x1800, 0x1800 - RPC_HEADER_BYTES));
+    assert_eq!(
+        received.payload.len(),
+        MSG_PAGE_BYTES - MSG_ELEM_HEADER_BYTES - RPC_HEADER_BYTES
+    );
     assert_eq!((gsp.msg_tail, idx.rx_seq), (1, 1));
 
     // Past the scratch buffer (and past stock's staging area): refused with 0x2f, left queued.

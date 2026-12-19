@@ -186,6 +186,7 @@ impl RegisterIo for LegacyGsp {
                 if let Some((at, head)) = self.late_head {
                     if self.head_reads >= at {
                         self.msg_head = head;
+                        self.late_head = None;
                     }
                 }
                 Ok(self.msg_head)

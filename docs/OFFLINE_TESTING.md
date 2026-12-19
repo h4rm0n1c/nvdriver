@@ -60,10 +60,15 @@ sources: `message_queue_cpu.c` and `kernel_gsp.c` in `src/nvidia/src/kernel/gpu/
   `_kgspRpcDrainOneEvent`, `kernel_gsp.c:1808-1820`, never read them).
 - `rpc.length` outside `0x20..=0xffd0`: the checksum covers `0x30 + rpc.length` bytes taken modulo
   2^32, rounded up to whole 8-byte words, then the sequence is checked, and only then the length:
-  `NV_ERR_INVALID_PARAM_STRUCT` (`0x3a`, `:761-770`) after one read, element consumed, counter
-  advanced. The checksum and the payload are taken from the staging area (`scratch`, stock's
-  `pCmdQueueElement`), so a length in range but past the element's pages covers what an earlier
-  message left there.
+  `NV_ERR_INVALID_PARAM_STRUCT` (`0x3a`, `:761-770`) when checksum and sequence pass and the final
+  consume succeeds. A failed checksum still gets three reads and `0x25`; a failed final consume
+  returns `0xffff` without advancing the counter. The checksum is taken from the staging area
+  (`scratch`, stock's `pCmdQueueElement`), so an in-range length past the element's pages includes
+  whatever bytes were already there. `recv_rpc` preserves that transport result and declared length,
+  but its `ReceivedRpc.payload` view ends at the bytes staged from the current element. Reply assembly,
+  boot and runtime event dispatch use that bounded view. An incomplete reply continues waiting for
+  continuation data; a sequencer stream whose declared command span reaches beyond the view fails its
+  existing length check (`0x25`). These are our consumer rules; stock proceeds with the staged bytes.
 - A consumer-index write that fails (`LegacyGsp::fail_msgq_tail_write`): the receive does not return
   the register status. On the final consume it fails with `NV_ERR_GENERIC` (`0xffff`) and the counter
   stays; on the skip of an older element the failure is ignored, the extra read is still granted, and
@@ -102,7 +107,7 @@ sources: `message_queue_cpu.c` and `kernel_gsp.c` in `src/nvidia/src/kernel/gpu/
 - The kernel's `GspRpcEngine` (`gsp_bringup`) reassembles replies with its own loop: it skips late
   replies of timed-out requests but still refuses any other message that does not match the
   awaited function and sequence with `0x25`, where stock drops it and keeps waiting. Its tests run
-  the 620 path (`DEFAULT_GSP_ABI`), so the R580 element changes above are not exercised there.
+  the 620 path (`DEFAULT_GSP_ABI`), so the R580 consumer-boundary tests exercise it explicitly.
 - The 620 MCTP+NVDM element on the same rings (`send_rpc_620`, `recv_rpc_620`,
   `send_rpc_fragmented_620`), which `gsp_bringup` uses when `gsp_abi` is 620. The element has
   no checksum (`unpack_message_620`) and no `seqNum`; a full command ring still refuses the RPC

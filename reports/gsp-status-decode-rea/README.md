@@ -53,3 +53,25 @@ The queue is therefore not consumed when the final page check remains short; a l
 `[O]` The saved TU117 and AD107 tester observations report that their default runs did not reach `recv_rpc`. They are no-regression observations only, not validation of these decode rules.
 
 The four focused host tests establish behavior in the fake legacy queue through the production `recv_rpc` entry point, but do not establish live firmware timing, queue MMIO publication, chip-specific reachability, secure-path behavior, or hardware parity. Out-of-staging/scratch data remains outside this change's modeled behavior.
+
+## Consumer boundary added after review
+
+`[D]` The transport result remains unchanged: a passing checksum and matching `seqNum` with an in-range
+declared length can still return successfully, consume `elemCount` pages, advance `rx_seq`, and report the
+declared payload length even when that length extends past the current element's pages. Checksum bytes beyond
+those pages still come from the reused staging buffer. This is stock's receive behavior described above.
+
+`[D]` `ReceivedRpc` now carries both the declared payload length and a payload slice limited to
+`min(declared_payload_len, max(elemCount, 1) * MSG_PAGE_BYTES - 0x50)`. Production consumers use that slice.
+The core `recv_rpc_reassembled` helper and the runtime `GspRpcEngine` feed only that slice to
+`ContinuationAssembler`; absent bytes therefore remain outstanding and the reply times out unless real
+continuation elements supply them. The boot wait and runtime wait pass only the bounded slice to sequencer
+dispatch; if `cmd_index` spans past it, `execute_rpc_sequencer` returns its existing `0x25` length failure
+before executing commands outside the view. `GSP_POST_NOCAT_RECORD` decoding also sees only the bounded
+slice. `GSP_INIT_DONE` continues to use only the RPC header.
+
+These reply and sequencer outcomes are our consumer rules, not stock parity claims. Stock passes the staged
+buffer to its consumers without an element-page bound and proceeds using bytes left beyond the current
+element. The bounded view does not alter the transport's status, consume, or counter results. The 620 receive
+and the separate GA10x path retain their existing behavior. Host consumer tests cover the fake status queue
+and production entry points; they do not establish what firmware sends or exercise hardware.
