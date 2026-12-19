@@ -2,7 +2,7 @@
  "evidence_category": "instruction emulation of the original object; planning evidence",
  "tool": "tools/check_gpu_engine_live_binary.py SURVEY",
  "method": "per (class, slot): callbacks of that class from earlier stock passes run as context in dispatcher order; unlocked/locked callbacks in the same PreInit or Init pass are not promoted ahead of the target. Then the original passes _nv031220rm, _nv031215rm, _nv031217rm over the GPU the original constructs, with that one callback and its earlier-pass same-class context callbacks executed as original code and every remaining non-default callback a recorder returning 0. Register reads: last read before the pass in the physical transcript, else the first read; writes not applied.",
- "limits": "the state each callback sees is the constructed one, not a first open's; a completed callback with no register access is not thereby a constant; `stopped` names what ended the emulation (a register the transcript never read, an open-layer symbol without a fixture, an unmapped access, a wait).",
+ "limits": "the state each callback sees is the constructed one, not a first open's; a completed callback with no register access is not thereby a constant; on returned records, `stopped` names the harness condition that ended emulation; on timeout/harness-error records it names only the worker outcome, and internal callback progress is unknown.",
  "segment_attribution_policy": "execution_window means the complete map segment lies within the callback range recorded in the live harness; label_only means only the map label associates it with the callback; conflict means the segment crosses a recorded window or overlaps another callback window. Only execution_window segments supply trace_reads, trace_writes and comparisons. Map labels and same-segment membership do not extend a live window.",
  "last_callback_policy": "last_callback is the last callback that returned before a target was not dispatched; it is context, not an established cause.",
  "incomplete_worker_policy": "A timeout or harness failure has no returned context or verified worker transcript identity. It is incomplete and is not given a hardware comparison.",
@@ -95,7 +95,9 @@
   "requested": 146,
   "returned_identity_verified": 143,
   "timed_out": 3,
-  "harness_error": 0
+  "harness_error": 0,
+  "timeout_seconds_per_job": 240,
+  "timeout_cause": "unknown; no partial worker diagnostics are returned"
  },
  "stage_order_evidence": "tools/check_gpu_engine_dispatch_binary.py identifies _nv031220rm as PreInit, _nv031215rm as Init and _nv031217rm as Load; the dispatcher events put those passes in that order, and the Load pass runs PreLoad, Load, then PostLoad. The spine stage_slots maps available class callbacks. InitUnlocked and InitLocked share one pass, so the survey does not infer a prerequisite edge between them.",
  "hardware_comparison_totals": {
@@ -171,6 +173,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJVBIOS",
@@ -185,9 +188,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -245,6 +246,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJBIF",
@@ -259,9 +261,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -497,6 +497,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJBIF",
@@ -541,9 +542,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -3046,6 +3045,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJBIF",
@@ -3467,9 +3467,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": true
@@ -4999,6 +4997,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJBIF",
@@ -5051,9 +5050,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": true
@@ -5192,6 +5189,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelBif",
@@ -5229,9 +5227,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -5436,6 +5432,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelBif",
@@ -5472,9 +5469,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -5646,6 +5641,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelBif",
@@ -5660,9 +5656,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -5721,6 +5715,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "NvDebugDump",
@@ -5735,9 +5730,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -5994,6 +5987,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "ClockManager",
@@ -6042,9 +6036,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -6295,6 +6287,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "ClockManager",
@@ -6343,9 +6336,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -6611,6 +6602,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "ClockManager",
@@ -6625,9 +6617,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -6689,6 +6679,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Pmgr",
@@ -6703,9 +6694,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -7156,6 +7145,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Pmgr",
@@ -7286,9 +7276,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -7561,6 +7549,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Pmgr",
@@ -7575,9 +7564,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -7642,6 +7629,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJVOLT",
@@ -7656,9 +7644,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -7717,6 +7703,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJVOLT",
@@ -7778,6 +7765,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJMC",
@@ -7801,9 +7789,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -8353,6 +8339,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJMC",
@@ -8542,9 +8529,7 @@
       "7"
      ]
     ],
-    "writes_classification": "exact_order_match",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "exact_order_match"
    },
    "trace_backed": true,
    "completed_with_fixtures": false
@@ -8626,6 +8611,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJMC",
@@ -8640,9 +8626,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -9079,6 +9063,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJMC",
@@ -9136,9 +9121,7 @@
       "1fecdff1"
      ]
     ],
-    "writes_classification": "exact_order_match",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "exact_order_match"
    },
    "trace_backed": true,
    "completed_with_fixtures": false
@@ -9200,6 +9183,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelMc",
@@ -9214,9 +9198,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -9350,6 +9332,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelMc",
@@ -9383,9 +9366,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -9471,6 +9452,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Intr",
@@ -9485,9 +9467,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -9567,6 +9547,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Intr",
@@ -9581,9 +9562,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -9666,6 +9645,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Intr",
@@ -9680,9 +9660,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -9796,6 +9774,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Intr",
@@ -9829,9 +9808,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -9887,6 +9864,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJTMR",
@@ -9901,9 +9879,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -10056,6 +10032,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJTMR",
@@ -10105,9 +10082,7 @@
       "69339ba8"
      ]
     ],
-    "writes_classification": "emulation_extra+trace_extra",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "emulation_extra+trace_extra"
    },
    "trace_backed": true,
    "completed_with_fixtures": false
@@ -10187,6 +10162,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJTMR",
@@ -10220,9 +10196,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -10370,6 +10344,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJTMR",
@@ -10433,9 +10408,7 @@
       "3b9a92e0"
      ]
     ],
-    "writes_classification": "trace_extra",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "trace_extra"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -11106,6 +11079,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Therm",
@@ -11246,9 +11220,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -11987,6 +11959,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Therm",
@@ -12085,9 +12058,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": true
@@ -12143,6 +12114,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJHSHUBMANAGER",
@@ -12157,9 +12129,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -12223,6 +12193,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Hshub",
@@ -12237,9 +12208,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -12317,6 +12286,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Hshub",
@@ -12331,9 +12301,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -13976,6 +13944,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "MemorySystem",
@@ -14236,9 +14205,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -14416,6 +14383,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "MemorySystem",
@@ -14452,9 +14420,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -18129,6 +18095,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "MemorySystem",
@@ -18590,9 +18557,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -19467,6 +19432,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "MemorySystem",
@@ -19490,9 +19456,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -19501,6 +19465,7 @@
    "class_id": "174e21",
    "slot": "Load",
    "completed": false,
+   "incomplete": true,
    "mode": "context",
    "worker_result_state": "timeout",
    "context_state": "not_returned",
@@ -19516,6 +19481,7 @@
    "class_id": "174e21",
    "slot": "PostLoad",
    "completed": false,
+   "incomplete": true,
    "mode": "context",
    "worker_result_state": "timeout",
    "context_state": "not_returned",
@@ -20797,6 +20763,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelMemorySystem",
@@ -21005,9 +20972,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -21742,6 +21707,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelMemorySystem",
@@ -21766,9 +21732,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -22544,6 +22508,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelMemorySystem",
@@ -22577,9 +22542,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -23343,6 +23306,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelMemorySystem",
@@ -23366,9 +23330,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -24154,6 +24116,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelMemorySystem",
@@ -24168,9 +24131,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -24467,6 +24428,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "MemoryManager",
@@ -24640,6 +24602,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "MemoryManager",
@@ -24813,6 +24776,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "MemoryManager",
@@ -24986,6 +24950,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "MemoryManager",
@@ -25049,6 +25014,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Nvlink",
@@ -25063,9 +25029,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -26572,6 +26536,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Nvlink",
@@ -26821,9 +26786,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -27599,6 +27562,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Nvlink",
@@ -27613,9 +27577,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -27673,6 +27635,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJHDACODEC",
@@ -27687,9 +27650,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -27791,6 +27752,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJHDACODEC",
@@ -27810,9 +27772,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -27880,6 +27840,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJGMMU",
@@ -27894,9 +27855,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -28038,6 +27997,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJGMMU",
@@ -28062,9 +28022,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -28314,6 +28272,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJGMMU",
@@ -28350,9 +28309,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -28636,6 +28593,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelGmmu",
@@ -28721,9 +28679,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -28912,6 +28868,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelGmmu",
@@ -29100,6 +29057,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelGmmu",
@@ -29532,6 +29490,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJBUS",
@@ -29649,9 +29608,7 @@
       "40001800"
      ]
     ],
-    "writes_classification": "exact_order_match",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "exact_order_match"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -30285,6 +30242,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJBUS",
@@ -30365,9 +30323,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -31148,6 +31104,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJBUS",
@@ -31233,9 +31190,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -31860,6 +31815,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJBUS",
@@ -31874,9 +31830,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -32052,6 +32006,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelBus",
@@ -32102,9 +32057,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -32240,6 +32193,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelBus",
@@ -32374,6 +32328,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelBus",
@@ -32508,6 +32463,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelBus",
@@ -32642,6 +32598,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelBus",
@@ -32700,6 +32657,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJFBFLCN",
@@ -32714,9 +32672,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -32779,6 +32735,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJFBFLCN",
@@ -32793,9 +32750,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -33258,6 +33213,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJFBFLCN",
@@ -33343,9 +33299,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -33619,6 +33573,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJFBFLCN",
@@ -33679,6 +33634,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "VirtMemAllocator",
@@ -33693,9 +33649,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -33771,6 +33725,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "VirtMemAllocator",
@@ -33785,9 +33740,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -33822,6 +33775,7 @@
    "target_callbacks": [],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelDisplay",
@@ -33859,6 +33813,7 @@
    "target_callbacks": [],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelDisplay",
@@ -33896,6 +33851,7 @@
    "target_callbacks": [],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelDisplay",
@@ -33967,6 +33923,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Fan",
@@ -33981,9 +33938,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -34063,6 +34018,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Fan",
@@ -34077,9 +34033,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -34162,6 +34116,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "GraphicsManager",
@@ -34176,9 +34131,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -34259,6 +34212,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "GraphicsManager",
@@ -34273,9 +34227,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -34333,6 +34285,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "MIGManager",
@@ -34347,9 +34300,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -34407,6 +34358,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelMIGManager",
@@ -34421,9 +34373,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -35144,6 +35094,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Graphics",
@@ -35301,9 +35252,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -35817,6 +35766,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Graphics",
@@ -35849,9 +35799,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": true
@@ -36380,6 +36328,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Graphics",
@@ -36443,6 +36392,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelGraphics",
@@ -36457,9 +36407,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -36541,6 +36489,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelGraphics",
@@ -36564,9 +36513,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -37781,6 +37728,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelGraphics",
@@ -37900,6 +37848,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJLSFM",
@@ -37923,9 +37872,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -38387,6 +38334,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJLSFM",
@@ -38454,9 +38402,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -38759,6 +38705,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJLSFM",
@@ -39010,6 +38957,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJACR",
@@ -39107,9 +39055,7 @@
       "1"
      ]
     ],
-    "writes_classification": "exact_order_match",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "exact_order_match"
    },
    "trace_backed": true,
    "completed_with_fixtures": false
@@ -39345,6 +39291,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJACR",
@@ -39368,9 +39315,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -39379,6 +39324,7 @@
    "class_id": "db32a1",
    "slot": "Load",
    "completed": false,
+   "incomplete": true,
    "mode": "context",
    "worker_result_state": "timeout",
    "context_state": "not_returned",
@@ -39443,6 +39389,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJINFOROM",
@@ -39466,9 +39413,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -39527,6 +39472,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJINFOROM",
@@ -39588,6 +39534,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJINFOROM",
@@ -39646,6 +39593,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Pmu",
@@ -39660,9 +39608,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -39743,6 +39689,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Pmu",
@@ -39823,6 +39770,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Pmu",
@@ -39903,6 +39851,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Pmu",
@@ -39961,6 +39910,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelPmu",
@@ -39975,9 +39925,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -40035,6 +39983,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Lpwr",
@@ -40049,9 +39998,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -40132,6 +40079,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Lpwr",
@@ -40212,6 +40160,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Lpwr",
@@ -40292,6 +40241,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Lpwr",
@@ -40372,6 +40322,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Lpwr",
@@ -40438,6 +40389,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "GCX",
@@ -40499,6 +40451,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "GCX",
@@ -40560,6 +40513,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "GCX",
@@ -40634,6 +40588,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Perf",
@@ -40695,6 +40650,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Perf",
@@ -40756,6 +40712,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "Perf",
@@ -40819,6 +40776,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelPerf",
@@ -40833,9 +40791,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -40914,6 +40870,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelPerf",
@@ -40928,9 +40885,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -41108,6 +41063,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJBSP",
@@ -41148,9 +41104,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -41218,6 +41172,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJBSP",
@@ -41241,9 +41196,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -41612,6 +41565,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJBSP",
@@ -41677,9 +41631,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -41738,6 +41690,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJCIPHER",
@@ -41752,9 +41705,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -42808,6 +42759,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJCE",
@@ -42977,9 +42929,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -43791,6 +43741,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJCE",
@@ -43805,9 +43756,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -45282,6 +45231,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJCE",
@@ -45387,9 +45337,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -45599,6 +45547,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelCE",
@@ -45613,9 +45562,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -45854,6 +45801,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelCE",
@@ -45877,9 +45825,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -46147,6 +46093,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJMSENC",
@@ -46195,9 +46142,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -46303,6 +46248,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJMSENC",
@@ -46326,9 +46272,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -47092,6 +47036,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJMSENC",
@@ -47212,9 +47157,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -47279,6 +47222,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJSEC2",
@@ -47293,9 +47237,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -48483,6 +48425,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJSEC2",
@@ -48688,9 +48631,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -49317,6 +49258,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJSEC2",
@@ -49417,6 +49359,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelFifo",
@@ -49445,9 +49388,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -49538,6 +49479,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelFifo",
@@ -49561,9 +49503,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -49680,6 +49620,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelFifo",
@@ -49694,9 +49635,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -49833,6 +49772,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJFIFO",
@@ -49928,6 +49868,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJFIFO",
@@ -50023,6 +49964,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJFIFO",
@@ -50124,6 +50066,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJDPAUX",
@@ -50147,9 +50090,7 @@
      ]
     ],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -50245,6 +50186,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJDPAUX",
@@ -50259,9 +50201,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -50324,6 +50264,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJUVM",
@@ -50338,9 +50279,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -50403,6 +50342,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "KernelHwpm",
@@ -50417,9 +50357,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -50495,6 +50433,7 @@
    ],
    "earlier_callbacks_context": [],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJHWPM",
@@ -50509,9 +50448,7 @@
     "reads_classification": "no_matching_segment",
     "emulation_writes": [],
     "trace_writes": [],
-    "writes_classification": "no_matching_segment",
-    "boundary_adjacent_trace_operations": [],
-    "boundary_adjacent_candidates": []
+    "writes_classification": "no_matching_segment"
    },
    "trace_backed": false,
    "completed_with_fixtures": false
@@ -50570,6 +50507,7 @@
     }
    ],
    "transcript_identity_verified": true,
+   "incomplete": false,
    "worker_result_state": "returned",
    "context_state": "returned",
    "class": "OBJHWPM",

@@ -52,6 +52,47 @@
   "part": 2,
   "none": 4
  },
+ "survey_worker_results": {
+  "totals": {
+   "requested": 146,
+   "returned_identity_verified": 143,
+   "timed_out": 3,
+   "harness_error": 0,
+   "timeout_seconds_per_job": 240,
+   "timeout_cause": "unknown; no partial worker diagnostics are returned"
+  },
+  "completion_totals": {
+   "callbacks": 146,
+   "completed": 105,
+   "completed_ok": 98,
+   "completed_and_trace_backed": 4,
+   "completed_with_fixtures": 4
+  },
+  "timeouts": [
+   {
+    "class": "MemorySystem",
+    "slot": "Load",
+    "stopped": "no end within 240 s; worker record not returned",
+    "context_state": "not_returned",
+    "transcript_identity_verified": false
+   },
+   {
+    "class": "MemorySystem",
+    "slot": "PostLoad",
+    "stopped": "no end within 240 s; worker record not returned",
+    "context_state": "not_returned",
+    "transcript_identity_verified": false
+   },
+   {
+    "class": "OBJACR",
+    "slot": "Load",
+    "stopped": "no end within 240 s; worker record not returned",
+    "context_state": "not_returned",
+    "transcript_identity_verified": false
+   }
+  ],
+  "timeout_visibility": "All timed-out survey jobs are listed here, including jobs outside the missing-body ranking."
+ },
  "connected": [
   "OBJVBIOS PreInitLocked _nv060193rm",
   "OBJBIF PreInitLocked _nv017796rm",

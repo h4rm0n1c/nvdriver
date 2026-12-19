@@ -27,6 +27,12 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
         rendered = first_open_coverage.markdown(report)
         self.assertIn("stops after earlier same-class callbacks as context", rendered)
 
+    def test_missing_worker_state_with_missing_context_is_incomplete(self) -> None:
+        self.assertTrue(first_open_coverage.survey_row_incomplete({"completed": False}))
+        self.assertFalse(first_open_coverage.survey_row_incomplete(
+            {"completed": False, "earlier_callbacks_context": [],
+             "worker_result_state": "returned"}))
+
     def test_timeout_with_missing_context_is_rendered_incomplete(self) -> None:
         report = self.report_for({"completed": False, "worker_result_state": "timeout",
                                   "context_state": "not_returned",
@@ -41,6 +47,30 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
                                   "earlier_callbacks_context": [{"slot": "InitLocked"}]})
         self.assertIn("completes with earlier same-class callbacks as context, status 0",
                       first_open_coverage.markdown(report))
+
+    def test_timeout_summary_lists_all_jobs_outside_the_ranking_too(self) -> None:
+        report = self.report_for({"completed": False, "worker_result_state": "timeout",
+                                  "context_state": "not_returned",
+                                  "earlier_callbacks_context": None})
+        report["survey_worker_results"] = {
+            "totals": {"requested": 146, "returned_identity_verified": 143,
+                       "timed_out": 3, "harness_error": 0,
+                       "timeout_seconds_per_job": 240},
+            "completion_totals": {"completed": 105},
+            "timeout_cause": "unknown; no partial worker diagnostics are returned",
+            "timeouts": [{"class": name, "slot": slot,
+                          "context_state": "not_returned",
+                          "transcript_identity_verified": False,
+                          "stopped": "timeout"}
+                         for name, slot in (("MemorySystem", "Load"),
+                                            ("MemorySystem", "PostLoad"),
+                                            ("OBJACR", "Load"))],
+        }
+        rendered = first_open_coverage.markdown(report)
+        for label in ("MemorySystem | Load", "MemorySystem | PostLoad", "OBJACR | Load"):
+            self.assertIn(label, rendered)
+        self.assertIn("3 timed out at 240 s per job", rendered)
+        self.assertIn("Timeout cause: unknown", rendered)
 
     def test_empty_context_is_distinct_from_missing_context(self) -> None:
         report = self.report_for({"completed": False, "worker_result_state": "returned",

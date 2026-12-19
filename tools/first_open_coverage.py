@@ -250,14 +250,29 @@ def sizes():
             if len(fields) == 4}
 
 
+def survey_row_incomplete(observed):
+    """A missing worker context/record is incomplete, even without a worker-state marker."""
+    return bool(observed.get("incomplete") or
+                observed.get("earlier_callbacks_context") is None or
+                observed.get("worker_result_state") in
+                    ("timeout", "harness_error", "missing_identity"))
+
+
 def build():
     spine = json.loads(SPINE_PATH.read_text())
     names = {child["class_id"]: child["name"] for child in spine["children"]}
     callbacks, classes = walk()
     answered = connected()
     size = sizes()
-    survey = {(entry["class"], entry["slot"]): entry for entry in json.loads(
-        (ROOT / "reports/gv100-engine-callback-survey.json").read_text())["callbacks"]}
+    survey_report = json.loads(
+        (ROOT / "reports/gv100-engine-callback-survey.json").read_text())
+    survey = {(entry["class"], entry["slot"]): entry
+              for entry in survey_report["callbacks"]}
+    timeout_rows = [{key: entry.get(key) for key in
+                     ("class", "slot", "stopped", "context_state",
+                      "transcript_identity_verified")}
+                    for entry in survey_report["callbacks"]
+                    if entry.get("worker_result_state") == "timeout"]
     trees = json.loads((ROOT / "reports/gv100-engine-call-trees.json").read_text())["classes"]
     segments = {segment["id"]: segment for segment in json.loads(
         (ROOT / "reports/original-trace-b3-segment-map.json").read_text())["segments"]}
@@ -371,8 +386,10 @@ def build():
                           "unresolved_hal_slots": tree.get("unresolved_hal_slots")}
             if tree else None,
             "survey": {"completed": observed.get("completed"),
-                       "incomplete": observed.get("worker_result_state") in
-                           ("timeout", "harness_error", "missing_identity"),
+                       "incomplete": observed.get("incomplete", (
+                           observed.get("earlier_callbacks_context") is None or
+                           observed.get("worker_result_state") in
+                               ("timeout", "harness_error", "missing_identity"))),
                        "worker_result_state": observed.get("worker_result_state"),
                        "context_state": observed.get("context_state"),
                        "transcript_identity_verified": observed.get(
@@ -409,6 +426,12 @@ def build():
         "walk": "target/gpu-stage/original-engine-live.txt (189 callbacks on the emulated "
                 "attach) plus KernelNvlink's three on a physical V100",
         "counts_by_pass": counts, "total": total,
+        "survey_worker_results": {
+            "totals": survey_report.get("worker_result_totals", {}),
+            "completion_totals": survey_report.get("completion_totals", {}),
+            "timeouts": timeout_rows,
+            "timeout_visibility": "All timed-out survey jobs are listed here, including jobs "
+                                   "outside the missing-body ranking."},
         "connected": [f"{row['class']} {row['slot']} {row['body']}" for row in rows.values()
                       if row["status"] == "connected"],
         "verified_blocked": [rows[key] for key in order
@@ -427,7 +450,33 @@ def build():
 
 
 def markdown(report):
-    lines = ["| Pass | rows | dispatched | connected | verified, blocked | part | no body |",
+    worker_results = report.get("survey_worker_results", {})
+    worker_totals = worker_results.get("totals", {})
+    completion = worker_results.get("completion_totals", {})
+    timeout_limit = worker_totals.get("timeout_seconds_per_job", "unknown")
+    returned = worker_totals.get("returned_identity_verified", 0)
+    completed = completion.get("completed", 0)
+    returned_stopped = max(0, returned - completed)
+    lines = [f"Survey workers: {worker_totals.get('requested', 'unknown')} requested; "
+             f"{completed} completed; "
+             f"{worker_totals.get('returned_identity_verified', 'unknown')} returned "
+             f"identity-verified; {worker_totals.get('timed_out', 'unknown')} timed out "
+             f"at {timeout_limit} s per job; "
+             f"{worker_totals.get('harness_error', 'unknown')} harness errors; "
+             f"{returned_stopped} returned jobs did not complete their target callback.",
+             f"Timeout cause: {worker_results.get('timeout_cause', 'unknown')}; callback progress "
+             "is unknown because no partial worker diagnostics are returned.", ""]
+    timeouts = worker_results.get("timeouts", [])
+    if timeouts:
+        lines.extend(["Timed-out survey jobs (all, including jobs outside the ranking):",
+                      "| class | slot | worker result | context | identity verified |",
+                      "|---|---|---|---|---|"])
+        for row in timeouts:
+            lines.append(f"| {row['class']} | {row['slot']} | timed out at {timeout_limit} s; "
+                         f"no worker record returned | {row['context_state']} | "
+                         f"{str(row['transcript_identity_verified']).lower()} |")
+        lines.append("")
+    lines += ["| Pass | rows | dispatched | connected | verified, blocked | part | no body |",
              "|---|---|---|---|---|---|---|"]
     for name in ("PreInit", "Init", "PreLoad", "Load", "PostLoad"):
         entry = report["counts_by_pass"][name]
@@ -469,7 +518,8 @@ def markdown(report):
             context = observed.get("earlier_callbacks_context")
             state = observed.get("worker_result_state")
             if state in ("timeout", "harness_error", "missing_identity") or context is None:
-                detail = "timeout" if state == "timeout" else state or "incomplete"
+                detail = ("timeout" if state == "timeout" else state
+                          if state in ("harness_error", "missing_identity") else "context unknown")
                 outcome = (f"incomplete ({detail}; earlier-callback context not returned): "
                           + (observed.get("stopped") or "")[:70])
             else:

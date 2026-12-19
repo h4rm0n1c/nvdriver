@@ -28,6 +28,7 @@ CALLBACK_CLASS_NAMES = {
     0xcc4c31: "OBJBUS", 0xdb32a1: "OBJACR", 0x9aad0e: "OBJMC",
     0x9ddede: "OBJTMR", 0x3827ff: "KernelMc",
 }
+CALLBACK_CLASS_IDS = {name: number for number, name in CALLBACK_CLASS_NAMES.items()}
 
 
 def _is_combined(engine):
@@ -35,12 +36,6 @@ def _is_combined(engine):
     return (any(mark in engine for mark in COMBINED_SEGMENT_MARKS)
             or " + " in engine
             or any(phrase in lowered for phrase in COMBINED_SEGMENT_PHRASES))
-
-
-def _usable_combined(segment, class_name, slot):
-    # Segment 30 is a combined MemorySystem InitUnlocked/InitLocked envelope that the survey
-    # compares against after removing the separately recorded next-callback boundary.
-    return segment["id"] == 30 and class_name == "MemorySystem" and slot == "InitLocked"
 
 
 def transcript_matches_digest(data, expected):
@@ -119,6 +114,7 @@ def survey_stop_fields(result, target_records, pass_stop, last_callback, target_
 def incomplete_worker_result(class_id, slot, state, stopped):
     """Represent a worker that returned no SURVEY record as incomplete with unknown context."""
     return {"class_id": f"{class_id:x}", "slot": slot, "completed": False,
+            "incomplete": True,
             "mode": "context", "worker_result_state": state,
             "context_state": "not_returned", "earlier_callbacks_context": None,
             "transcript_identity_verified": False, "stopped": stopped}
@@ -129,12 +125,11 @@ def prepare_trace_comparison(segments, stage, class_name, slot, class_id,
     """Production selection stage: only wholly contained live windows feed comparisons."""
     attributions = attribute_trace_segments(segments, stage, class_name, slot,
                                             windows, class_id, class_names)
-    matches = [segment for segment in segments
-               if any(item["segment"] == segment["id"]
-                      and item["attribution"] == "execution_window" for item in attributions)]
-    ambiguous = [segment for segment in matches
-                 if select_trace_segments([segment], stage, class_name, slot)[1]]
-    return {"segments": [segment for segment in matches if segment not in ambiguous],
+    matches = comparison_segments(segments, attributions)
+    _single, ambiguous = select_trace_segments(matches, stage, class_name, slot)
+    ambiguous_ids = {segment["id"] for segment in ambiguous}
+    return {"segments": [segment for segment in matches
+                         if segment["id"] not in ambiguous_ids],
             "ambiguous": ambiguous, "segment_attribution": attributions}
 
 
@@ -164,7 +159,6 @@ def select_trace_segments(segments, stage, class_name, slot):
                and slot.lower() in segment.get("engine", "").lower()
                and class_name.lower() in segment.get("engine", "").lower()]
     combined = [segment for segment in matches if _is_combined(segment.get("engine", ""))]
-    ambiguous = [segment for segment in combined
-                 if not _usable_combined(segment, class_name, slot)]
+    ambiguous = combined
     single = [segment for segment in matches if segment not in ambiguous]
     return single, ambiguous

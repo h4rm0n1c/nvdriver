@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 
 class EngineLiveSurveyTests(unittest.TestCase):
@@ -119,6 +120,48 @@ import check_gpu_engine_live_binary
         self.assertEqual(matches, [])
         self.assertEqual([segment["id"] for segment in ambiguous], [13])
 
+    @unittest.skipUnless(importlib.util.find_spec("unicorn"), "stock emulator is optional")
+    def test_trace_comparison_reports_ambiguous_execution_window_segment(self) -> None:
+        import check_gpu_engine_live_binary as production
+        segment = {"id": 91, "stage": "PreInit (_nv031220rm)",
+                   "engine": "OBJBUS / KernelBus PreInitLocked",
+                   "first_line": 37591, "last_line": 37592}
+        entry = {"class_id": "cc4c31", "class": "OBJBUS",
+                 "slot": "PreInitLocked", "register_accesses": [],
+                 "register_writes": []}
+        with patch.object(production, "load_trace_segment_map",
+                          return_value=([segment], "sealed")), \
+             patch.object(production, "transcript_binding",
+                          return_value=("selected", True)):
+            comparison = production.trace_comparison(entry)
+        self.assertEqual(comparison["segments"], [])
+        self.assertEqual(comparison["candidate_segments"], [91])
+        self.assertIn("combines multiple engines", comparison["unavailable_reason"])
+        self.assertEqual(comparison["trace_reads"], [])
+        self.assertEqual(comparison["trace_writes"], [])
+
+    @unittest.skipUnless(importlib.util.find_spec("unicorn"), "stock emulator is optional")
+    def test_trace_comparison_discloses_ambiguous_candidate_when_other_segment_matches(self) -> None:
+        import check_gpu_engine_live_binary as production
+        segments = [
+            {"id": 90, "stage": "PreInit", "engine": "OBJBUS PreInitLocked",
+             "first_line": 37591, "last_line": 37592},
+            {"id": 91, "stage": "PreInit", "engine": "OBJBUS / KernelBus PreInitLocked",
+             "first_line": 37593, "last_line": 37594},
+        ]
+        entry = {"class_id": "cc4c31", "class": "OBJBUS",
+                 "slot": "PreInitLocked", "register_accesses": [],
+                 "register_writes": []}
+        with patch.object(production, "load_trace_segment_map",
+                          return_value=(segments, "sealed")), \
+             patch.object(production, "transcript_binding",
+                          return_value=("selected", True)), \
+             patch.object(production, "load_transcript", return_value=[]):
+            comparison = production.trace_comparison(entry)
+        self.assertEqual(comparison["segments"], [90])
+        self.assertEqual(comparison["excluded_ambiguous_segments"], [91])
+        self.assertIn("combined map segment omitted", comparison["excluded_ambiguous_reason"])
+
     def test_following_engines_envelope_is_reported_ambiguous(self) -> None:
         segments = [{"id": 74, "stage": "PostLoad",
                     "engine": "KernelBus PostLoad and following engines"}]
@@ -127,12 +170,12 @@ import check_gpu_engine_live_binary
         self.assertEqual(matches, [])
         self.assertEqual([segment["id"] for segment in ambiguous], [74])
 
-    def test_segment_30_memory_system_exception_remains_usable(self) -> None:
+    def test_segment_30_combined_label_is_not_a_callback_window_exception(self) -> None:
         segments = [{"id": 30, "stage": "Init", "engine": "MemorySystem InitUnlocked / InitLocked"}]
         matches, ambiguous = survey.select_trace_segments(
             segments, "Init", "MemorySystem", "InitLocked")
-        self.assertEqual([segment["id"] for segment in matches], [30])
-        self.assertEqual(ambiguous, [])
+        self.assertEqual(matches, [])
+        self.assertEqual([segment["id"] for segment in ambiguous], [30])
 
     def test_object_offset_plus_is_not_a_combined_envelope(self) -> None:
         segments = [{"id": 29, "stage": "Init", "engine": "KernelGmmu+368 InitLocked"}]

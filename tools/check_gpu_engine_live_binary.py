@@ -74,11 +74,8 @@ from _gpu_bar1_engine_oracle_check import require, write_or_check_json, write_or
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_gpu_engine_dispatch_binary as D  # noqa: E402
-from _survey_trace_segments import (attribute_trace_segments, select_trace_segments,
-                                    comparison_segments,
-                                    target_not_dispatched_fields,
-                                    transcript_matches_digest,
-                                    transcript_snapshot, CALLBACK_WINDOWS,
+from _survey_trace_segments import (transcript_snapshot, CALLBACK_WINDOWS,
+                                    CALLBACK_CLASS_IDS,
                                     survey_stop_fields, incomplete_worker_result,
                                     prepare_trace_comparison)  # noqa: E402,F401
 from unicorn import UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_MEM_WRITE  # noqa: E402
@@ -100,14 +97,6 @@ STAGE_PASSES = (
 )
 TRACE_SEGMENTS = None
 TRACE_TRANSCRIPT_SHA256 = None
-# The mapped MemorySystem Init segment ends on the first access of the next callback.
-# It is a likely boundary, not a proven attribution; the actual operations are loaded below.
-TRACE_BOUNDARY_CANDIDATES = {
-    30: {"first_line": 73936, "last_line": 73937,
-         "candidate_class": "KernelMemorySystem", "candidate_slot": "InitLocked",
-         "candidate_body": "_nv041688rm", "confidence": "likely",
-         "basis": "the next stock callback has the same 0x100c10 read/write shape"},
-}
 LIVE_STUBS = 0x09200000
 BAR0_PHYS, BAR0_SIZE = 0xa9000000, 0x1000000
 BAR2_PHYS, BAR2_SIZE = 0x387400000000, 0x2000000
@@ -168,7 +157,9 @@ def _bar2_mem_write(uc, access, addr, size, val, user):
 
 E.cpu.hook_add(UC_HOOK_MEM_WRITE, _bar2_mem_write, begin=BAR2_VA, end=BAR2_VA + BAR2_SIZE - 1)
 
-OBJMC, KERNEL_MC, INTR, OBJTMR, OBJBUS = 0x9aad0e, 0x3827ff, 0xc06e44, 0x9ddede, 0xcc4c31
+OBJMC, KERNEL_MC, INTR, OBJTMR, OBJBUS = (
+    CALLBACK_CLASS_IDS["OBJMC"], CALLBACK_CLASS_IDS["KernelMc"],
+    0xc06e44, CALLBACK_CLASS_IDS["OBJTMR"], CALLBACK_CLASS_IDS["OBJBUS"])
 KERNEL_FIFO, OBJDPAUX = 0xf3e155, 0xfd2ab9
 HSHUB_MANAGER, VIRT_MEM_ALLOCATOR, OBJSEC2 = 0xbb32b9, 0x899e48, 0x28c408
 
@@ -361,7 +352,7 @@ MEMORY_SYSTEM = 0x174e21
 MIG_MANAGER = 0xfd75d0
 NV_DEBUG_DUMP = 0x7e80a2
 NVLINK = 0x790a3c
-OBJACR = 0xdb32a1
+OBJACR = CALLBACK_CLASS_IDS["OBJACR"]
 OBJBIF = 0xd1c956
 OBJBSP = 0x8f99e1
 OBJCE = 0x793ceb
@@ -494,6 +485,7 @@ LIVE = {
     (OBJSEC2, "Load"): 55933,
     (OBJFIFO, "Load"): 28309,
 }
+WORKER_TIMEOUT_SECONDS = 240
 # Transcript windows (first line, last line) of the callbacks, 1-based lines of
 # target/trace/b3-bar0.txt. Basis: reports/original-trace-b3-segment-map.json segments
 # 12-13 (KernelGmmu fault-buffer registers reached from OBJBUS PreInitLocked through
@@ -675,59 +667,37 @@ def trace_comparison(entry):
                                     if item["op"] == "R"],
                 "trace_reads": [], "reads_classification": "transcript_mismatch",
                 "emulation_writes": entry.get("register_writes", []),
-                "trace_writes": [], "writes_classification": "transcript_mismatch",
-                "boundary_adjacent_trace_operations": [], "boundary_adjacent_candidates": []}
-    # Segment 30 is a known combined InitUnlocked/InitLocked envelope. It can be used
-    # for MemorySystem InitLocked because the target-only log compares against the ordered
-    # stream after removing the separately recorded likely next-callback boundary.
-    ambiguous = [segment for segment in matches
-                 if select_trace_segments([segment], stage, class_name, slot)[1]]
-    if ambiguous:
-        return {"classification": "no_matching_segment", "segments": [],
-                "segment_attribution": attributions,
-                "candidate_segments": [segment["id"] for segment in ambiguous],
-                "unavailable_reason": "mapped trace segment combines multiple engines or "
-                                     "stage callbacks; callback-specific ordered writes "
-                                     "cannot be isolated",
-                "emulation_reads": [[item["offset"], item["value"]]
-                                    for item in entry.get("register_accesses", [])
-                                    if item["op"] == "R"],
-                "trace_reads": [], "reads_classification": "no_matching_segment",
-                "emulation_writes": entry.get("register_writes", []),
-                "trace_writes": [], "writes_classification": "no_matching_segment",
-                "boundary_adjacent_trace_operations": [],
-                "boundary_adjacent_candidates": []}
+                "trace_writes": [], "writes_classification": "transcript_mismatch"}
+    ambiguous = prepared["ambiguous"]
     if not matches:
+        unavailable_reason = (
+            "mapped trace segment combines multiple engines or stage callbacks; "
+            "callback-specific ordered accesses cannot be isolated"
+            if ambiguous else
+            "candidate segment ranges conflict with an execution window"
+            if any(item["attribution"] == "conflict" for item in attributions) else
+            "candidate segments are map-label-only, not execution-window evidence"
+            if any(item["attribution"] == "label_only" for item in attributions) else
+            "segment map has no class-and-stage-specific segment")
         return {"classification": "no_matching_segment", "segments": [],
                 "segment_attribution": attributions,
-                "candidate_segments": [item["segment"] for item in attributions],
-                "unavailable_reason": ("candidate segment ranges conflict with an execution window"
-                                      if any(item["attribution"] == "conflict" for item in attributions)
-                                      else "candidate segments are map-label-only, not execution-window evidence"
-                                      if any(item["attribution"] == "label_only" for item in attributions)
-                                      else "segment map has no class-and-stage-specific segment"),
+                "candidate_segments": ([segment["id"] for segment in ambiguous]
+                                       if ambiguous else
+                                       [item["segment"] for item in attributions]),
+                "unavailable_reason": unavailable_reason,
                 "emulation_reads": [[item["offset"], item["value"]]
                                     for item in entry.get("register_accesses", [])
                                     if item["op"] == "R"],
                 "trace_reads": [], "reads_classification": "no_matching_segment",
                 "emulation_writes": entry.get("register_writes", []),
-                "trace_writes": [], "writes_classification": "no_matching_segment",
-                "boundary_adjacent_trace_operations": [],
-                "boundary_adjacent_candidates": []}
+                "trace_writes": [], "writes_classification": "no_matching_segment"}
     lines = load_transcript()
     physical = []
-    boundary_adjacent = []
     for segment in sorted(matches, key=lambda item: item["first_line"]):
-        boundary = TRACE_BOUNDARY_CANDIDATES.get(segment["id"])
         for number, kind, offset, value in lines:
             if not (segment["first_line"] <= number <= segment["last_line"]):
                 continue
-            record = {"line": number, "op": kind, "offset": f"{offset:x}",
-                      "value": f"{value:x}"}
-            if boundary and boundary["first_line"] <= number <= boundary["last_line"]:
-                boundary_adjacent.append(record)
-            else:
-                physical.append([kind, f"{offset:x}", f"{value:x}"])
+            physical.append([kind, f"{offset:x}", f"{value:x}"])
     emulated = entry.get("register_accesses", [])
     emulated = [[item["op"], item["offset"], item["value"]] for item in emulated]
     from collections import Counter
@@ -768,10 +738,10 @@ def trace_comparison(entry):
             "writes_classification": access_classification(
                 [item[1:] for item in emulated if item[0] == "W"],
                 [item[1:] for item in physical if item[0] == "W"]),
-            "boundary_adjacent_trace_operations": boundary_adjacent,
-            "boundary_adjacent_candidates": [
-                {"segment": segment["id"], **TRACE_BOUNDARY_CANDIDATES[segment["id"]]}
-                for segment in matches if segment["id"] in TRACE_BOUNDARY_CANDIDATES]}
+            **({"excluded_ambiguous_segments": [segment["id"] for segment in ambiguous],
+               "excluded_ambiguous_reason":
+                   "combined map segment omitted because it spans multiple engines or callbacks"}
+              if ambiguous else {})}
 
 
 class Registers:
@@ -1325,6 +1295,8 @@ def survey():
     import os
     import subprocess
     _segments, sealed_digest = load_trace_segment_map()
+    original_transcript = R.TRANSCRIPT
+    previous_transcript_env = os.environ.get("NV_RS_TRACE_TRANSCRIPT")
     snapshot, snapshot_fd, snapshot_digest = transcript_snapshot(R.TRANSCRIPT)
     os.environ["NV_RS_TRACE_TRANSCRIPT"] = f"/proc/self/fd/{snapshot_fd}"
     R.TRANSCRIPT = Path(os.environ["NV_RS_TRACE_TRANSCRIPT"])
@@ -1340,11 +1312,13 @@ def survey():
         class_id, slot = item
         try:
             done = subprocess.run([sys.executable, __file__, "SURVEY-ONE", f"{class_id:x}", slot],
-                                  capture_output=True, text=True, timeout=240,
+                                  capture_output=True, text=True,
+                                  timeout=WORKER_TIMEOUT_SECONDS,
                                   pass_fds=(snapshot_fd,))
         except subprocess.TimeoutExpired:
             return incomplete_worker_result(
-                class_id, slot, "timeout", "no end within 240 s; worker record not returned")
+                class_id, slot, "timeout",
+                f"no end within {WORKER_TIMEOUT_SECONDS} s; worker record not returned")
         for line in done.stdout.splitlines():
             if line.startswith("SURVEY "):
                 return json.loads(line[7:])
@@ -1364,10 +1338,12 @@ def survey():
                     f"worker transcript {worker_digest} differs from snapshot {snapshot_digest}")
             verified_worker_transcripts += 1
             entry["transcript_identity_verified"] = True
+            entry["incomplete"] = False
             entry["worker_result_state"] = "returned"
             entry["context_state"] = "returned"
         elif entry.get("worker_result_state") is None:
             entry["transcript_identity_verified"] = False
+            entry["incomplete"] = True
             entry["worker_result_state"] = "missing_identity"
             entry["context_state"] = "unknown"
     names = {child["class_id"]: child["name"] for child in SPINE["children"]}
@@ -1384,6 +1360,7 @@ def survey():
                                      and only_transcript_reads
                                      and writes_compared
                                      and comparison.get("classification") != "transcript_mismatch"
+                                     and not comparison.get("excluded_ambiguous_segments")
                                      and bool(comparison.get("segments"))
                                      and all(item["attribution"] == "execution_window"
                                              for item in comparison.get("segment_attribution", [])))
@@ -1418,8 +1395,9 @@ def survey():
                   "pass in the physical transcript, else the first read; writes not applied.",
         "limits": "the state each callback sees is the constructed one, not a first open's; "
                   "a completed callback with no register access is not thereby a constant; "
-                  "`stopped` names what ended the emulation (a register the transcript never "
-                  "read, an open-layer symbol without a fixture, an unmapped access, a wait).",
+                  "on returned records, `stopped` names the harness condition that ended "
+                  "emulation; on timeout/harness-error records it names only the worker "
+                  "outcome, and internal callback progress is unknown.",
         "segment_attribution_policy": "execution_window means the complete map segment lies within the callback range recorded in the live harness; label_only means only the map label associates it with the callback; conflict means the segment crosses a recorded window or overlaps another callback window. Only execution_window segments supply trace_reads, trace_writes and comparisons. Map labels and same-segment membership do not extend a live window.",
         "last_callback_policy": "last_callback is the last callback that returned before a target was not dispatched; it is context, not an established cause.",
         "incomplete_worker_policy": "A timeout or harness failure has no returned context or verified worker transcript identity. It is incomplete and is not given a hardware comparison.",
@@ -1442,7 +1420,9 @@ def survey():
         "worker_result_totals": {"requested": len(results),
             "returned_identity_verified": verified_worker_transcripts,
             "timed_out": sum(entry.get("worker_result_state") == "timeout" for entry in results),
-            "harness_error": sum(entry.get("worker_result_state") == "harness_error" for entry in results)},
+            "harness_error": sum(entry.get("worker_result_state") == "harness_error" for entry in results),
+            "timeout_seconds_per_job": WORKER_TIMEOUT_SECONDS,
+            "timeout_cause": "unknown; no partial worker diagnostics are returned"},
         "stage_order_evidence": "tools/check_gpu_engine_dispatch_binary.py identifies "
                   "_nv031220rm as PreInit, _nv031215rm as Init and _nv031217rm as Load; "
                   "the dispatcher events put those passes in that order, and the Load pass "
@@ -1464,9 +1444,16 @@ def survey():
         check="--check" in sys.argv,
         indent=1,
     )
+    os.close(snapshot_fd)
+    snapshot.close()
+    R.TRANSCRIPT = original_transcript
+    if previous_transcript_env is None:
+        os.environ.pop("NV_RS_TRACE_TRANSCRIPT", None)
+    else:
+        os.environ["NV_RS_TRACE_TRANSCRIPT"] = previous_transcript_env
     print(json.dumps({"report": "reports/gv100-engine-callback-survey.json",
-                      "callbacks": len(results),
-                      "completed": sum(entry["completed"] for entry in results)}))
+                      "completion_totals": completion_totals,
+                      "worker_result_totals": report["worker_result_totals"]}))
 
 
 def main():
