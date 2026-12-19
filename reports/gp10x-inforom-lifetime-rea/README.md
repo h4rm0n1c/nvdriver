@@ -25,31 +25,42 @@ are deliberately outside this change.
 ## nvdriver lifetime and synchronization [D/I]
 
 `activate_legacy_runtime` in `src/nvidia/kernel/rmapi_node.rs` is called by the legacy worker
-in `adapter_start.rs`. The worker holds `nv_rs_rm_api_lock`; activation takes the separate
-RMAPI node lock (`nv_rs_rmapi_lock` in `kernel-open/nvidia/rmapi_node.c`) while updating GPU
-facts and mounting or republishing the slot. The order is API lock then node lock. RM control
-dispatch holds the node lock while borrowing `GpuFacts.gp100_inforom`; removal uses this same
-lock to remove facts. The mount therefore cannot be cleared or changed while a control reader
-borrows it.
+in `adapter_start.rs`. The worker holds `nv_rs_rm_api_lock`. Firmware acquisition runs without
+the RMAPI node lock; this matches upstream's existing facts/PROM/BAR/ACPI/PBL phase. The slot
+helper takes the node lock to check for a cached entry, drops it while reading into private
+storage, then takes it once to validate that the GPU facts row is still present, copy a complete
+record into a stable slot, and publish `facts.gp100_inforom`. The node-lock order is API lock then node lock.
+RM control dispatch borrows `GpuFacts.gp100_inforom` under the node lock, so it cannot observe
+the record while that locked copy/publication is in progress.
 
 `nv_rs_rmapi_node_gpu_remove` in `kernel-open/nvidia/rmapi_node.c` removes facts under the node
 lock, unlocks to drain outstanding work and stop/join the runtime owner, then reacquires the
-node lock to call `nv_rs_rmapi_gpu_inforom_remove`. This places slot release after both reader
-unpublication and activation-worker quiescence. Keeping the slot keyed by GPU id until then
-also prevents a different id from acquiring its bytes. Normal runtime stop/resume is not
-removal and keeps the successful slot. A failed first read leaves no published reference and
-returns a newly claimed slot so a later activation can retry.
+node lock to call `nv_rs_rmapi_gpu_inforom_remove`. Slot retirement is keyed by `gpu_id` and
+follows worker quiescence. Normal runtime stop/resume is not removal and keeps the successful
+slot. A failed first read claims no slot, so a later activation can retry. A different admitted
+PCI function at the same slot can alias this ID in the source model; without a function-scoped
+owner, its activation can reuse the old function's InfoROM slot before old removal retires it.
+No board with this topology is established.
+Same-function replacement cannot register until the PCI driver's old `.remove` returns and
+joins its worker (`linux-source-6.12/drivers/base/dd.c:1293-1295,1316-1325,1367-1376` and
+`linux-source-6.12/drivers/pci/pci-driver.c:469-488`; this is a source-based serialization
+argument, not a host test). A different admitted function at the same slot can alias the ID
+(`kernel-open/nvidia/pci_driver.c:148-171`); the owner key needed to isolate that InfoROM case
+is a separate follow-up.
 
-The PBL retired-page step runs after the mount operation and may fail. Activation drops the
-node lock before calling `deactivate_runtime`; this failure path leaves the mounted slot
-published/cached. This matches the evidence that stock `PostLoad` failure does not itself
-destroy the child, but the stock methods traced here establish persistence only on condition that the
-object survives generic state-manager rollback.
+The firmware/facts phase, BIOS triple, power limits, PBL ledger and cache handling retain
+upstream master behavior and ordering. The PBL retired-page step follows the InfoROM slot
+operation and may fail; BIOS publication occurs only after PBL apply succeeds. The mount
+remains cached after a later PBL failure, as it did in the base activation path.
 
 ## Reach and validation limits
 
 The Rust branch is the shared `arch == 0x130` path, covering GP10x and the existing P100
 magic scan. It does not widen support to GV100, Maxwell, NVGI nonzero-base images or another
-family. The GP106 hardware comparison posted on the pull request (#1771) is from commit `2f8aaaaca`,
-before this lifetime change; no P100 hardware run of this lifetime change exists. The lifetime change is supported
-here by stock static evidence and host/offline tests, not by a new physical-card run.
+family. Host tests exercise the slot decision with injected readers, including a synthetic P100
+PROM image; they do not execute `activate_legacy_runtime`, real PCI BAR reads, PROM/ACPI reads,
+the RI mount on hardware, PBL hardware access, or a concurrent kernel control reader. Thus the
+claim that firmware reads are outside the node lock is structural from the call placement and
+the reached helper lock-state test; no host test executes the production reads. The GP106
+hardware comparison posted on the pull request (#1771) is from commit `2f8aaaaca`; no hardware
+run of this lifetime change exists.
