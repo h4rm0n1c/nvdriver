@@ -94,6 +94,10 @@ def extract_tables(raw: bytes, base: int, stored: dict) -> tuple[bytes, bytes]:
         elif version == 0x11:
             header, row_size, sub_size, sub_count, rows = t[1], t[2], t[3], t[4], t[5]
             boost = t[: header + rows * (row_size + sub_size * sub_count)]
+        else:
+            # An unsupported version must not pass as "no BOOST table": the decoder's
+            # refusal of it would then never be compared with stock.
+            raise SystemExit(f"BOOST table version {version:#04x} is not 0x10 or 0x11")
     return cstep, boost
 
 

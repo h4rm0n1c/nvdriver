@@ -35,6 +35,10 @@ class ExtractTablesTests(unittest.TestCase):
         table = b"\x11\x06\x06\x00\x00\x00"
         self.assertEqual(oracle.extract_tables(b"x" + table, 0, {"0x404": "0x1"}), (b"", table))
 
+    def test_unsupported_boost_version_is_refused_not_dropped(self):
+        with self.assertRaises(SystemExit):
+            oracle.extract_tables(b"x\x12\x06\x06\x00\x00\x00", 0, {"0x404": "0x1"})
+
 
 if __name__ == "__main__":
     unittest.main()
