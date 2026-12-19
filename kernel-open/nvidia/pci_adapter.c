@@ -1536,7 +1536,7 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable)
             if (!try_module_get(THIS_MODULE))
                 return -ENODEV;
             p->dma_module_pin = true;
-            dev_info(&p->pdev->dev, "DMA ownership pins nvidia_rs; unbind this PCI function before unloading and verify its cleanup-complete line; unbind may not drain DMA\n");
+            dev_info(&p->pdev->dev, "DMA ownership pins nvidia_rs; unbind this GPU before unloading\n");
         }
         pci_set_master(p->pdev);
         if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) ||
