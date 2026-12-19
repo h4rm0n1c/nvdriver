@@ -64,6 +64,10 @@ sources: `message_queue_cpu.c` and `kernel_gsp.c` in `src/nvidia/src/kernel/gpu/
   advanced. The checksum and the payload are taken from the staging area (`scratch`, stock's
   `pCmdQueueElement`), so a length in range but past the element's pages covers what an earlier
   message left there.
+- A consumer-index write that fails (`LegacyGsp::fail_msgq_tail_write`): the receive does not return
+  the register status. On the final consume it fails with `NV_ERR_GENERIC` (`0xffff`) and the counter
+  stays; on the skip of an older element the failure is ignored, the extra read is still granted, and
+  the receive ends at the final consume (`_nv000342rm`, `reports/gsp-status-decode-rea/README.md`).
 - A full command ring: `send_rpc` waits up to 1 s for each element's space
   (`message_queue_cpu.c:522-547`), then returns `NV_ERR_BUSY_RETRY` (`0x03`, `:549-556`) without
   publishing; `send_rpc_fragmented` turns that into `NV_ERR_GENERIC` (`0xffff`, `rpc.c:2081`,

@@ -71,6 +71,9 @@ pub struct LegacyGsp {
     pub late_head: Option<(u32, u32)>,
     /// `(refresh, offset, byte)`: on that refresh (1-based), store `byte` at `offset` of the status ring.
     pub repair_on_refresh: Option<(u32, usize, u8)>,
+    /// A write of the status queue's consumer index (`NV_PGSP_MSGQ_TAIL(0)`) fails with this status
+    /// and stores nothing.
+    pub fail_msgq_tail_write: Option<NvStatus>,
     expected_seq: Option<u32>,
 }
 
@@ -91,6 +94,7 @@ impl LegacyGsp {
             head_reads: 0,
             late_head: None,
             repair_on_refresh: None,
+            fail_msgq_tail_write: None,
             expected_seq: None,
         }
     }
@@ -192,7 +196,10 @@ impl RegisterIo for LegacyGsp {
     fn write32(&mut self, off: u32, value: u32) -> Result<(), NvStatus> {
         match off {
             NV_PGSP_QUEUE_HEAD_0 => self.cmd_head = value,
-            NV_PGSP_MSGQ_TAIL_0 => self.msg_tail = value,
+            NV_PGSP_MSGQ_TAIL_0 => match self.fail_msgq_tail_write {
+                Some(status) => return Err(status),
+                None => self.msg_tail = value,
+            },
             _ => return Err(NvStatus(0x51)),
         }
         Ok(())

@@ -16,29 +16,37 @@ This record documents the stock behavior behind the four `recv_rpc` cases change
 
 The queue is therefore not consumed when the final page check remains short; a late page can make the subsequent retry/consume succeed. The retry status itself is not exposed when consume fails: the result becomes `0xffff`.
 
-**Test pin:** `legacy_ring_element_count_past_queued_pages` (`src/nvidia/src/gpu/fake_gsp/tests.rs:198`) checks delayed publication and still-missing pages through `recv_rpc`; it cannot establish the stock implementation or the hardware producer timing.
+**Test pin:** `legacy_ring_element_count_past_queued_pages` (`src/nvidia/src/gpu/fake_gsp/tests.rs:236`) checks delayed publication and still-missing pages through `recv_rpc`; it cannot establish the stock implementation or the hardware producer timing.
 
 ### 2. `elemCount` is zero
 
 `[D]` `_nv000342rm` reads `elemCount` from the first status page at `0x619a08c`. Its page loop enters once before testing whether more pages are needed, so a zero count still causes the first page to be staged and decoded. The common consume path calls `_nv046460rm(queue, 0)`. The helper accepts zero pages, republishes the unchanged read pointer, and subtracts zero from cached availability. On a successful consume, `_nv000342rm` increments `rxSeqNum` once. The receiver does not treat zero as “no element.”
 
-**Test pin:** `legacy_ring_element_count_zero_is_never_consumed` (`src/nvidia/src/gpu/fake_gsp/tests.rs:258`) asserts acceptance and sequence advance for a zero-count element; it cannot prove the stock loop or queue-register side effects.
+**Test pin:** `legacy_ring_element_count_zero_is_never_consumed` (`src/nvidia/src/gpu/fake_gsp/tests.rs:296`) asserts acceptance and sequence advance for a zero-count element; it cannot prove the stock loop or queue-register side effects.
 
 ### 3. RPC version and signature fields
 
 `[D]` In the normal nonsecure `_nv000342rm` path, the integrity check covers the staged status element but there is no independent comparison of the RPC version or signature fields before success. The fields are bytes within the checksum-covered region; matching a valid checksum is still required. This finding is limited to this receive path and does not imply other RPC entry points ignore those fields.
 
-**Test pin:** `legacy_ring_recv_ignores_rpc_version_and_signature` (`src/nvidia/src/gpu/fake_gsp/tests.rs:289`) changes those fields and reseals the checksum before calling `recv_rpc`; it cannot prove that stock never validates them on another path or in secure mode.
+**Test pin:** `legacy_ring_recv_ignores_rpc_version_and_signature` (`src/nvidia/src/gpu/fake_gsp/tests.rs:327`) changes those fields and reseals the checksum before calling `recv_rpc`; it cannot prove that stock never validates them on another path or in secure mode.
 
 ### 4. RPC length is out of range
 
-`[D]` In `_nv000342rm`, checksum validation and receive-sequence comparison precede the length check. The length at the staged RPC header offset `+0x38` is reduced by `0x20` using 32-bit arithmetic and compared unsigned with `0xffb0` at `0x619a12a`. A value greater than that bound selects status `0x3a`. This check occurs before the common `_nv046460rm` consume. If consuming the declared pages succeeds, `rxSeqNum` advances once and status `0x3a` is returned; if consumption fails, `0xffff` wins and `rxSeqNum` does not advance. The checksum loop's end is formed from the 32-bit `length + 0x30` result and advances in qword units; wraparound is therefore part of the stock calculation, not a reason to omit checksum checking.
+`[D]` In `_nv000342rm`, checksum validation and receive-sequence comparison precede the length check. The length at the staged RPC header offset `+0x38` is reduced by `0x20` using 32-bit arithmetic and compared unsigned with `0xffb0` at `0x619a127`-`0x619a132`. A value greater than that bound selects status `0x3a`. This check occurs before the common `_nv046460rm` consume. If consuming the declared pages succeeds, `rxSeqNum` advances once and status `0x3a` is returned; if consumption fails, `0xffff` wins and `rxSeqNum` does not advance. The checksum loop's end is formed from the 32-bit `length + 0x30` result and advances in qword units; wraparound is therefore part of the stock calculation, not a reason to omit checksum checking.
 
-**Test pin:** `legacy_ring_rpc_length_out_of_range` (`src/nvidia/src/gpu/fake_gsp/tests.rs:316`) verifies error ordering and the returned status for its crafted valid-checksum message; it cannot show every 32-bit boundary/wraparound input or hardware consumption failures.
+**Test pin:** `legacy_ring_rpc_length_out_of_range` (`src/nvidia/src/gpu/fake_gsp/tests.rs:354`) verifies error ordering and the returned status for its crafted valid-checksum message; it cannot show every 32-bit boundary/wraparound input or hardware consumption failures.
+
+## Consume failures
+
+`[D]` `_nv000342rm` calls `_nv046460rm` in two places. On the older-element skip (`0x619a283`), a negative result is only logged (`0x619a33d`) and the loop continues with the extra read already granted (`0x619a289`). On the common exit (`0x619a138`-`0x619a140`), a negative result returns `0xffff` (`0x619a320`) and `rxSeqNum` is not advanced. Neither path returns the callee's own status.
+
+`recv_rpc` follows this for its own register accesses: a failed consumer-index write or producer-index read inside `mark_consumed` is treated as that consume failing, not returned as the register status.
+
+**Test pin:** `legacy_ring_consume_failure_is_generic_and_keeps_the_sequence` (`src/nvidia/src/gpu/fake_gsp/tests.rs:196`) fails the consumer-index write in the model and asserts `0xffff`, the unchanged sequence and the read count for both places. It cannot show which stock callback failures occur on hardware.
 
 ## Reachability and limits
 
-`[D]` The changed receiver is selected by `src/nvidia/kernel/gsp_bringup.rs` only for `GspAbiVersion::R580`; R620 uses `recv_rpc_620`. The module parameter `gsp_abi` defaults to 620 (`kernel-open/nvidia/rmapi_node.c:1208-1209`). On GA10x families, default `ga10x_gsp=1` selects `ga10x::open` rather than the unified `gsp_bringup` route (`kernel-open/nvidia/ga10x_adapter.c:37-39`; `src/nvidia/kernel/gsp_bringup.rs:4592-4593`). Consequently these changes alter no behavior with default parameters on any chip. They are for the explicitly selected unified bring-up configuration `ga10x_gsp=0 gsp_abi=580` on a GSP-RM family.
+`[D]` The changed receiver is selected by `src/nvidia/kernel/gsp_bringup.rs` only for `GspAbiVersion::R580`; R620 uses `recv_rpc_620`. The module parameter `gsp_abi` defaults to 620 (`kernel-open/nvidia/rmapi_node.c:1208-1209`). On the GSP-RM families that have a boot mode (Turing and later), default `ga10x_gsp=1` selects `ga10x::open` rather than the unified `gsp_bringup` route (`kernel-open/nvidia/ga10x_adapter.c:37-39`; `src/nvidia/kernel/gsp_bringup.rs:4592-4593`). Consequently these changes alter no behavior with default parameters on any chip. They are for the explicitly selected unified bring-up configuration `ga10x_gsp=0 gsp_abi=580` on a GSP-RM family.
 
 `[D]` A repository search of `tools/`, `tests/`, and `docs/` finds no exact combined configuration used by an automated test or run recipe. Those areas mention each parameter independently, the GA10x unified path with ABI 620, and the R580 ABI under the default GA10x path. The saved TU117 tester report attempted `ga10x_gsp=0 gsp_abi=580` but stopped before GSP boot because firmware was missing; it did not exercise the receiver. Open upstream PR search likewise found no work that exercises the combined configuration. PR #113 mentions `ga10x_gsp=0` but its body does not specify `gsp_abi=580`; the other open GSP work does not claim this combined path.
 

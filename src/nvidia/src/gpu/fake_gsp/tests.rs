@@ -188,6 +188,44 @@ fn reseal(frame: &mut [u8], covered: usize) {
     frame[0x20..0x24].copy_from_slice(&sum.to_le_bytes());
 }
 
+/// A failed consumer-index write is not returned as itself. Stock logs a failed `msgqRxMarkConsumed`
+/// of a skipped older element and reads on (`0x619a283` -> `0x619a33d` -> `0x619a289`), and returns
+/// `0xffff` without advancing the receive sequence when the final one fails (`0x619a140` ->
+/// `0x619a320`).
+#[test]
+fn legacy_ring_consume_failure_is_generic_and_keeps_the_sequence() {
+    const PAGES: u32 = 8;
+    const IO_FAILURE: NvStatus = NvStatus(0x62);
+    let mut msgq = vec![0u8; PAGES as usize * MSG_PAGE_BYTES];
+    let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+    let rpc = legacy_rpc(func::GSP_RM_CONTROL, 0, &[2; 8]);
+
+    // The element is the expected one; only the final consume fails.
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    gsp.reply(&mut msgq, &rpc, &[2; 8]);
+    gsp.fail_msgq_tail_write = Some(IO_FAILURE);
+    assert_eq!(
+        recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch).unwrap_err(),
+        NvStatus(0xffff)
+    );
+    assert_eq!((gsp.msg_tail, idx.rx_seq), (0, 0));
+
+    // An older element whose skip cannot be recorded: the reads go on, and the receive ends at the
+    // final consume, not at the failed skip.
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    idx.rx_seq = 1;
+    gsp.reply_numbered(&mut msgq, 0, &rpc, &[2; 8]);
+    gsp.fail_msgq_tail_write = Some(IO_FAILURE);
+    assert_eq!(
+        recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch).unwrap_err(),
+        NvStatus(0xffff)
+    );
+    assert_eq!((gsp.msg_tail, idx.rx_seq), (0, 1));
+    assert_eq!(gsp.refreshes, GSP_MSGQ_READ_ATTEMPTS + 1);
+}
+
 /// An element whose `elemCount` (+0x28) is past the pages queued: each of stock's three reads stops at
 /// the first missing page with `NV_ERR_NOT_READY` (`0x55`, message_queue_cpu.c:636-645), and
 /// `msgqRxMarkConsumed` (`_nv046460rm`) then looks at the producer index once more. If the pages are

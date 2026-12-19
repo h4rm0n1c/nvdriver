@@ -282,9 +282,10 @@ pub fn recv_rpc(
             break (elem_count, NvStatus::OK);
         } else if seq < indices.rx_seq && indices.rx_seq - seq < seq_mismatch_diff {
             // An older element is skipped while each skip brings the reads closer to `rx_seq`; a failure
-            // to mark it consumed is only logged (`0x619a283` -> `0x619a33d` -> `0x619a289`).
+            // to mark it consumed is only logged and the read is still earned (`0x619a283` ->
+            // `0x619a33d` -> `0x619a289`). That includes a failed register access, so no `?` here.
             seq_mismatch_diff = indices.rx_seq - seq;
-            mark_consumed(io, indices, head_reg, tail_reg, &mut pending, elem_count)?;
+            let _ = mark_consumed(io, indices, head_reg, tail_reg, &mut pending, elem_count);
             max_reads += 1;
         }
         reads += 1;
@@ -302,7 +303,12 @@ pub fn recv_rpc(
     } else {
         status
     };
-    if !mark_consumed(io, indices, head_reg, tail_reg, &mut pending, elem_count)? {
+    // `0x619a138`-`0x619a140` -> `0x619a320`: every failure of the final `msgqRxMarkConsumed`, a failed
+    // register access included, is `0xffff`, and the receive sequence does not advance.
+    if !matches!(
+        mark_consumed(io, indices, head_reg, tail_reg, &mut pending, elem_count),
+        Ok(true)
+    ) {
         return Err(status::GENERIC);
     }
     indices.rx_seq = indices.rx_seq.wrapping_add(1);
