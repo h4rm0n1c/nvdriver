@@ -1249,7 +1249,7 @@ impl<'a> StageOwner<'a> {
             // scratch bit: OBJVBIOS+0x1728's cached GPU+0x929 branch and the
             // display-object refinement are not modelled here. No hardware
             // report has observed 0x1580 on a cold card.
-            let scratch0 = guard.read(crate::devinit_bringup::GV100_DEVINIT_SCRATCH0);
+            let scratch0 = guard.read(nv_rs_core::gpu::acr_inputs::SCRATCH_BASE);
             let pre_devinit = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED);
             let verified_cold_reset =
                 matches!(pre_devinit, Ok(w) if crate::gpu::is_verified_cold_reset_word(w));

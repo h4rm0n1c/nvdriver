@@ -42,8 +42,6 @@ const DMA_BUF_BYTES: usize = 0x8000;
 const SCRATCH_BYTES: usize = 0x2000;
 const MAX_IMEM_WORDS: u32 = 0x4000;
 const PCI_COMMAND: u32 = 0x8_8004;
-pub(crate) const GV100_DEVINIT_SCRATCH0: u32 = 0x1580;
-
 /// Match the two register bits that admit stock's cold-devinit path.
 ///
 /// The caller reads scratch 0 before 0x2240c, matching stock's order. A BAR
