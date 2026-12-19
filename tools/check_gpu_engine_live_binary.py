@@ -64,6 +64,7 @@ import difflib
 import functools
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -73,7 +74,11 @@ from _gpu_bar1_engine_oracle_check import require, write_or_check_json, write_or
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_gpu_engine_dispatch_binary as D  # noqa: E402
-from _survey_trace_segments import select_trace_segments, transcript_matches_digest  # noqa: E402,F401
+from _survey_trace_segments import (attribute_trace_segments, select_trace_segments,
+                                    comparison_segments,
+                                    target_not_dispatched_fields,
+                                    transcript_matches_digest,
+                                    transcript_snapshot)  # noqa: E402,F401
 from unicorn import UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_MEM_WRITE  # noqa: E402
 from unicorn.x86_const import UC_X86_REG_RIP, UC_X86_REG_RSI, UC_X86_REG_RSP  # noqa: E402
 from rmapi_binary_emulator import ARGS, BASES, CONTINUE, EXT, STACK  # noqa: E402
@@ -91,11 +96,8 @@ STAGE_PASSES = (
     ("_nv031215rm", ("InitUnlocked", "InitLocked")),
     ("_nv031217rm", ("PreLoad", "Load", "PostLoad")),
 )
-TRACE_SEGMENTS = json.loads(
-    (ROOT / "reports/original-trace-b3-segment-map.json").read_text())["segments"]
-TRACE_TRANSCRIPT_SHA256 = json.loads(
-    (ROOT / "reports/original-trace-b3-segment-map.json").read_text()
-)["inputs"]["transcript_sha256"]
+TRACE_SEGMENTS = None
+TRACE_TRANSCRIPT_SHA256 = None
 # The mapped MemorySystem Init segment ends on the first access of the next callback.
 # It is a likely boundary, not a proven attribution; the actual operations are loaded below.
 TRACE_BOUNDARY_CANDIDATES = {
@@ -498,11 +500,13 @@ LIVE = {
 # read by GPU+598 from OBJBUS InitLocked; the map attributes them to KernelGmmu), 48, 49,
 # 50 and 56.
 WINDOWS = {
-    (OBJBUS, "PreInitLocked"): (37591, 37603),
+    # These execution windows split segments whose map labels disagree with the
+    # callback windows established by the live harness.
+    (OBJBUS, "PreInitLocked"): (37591, 37609),
     (OBJACR, "PreInitLocked"): (37713, 37722),
     (OBJMC, "InitLocked"): (48161, 48181),
     (OBJTMR, "InitLocked"): (48182, 48184),
-    (OBJBUS, "InitLocked"): (107714, 107727),
+    (OBJBUS, "InitLocked"): (107705, 107727),
     (OBJMC, "Load"): (139243, 139246),
     (KERNEL_MC, "Load"): (139247, 139248),
     (OBJTMR, "Load"): (139250, 139259),
@@ -629,7 +633,8 @@ transcript = []
 
 def load_transcript():
     if not transcript:
-        for number, line in enumerate(R.TRANSCRIPT.read_text().splitlines(), 1):
+        path = Path(os.environ.get("NV_RS_TRACE_TRANSCRIPT", R.TRANSCRIPT))
+        for number, line in enumerate(path.read_text().splitlines(), 1):
             parts = line.split()
             if parts[0] in ("R", "W"):
                 transcript.append((number, parts[0], int(parts[1], 16), int(parts[2], 16)))
@@ -638,24 +643,47 @@ def load_transcript():
 
 @functools.lru_cache(maxsize=None)
 def transcript_binding(path):
-    """Return whether selected bytes are the transcript sealed by the segment map (hashed once per path)."""
+    """Return whether the immutable survey snapshot matches the segment map."""
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     return digest, digest == TRACE_TRANSCRIPT_SHA256
 
 
+def load_trace_segment_map():
+    """Load mapped-comparison inputs only for the full SURVEY workflow."""
+    global TRACE_SEGMENTS, TRACE_TRANSCRIPT_SHA256
+    if TRACE_SEGMENTS is None:
+        mapping = json.loads(
+            (ROOT / "reports/original-trace-b3-segment-map.json").read_text())
+        TRACE_SEGMENTS = mapping["segments"]
+        TRACE_TRANSCRIPT_SHA256 = mapping["inputs"]["transcript_sha256"]
+    return TRACE_SEGMENTS, TRACE_TRANSCRIPT_SHA256
+
+
 def trace_comparison(entry):
     """Compare ordered body register accesses with its mapped hardware segment."""
+    segments, sealed_digest = load_trace_segment_map()
     slot, class_name = entry["slot"], entry.get("class")
     stage = {"PreInitUnlocked": "PreInit", "PreInitLocked": "PreInit",
              "InitUnlocked": "Init", "InitLocked": "Init", "PreLoad": "PreLoad",
              "Load": "Load", "PostLoad": "PostLoad"}.get(slot)
+    attributions = attribute_trace_segments(segments, stage, class_name, slot, WINDOWS,
+                                            int(entry["class_id"], 16),
+                                            {(int(child["class_id"], 16)
+                                              if isinstance(child["class_id"], str)
+                                              else child["class_id"]): child["name"]
+                                             for child in SPINE["children"]})
+    matches = comparison_segments(segments, attributions)
+    attributions = [item for item in attributions
+                    if any(segment["id"] == item["segment"] for segment in matches)
+                    or item["attribution"] == "conflict"]
     transcript_hash, transcript_matches_map = transcript_binding(R.TRANSCRIPT)
     if not transcript_matches_map:
         return {"classification": "transcript_mismatch", "segments": [],
+                "segment_attribution": attributions,
                 "unavailable_reason": "selected transcript SHA-256 does not match the sealed "
                                       "segment-map transcript; mapped comparisons unavailable",
                 "selected_transcript_sha256": transcript_hash,
-                "sealed_transcript_sha256": TRACE_TRANSCRIPT_SHA256,
+                "sealed_transcript_sha256": sealed_digest,
                 "emulation_reads": [[item["offset"], item["value"]]
                                     for item in entry.get("register_accesses", [])
                                     if item["op"] == "R"],
@@ -666,9 +694,11 @@ def trace_comparison(entry):
     # Segment 30 is a known combined InitUnlocked/InitLocked envelope. It can be used
     # for MemorySystem InitLocked because the target-only log compares against the ordered
     # stream after removing the separately recorded likely next-callback boundary.
-    matches, ambiguous = select_trace_segments(TRACE_SEGMENTS, stage, class_name, slot)
+    ambiguous = [segment for segment in matches
+                 if select_trace_segments([segment], stage, class_name, slot)[1]]
     if ambiguous:
         return {"classification": "no_matching_segment", "segments": [],
+                "segment_attribution": attributions,
                 "candidate_segments": [segment["id"] for segment in ambiguous],
                 "unavailable_reason": "mapped trace segment combines multiple engines or "
                                      "stage callbacks; callback-specific ordered writes "
@@ -683,6 +713,7 @@ def trace_comparison(entry):
                 "boundary_adjacent_candidates": []}
     if not matches:
         return {"classification": "no_matching_segment", "segments": [],
+                "segment_attribution": attributions,
                 "unavailable_reason": "segment map has no class-and-stage-specific segment",
                 "emulation_reads": [[item["offset"], item["value"]]
                                     for item in entry.get("register_accesses", [])
@@ -735,6 +766,7 @@ def trace_comparison(entry):
         return "+".join(extras)
     return {"classification": classification,
             "segments": [segment["id"] for segment in matches],
+            "segment_attribution": attributions,
             "emulation_reads": [item[1:] for item in emulated if item[0] == "R"],
             "trace_reads": [item[1:] for item in physical if item[0] == "R"],
             "reads_classification": access_classification(
@@ -1152,7 +1184,8 @@ def survey_one(class_id, slot, stage_alone=False):
     same-class callbacks as original code. Prints the target callback's accesses and status.
     The constructed state still differs from a physical first open."""
     result = {"class_id": f"{class_id:x}", "slot": slot, "completed": False,
-              "mode": "stage-alone" if stage_alone else "context"}
+              "mode": "stage-alone" if stage_alone else "context",
+              "transcript_sha256": hashlib.sha256(R.TRANSCRIPT.read_bytes()).hexdigest()}
     try:
         selected = {(class_id, slot): None}
         if not stage_alone:
@@ -1245,10 +1278,13 @@ def survey_one(class_id, slot, stage_alone=False):
     result["completed"] = bool(target_records) and all(
         record["status"] is not None for record in target_records)
     if not target_records and "stopped" not in result:
-        result["stopped"] = pass_stop or "target callback was not dispatched in the three stock passes"
         last_callback = live.get("last_callback")
-        if last_callback is not None and last_callback["slot"] != slot:
-            result["stopped_in"] = last_callback
+        if pass_stop:
+            result["stopped"] = pass_stop
+            if last_callback is not None and last_callback["slot"] != slot:
+                result["last_callback"] = last_callback
+        else:
+            target_not_dispatched_fields(result, last_callback, slot)
     elif not result["completed"] and "stopped" not in result:
         result["stopped"] = "target callback did not return a status"
     reads, writes, callees, ordered_writes, ordered_accesses, detailed_reads = [], [], [], [], [], []
@@ -1300,11 +1336,17 @@ def survey_one(class_id, slot, stage_alone=False):
 
 
 def survey():
-    """Every non-default stage callback of the constructed GV100, each alone, each in its own
+    """Every non-default stage callback of the constructed GV100 with earlier same-class
+    callbacks as context, each in its own
     process (a stopped emulation does not leak into the next). Writes
     reports/gv100-engine-callback-survey.json."""
     import concurrent.futures
+    import os
     import subprocess
+    _segments, sealed_digest = load_trace_segment_map()
+    snapshot, snapshot_fd, snapshot_digest = transcript_snapshot(R.TRANSCRIPT)
+    os.environ["NV_RS_TRACE_TRANSCRIPT"] = f"/proc/self/fd/{snapshot_fd}"
+    R.TRANSCRIPT = Path(os.environ["NV_RS_TRACE_TRANSCRIPT"])
     D.construct()
     wanted = []
     for table, slot, _target in world["stubs"]:
@@ -1317,7 +1359,8 @@ def survey():
         class_id, slot = item
         try:
             done = subprocess.run([sys.executable, __file__, "SURVEY-ONE", f"{class_id:x}", slot],
-                                  capture_output=True, text=True, timeout=240)
+                                  capture_output=True, text=True, timeout=240,
+                                  pass_fds=(snapshot_fd,))
         except subprocess.TimeoutExpired:
             return {"class_id": f"{class_id:x}", "slot": slot, "completed": False,
                     "mode": "context",
@@ -1331,6 +1374,13 @@ def survey():
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(run, wanted))
+    verified_worker_transcripts = 0
+    for entry in results:
+        worker_digest = entry.pop("transcript_sha256", None)
+        if worker_digest is not None:
+            require(worker_digest == snapshot_digest,
+                    f"worker transcript {worker_digest} differs from snapshot {snapshot_digest}")
+            verified_worker_transcripts += 1
     names = {child["class_id"]: child["name"] for child in SPINE["children"]}
     for entry in results:
         entry["class"] = names.get(int(entry["class_id"], 16))
@@ -1344,7 +1394,10 @@ def survey():
         entry["trace_backed"] = bool(entry["completed"] and emulation_accesses
                                      and only_transcript_reads
                                      and writes_compared
-                                     and comparison.get("classification") != "transcript_mismatch")
+                                     and comparison.get("classification") != "transcript_mismatch"
+                                     and bool(comparison.get("segments"))
+                                     and all(item["attribution"] == "execution_window"
+                                             for item in comparison.get("segment_attribution", [])))
         entry["completed_with_fixtures"] = bool(
             entry["completed"] and reads.get("fixture", 0) > 0)
     comparisons = [entry["hardware_comparison"]["classification"] for entry in results
@@ -1384,10 +1437,13 @@ def survey():
                   "pass/window or first read in the transcript). fixture:<name> means a "
                   "code-supplied value; register_read_fixture_sources lists each constant or "
                   "the dynamic emulator-state path. trace_backed requires a completed target, "
-                  "no fixture/other reads, and a mapped trace comparison for its writes.",
-        "trace_segment_map_transcript_sha256": TRACE_TRANSCRIPT_SHA256,
+                  "no fixture/other reads, and trace segments attributed by an execution "
+                  "window rather than only by their map label.",
+        "trace_segment_map_transcript_sha256": sealed_digest,
         "selected_transcript_sha256": transcript_binding(R.TRANSCRIPT)[0],
         "selected_transcript_matches_segment_map": transcript_binding(R.TRANSCRIPT)[1],
+        "worker_transcript_sha256": snapshot_digest,
+        "workers_transcript_identity_verified": verified_worker_transcripts,
         "register_read_fixture_sources": READ_FIXTURE_SOURCES,
         "read_provenance_totals_completed": provenance_totals,
         "completion_totals": completion_totals,

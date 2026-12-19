@@ -7,7 +7,8 @@ Inputs (all on disk; no emulation here):
                                               the constructed GPU and the class slot tables
                                               (tools/check_gpu_engine_live_binary.py)
   src/nvidia/src/gpu/engine_bodies_more.rs    `CONNECTED`: what the dispatcher answers
-  reports/gv100-engine-callback-survey.json   each callback run alone as original code
+  reports/gv100-engine-callback-survey.json   each target callback with earlier same-class
+                                              callbacks as context
   reports/gv100-engine-call-trees.json        static call trees (decompiler-derived)
   reports/original-trace-b3-segment-map.json  transcript segments
   the original object's symbol table (nm)     body sizes
@@ -89,8 +90,9 @@ VERIFIED_CONSTRUCTORS = {"OBJMC": "gpu/mc_init.rs::construct_engine",
                          "OBJBUS": "gpu/bus_stage.rs::construct_engine"}
 
 # Verified bodies that cannot be connected yet: module, oracle report, and the producers of
-# their inputs that have no (complete) body. `survey` restates what the original callback
-# does when run alone on the constructed state (reports/gv100-engine-callback-survey.json).
+# their inputs that have no (complete) body. `survey` restates what the original target
+# callback does after earlier same-class callbacks as context on the constructed state
+# (reports/gv100-engine-callback-survey.json).
 BLOCKED = {
     ("OBJFIFO", "Load"): {
         "rust": "fifo/load.rs", "oracle": "gpu-fifo-load-validation.json",
@@ -455,7 +457,10 @@ def markdown(report):
             outcome = "completes" + qualifier + ", status " + ",".join(
                 observed.get("statuses") or [])
         else:
-            outcome = "stops: " + (observed.get("stopped") or "")[:70]
+            context = observed.get("earlier_callbacks_context") or []
+            qualifier = (" after earlier same-class callbacks as context" if context else
+                         " without earlier same-class callbacks")
+            outcome = "stops" + qualifier + ": " + (observed.get("stopped") or "")[:70]
         lines.append(
             f"| {entry['rank']} | {entry['class']} {entry['slot']}"
             + (" (part)" if entry["part"] else "")
