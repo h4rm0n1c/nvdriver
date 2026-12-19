@@ -66,9 +66,11 @@ sources: `message_queue_cpu.c` and `kernel_gsp.c` in `src/nvidia/src/kernel/gpu/
   (`scratch`, stock's `pCmdQueueElement`), so an in-range length past the element's pages includes
   whatever bytes were already there. `recv_rpc` preserves that transport result and declared length,
   but its `ReceivedRpc.payload` view ends at the bytes staged from the current element. Reply assembly,
-  boot and runtime event dispatch use that bounded view. An incomplete reply continues waiting for
-  continuation data; a sequencer stream whose declared command span reaches beyond the view fails its
-  existing length check (`0x25`). These are our consumer rules; stock proceeds with the staged bytes.
+  boot and runtime event dispatch use that bounded view. An incomplete reply waits for continuation
+  data and times out if none arrives; in the runtime engine, a following message that is not the
+  matching continuation or a handled event is refused with our existing `0x25` rule. A sequencer
+  stream whose declared command span reaches beyond the view fails its existing length check (`0x25`).
+  These are our consumer rules; stock proceeds with the staged bytes.
 - A consumer-index write that fails (`LegacyGsp::fail_msgq_tail_write`): the receive does not return
   the register status. On the final consume it fails with `NV_ERR_GENERIC` (`0xffff`) and the counter
   stays; on the skip of an older element the failure is ignored, the extra read is still granted, and

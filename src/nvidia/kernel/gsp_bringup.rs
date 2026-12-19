@@ -5045,6 +5045,7 @@ mod tests {
         }
     }
 
+    // This fixture is local to the kernel crate; core's fake-GSP tests cannot share its host type.
     fn push_legacy_element(
         host: &mut MockGspHost,
         msgq: &mut [u8],
@@ -5055,7 +5056,7 @@ mod tests {
         payload: &[u8],
         staged_pages: usize,
     ) {
-        use nv_rs_core::gpu::gsp_rpc::{message_checksum, pack_message};
+        use nv_rs_core::{gpu::gsp_rpc::{message_checksum, pack_message}, le::idx};
 
         let rpc = nv_rs_core::gpu::gsp_rpc::RpcHeader::request(
             function,
@@ -5066,10 +5067,10 @@ mod tests {
         let mut frame = [0u8; 2 * MSG_PAGE_BYTES];
         let (total, _) = pack_message(&mut frame, elem_seq, &rpc, payload).unwrap();
         if staged_pages < total.div_ceil(MSG_PAGE_BYTES) {
-            frame[0x28..0x2c].copy_from_slice(&(staged_pages as u32).to_le_bytes());
-            frame[0x20..0x24].fill(0);
+            idx::put_u32(&mut frame, 0x28, staged_pages as u32);
+            idx::zero(&mut frame[0x20..0x24]);
             let sum = message_checksum(&frame[..total.div_ceil(8) * 8]);
-            frame[0x20..0x24].copy_from_slice(&sum.to_le_bytes());
+            idx::put_u32(&mut frame, 0x20, sum);
         }
         let staged_len = staged_pages * MSG_PAGE_BYTES;
         *msgq_head = gsp_transport::write_ring_pages(
@@ -5083,29 +5084,30 @@ mod tests {
     }
 
     fn sequencer_payload_with_residual_write(target: u32, value: u32) -> (Vec<u8>, Vec<u8>) {
+        use nv_rs_core::le::idx;
         let mut payload = vec![0x11; 0x1000 - RPC_HEADER_BYTES];
-        payload[..4].copy_from_slice(&1000u32.to_le_bytes());
-        payload[4..8].copy_from_slice(&997u32.to_le_bytes());
+        idx::put_u32(&mut payload, 0, 1000);
+        idx::put_u32(&mut payload, 4, 997);
         let mut word = 0usize;
         for _ in 0..330 {
             let at = 0x28 + word * 4;
-            payload[at..at + 4]
-                .copy_from_slice(&nv_rs_core::gpu::gsp_sequencer::opcode::REG_WRITE.to_le_bytes());
-            payload[at + 4..at + 12].fill(0);
+            idx::put_u32(&mut payload, at, nv_rs_core::gpu::gsp_sequencer::opcode::REG_WRITE);
+            idx::zero(&mut payload[at + 4..at + 12]);
             word += 3;
         }
         let at = 0x28 + word * 4;
-        payload[at..at + 4]
-            .copy_from_slice(&nv_rs_core::gpu::gsp_sequencer::opcode::REG_MODIFY.to_le_bytes());
-        payload[at + 4..at + 16].fill(0);
+        idx::put_u32(&mut payload, at, nv_rs_core::gpu::gsp_sequencer::opcode::REG_MODIFY);
+        idx::zero(&mut payload[at + 4..at + 16]);
         word += 4;
         assert_eq!(word, 994);
         let mut residual = vec![0u8; 48];
-        residual[..4].copy_from_slice(&nv_rs_core::gpu::gsp_sequencer::opcode::REG_WRITE.to_le_bytes());
-        residual[4..8].copy_from_slice(&target.to_le_bytes());
-        residual[8..12].copy_from_slice(&value.to_le_bytes());
-        payload[0x1000 - MSG_ELEM_HEADER_BYTES - RPC_HEADER_BYTES..][..residual.len()]
-            .copy_from_slice(&residual);
+        idx::put_u32(&mut residual, 0, nv_rs_core::gpu::gsp_sequencer::opcode::REG_WRITE);
+        idx::put_u32(&mut residual, 4, target);
+        idx::put_u32(&mut residual, 8, value);
+        idx::copy(
+            &mut payload[0x1000 - MSG_ELEM_HEADER_BYTES - RPC_HEADER_BYTES..][..residual.len()],
+            &residual,
+        );
         (payload, residual)
     }
 
@@ -5121,8 +5123,10 @@ mod tests {
         let target = 0x0011_0100;
         let (payload, residual) = sequencer_payload_with_residual_write(target, 0xDEAD_BEEF);
         let mut previous = vec![0x22; payload.len()];
-        previous[0x1000 - MSG_ELEM_HEADER_BYTES - RPC_HEADER_BYTES..]
-            .copy_from_slice(&residual);
+        nv_rs_core::le::idx::copy(
+            &mut previous[0x1000 - MSG_ELEM_HEADER_BYTES - RPC_HEADER_BYTES..],
+            &residual,
+        );
         push_legacy_element(&mut host, &mut msgq, &mut head, 0, 0x1003, 0, &previous, 2);
         push_legacy_element(
             &mut host,
@@ -5166,10 +5170,17 @@ mod tests {
         let mut rx = [0xEE; 0x1000 - RPC_HEADER_BYTES];
         let mut head = 0;
         let mut previous = vec![0x22; rx.len()];
-        previous[0x1000 - MSG_ELEM_HEADER_BYTES - RPC_HEADER_BYTES..].fill(0xA7);
+        let residual = [0xA7; 48];
+        nv_rs_core::le::idx::copy(
+            &mut previous[0x1000 - MSG_ELEM_HEADER_BYTES - RPC_HEADER_BYTES..],
+            &residual,
+        );
         push_legacy_element(&mut host, &mut msgq, &mut head, 0, 0x1003, 1, &previous, 2);
         let mut payload = vec![0x55; rx.len()];
-        payload[0x1000 - MSG_ELEM_HEADER_BYTES - RPC_HEADER_BYTES..].fill(0xA7);
+        nv_rs_core::le::idx::copy(
+            &mut payload[0x1000 - MSG_ELEM_HEADER_BYTES - RPC_HEADER_BYTES..],
+            &residual,
+        );
         push_legacy_element(
             &mut host,
             &mut msgq,

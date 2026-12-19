@@ -34,7 +34,8 @@ pub struct ReceivedRpc<'a> {
     pub seq: u32,
     pub rpc: RpcHeader,
     pub payload: &'a [u8],
-    /// Payload length declared by the RPC header, before applying the element boundary.
+    /// Stock's returned payload length before applying the element boundary; retained for transport
+    /// assertions and diagnostics, and not used by consumers as a slice bound.
     pub declared_payload_len: usize,
 }
 /// `NV_PGSP_FALCON_MAILBOX0` BAR0 boot handoff register (low 32 bits of WPR2/LIBOS metadata DMA).
@@ -226,9 +227,9 @@ pub fn send_rpc(
 const MSGQ_STAGING_BYTES: usize = MSG_ELEM_MAX_BYTES;
 
 /// Reads and verifies the next status element from `msgq_ring` into `scratch`, as stock
-/// `GspMsgQueueReceiveStatus` (`_nv000342rm`) does, and returns `Some((seq_num, RpcHeader, payload_len))`
-/// with the payload in `scratch[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES .. MSG_ELEM_HEADER_BYTES + rpc.length]`,
-/// or `None` when the queue is empty.
+/// `GspMsgQueueReceiveStatus` (`_nv000342rm`) does, and returns a [`ReceivedRpc`] containing the RPC,
+/// its payload bounded to bytes staged from this element, and `declared_payload_len` as stock's
+/// returned length (which consumers do not use as a bound), or `None` when the queue is empty.
 ///
 /// Each read copies the element's pages (`elemCount`, +0x28, counts them; a count of 0 reads the first page
 /// only); a page not yet queued fails that read with `NV_ERR_NOT_READY` (`0x55`, message_queue_cpu.c:636-645).
@@ -768,7 +769,11 @@ pub fn recv_rpc_reassembled(
     out_payload: &mut [u8],
 ) -> Result<(NvStatus, usize), NvStatus> {
     let mut asm = ContinuationAssembler::new(expected_func, start_seq, out_payload.len());
-    while !asm.is_complete() {
+    // A malformed non-empty stream must not keep this test helper looping indefinitely.
+    for _ in 0..64 {
+        if asm.is_complete() {
+            return Ok((asm.primary_status(), asm.received_bytes()));
+        }
         let Some(received) = recv_rpc(io, indices, queue_id, msgq_ring, scratch)? else {
             return Err(status::TIMEOUT);
         };
@@ -779,7 +784,7 @@ pub fn recv_rpc_reassembled(
         asm.push(&rpc, received.payload, out_payload)
             .map_err(|_| status::INVALID_DATA)?;
     }
-    Ok((asm.primary_status(), asm.received_bytes()))
+    Err(status::TIMEOUT)
 }
 
 /// Result of [`wait_for_rm_init_done`] (`_nv041450rm`).
@@ -1469,7 +1474,7 @@ mod tests {
     use crate::gpu::gsp_rpc::{func, RmControlHeader, RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES};
     use crate::gpu::gsp_sequencer::opcode;
     extern crate std;
-    use std::{collections::BTreeMap, vec, vec::Vec};
+    use std::{collections::BTreeMap, vec};
 
     struct MockGspBar0 {
         regs: BTreeMap<u32, u32>,
@@ -1761,16 +1766,16 @@ mod tests {
         let mut head = 0;
 
         let mut seq_payload = vec![0u8; 0x1000 - RPC_HEADER_BYTES];
-        seq_payload[..4].copy_from_slice(&1000u32.to_le_bytes());
-        seq_payload[4..8].copy_from_slice(&997u32.to_le_bytes());
+        crate::le::idx::put_u32(&mut seq_payload, 0, 1000);
+        crate::le::idx::put_u32(&mut seq_payload, 4, 997);
         let mut word = 0usize;
         for _ in 0..330 {
             let at = 0x28 + word * 4;
-            seq_payload[at..at + 4].copy_from_slice(&opcode::REG_WRITE.to_le_bytes());
+            crate::le::idx::put_u32(&mut seq_payload, at, opcode::REG_WRITE);
             word += 3;
         }
         let at = 0x28 + word * 4;
-        seq_payload[at..at + 4].copy_from_slice(&opcode::REG_MODIFY.to_le_bytes());
+        crate::le::idx::put_u32(&mut seq_payload, at, opcode::REG_MODIFY);
         word += 4;
         assert_eq!(word, 994);
         let stale_cmd = [
@@ -1787,25 +1792,33 @@ mod tests {
             0,
             0,
         ];
-        let stale_bytes: Vec<u8> = stale_cmd.into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut stale_bytes = vec![0u8; stale_cmd.len() * 4];
+        for (index, word) in stale_cmd.into_iter().enumerate() {
+            crate::le::idx::put_u32(&mut stale_bytes, index * 4, word);
+        }
 
         let mut previous = vec![0x11; seq_payload.len()];
         let suffix_start = MSG_PAGE_BYTES - (MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES);
-        previous[suffix_start..suffix_start + stale_bytes.len()].copy_from_slice(&stale_bytes);
+        crate::le::idx::copy(
+            &mut previous[suffix_start..suffix_start + stale_bytes.len()],
+            &stale_bytes,
+        );
         push_gsp_to_cpu(
             &mut io, &mut msgq, RING_PAGES, &mut head, 0, 0x1003, 0, &previous,
         );
 
         let residual_payload_start = MSG_PAGE_BYTES - (MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES);
-        seq_payload[residual_payload_start..residual_payload_start + stale_bytes.len()]
-            .copy_from_slice(&stale_bytes);
+        crate::le::idx::copy(
+            &mut seq_payload[residual_payload_start..residual_payload_start + stale_bytes.len()],
+            &stale_bytes,
+        );
         let rpc = RpcHeader::request(event::GSP_RUN_CPU_SEQUENCER, seq_payload.len() as u32, 1, 0);
         let mut frame = vec![0u8; 2 * MSG_PAGE_BYTES];
         let (total, _) = pack_message(&mut frame, 1, &rpc, &seq_payload).unwrap();
-        frame[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
-        frame[0x20..0x24].fill(0);
+        crate::le::idx::put_u32(&mut frame, 0x28, 1);
+        crate::le::idx::zero(&mut frame[0x20..0x24]);
         let sum = message_checksum(&frame[..total.div_ceil(8) * 8]);
-        frame[0x20..0x24].copy_from_slice(&sum.to_le_bytes());
+        crate::le::idx::put_u32(&mut frame, 0x20, sum);
         head = write_ring_pages(&mut msgq, RING_PAGES, head, &frame[..MSG_PAGE_BYTES]).unwrap();
         io.regs.insert(msgq_head_reg(0).unwrap(), head);
 

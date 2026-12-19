@@ -66,8 +66,9 @@ pub struct LegacyGsp {
     pub refreshes: u32,
     /// Number of reads of the status queue's producer index (`NV_PGSP_QUEUE_TAIL(0)`).
     pub head_reads: u32,
-    /// `(read, head)`: from that producer-index read (1-based) on, `msg_head` is `head` (pages the model
-    /// wrote with `msg_head` set back, published late).
+    /// `(read, head)`: on the first producer-index read (1-based) at or after `read`, `msg_head` is
+    /// set to `head`; the adjustment is consumed on that read (pages written with the head set back,
+    /// published late).
     pub late_head: Option<(u32, u32)>,
     /// `(refresh, offset, byte)`: on that refresh (1-based), store `byte` at `offset` of the status ring.
     pub repair_on_refresh: Option<(u32, usize, u8)>,

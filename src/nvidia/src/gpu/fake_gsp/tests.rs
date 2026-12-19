@@ -192,13 +192,14 @@ fn legacy_ring_recv_checks_element_sequence() {
 /// Rewrites the element's checksum so the XOR over its first `covered` bytes (whole 8-byte words) is
 /// zero again after a header field was changed.
 fn reseal(frame: &mut [u8], covered: usize) {
-    frame[0x20..0x24].fill(0);
+    crate::le::idx::zero(&mut frame[0x20..0x24]);
     let sum = message_checksum(&frame[..covered.div_ceil(8) * 8]);
-    frame[0x20..0x24].copy_from_slice(&sum.to_le_bytes());
+    crate::le::idx::put_u32(frame, 0x20, sum);
 }
 
 #[test]
 fn legacy_reply_assembly_does_not_complete_from_residual_staging_bytes() {
+    use crate::le::idx;
     const PAGES: u32 = 8;
     let mut gsp = LegacyGsp::new(PAGES);
     let mut idx = RingIndices::new(PAGES);
@@ -207,17 +208,18 @@ fn legacy_reply_assembly_does_not_complete_from_residual_staging_bytes() {
 
     // The previous two-page element leaves a known suffix in scratch's second page.
     let mut previous = vec![0x11; 0x1000 - RPC_HEADER_BYTES];
-    previous[0x1000 - RPC_HEADER_BYTES - 48..].fill(0xA7);
+    let residual = [0xA7; 48];
+    idx::copy(&mut previous[0x1000 - RPC_HEADER_BYTES - 48..], &residual);
     let prev_rpc = legacy_rpc(0x1003, 10, &previous);
     gsp.reply_numbered(&mut msgq, 0, &prev_rpc, &previous);
 
     // This one-page element declares 4064 payload bytes; only 4016 came from this element.
     let mut payload = vec![0x55; 0x1000 - RPC_HEADER_BYTES];
-    payload[0x1000 - RPC_HEADER_BYTES - 48..].fill(0xA7);
+    idx::copy(&mut payload[0x1000 - RPC_HEADER_BYTES - 48..], &residual);
     let rpc = legacy_rpc(func::GSP_RM_CONTROL, 10, &payload);
     let mut frame = vec![0u8; 2 * MSG_PAGE_BYTES];
     let (total, _) = pack_message(&mut frame, 1, &rpc, &payload).unwrap();
-    frame[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
+    idx::put_u32(&mut frame, 0x28, 1);
     reseal(&mut frame, total);
     gsp.write_raw(&mut msgq, &frame[..MSG_PAGE_BYTES]);
 
@@ -292,7 +294,7 @@ fn legacy_ring_element_count_past_queued_pages() {
     let mut frame = vec![0u8; 4 * MSG_PAGE_BYTES];
     let rpc = legacy_rpc(func::GSP_RM_CONTROL, 0, &[3; 16]);
     let (total, _) = pack_message(&mut frame, 0, &rpc, &[3; 16]).unwrap();
-    frame[0x28..0x2c].copy_from_slice(&3u32.to_le_bytes());
+    crate::le::idx::put_u32(&mut frame, 0x28, 3);
 
     // The pages never come: 0xffff, nothing consumed, and the next receive sees the same element.
     let mut gsp = LegacyGsp::new(PAGES);
@@ -367,7 +369,7 @@ fn legacy_ring_element_count_zero_is_never_consumed() {
     let mut frame = vec![0u8; MSG_PAGE_BYTES];
     let rpc = legacy_rpc(func::GSP_RM_CONTROL, 0, &[4; 16]);
     let (total, _) = pack_message(&mut frame, 0, &rpc, &[4; 16]).unwrap();
-    frame[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+    crate::le::idx::put_u32(&mut frame, 0x28, 0);
     reseal(&mut frame, total);
     gsp.write_raw(&mut msgq, &frame[..total]);
     let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
@@ -431,8 +433,7 @@ fn legacy_ring_rpc_length_out_of_range() {
     let (total, _) = pack_message(&mut frame, 0, &rpc, &[6; 16]).unwrap();
     let with_length = |length: u32| {
         let mut f = frame.clone();
-        f[MSG_ELEM_HEADER_BYTES + 8..MSG_ELEM_HEADER_BYTES + 12]
-            .copy_from_slice(&length.to_le_bytes());
+        crate::le::idx::put_u32(&mut f, MSG_ELEM_HEADER_BYTES + 8, length);
         f
     };
 
@@ -475,7 +476,7 @@ fn legacy_ring_rpc_length_out_of_range() {
     reseal(&mut long, MSG_ELEM_HEADER_BYTES + 0x1800);
     let mut gsp = LegacyGsp::new(PAGES);
     let mut idx = RingIndices::new(PAGES);
-    scratch.fill(0);
+    crate::le::idx::zero(&mut scratch);
     gsp.write_raw(&mut msgq, &long[..total]);
     let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
         .unwrap()
