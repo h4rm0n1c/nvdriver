@@ -28,25 +28,22 @@ are deliberately outside this change.
 in `adapter_start.rs`. The worker holds `nv_rs_rm_api_lock`. Firmware acquisition runs without
 the RMAPI node lock; this matches upstream's existing facts/PROM/BAR/ACPI/PBL phase. The slot
 helper takes the node lock to check for a cached entry, drops it while reading into private
-storage, then takes it once to validate that the GPU facts row is still present, copy a complete
-record into a stable slot, and publish `facts.gp100_inforom`. The node-lock order is API lock then node lock.
+storage, then takes it once to validate the row and PCI function, copy a complete record into a
+stable slot, and publish `facts.gp100_inforom`. The node-lock order is API lock then node lock.
 RM control dispatch borrows `GpuFacts.gp100_inforom` under the node lock, so it cannot observe
 the record while that locked copy/publication is in progress.
 
 `nv_rs_rmapi_node_gpu_remove` in `kernel-open/nvidia/rmapi_node.c` removes facts under the node
 lock, unlocks to drain outstanding work and stop/join the runtime owner, then reacquires the
-node lock to call `nv_rs_rmapi_gpu_inforom_remove`. Slot retirement is keyed by `gpu_id` and
-follows worker quiescence. Normal runtime stop/resume is not removal and keeps the successful
-slot. A failed first read claims no slot, so a later activation can retry. A different admitted
-PCI function at the same slot can alias this ID in the source model; without a function-scoped
-owner, its activation can reuse the old function's InfoROM slot before old removal retires it.
-No board with this topology is established.
+node lock to call `nv_rs_rmapi_gpu_inforom_remove`. The call passes the PCI function; the Rust
+owner pair is `(gpu_id, function)` because `gpu_id` omits the function. Slot retirement follows
+worker quiescence and rechecks that pair. Normal runtime stop/resume is not removal and keeps
+the successful slot. A failed first read claims no slot, so a later activation can retry.
 Same-function replacement cannot register until the PCI driver's old `.remove` returns and
 joins its worker (`linux-source-6.12/drivers/base/dd.c:1293-1295,1316-1325,1367-1376` and
 `linux-source-6.12/drivers/pci/pci-driver.c:469-488`; this is a source-based serialization
-argument, not a host test). A different admitted function at the same slot can alias the ID
-(`kernel-open/nvidia/pci_driver.c:148-171`); the owner key needed to isolate that InfoROM case
-is a separate follow-up.
+argument, not a host test). A different admitted PCI function at the same slot can alias the
+ID in code; no such board topology is established (`kernel-open/nvidia/pci_driver.c:148-171`).
 
 The firmware/facts phase, BIOS triple, power limits, PBL ledger and cache handling retain
 upstream master behavior and ordering. The PBL retired-page step follows the InfoROM slot

@@ -2851,7 +2851,8 @@ static mut GP100_INFOROM_READ_SCRATCH: nv_rs_core::gpu::gp100_inforom::Gp100Info
     nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY;
 
 /// Pascal InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
-/// its GPU ID (`gpu_id == 0` means free). Kept out
+/// the `(gpu_id, PCI function)` pair in the parallel owner tables (`gpu_id == 0` means free).
+/// The function distinguishes admitted functions whose PCI-derived GPU ids alias. Kept out
 /// of `GpuFacts` itself, which only holds a reference, so the 300-byte object is not copied
 /// with the facts. A failed first mount claims no slot; a published mount stays cached across
 /// runtime activations and is released after GPU removal has stopped its runtime worker.
@@ -2862,39 +2863,67 @@ static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_I
     [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY; GP100_INFOROM_SLOTS];
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut GP100_INFOROM_FUNCTION: [u8; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
 
-/// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under
+/// The InfoROM slot of `(gpu_id, function)`: its own, else a free one (claimed). Runs under
 /// the node lock (activation also holds the RM API lock).
 ///
 /// # Safety
 /// The caller holds the RMAPI node lock.
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
+unsafe fn gp100_inforom_slot(gpu_id: u32, function: u8) -> Option<usize> {
     if gpu_id == 0 {
         return None;
     }
+    // SAFETY: the node lock protects the function identity paired with every slot owner.
+    let functions = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_FUNCTION) };
+    // SAFETY: the node lock protects both owner tables.
+    if let Some(slot) = unsafe { gp100_inforom_owned_slot(gpu_id, function) } {
+        return Some(slot);
+    }
     // SAFETY: caller holds the node lock, which protects the owner table.
     let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
-    let slot = owners
-        .iter()
-        .position(|&owner| owner == gpu_id)
-        .or_else(|| owners.iter().position(|&owner| owner == 0))?;
+    let slot = owners.iter().position(|&o| o == 0)?;
     owners[slot] = gpu_id;
+    functions[slot] = function;
     Some(slot)
 }
 
-/// Returns the slot already owned by `gpu_id`, without claiming a free one.
+/// Returns the slot already owned by `gpu_id`, without claiming a free slot.
 ///
 /// # Safety
 /// The caller holds the RMAPI node lock.
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn gp100_inforom_owned_slot(gpu_id: u32) -> Option<usize> {
+unsafe fn gp100_inforom_owned_slot(gpu_id: u32, function: u8) -> Option<usize> {
     if gpu_id == 0 {
         return None;
     }
-    // SAFETY: callers hold the node lock while inspecting the owner table.
+    // SAFETY: callers hold the node lock while inspecting the shared owner table.
     let owners = unsafe { &*ptr::addr_of!(GP100_INFOROM_OWNER) };
-    owners.iter().position(|&owner| owner == gpu_id)
+    // SAFETY: the same node lock protects the parallel function table.
+    let functions = unsafe { &*ptr::addr_of!(GP100_INFOROM_FUNCTION) };
+    owners
+        .iter()
+        .zip(functions.iter())
+        .position(|(&owner, &owner_function)| owner == gpu_id && owner_function == function)
+}
+
+/// Registered PCI function for a GPU id, from the same probe record that created its facts row.
+#[cfg(not(nv_rs_edu_guest))]
+fn gp100_inforom_pci_function(node: &Node, gpu_id: u32) -> Option<u8> {
+    use nv_rs_core::inventory::CardInventory;
+
+    let mut index = 0;
+    while index < node.gpus.registered_count() {
+        if let Some(card) = node.gpus.card(index)
+            && card.info.gpu_id == gpu_id
+        {
+            return Some(card.info.pci_info.function);
+        }
+        index += 1;
+    }
+    None
 }
 
 /// Copies every semantic field without copying the padded aggregate as bytes.
@@ -2957,17 +2986,21 @@ fn copy_gp100_inforom(
 /// # Safety
 /// The caller holds the node lock and has unpublished facts and joined the worker if retiring.
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
-    // SAFETY: callers hold the node lock, which serializes owner updates and ensures no
-    // control reader can borrow this slot during clearing.
+unsafe fn gp100_inforom_release_slot(gpu_id: u32, function: u8, slot: usize) {
+    // SAFETY: callers hold the node lock, which serializes activation and removal updates to
+    // the owner table and ensures no control reader can borrow this slot during clearing.
     let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
-    if owners.get(slot) == Some(&gpu_id) {
+    // SAFETY: the same node lock protects the function identity paired with each owner.
+    let functions = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_FUNCTION) };
+    if owners.get(slot) == Some(&gpu_id) && functions.get(slot) == Some(&function) {
         owners[slot] = 0;
+        functions[slot] = 0;
         // SAFETY: same node lock; the slot was owned by this GPU id and its publication is no
         // longer reachable, so no control reader can refer to it during clearing.
         unsafe { (&mut *ptr::addr_of_mut!(GP100_INFOROM))[slot].clear() };
     }
 }
+
 /// Reads privately and publishes a Pascal InfoROM in the shared slot during activation.
 /// No borrow into `node_ptr` crosses the reader call. The caller holds the RM API lock.
 ///
@@ -2977,11 +3010,12 @@ unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
 unsafe fn activate_gp100_inforom(
     node_ptr: *mut Node,
     gpu_id: u32,
+    expected_function: u8,
     is_p100: bool,
     mut read_p100: impl FnMut(&mut nv_rs_core::gpu::gp100_inforom::Gp100InfoRom) -> bool,
     mut read_ri: impl FnMut(&mut nv_rs_core::gpu::gp100_inforom::Gp100InfoRom) -> bool,
 ) -> bool {
-    {
+    let function = {
         // SAFETY: the activation worker owns the RM API lock and `node_ptr` remains valid until
         // removal joins it; taking the node lock excludes row removal and control readers here.
         let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
@@ -2992,8 +3026,12 @@ unsafe fn activate_gp100_inforom(
         if node.gpus.facts(gpu_id).is_none() {
             return false;
         }
+        if gp100_inforom_pci_function(node, gpu_id) != Some(expected_function) {
+            return false;
+        }
+        let function = expected_function;
         // SAFETY: the node lock protects both the slot owner table and slot bytes.
-        let cached_slot = if let Some(slot) = unsafe { gp100_inforom_owned_slot(gpu_id) }
+        let cached_slot = if let Some(slot) = unsafe { gp100_inforom_owned_slot(gpu_id, function) }
         {
             // SAFETY: the node lock protects slot bytes from publication and retirement.
             let slot_found = unsafe { (&*ptr::addr_of!(GP100_INFOROM))[slot].found };
@@ -3011,7 +3049,8 @@ unsafe fn activate_gp100_inforom(
             facts.gp100_inforom = Some(ir);
             return true;
         }
-    }
+        function
+    };
 
     // SAFETY: activation holds the RM API lock, which serializes this staging record; it is
     // private to the in-progress read and is not referenced by any facts row.
@@ -3033,11 +3072,14 @@ unsafe fn activate_gp100_inforom(
     let Some(node) = (unsafe { node_ptr.as_mut() }) else {
         return false;
     };
+    if gp100_inforom_pci_function(node, gpu_id) != Some(function) {
+        return false;
+    }
     let Some(facts) = node.gpus.facts_mut(gpu_id) else {
         return false;
     };
     // SAFETY: the node lock protects the owner table; claim only after successful private read.
-    let Some(slot) = (unsafe { gp100_inforom_slot(gpu_id) }) else {
+    let Some(slot) = (unsafe { gp100_inforom_slot(gpu_id, function) }) else {
         return false;
     };
     // SAFETY: `slot` is now owned by `gpu_id` and the node lock excludes readers during copy.
@@ -3056,15 +3098,15 @@ unsafe fn activate_gp100_inforom(
 /// the device's runtime worker before calling this function.
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_gpu_inforom_remove(gpu_id: u32) {
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_inforom_remove(gpu_id: u32, function: u8) {
     if gpu_id == 0 {
         return;
     }
     // SAFETY: caller holds the node lock, so owner and function tables remain stable.
-    if let Some(slot) = unsafe { gp100_inforom_owned_slot(gpu_id) } {
+    if let Some(slot) = unsafe { gp100_inforom_owned_slot(gpu_id, function) } {
         // SAFETY: facts were unpublished and the runtime worker joined before this entrypoint;
         // the node lock excludes every control reader while the slot is cleared.
-        unsafe { gp100_inforom_release_slot(gpu_id, slot) };
+        unsafe { gp100_inforom_release_slot(gpu_id, function, slot) };
     }
 }
 
@@ -3891,6 +3933,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+            fn nv_rs_pci_bdf(
+                pci: *mut core::ffi::c_void,
+                domain: *mut u16,
+                bus: *mut u8,
+                dev: *mut u8,
+                function: *mut u8,
+            ) -> bool;
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -4144,23 +4193,34 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 let pci_device_id = facts.pci_device_id;
                 let probe_boot0 = facts.boot0;
                 let is_p100 = facts.is_gp100() && pci_device_id >> 16 == 0x15f8;
-                inforom_seed = Some((
-                    architecture,
-                    implementation,
-                    pci_device_id,
-                    probe_boot0,
-                    is_p100,
-                ));
+                let mut domain = 0u16;
+                let mut bus = 0u8;
+                let mut dev = 0u8;
+                let mut function = 0u8;
+                if nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut function)
+                    && ((u32::from(domain) << 16) | (u32::from(bus) << 8) | u32::from(dev))
+                        == gpu_id
+                {
+                    inforom_seed = Some((
+                        architecture,
+                        implementation,
+                        pci_device_id,
+                        probe_boot0,
+                        is_p100,
+                        function,
+                    ));
+                }
             }
         }
-        if let Some((architecture, implementation, pci_device_id, probe_boot0, is_p100)) =
+        if let Some((architecture, implementation, pci_device_id, probe_boot0, is_p100, function)) =
             inforom_seed
         {
             // Only the private InfoROM read is outside the node lock. The production slot
-            // helper rechecks the facts row before publishing its copy.
+            // helper rechecks the facts row and PCI function before publishing its copy.
             activate_gp100_inforom(
                 node,
                 gpu_id,
+                function,
                 is_p100,
                 |ir| {
                     // This Dell VBIOS has no RI record, so retain the established P100 scan.
@@ -6795,8 +6855,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_vbios_version(
 /// Registers a test GPU at `bus` (slot 0) and returns its id.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 fn add_test_gpu(node: *mut Node, bus: u8, device: u16, boot0: u32) -> u32 {
-    let function = 0;
+    add_test_gpu_with_function(node, bus, device, boot0, 0)
+}
 
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+fn add_test_gpu_with_function(
+    node: *mut Node,
+    bus: u8,
+    device: u16,
+    boot0: u32,
+    function: u8,
+) -> u32 {
     let gpu = RmapiGpu {
         domain: 0,
         bus,
@@ -10412,10 +10481,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 mod gp100_inforom_lifetime_tests {
     use super::{
-        activate_gp100_inforom, add_test_gpu, lock_test_engine_pool,
+        activate_gp100_inforom, add_test_gpu, add_test_gpu_with_function, lock_test_engine_pool,
         nv_rs_rmapi_gpu_inforom_remove, nv_rs_rmapi_gpu_remove, test_node_lock_held,
         test_after_next_node_lock, test_rmapi_node, RmapiNodeLockGuard, GP100_INFOROM,
-        GP100_INFOROM_OWNER,
+        GP100_INFOROM_FUNCTION, GP100_INFOROM_OWNER,
     };
     use core::{cell::Cell, ptr};
     use nv_rs_core::gpu::gp100_inforom::Gp100InfoRom;
@@ -10479,8 +10548,7 @@ mod gp100_inforom_lifetime_tests {
 
         // SAFETY: the test owns the node and serializes its test-global slot pool.
         unsafe {
-            assert!(activate_gp100_inforom(test_node.node, gpu_id,
-                false, |_| panic!("wrong P100 reader"), |private| {
+            assert!(activate_gp100_inforom(test_node.node, gpu_id, 0, false, |_| panic!("wrong P100 reader"), |private| {
                 reads.set(reads.get() + 1);
                 *private = source;
                 assert!(!test_node_lock_held(), "reader ran under node lock");
@@ -10504,8 +10572,7 @@ mod gp100_inforom_lifetime_tests {
             assert_eq!(published.version_count, source.versions.len() as u8);
             let first = published as *const Gp100InfoRom;
             drop(_node_guard);
-            assert!(activate_gp100_inforom(test_node.node, gpu_id,
-                false, |_| panic!("wrong P100 reader"), |_| {
+            assert!(activate_gp100_inforom(test_node.node, gpu_id, 0, false, |_| panic!("wrong P100 reader"), |_| {
                 panic!("cached activation must not call the reader")
             }));
             let _node_guard = RmapiNodeLockGuard::acquire();
@@ -10522,8 +10589,7 @@ mod gp100_inforom_lifetime_tests {
         let reads = Cell::new(0);
         // SAFETY: the test owns the node and serializes its test-global slot pool.
         unsafe {
-            assert!(!activate_gp100_inforom(test_node.node, gpu_id,
-                false, |_| panic!("wrong P100 reader"), |private| {
+            assert!(!activate_gp100_inforom(test_node.node, gpu_id, 0, false, |_| panic!("wrong P100 reader"), |private| {
                 reads.set(reads.get() + 1);
                 private.clear();
                 false
@@ -10531,8 +10597,11 @@ mod gp100_inforom_lifetime_tests {
             assert_eq!(reads.get(), 1);
             assert!(facts_ptr(test_node.node, gpu_id).is_none());
             assert!(!(&*ptr::addr_of!(GP100_INFOROM_OWNER)).contains(&gpu_id));
-            assert!(activate_gp100_inforom(test_node.node, gpu_id,
-                false, |_| panic!("wrong P100 reader"), |private| {
+            assert!(!(&*ptr::addr_of!(GP100_INFOROM_OWNER))
+                .iter()
+                .zip((&*ptr::addr_of!(GP100_INFOROM_FUNCTION)).iter())
+                .any(|(&owner, &function)| owner == gpu_id && function == 0));
+            assert!(activate_gp100_inforom(test_node.node, gpu_id, 0, false, |_| panic!("wrong P100 reader"), |private| {
                 reads.set(reads.get() + 1);
                 private.found = true;
                 private.area = 0x8000;
@@ -10541,7 +10610,7 @@ mod gp100_inforom_lifetime_tests {
             assert_eq!(reads.get(), 2);
             assert_eq!((*facts_ptr(test_node.node, gpu_id).unwrap()).area, 0x8000);
             let _node_guard = RmapiNodeLockGuard::acquire();
-            nv_rs_rmapi_gpu_inforom_remove(gpu_id);
+            nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
         }
     }
 
@@ -10554,8 +10623,7 @@ mod gp100_inforom_lifetime_tests {
             let removed = Cell::new(false);
             // SAFETY: this test owns the node and the reader removes only its own test row.
             unsafe {
-                assert!(!activate_gp100_inforom(test_node.node, gpu_id,
-                false, |_| panic!("wrong P100 reader"), |private| {
+                assert!(!activate_gp100_inforom(test_node.node, gpu_id, 0, false, |_| panic!("wrong P100 reader"), |private| {
                     private.found = true;
                     let _node_guard = RmapiNodeLockGuard::acquire();
                     assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, bus, 0), 0);
@@ -10574,14 +10642,121 @@ mod gp100_inforom_lifetime_tests {
     }
 
     #[test]
+    fn different_function_reusing_gpu_id_cannot_receive_old_read() {
+        let _pool = lock_test_engine_pool();
+        let test_node = test_rmapi_node();
+        let gpu_id = add_test_gpu_with_function(test_node.node, 0x55, 0x1b06, 0x1300_00a2, 0);
+        // SAFETY: this test owns the node and serializes its test-global slot pool.
+        unsafe {
+            assert!(!activate_gp100_inforom(test_node.node, gpu_id, 0, false, |_| panic!("wrong P100 reader"), |private| {
+                private.found = true;
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x55, 0), 0);
+                assert_eq!(add_test_gpu_with_function(test_node.node, 0x55, 0x1b06, 0x1300_00a2, 1), gpu_id);
+                true
+            }));
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            assert!(facts_ptr(test_node.node, gpu_id).is_none());
+            assert!(!(&*ptr::addr_of!(GP100_INFOROM_OWNER)).contains(&gpu_id));
+        }
+    }
+
+    #[test]
+    fn different_function_replacement_gets_fresh_slot_and_survives_old_retirement() {
+        let _pool = lock_test_engine_pool();
+        let test_node = test_rmapi_node();
+        let gpu_id = add_test_gpu_with_function(test_node.node, 0x5a, 0x1b06, 0x1300_00a2, 0);
+        // SAFETY: the test owns the node and serializes the synthetic activation/removal sequence.
+        unsafe {
+            assert!(activate_gp100_inforom(
+                test_node.node,
+                gpu_id,
+                0,
+                false,
+                |_| false,
+                |private| {
+                    private.found = true;
+                    private.area = 0x1234;
+                    true
+                },
+            ));
+            {
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x5a, 0), 0);
+                assert_eq!(
+                    add_test_gpu_with_function(test_node.node, 0x5a, 0x1b06, 0x1300_00a2, 1),
+                    gpu_id
+                );
+            }
+
+            let reads = Cell::new(0);
+            assert!(activate_gp100_inforom(
+                test_node.node,
+                gpu_id,
+                1,
+                false,
+                |_| false,
+                |private| {
+                    reads.set(reads.get() + 1);
+                    private.found = true;
+                    private.area = 0x5678;
+                    true
+                },
+            ));
+            assert_eq!(
+                reads.get(),
+                1,
+                "function-1 replacement must not reuse function-0's cached record"
+            );
+
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            let replacement = &*facts_ptr(test_node.node, gpu_id).unwrap();
+            assert_eq!(replacement.area, 0x5678);
+            let replacement_slot = (&*ptr::addr_of!(GP100_INFOROM_OWNER))
+                .iter()
+                .zip((&*ptr::addr_of!(GP100_INFOROM_FUNCTION)).iter())
+                .position(|(&owner, &function)| owner == gpu_id && function == 1)
+                .unwrap();
+            nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
+            assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[replacement_slot], gpu_id);
+            assert_eq!((&*ptr::addr_of!(GP100_INFOROM_FUNCTION))[replacement_slot], 1);
+            assert_eq!((*facts_ptr(test_node.node, gpu_id).unwrap()).area, 0x5678);
+            assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x5a, 0), 0);
+            nv_rs_rmapi_gpu_inforom_remove(gpu_id, 1);
+            assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[replacement_slot], 0);
+        }
+    }
+
+    #[test]
+    fn replacement_before_slot_check_never_reads_for_the_new_function() {
+        let _pool = lock_test_engine_pool();
+        let test_node = test_rmapi_node();
+        let gpu_id = add_test_gpu_with_function(test_node.node, 0x58, 0x1b06, 0x1300_00a2, 1);
+        // Activation belongs to function 0, but function 1 already owns the aliased id.
+        // SAFETY: the test owns this node and serializes its test-global slot pool.
+        unsafe {
+            assert!(!activate_gp100_inforom(
+                test_node.node,
+                gpu_id,
+                0,
+                false,
+                |_| panic!("old activation must not run the P100 reader"),
+                |_| panic!("old activation must not read for replacement function"),
+            ));
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            assert!(facts_ptr(test_node.node, gpu_id).is_none());
+            assert!(!(&*ptr::addr_of!(GP100_INFOROM_OWNER)).contains(&gpu_id));
+        }
+    }
+
+    #[test]
     fn retirement_rechecks_owner_and_uses_the_post_join_entrypoint() {
         let _pool = lock_test_engine_pool();
         let test_node = test_rmapi_node();
         let gpu_id = add_test_gpu(test_node.node, 0x56, 0x1b06, 0x1300_00a2);
         // SAFETY: test models C's post-worker-join stage; no activation can run in this test.
         unsafe {
-            assert!(activate_gp100_inforom(test_node.node, gpu_id,
-                false, |_| panic!("wrong P100 reader"), |private| {
+            assert!(activate_gp100_inforom(test_node.node, gpu_id, 0, false, |_| panic!("wrong P100 reader"), |private| {
                 private.found = true;
                 private.area = 0x1234;
                 true
@@ -10590,7 +10765,10 @@ mod gp100_inforom_lifetime_tests {
             assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x56, 0), 0);
             let slot = (&*ptr::addr_of!(GP100_INFOROM_OWNER))
                 .iter().position(|&owner| owner == gpu_id).unwrap();
-            nv_rs_rmapi_gpu_inforom_remove(gpu_id);
+            nv_rs_rmapi_gpu_inforom_remove(gpu_id, 1);
+            assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[slot], gpu_id);
+            assert!((&*ptr::addr_of!(GP100_INFOROM))[slot].found);
+            nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
             assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[slot], 0);
             assert!(!(&*ptr::addr_of!(GP100_INFOROM))[slot].found);
         }
@@ -10606,6 +10784,7 @@ mod gp100_inforom_lifetime_tests {
             assert!(activate_gp100_inforom(
                 test_node.node,
                 gpu_id,
+                0,
                 true,
                 |private| {
                     assert!(!test_node_lock_held());
