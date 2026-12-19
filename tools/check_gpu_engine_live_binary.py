@@ -78,7 +78,9 @@ from _survey_trace_segments import (attribute_trace_segments, select_trace_segme
                                     comparison_segments,
                                     target_not_dispatched_fields,
                                     transcript_matches_digest,
-                                    transcript_snapshot)  # noqa: E402,F401
+                                    transcript_snapshot, CALLBACK_WINDOWS,
+                                    survey_stop_fields, incomplete_worker_result,
+                                    prepare_trace_comparison)  # noqa: E402,F401
 from unicorn import UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_MEM_WRITE  # noqa: E402
 from unicorn.x86_const import UC_X86_REG_RIP, UC_X86_REG_RSI, UC_X86_REG_RSP  # noqa: E402
 from rmapi_binary_emulator import ARGS, BASES, CONTINUE, EXT, STACK  # noqa: E402
@@ -499,19 +501,7 @@ LIVE = {
 # at slot 1b0 of the GPU+20e8 object; the map attributes it to Pmgr), 23, 34 (the fuse words
 # read by GPU+598 from OBJBUS InitLocked; the map attributes them to KernelGmmu), 48, 49,
 # 50 and 56.
-WINDOWS = {
-    # These execution windows split segments whose map labels disagree with the
-    # callback windows established by the live harness.
-    (OBJBUS, "PreInitLocked"): (37591, 37609),
-    (OBJACR, "PreInitLocked"): (37713, 37722),
-    (OBJMC, "InitLocked"): (48161, 48181),
-    (OBJTMR, "InitLocked"): (48182, 48184),
-    (OBJBUS, "InitLocked"): (107705, 107727),
-    (OBJMC, "Load"): (139243, 139246),
-    (KERNEL_MC, "Load"): (139247, 139248),
-    (OBJTMR, "Load"): (139250, 139259),
-    (OBJBUS, "Load"): (140573, 140587),
-}
+WINDOWS = CALLBACK_WINDOWS
 # Transcript ranges of the passes (stage_boundaries of the segment map).
 PASS_START = {"_nv031220rm": 37296, "_nv031215rm": 47967, "_nv031217rm": 138803}
 # Callees whose result is also a value they leave behind: name -> (argument index, bytes).
@@ -666,16 +656,12 @@ def trace_comparison(entry):
     stage = {"PreInitUnlocked": "PreInit", "PreInitLocked": "PreInit",
              "InitUnlocked": "Init", "InitLocked": "Init", "PreLoad": "PreLoad",
              "Load": "Load", "PostLoad": "PostLoad"}.get(slot)
-    attributions = attribute_trace_segments(segments, stage, class_name, slot, WINDOWS,
-                                            int(entry["class_id"], 16),
-                                            {(int(child["class_id"], 16)
-                                              if isinstance(child["class_id"], str)
-                                              else child["class_id"]): child["name"]
-                                             for child in SPINE["children"]})
-    matches = comparison_segments(segments, attributions)
-    attributions = [item for item in attributions
-                    if any(segment["id"] == item["segment"] for segment in matches)
-                    or item["attribution"] == "conflict"]
+    prepared = prepare_trace_comparison(
+        segments, stage, class_name, slot, int(entry["class_id"], 16), WINDOWS,
+        {(int(child["class_id"], 16) if isinstance(child["class_id"], str)
+          else child["class_id"]): child["name"] for child in SPINE["children"]})
+    attributions = prepared["segment_attribution"]
+    matches = prepared["segments"]
     transcript_hash, transcript_matches_map = transcript_binding(R.TRANSCRIPT)
     if not transcript_matches_map:
         return {"classification": "transcript_mismatch", "segments": [],
@@ -714,7 +700,12 @@ def trace_comparison(entry):
     if not matches:
         return {"classification": "no_matching_segment", "segments": [],
                 "segment_attribution": attributions,
-                "unavailable_reason": "segment map has no class-and-stage-specific segment",
+                "candidate_segments": [item["segment"] for item in attributions],
+                "unavailable_reason": ("candidate segment ranges conflict with an execution window"
+                                      if any(item["attribution"] == "conflict" for item in attributions)
+                                      else "candidate segments are map-label-only, not execution-window evidence"
+                                      if any(item["attribution"] == "label_only" for item in attributions)
+                                      else "segment map has no class-and-stage-specific segment"),
                 "emulation_reads": [[item["offset"], item["value"]]
                                     for item in entry.get("register_accesses", [])
                                     if item["op"] == "R"],
@@ -1275,18 +1266,8 @@ def survey_one(class_id, slot, stage_alone=False):
                 "read_provenance_counts": provenance_counts}
 
     target_records = [callback_record(item) for item in target_blocks]
-    result["completed"] = bool(target_records) and all(
-        record["status"] is not None for record in target_records)
-    if not target_records and "stopped" not in result:
-        last_callback = live.get("last_callback")
-        if pass_stop:
-            result["stopped"] = pass_stop
-            if last_callback is not None and last_callback["slot"] != slot:
-                result["last_callback"] = last_callback
-        else:
-            target_not_dispatched_fields(result, last_callback, slot)
-    elif not result["completed"] and "stopped" not in result:
-        result["stopped"] = "target callback did not return a status"
+    result = survey_stop_fields(result, target_records, pass_stop,
+                                live.get("last_callback"), slot)
     reads, writes, callees, ordered_writes, ordered_accesses, detailed_reads = [], [], [], [], [], []
     provenance_counts = {"transcript": 0, "transcript-fallback": 0,
                          "fixture": 0, "other": 0}
@@ -1362,15 +1343,16 @@ def survey():
                                   capture_output=True, text=True, timeout=240,
                                   pass_fds=(snapshot_fd,))
         except subprocess.TimeoutExpired:
-            return {"class_id": f"{class_id:x}", "slot": slot, "completed": False,
-                    "mode": "context",
-                    "stopped": "no end within 240 s (a wait the fixtures never satisfy)"}
+            return incomplete_worker_result(
+                class_id, slot, "timeout", "no end within 240 s; worker record not returned")
         for line in done.stdout.splitlines():
             if line.startswith("SURVEY "):
                 return json.loads(line[7:])
-        return {"class_id": f"{class_id:x}", "slot": slot, "completed": False,
-                "mode": "context",
-                "stopped": "harness: " + done.stderr.strip().splitlines()[-1][:300]}
+        return incomplete_worker_result(
+            class_id, slot, "harness_error",
+            "harness returned no SURVEY record: " +
+            (done.stderr.strip().splitlines()[-1][:300] if done.stderr.strip() else
+             f"worker exit {done.returncode}"))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(run, wanted))
@@ -1381,6 +1363,13 @@ def survey():
             require(worker_digest == snapshot_digest,
                     f"worker transcript {worker_digest} differs from snapshot {snapshot_digest}")
             verified_worker_transcripts += 1
+            entry["transcript_identity_verified"] = True
+            entry["worker_result_state"] = "returned"
+            entry["context_state"] = "returned"
+        elif entry.get("worker_result_state") is None:
+            entry["transcript_identity_verified"] = False
+            entry["worker_result_state"] = "missing_identity"
+            entry["context_state"] = "unknown"
     names = {child["class_id"]: child["name"] for child in SPINE["children"]}
     for entry in results:
         entry["class"] = names.get(int(entry["class_id"], 16))
@@ -1431,6 +1420,9 @@ def survey():
                   "a completed callback with no register access is not thereby a constant; "
                   "`stopped` names what ended the emulation (a register the transcript never "
                   "read, an open-layer symbol without a fixture, an unmapped access, a wait).",
+        "segment_attribution_policy": "execution_window means the complete map segment lies within the callback range recorded in the live harness; label_only means only the map label associates it with the callback; conflict means the segment crosses a recorded window or overlaps another callback window. Only execution_window segments supply trace_reads, trace_writes and comparisons. Map labels and same-segment membership do not extend a live window.",
+        "last_callback_policy": "last_callback is the last callback that returned before a target was not dispatched; it is context, not an established cause.",
+        "incomplete_worker_policy": "A timeout or harness failure has no returned context or verified worker transcript identity. It is incomplete and is not given a hardware comparison.",
         "read_provenance_policy": "transcript:<line> means a read matched the callback's "
                   "physical transcript window; transcript-fallback:<line> means the existing "
                   "fallback selected a transcript read outside that match (last before the "
@@ -1447,6 +1439,10 @@ def survey():
         "register_read_fixture_sources": READ_FIXTURE_SOURCES,
         "read_provenance_totals_completed": provenance_totals,
         "completion_totals": completion_totals,
+        "worker_result_totals": {"requested": len(results),
+            "returned_identity_verified": verified_worker_transcripts,
+            "timed_out": sum(entry.get("worker_result_state") == "timeout" for entry in results),
+            "harness_error": sum(entry.get("worker_result_state") == "harness_error" for entry in results)},
         "stage_order_evidence": "tools/check_gpu_engine_dispatch_binary.py identifies "
                   "_nv031220rm as PreInit, _nv031215rm as Init and _nv031217rm as Load; "
                   "the dispatcher events put those passes in that order, and the Load pass "

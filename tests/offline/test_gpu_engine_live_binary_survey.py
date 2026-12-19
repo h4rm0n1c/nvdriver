@@ -34,38 +34,61 @@ import check_gpu_engine_live_binary
                                 env=environment, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_label_disagreement_is_separated_from_window_attribution(self) -> None:
+    def test_production_windows_do_not_promote_map_segment_boundaries(self) -> None:
         segments = [
-            {"id": 20, "stage": "Init", "engine": "Pmgr InitLocked (DPAUX pads)",
-             "first_line": 48033, "last_line": 48046},
-            {"id": 22, "stage": "Init", "engine": "Pmgr InitLocked (I2C port reset)",
-             "first_line": 48161, "last_line": 48181},
             {"id": 12, "stage": "PreInit", "engine": "KernelGmmu+368",
              "first_line": 37591, "last_line": 37596},
             {"id": 13, "stage": "PreInit", "engine": "OBJBUS / KernelBus PreInitLocked",
              "first_line": 37597, "last_line": 37609},
+            {"id": 22, "stage": "Init", "engine": "Pmgr InitLocked (I2C port reset)",
+             "first_line": 48161, "last_line": 48181},
             {"id": 34, "stage": "Init", "engine": "KernelGmmu (called during BAR2 setup)",
              "first_line": 107705, "last_line": 107727},
         ]
-        windows = {(0x9aad0e, "InitLocked"): (48161, 48181),
-                   (0xcc4c31, "PreInitLocked"): (37591, 37609),
-                   (0xcc4c31, "InitLocked"): (107705, 107727)}
-        pmgr = survey.attribute_trace_segments(segments, "Init", "Pmgr", "InitLocked", windows)
-        objmc = survey.attribute_trace_segments(segments, "Init", "OBJMC", "InitLocked", windows,
-                                                0x9aad0e)
-        bus = survey.attribute_trace_segments(segments, "PreInit", "OBJBUS", "PreInitLocked",
-                                              windows, 0xcc4c31)
-        bus_init = survey.attribute_trace_segments(segments, "Init", "OBJBUS", "InitLocked",
-                                                   windows, 0xcc4c31)
-        self.assertEqual(pmgr[0]["attribution"], "label_only")
-        self.assertEqual(pmgr[1]["attribution"], "conflict")
-        self.assertEqual(objmc[0]["attribution"], "execution_window")
-        self.assertTrue(objmc[0]["label_conflict"])
-        self.assertEqual(bus[0]["attribution"], "execution_window")
-        self.assertEqual(bus_init[0]["attribution"], "execution_window")
-        self.assertTrue(bus_init[0]["label_conflict"])
-        self.assertEqual([item["id"] for item in survey.comparison_segments(segments, pmgr)], [20])
-        self.assertEqual([item["id"] for item in survey.comparison_segments(segments, objmc)], [22])
+        self.assertEqual(survey.CALLBACK_WINDOWS[(0xcc4c31, "PreInitLocked")],
+                         (37591, 37603))
+        self.assertEqual(survey.CALLBACK_WINDOWS[(0xcc4c31, "InitLocked")],
+                         (107714, 107727))
+        bus_pre = survey.prepare_trace_comparison(
+            segments, "PreInit", "OBJBUS", "PreInitLocked", 0xcc4c31)
+        bus_init = survey.prepare_trace_comparison(
+            segments, "Init", "OBJBUS", "InitLocked", 0xcc4c31)
+        objmc = survey.prepare_trace_comparison(
+            segments, "Init", "OBJMC", "InitLocked", 0x9aad0e)
+        self.assertEqual([s["id"] for s in bus_pre["segments"]], [12])
+        self.assertEqual([s["id"] for s in bus_init["segments"]], [])
+        self.assertEqual([s["id"] for s in objmc["segments"]], [22])
+        self.assertEqual(bus_pre["segment_attribution"][1]["attribution"], "conflict")
+        self.assertEqual(bus_init["segment_attribution"][0]["attribution"], "conflict")
+        self.assertEqual(objmc["segment_attribution"][0]["map_label_relation"],
+                         "other_or_unresolved_label")
+        self.assertEqual(survey.comparison_segments(segments, [
+            {"segment": 99, "attribution": "label_only"}]), [])
+
+    def test_overlapping_windows_and_class_name_lookup_are_safe(self) -> None:
+        segment = {"id": 1, "stage": "Init", "engine": "OBJMC InitLocked",
+                   "first_line": 20, "last_line": 22}
+        windows = {(0x9aad0e, "InitLocked"): (19, 23),
+                   (0xcc4c31, "InitLocked"): (21, 25)}
+        attribution = survey.attribute_trace_segments(
+            [segment], "Init", "OBJMC", "InitLocked", windows)[0]
+        self.assertEqual(attribution["attribution"], "conflict")
+
+    def test_stop_fields_are_used_for_returned_worker_paths(self) -> None:
+        result = survey.survey_stop_fields(
+            {}, [], None, {"slot": "PreInitLocked", "body": 10}, "Load")
+        self.assertEqual(result["last_callback"], {"slot": "PreInitLocked", "body": 10})
+        self.assertNotIn("stopped_in", result)
+        stopped = survey.survey_stop_fields(
+            {"stopped_in": "Load"}, [], None, {"slot": "Load", "body": 11}, "Load")
+        self.assertEqual(stopped["stopped_in"], "Load")
+
+    def test_timeout_worker_record_has_unknown_context(self) -> None:
+        row = survey.incomplete_worker_result(0x123456, "Load", "timeout", "timeout")
+        self.assertFalse(row["completed"])
+        self.assertIsNone(row["earlier_callbacks_context"])
+        self.assertFalse(row["transcript_identity_verified"])
+        self.assertEqual(row["context_state"], "not_returned")
 
     def test_not_dispatched_callback_is_not_reported_as_stopped_in(self) -> None:
         result = survey.target_not_dispatched_fields(

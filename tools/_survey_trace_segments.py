@@ -11,6 +11,24 @@ COMBINED_SEGMENT_MARKS = ("/", ",")
 # "KernelBus PostLoad and following engines" in map_trace_segments.py.
 COMBINED_SEGMENT_PHRASES = ("and following", "and other")
 
+# Exact ranges observed in the live callback harness. These are narrower than some map
+# segments; a map segment that crosses one of these bounds is not an execution-window match.
+CALLBACK_WINDOWS = {
+    (0xcc4c31, "PreInitLocked"): (37591, 37603),  # OBJBUS; includes KernelGmmu callee reads
+    (0xdb32a1, "PreInitLocked"): (37713, 37722),  # OBJACR
+    (0x9aad0e, "InitLocked"): (48161, 48181),     # OBJMC; includes slot 0x1b0 callee
+    (0x9ddede, "InitLocked"): (48182, 48184),     # OBJTMR
+    (0xcc4c31, "InitLocked"): (107714, 107727),   # OBJBUS fuse reads
+    (0x9aad0e, "Load"): (139243, 139246),         # OBJMC
+    (0x3827ff, "Load"): (139247, 139248),         # KernelMc
+    (0x9ddede, "Load"): (139250, 139259),         # OBJTMR
+    (0xcc4c31, "Load"): (140573, 140587),         # OBJBUS
+}
+CALLBACK_CLASS_NAMES = {
+    0xcc4c31: "OBJBUS", 0xdb32a1: "OBJACR", 0x9aad0e: "OBJMC",
+    0x9ddede: "OBJTMR", 0x3827ff: "KernelMc",
+}
+
 
 def _is_combined(engine):
     lowered = engine.lower()
@@ -29,39 +47,46 @@ def transcript_matches_digest(data, expected):
     return hashlib.sha256(data).hexdigest() == expected
 
 
-def attribute_trace_segments(segments, stage, class_name, slot, windows, class_id=None,
-                             class_names=None):
-    """Classify candidate segments by execution window and label evidence."""
-    window_key = (class_id, slot) if class_id is not None else (class_name, slot)
+def attribute_trace_segments(segments, stage, class_name, slot, windows=CALLBACK_WINDOWS,
+                             class_id=None, class_names=CALLBACK_CLASS_NAMES):
+    """Classify map candidates without promoting a segment boundary to an execution fact."""
+    if class_id is None:
+        class_id = next((number for number, name in class_names.items()
+                         if name.lower() == class_name.lower()), None)
+    window_key = (class_id, slot)
     window = windows.get(window_key)
     candidates = []
     for segment in segments:
-        label_match = (stage and class_name and slot
-                       and segment.get("stage", "").lower().startswith(stage.lower())
-                       and slot.lower() in segment.get("engine", "").lower()
-                       and class_name.lower() in segment.get("engine", "").lower())
+        segment_stage = segment.get("stage", "").lower().startswith((stage or "").lower())
+        label = segment.get("engine", "")
+        label_class_match = bool(class_name and class_name.lower() in label.lower())
+        label_match = (segment_stage and slot and label_class_match
+                       and slot.lower() in label.lower())
         first, last = segment["first_line"], segment["last_line"]
         window_overlap = window and first <= window[1] and window[0] <= last
-        if not label_match and not window_overlap:
+        if not window_overlap and not (segment_stage and label_class_match):
             continue
         window_match = bool(window_overlap and first >= window[0] and last <= window[1])
         other_windows = [key for key, span in windows.items()
                          if key != window_key
                          and first <= span[1] and span[0] <= last]
+        if other_windows or (window_overlap and not window_match):
+            attribution = "conflict"
+        elif window_match:
+            attribution = "execution_window"
+        else:
+            attribution = "label_only"
+        label_relation = ("callback_label" if label_match else
+                          "class_label_only" if segment_stage and label_class_match else
+                          "other_or_unresolved_label")
         item = {"segment": segment["id"], "label": segment.get("engine", ""),
-                "attribution": "execution_window" if window_match else
-                               "conflict" if window_overlap or other_windows else "label_only",
-                "label_matches_callback": bool(label_match)}
-        if (window_overlap and not label_match) or other_windows:
-            item["label_conflict"] = True
-            if other_windows:
-                item["other_execution_windows"] = [
-                    {"class": (class_names or {}).get(key[0], key[0]),
-                     "slot": key[1], "lines": list(windows[key])}
-                    for key in other_windows]
-        if label_match and window_overlap and not window_match:
-            item["attribution"] = "conflict"
-            item["label_conflict"] = True
+                "attribution": attribution,
+                "map_label_relation": label_relation}
+        if other_windows:
+            item["overlapping_execution_windows"] = [
+                {"class": class_names.get(key[0], key[0]),
+                 "slot": key[1], "lines": list(windows[key])}
+                for key in other_windows]
         candidates.append(item)
     return candidates
 
@@ -74,10 +99,49 @@ def target_not_dispatched_fields(result, last_callback, target_slot):
     return result
 
 
+def survey_stop_fields(result, target_records, pass_stop, last_callback, target_slot):
+    """Finalize returned, undispatched, and stopped survey paths without inventing a cause."""
+    completed = bool(target_records) and all(record.get("status") is not None
+                                             for record in target_records)
+    result["completed"] = completed
+    if not target_records and "stopped" not in result:
+        if pass_stop:
+            result["stopped"] = pass_stop
+            if last_callback is not None and last_callback["slot"] != target_slot:
+                result["last_callback"] = last_callback
+        else:
+            target_not_dispatched_fields(result, last_callback, target_slot)
+    elif not completed and "stopped" not in result:
+        result["stopped"] = "target callback did not return a status"
+    return result
+
+
+def incomplete_worker_result(class_id, slot, state, stopped):
+    """Represent a worker that returned no SURVEY record as incomplete with unknown context."""
+    return {"class_id": f"{class_id:x}", "slot": slot, "completed": False,
+            "mode": "context", "worker_result_state": state,
+            "context_state": "not_returned", "earlier_callbacks_context": None,
+            "transcript_identity_verified": False, "stopped": stopped}
+
+
+def prepare_trace_comparison(segments, stage, class_name, slot, class_id,
+                             windows=CALLBACK_WINDOWS, class_names=CALLBACK_CLASS_NAMES):
+    """Production selection stage: only wholly contained live windows feed comparisons."""
+    attributions = attribute_trace_segments(segments, stage, class_name, slot,
+                                            windows, class_id, class_names)
+    matches = [segment for segment in segments
+               if any(item["segment"] == segment["id"]
+                      and item["attribution"] == "execution_window" for item in attributions)]
+    ambiguous = [segment for segment in matches
+                 if select_trace_segments([segment], stage, class_name, slot)[1]]
+    return {"segments": [segment for segment in matches if segment not in ambiguous],
+            "ambiguous": ambiguous, "segment_attribution": attributions}
+
+
 def comparison_segments(segments, attributions):
-    """Exclude disputed ranges from callback-specific trace comparisons."""
+    """Return only segments whose complete range fits an observed callback window."""
     allowed = {item["segment"] for item in attributions
-               if item["attribution"] != "conflict"}
+               if item["attribution"] == "execution_window"}
     return [segment for segment in segments if segment["id"] in allowed]
 
 

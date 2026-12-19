@@ -434,7 +434,7 @@ original callbacks inside the original passes. `tools/validate_all.sh` was not r
 | More callbacks | **new**: `gpu/engine_bodies_more.rs`, `MoreEngines` = `FirstEngines` + OBJTMR PreInitLocked `_nv059666rm`, InitUnlocked `_nv059664rm`, Load `_nv059665rm`, and the constant leaves OBJHSHUBMANAGER InitLocked `_nv035792rm`, VirtMemAllocator PostLoad `_nv026119rm`, OBJSEC2 PostLoad `_nv055934rm`, KernelFifo Load `_nv040425rm`, OBJDPAUX Load `_nv026431rm` [A: REA listings, evidence ids in the module header] |
 | Live oracle | **new**: `tools/check_gpu_engine_live_binary.py` → `target/gpu-stage/original-engine-live.txt`. The 23 connected callbacks run as original instructions in their place inside `_nv031220rm`, `_nv031215rm`, `_nv031217rm` over the constructed GPU; register reads come from the physical transcript (per-callback windows); every callee, register access, changed byte and status is recorded [E] |
 | Rust comparison | `gpu::engine_bodies_more::tests::the_connected_bodies_do_what_the_original_does_inside_the_passes`: the Rust passes over `Dispatcher<MoreEngines>`, starting from `engine_construct::gv100`, replay all 23: same accesses, callees, state bytes, status, lock state; same walk of 189 callbacks |
-| Survey | **new**: `tools/check_gpu_engine_live_binary.py SURVEY` → `reports/gv100-engine-callback-survey.json`: each of the 146 class-slots alone as original code (119 complete on the constructed state). Planning evidence |
+| Survey | **new**: `tools/check_gpu_engine_live_binary.py SURVEY` → `reports/gv100-engine-callback-survey.json`: each target with earlier same-class callbacks as context (current generated report: 105 complete on the constructed state; 3 worker timeouts, with context unknown). Planning evidence |
 | Coverage and ranking | **new**: `tools/first_open_coverage.py` → `reports/first-open-coverage.json` |
 
 Corrections to earlier sections. Section 2 rows 6 and 37 (OBJTMR PreInitLocked, InitUnlocked),
@@ -458,9 +458,12 @@ the owner of queued events for Load, Unload and StateDestroy.
 | **Total** | **146** | **192** | **23** | **6** | **8** | **155** |
 
 "verified, blocked": a verified Rust body exists but its inputs are state that constructors or
-callbacks without a complete body produce. Run alone on the constructed state [E: survey] the
-original OBJFIFO Load and Pmu Load return 0x1f, Graphics Load stops in a MemorySystem callee,
-OBJACR Load and OBJSEC2 Load do not end within 240 s, OBJACR InitLocked returns 0.
+callbacks without a complete body produce. In the context-assisted survey on the constructed
+state [E: survey], OBJFIFO Load and Pmu Load return 0x1f, Graphics Load stops in a MemorySystem
+callee, and OBJACR InitLocked returns 0. The MemorySystem Load, MemorySystem PostLoad and
+OBJACR Load workers time out at 240 s without returning a worker record. Their callback
+progress and earlier-callback context are unknown; these incomplete rows do not show that
+the callbacks reached or waited at a particular operation.
 
 | callback | body | Rust | blocked by | inputs |
 |---|---|---|---|---|
@@ -472,6 +475,16 @@ OBJACR Load and OBJSEC2 Load do not end within 240 s, OBJACR InitLocked returns 
 | OBJFIFO Load | `_nv028309rm` | fifo/load.rs | OBJFIFO ConstructEngine; OBJFIFO InitLocked; KernelFifo ConstructEngine; KernelFifo InitLocked | the KernelFifo engine table and PBDMA count, the channel-id managers and runlist owner buffers of OBJFIFO InitLocked, the context-switch timeout of the constructor, the GPU override table GPU+6a38 (pre-stage) |
 
 ### 6.3 What the live oracle shows against the physical transcript [E vs T]
+
+The callback ranges below are the live harness windows; map segment boundaries do not widen them.
+Segment 12 (37591-37596) lies wholly inside OBJBUS PreInitLocked's observed window and the
+harness comment records that the KernelGmmu fault-buffer reads are reached through the
+OBJBUS-to-KernelBus callee path. Segment 13 (37597-37609) crosses the end of that window;
+its 37604-37609 tail is separately map-attributed to KernelBus and is not OBJBUS execution
+window evidence. Segment 34 (107705-107727) crosses the start of OBJBUS InitLocked's
+107714-107727 window; lines 107705-107713 are separately map-attributed to KernelGmmu and
+are not OBJBUS execution-window evidence. The same segment membership alone does not prove
+a callback executed those lines.
 
 | Callback | Lines | Result |
 |---|---|---|

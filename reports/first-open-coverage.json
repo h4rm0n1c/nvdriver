@@ -2096,8 +2096,13 @@
    },
    "survey": {
     "completed": false,
+    "incomplete": true,
+    "worker_result_state": "timeout",
+    "context_state": "not_returned",
+    "transcript_identity_verified": false,
+    "mode": "context",
     "statuses": null,
-    "stopped": "no end within 240 s (a wait the fixtures never satisfy)",
+    "stopped": "no end within 240 s; worker record not returned",
     "earlier_callbacks_context": null,
     "reads": null,
     "writes": null,
@@ -2107,6 +2112,7 @@
     "registers_written": null
    },
    "transcript": {
+    "attribution": "segment_map_candidate",
     "first_line": 139260,
     "last_line": 140404,
     "segments": [
@@ -2399,6 +2405,11 @@
    },
    "survey": {
     "completed": false,
+    "incomplete": false,
+    "worker_result_state": "returned",
+    "context_state": "returned",
+    "transcript_identity_verified": true,
+    "mode": "context",
     "statuses": [],
     "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x10662dfb _nv032933rm",
     "earlier_callbacks_context": [
@@ -2473,6 +2484,7 @@
     "registers_written": []
    },
    "transcript": {
+    "attribution": "segment_map_candidate",
     "first_line": 166380,
     "last_line": 167097,
     "segments": [

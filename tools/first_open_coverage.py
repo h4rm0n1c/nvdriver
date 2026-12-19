@@ -25,7 +25,8 @@ Statuses of a callback:
 restate the module headers under src/nvidia/src and
 analysis/closed-driver-580/first-open-integration-plan.md section 2; the compute path is the
 plan's level table (section 3.1) plus the engines whose state those bodies take; the
-transcript lines are the segment map's attribution (its confidence is carried along).
+segment-map candidate lines are label evidence, not proof of callback execution. The survey's
+recorded callback windows determine whether the candidate can be used for a comparison.
 
 Ranking. A missing body m (a stage callback up to PostLoad, or a ConstructEngine without a
 verified Rust constructor) of a compute-path engine blocks a verified callback v when
@@ -370,6 +371,13 @@ def build():
                           "unresolved_hal_slots": tree.get("unresolved_hal_slots")}
             if tree else None,
             "survey": {"completed": observed.get("completed"),
+                       "incomplete": observed.get("worker_result_state") in
+                           ("timeout", "harness_error", "missing_identity"),
+                       "worker_result_state": observed.get("worker_result_state"),
+                       "context_state": observed.get("context_state"),
+                       "transcript_identity_verified": observed.get(
+                           "transcript_identity_verified"),
+                       "mode": observed.get("mode"),
                        "statuses": observed.get("statuses"),
                        "stopped": observed.get("stopped"),
                        "earlier_callbacks_context": observed.get("earlier_callbacks_context"),
@@ -379,7 +387,8 @@ def build():
                        "registers_read": observed.get("registers_read"),
                        "registers_written": observed.get("registers_written")}
             if observed else None,
-            "transcript": {"first_line": window[0], "last_line": window[1],
+            "transcript": {"attribution": "segment_map_candidate",
+                           "first_line": window[0], "last_line": window[1],
                            "segments": list(window[2]),
                            "confidence": sorted({segments[number]["confidence"]
                                                  for number in window[2]})}
@@ -434,7 +443,7 @@ def markdown(report):
                      f"{'; '.join(row['blocked_by'])} | {row['inputs']} |")
     lines += ["", "| rank | missing body | symbol | bytes (body / tree) | blocks | later in "
               "walk | registers (static tree; survey run: reads / writes / callees) | "
-              "transcript lines | survey [E] |",
+              "segment-map candidate lines | survey [E] |",
               "|---|---|---|---|---|---|---|---|---|"]
     for entry in report["ranking"]:
         tree = entry["call_tree"] or {}
@@ -457,10 +466,16 @@ def markdown(report):
             outcome = "completes" + qualifier + ", status " + ",".join(
                 observed.get("statuses") or [])
         else:
-            context = observed.get("earlier_callbacks_context") or []
-            qualifier = (" after earlier same-class callbacks as context" if context else
-                         " without earlier same-class callbacks")
-            outcome = "stops" + qualifier + ": " + (observed.get("stopped") or "")[:70]
+            context = observed.get("earlier_callbacks_context")
+            state = observed.get("worker_result_state")
+            if state in ("timeout", "harness_error", "missing_identity") or context is None:
+                detail = "timeout" if state == "timeout" else state or "incomplete"
+                outcome = (f"incomplete ({detail}; earlier-callback context not returned): "
+                          + (observed.get("stopped") or "")[:70])
+            else:
+                qualifier = (" after earlier same-class callbacks as context" if context else
+                             " without earlier same-class callbacks")
+                outcome = "stops" + qualifier + ": " + (observed.get("stopped") or "")[:70]
         lines.append(
             f"| {entry['rank']} | {entry['class']} {entry['slot']}"
             + (" (part)" if entry["part"] else "")
