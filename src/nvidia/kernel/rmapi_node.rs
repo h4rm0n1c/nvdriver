@@ -10779,6 +10779,7 @@ mod gp100_inforom_lifetime_tests {
         let _pool = lock_test_engine_pool();
         let test_node = test_rmapi_node();
         let gpu_id = add_test_gpu(test_node.node, 0x57, 0x15f8, 0x1300_00a2);
+        let mut ri_called = false;
         // SAFETY: the injected P100 reader and slot helper execute without a node-lock borrow.
         unsafe {
             assert!(activate_gp100_inforom(
@@ -10800,8 +10801,12 @@ mod gp100_inforom_lifetime_tests {
                     assert!(!test_node_lock_held(), "P100 scan ran under node lock");
                     found
                 },
-                |_| panic!("P100 activation called RI reader"),
+                |_| {
+                    ri_called = true;
+                    false
+                },
             ));
+            assert!(!ri_called, "P100 activation called RI reader");
             let _node_guard = RmapiNodeLockGuard::acquire();
             let published = &*facts_ptr(test_node.node, gpu_id).unwrap();
             assert!(published.found);
