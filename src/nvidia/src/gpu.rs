@@ -112,6 +112,7 @@ pub mod gsp_boot;
 pub mod gsp_clk_offset;
 pub mod gsp_device_info;
 pub mod gsp_engine_topology;
+pub mod gsp_event;
 pub mod gsp_gmc;
 pub mod gsp_hs_falcon;
 pub mod gsp_image;
