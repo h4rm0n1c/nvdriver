@@ -1,11 +1,12 @@
 //! GV100 Cold-POST / VBIOS Devinit on PMU (`_nv031121rm`, `_nv037435rm`,
 //! `_nv000287rm`, `_nv000288rm`, `_nv000286rm` → `_nv052043rm`).
 //!
-//! If `read32(0x2240c) & 2 != 0` (already POSTed, e.g., warm bare-metal boot),
-//! this is a strict no-op. If bit 1 is clear (cold PCIe FLR on VFIO attach),
-//! reads 256 KiB of PROM (`0x300000`), extracts the signed Devinit HS IMEM +
-//! DMEM/tables/scripts, packs them into two 32 KiB coherent DMA buffers, and
-//! executes them on the PMU Falcon via `acr_unload::launch` (`_nv052043rm`).
+//! The caller's normal-path admission requires scratch 0 bit 0 clear and
+//! `read32(0x2240c)` bit 1 clear; this module then rechecks `0x2240c`. If that
+//! posted bit is set (e.g., warm bare-metal boot), this is a strict no-op.
+//! Otherwise it reads 256 KiB of PROM (`0x300000`), extracts signed Devinit HS
+//! IMEM + DMEM/tables/scripts, packs them into two 32 KiB coherent DMA buffers,
+//! and executes them on the PMU Falcon via `acr_unload::launch` (`_nv052043rm`).
 use core::{ffi::c_void, mem, ptr::NonNull, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -42,13 +43,16 @@ const DMA_BUF_BYTES: usize = 0x8000;
 const SCRATCH_BYTES: usize = 0x2000;
 const MAX_IMEM_WORDS: u32 = 0x4000;
 const PCI_COMMAND: u32 = 0x8_8004;
-/// Match the two register bits that admit stock's cold-devinit path.
+/// Apply the PR's normal-path scratch-0 and posted-bit admission checks.
 ///
-/// The caller reads scratch 0 before 0x2240c, matching stock's order. A BAR
-/// read error fails closed because this path has no stock-equivalent error
-/// channel; all-ones also has bit 0 set and therefore refuses the launch.
-/// Stock's OBJVBIOS+0x1728 cached branch and display-object refinement are not
-/// modelled; no hardware report has observed 0x1580 on a cold card.
+/// The caller reads scratch 0 before 0x2240c. A BAR read error fails closed;
+/// stock exposes no matching error channel, and all-ones has bit 0 set. Stock
+/// can instead use cached GPU+0x929 when OBJVBIOS+0x1728 is set: cached 1 with
+/// live scratch bit 0 clear can make stock skip while this gate admits, but
+/// the only known writer sets that flag after the first `_nv000790rm` gate.
+/// The unmodelled display refinement can only clear a live 1, so omitting it
+/// can only refuse where stock launches. No hardware report observed 0x1580
+/// on a cold card.
 #[inline]
 pub(crate) fn cold_post_needed(
     scratch0: Result<u32, i32>,
@@ -927,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_post_gate_matches_scratch0_then_devinit_bits_and_fails_closed() {
+    fn cold_post_gate_requires_clear_scratch0_and_unposted_word() {
         assert!(cold_post_needed(Ok(0), Ok(0)));
         assert!(cold_post_needed(Ok(0x1580), Ok(0x10)));
         assert!(!cold_post_needed(Ok(1), Ok(0)));
