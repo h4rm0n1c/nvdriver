@@ -324,6 +324,8 @@ pub struct VbiosP0Clocks {
     /// fallbacks are not from stock.
     pub boost_gpc_khz: u32,
     pub cuda_max_gpc_khz: u32,
+    /// P-state Table 5.0 P0 GPCCLK ceiling in kHz (`0` when unavailable, e.g. Maxwell P-state 4.0).
+    pub p0_gpc_max_khz: u32,
     pub p0_mclk_khz: u32,
 }
 
@@ -899,9 +901,13 @@ pub fn with_factory_oc(
     }
     merged.boost_gpc_khz = merged.boost_gpc_khz.max(merged.base_gpc_khz);
     merged.cuda_max_gpc_khz = merged.cuda_max_gpc_khz.max(merged.base_gpc_khz);
+    if merged.p0_gpc_max_khz != 0 {
+        merged.p0_gpc_max_khz = merged.p0_gpc_max_khz.max(merged.boost_gpc_khz);
+    }
     if !VBIOS_GPC_KHZ_RANGE.contains(&merged.base_gpc_khz)
         || !VBIOS_GPC_KHZ_RANGE.contains(&merged.boost_gpc_khz)
         || !VBIOS_GPC_KHZ_RANGE.contains(&merged.cuda_max_gpc_khz)
+        || (merged.p0_gpc_max_khz != 0 && !VBIOS_GPC_KHZ_RANGE.contains(&merged.p0_gpc_max_khz))
         || !VBIOS_MCLK_KHZ_RANGE.contains(&merged.p0_mclk_khz)
     {
         return Some(orig);
@@ -940,6 +946,7 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
             base_gpc_khz: 0,
             boost_gpc_khz: 0,
             cuda_max_gpc_khz: 0,
+            p0_gpc_max_khz: 0,
             p0_mclk_khz,
         });
     }
@@ -1114,6 +1121,12 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     let base_gpc_khz = base_gpc_mhz.saturating_mul(gpc_scale);
     let boost_gpc_khz = boost_gpc_mhz.saturating_mul(gpc_scale).max(base_gpc_khz);
     let cuda_max_gpc_khz = cuda_max_gpc_mhz.saturating_mul(gpc_scale).max(base_gpc_khz);
+    let p0_gpc_max_raw = p0_gpc_max.saturating_mul(gpc_scale);
+    let p0_gpc_max_khz = if VBIOS_GPC_KHZ_RANGE.contains(&p0_gpc_max_raw) {
+        p0_gpc_max_raw
+    } else {
+        0
+    };
     let p0_mclk_khz = mclk_mhz.saturating_mul(1000);
 
     if !VBIOS_GPC_KHZ_RANGE.contains(&base_gpc_khz)
@@ -1128,6 +1141,7 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
         base_gpc_khz,
         boost_gpc_khz,
         cuda_max_gpc_khz,
+        p0_gpc_max_khz,
         p0_mclk_khz,
     })
 }
@@ -1151,14 +1165,84 @@ pub fn bios_info_v1_with_version(
     };
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        let val = match idx {
-            0 => bios_version,
-            1 => u32::from(oem_version),
-            _ => return status::INVALID_ARGUMENT,
+        let Some(val) = bios_revision(bios_version, oem_version, idx) else {
+            return status::INVALID_ARGUMENT;
         };
         put(nested, 8 * i + 4, val);
     }
     status::OK
+}
+
+/// `NV2080_CTRL_BIOS_INFO_INDEX_REVISION` (0) and `_OEM_REVISION` (1), the two public BIOS
+/// info indices: OBJVBIOS+`0x3bc` and +`0x3c0`, read by `_nv060100rm` (`0x063cc3e0`) [D]. Here
+/// they come from the PROM BIT `'B'` token (`read_prom_bios_version`).
+fn bios_revision(bios_version: u32, oem_version: u8, index: u32) -> Option<u32> {
+    match index {
+        0 => Some(bios_version),
+        1 => Some(u32::from(oem_version)),
+        _ => None,
+    }
+}
+
+/// One `{ index, data }` entry of `BIOS_GET_INFO_V2` as `_nv057395rm` answers it: the data
+/// stored (`None`: the entry is left as it is) and the status the entry sets (`None`: the
+/// status so far is kept).
+///
+/// Indices 3..=11 are internal (not in `ctrl2080bios.h`): `_nv021824rm` bytes (3, 4),
+/// OBJVBIOS+`0x534` bit 1 (5), +`0xf50` behind GPU+`0x98a` (6), +`0x1254`, +`0xfd8`,
+/// +`0x1258`, +`0x125c` (7..=10) and the PCIR word of `_nv060058rm` (11). nvdriver keeps none
+/// of them, so they answer 0, which is stock's answer for a VBIOS object with those fields
+/// clear and GPU+`0x98a` set. Index 2 and indices above 11 store 0 and set
+/// `INVALID_ARGUMENT`; the walk goes on.
+pub fn bios_info_v2_entry(
+    bios_version: u32,
+    oem_version: u8,
+    index: u32,
+) -> (Option<u32>, Option<NvStatus>) {
+    match bios_revision(bios_version, oem_version, index) {
+        Some(value) => (Some(value), None),
+        None if (3..=11).contains(&index) => (Some(0), None),
+        None => (Some(0), Some(status::INVALID_ARGUMENT)),
+    }
+}
+
+/// 0x20800810 `NV2080_CTRL_CMD_BIOS_GET_INFO_V2` (124 bytes: count, 15 inline
+/// `{ index, data }`) on the native path: the monolithic-RM handler `_nv057395rm`
+/// (`0x0675a3e0`), which `_nv006046rm` binds to subdevice slot `0x178` for RM variant 2,
+/// PF_MONOLITHIC (`gpu::gv100::PF_MONOLITHIC_HAL_INDEX`; `0x06d70280`) [D]. Variant 0 binds
+/// `_nv057396rm` (zeroes every entry) and the other variants a `NOT_SUPPORTED` stub.
+/// - OBJVBIOS (GPU+`0x20c8`) absent, tested before the count (`0x0675a409` -> `0x0675a6b0`):
+///   `INVALID_STATE`, list untouched. Here `vbios` is `None` until activation has read the VBIOS;
+/// - `count` outside 1..=15: `INVALID_ARGUMENT`, list untouched;
+/// - each entry: [`bios_info_v2_entry`]; the reply is the last status an entry set.
+///
+/// Not modelled: GPU+`0x9a0` set (`NOT_SUPPORTED`;
+/// 0 on GV100, `analysis/closed-driver-580/first-open-spine.md`). Checked against the
+/// original under Unicorn (`tools/generate_bios_info_v2_oracle.py`).
+#[inline(never)]
+pub fn bios_info_v2_with_version(vbios: Option<(u32, u8)>, params: &mut [u8]) -> NvStatus {
+    if params.len() < 124 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some((bios_version, oem_version)) = vbios else {
+        return status::INVALID_STATE;
+    };
+    let count = get(params, 0);
+    if count.wrapping_sub(1) >= 15 {
+        return status::INVALID_ARGUMENT;
+    }
+    let mut reply = status::OK;
+    for i in 0..count as usize {
+        let (data, entry_status) =
+            bios_info_v2_entry(bios_version, oem_version, get(params, 4 + 8 * i));
+        if let Some(data) = data {
+            put(params, 8 + 8 * i, data);
+        }
+        if let Some(entry_status) = entry_status {
+            reply = entry_status;
+        }
+    }
+    reply
 }
 
 /// 0x20800802 `NV2080_CTRL_CMD_BIOS_GET_INFO` with default GV100 VBIOS fallback.
@@ -1689,16 +1773,35 @@ pub fn fan_cooler_get_status(live_fan_pwm_fxp16: Option<u32>, params: &mut [u8])
 /// thermal event temperature thresholds, 24 bytes).
 #[inline(never)]
 pub fn thermal_event_temp(params: &mut [u8]) -> NvStatus {
+    thermal_event_temp_for_board(false, params)
+}
+
+/// 0x20808546 with the P106-090 (`10de:1c09`) board thresholds: stock 580.196.07
+/// `nvidia-smi -q` reports GPU Shutdown Temp 101 C and GPU Slowdown Temp 98 C on that
+/// board [O], instead of the GV100 90 C / 87 C programme.
+#[inline(never)]
+pub fn thermal_event_temp_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    thermal_event_temp_for_board(gpu.pci_device_id >> 16 == 0x1c09, params)
+}
+
+#[inline(never)]
+fn thermal_event_temp_for_board(p106_090: bool, params: &mut [u8]) -> NvStatus {
     if params.len() < 24 {
         return status::INVALID_PARAM_STRUCT;
     }
     let event_id = params[0];
     let (temp_fxp, factor_a, factor_b, flags) = match event_id {
-        0x0a => (0x5a00, 0x20, 0x100, 0x7), // 90 C
-        0x0c => (0x5900, 0x20, 0x100, 0x7), // 89 C
-        0x0d => (0x5700, 0x80, 0x100, 0x7), // 87 C (GPU Slowdown Temp)
+        // libnvidia-ml queries 0x0a, 0x0c and 0x0d for the reported GPU Slowdown Temp and
+        // publishes the lowest reply: P106-090 stock 98 C (all three), GV100 table 90 / 89 / 87 C.
+        0x0a => (if p106_090 { 0x6200 } else { 0x5a00 }, 0x20, 0x100, 0x7),
+        0x0c => (if p106_090 { 0x6200 } else { 0x5900 }, 0x20, 0x100, 0x7),
+        0x0d => (if p106_090 { 0x6200 } else { 0x5700 }, 0x80, 0x100, 0x7),
         0x12 | 0x13 => (0xfff8, 0x100, 0x100, 0x0),
-        0x16 => (0x5a00, 0x1, 0x1, 0x7), // 90 C (GPU Shutdown Temp)
+        // GPU Shutdown Temp: P106-090 stock 101 C, GV100 table 90 C.
+        0x16 => (if p106_090 { 0x6500 } else { 0x5a00 }, 0x1, 0x1, 0x7),
         _ => return status::NOT_SUPPORTED,
     };
     put(params, 0x04, temp_fxp);
@@ -2229,6 +2332,15 @@ pub const GV100_PCIE_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 250_000,
 };
 
+/// Quadro RTX 6000 (`TU102GL`, `10de:1e30`) fallback board envelope: min 100 W,
+/// default and max 260 W, as stock 580.178.04 `nvidia-smi -q` reports on that board [T].
+/// Used when VBIOS `PWR_POLICY` has not been captured (offline tests or without PROM read).
+pub const TU102_QUADRO_RTX_6000_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 100_000,
+    default_mw: 260_000,
+    max_mw: 260_000,
+};
+
 /// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
 /// device/vendor word when VBIOS `PWR_POLICY` limits have not been loaded.
 pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
@@ -2237,6 +2349,8 @@ pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimi
         GP100_PCIE_16GB_PWR_LIMITS
     } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
         GV100_PCIE_PWR_LIMITS
+    } else if arch[0] == 0x160 && dev == 0x1e30 {
+        TU102_QUADRO_RTX_6000_PWR_LIMITS
     } else {
         pwr_limits_for_arch(arch)
     }
@@ -2261,6 +2375,25 @@ pub fn pmgr_pwr_policy_limit_arb_input_set_for_limits(
     limit_mw_slot: &mut u32,
     params: &mut [u8],
 ) -> NvStatus {
+    let mut request_mw = 0;
+    pmgr_pwr_policy_limit_arb_input_set_for_limits_with_request(
+        limits,
+        limit_mw_slot,
+        &mut request_mw,
+        params,
+    )
+}
+
+/// `0x2080e61e` with the accepted operator request kept apart from the effective cap.
+/// Reset (`0xffffffff`) clears the request intent; an explicit request equal to the current
+/// default remains an override so a later envelope change preserves it.
+#[inline(never)]
+pub fn pmgr_pwr_policy_limit_arb_input_set_for_limits_with_request(
+    limits: PwrLimits,
+    limit_mw_slot: &mut u32,
+    request_mw_slot: &mut u32,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -2271,12 +2404,14 @@ pub fn pmgr_pwr_policy_limit_arb_input_set_for_limits(
     }
     let req_mw = get(params, 4);
     if req_mw == 0xffff_ffff && client_idx != 0xfe {
+        *request_mw_slot = 0;
         *limit_mw_slot = limits.default_mw;
         return status::OK;
     }
     if !(limits.min_mw..=limits.max_mw).contains(&req_mw) {
         return status::INVALID_ARGUMENT;
     }
+    *request_mw_slot = req_mw;
     *limit_mw_slot = req_mw;
     status::OK
 }
@@ -2847,6 +2982,166 @@ pub fn perf_vpstates_control(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+fn resolve_p0_clock_khz(clocks: Option<VbiosP0Clocks>) -> (u32, u32, u32, u32) {
+    const DEFAULT_MIN_KHZ: u32 = 0x2_0f58; // 135 MHz
+    const DEFAULT_MAX_KHZ: u32 = 0x17_5890; // 1530 MHz
+    const DEFAULT_NOM_KHZ: u32 = 0x8_77f8; // 555 MHz
+    const DEFAULT_MCLK_KHZ: u32 = 0xd_61c8; // 877 MHz
+
+    let Some(c) = clocks else {
+        return (
+            DEFAULT_MIN_KHZ,
+            DEFAULT_MAX_KHZ,
+            DEFAULT_NOM_KHZ,
+            DEFAULT_MCLK_KHZ,
+        );
+    };
+    let gpc_max_khz = if c.p0_gpc_max_khz != 0 {
+        c.p0_gpc_max_khz
+            .max(c.boost_gpc_khz)
+            .max(c.cuda_max_gpc_khz)
+    } else if c.boost_gpc_khz != 0 || c.cuda_max_gpc_khz != 0 {
+        c.boost_gpc_khz.max(c.cuda_max_gpc_khz)
+    } else {
+        DEFAULT_MAX_KHZ
+    };
+    let gpc_min_khz = DEFAULT_MIN_KHZ.min(gpc_max_khz);
+    let gpc_nom_khz = DEFAULT_NOM_KHZ.clamp(gpc_min_khz, gpc_max_khz);
+    let mclk_khz = if c.p0_mclk_khz != 0 {
+        c.p0_mclk_khz
+    } else {
+        DEFAULT_MCLK_KHZ
+    };
+    (gpc_min_khz, gpc_max_khz, gpc_nom_khz, mclk_khz)
+}
+
+fn khz_to_mhz_u16(khz: u32, fallback: u16) -> u16 {
+    if khz == 0 {
+        return fallback;
+    }
+    u16::try_from(khz / 1000)
+        .ok()
+        .filter(|&mhz| mhz != 0)
+        .unwrap_or(fallback)
+}
+
+fn resolve_vpstate_mhz(clocks: Option<VbiosP0Clocks>) -> (u16, u16, u16, u16) {
+    let Some(c) = clocks else {
+        return (1290, 1530, 1530, 877);
+    };
+    let (_, gpc_max_khz, _, mclk_khz) = resolve_p0_clock_khz(Some(c));
+    let base_khz = if c.base_gpc_khz != 0 {
+        c.base_gpc_khz
+    } else {
+        c.boost_gpc_khz
+    };
+    let boost_khz = c.boost_gpc_khz.max(base_khz);
+    let base_mhz = khz_to_mhz_u16(base_khz, 1290);
+    let boost_mhz = khz_to_mhz_u16(boost_khz, 1530).max(base_mhz);
+    let max_mhz = khz_to_mhz_u16(gpc_max_khz, boost_mhz).max(boost_mhz);
+    let mclk_mhz = khz_to_mhz_u16(mclk_khz, 877);
+    (base_mhz, boost_mhz, max_mhz, mclk_mhz)
+}
+
+fn write_pstate_p0_clocks(params: &mut [u8], gpc_base: usize, clocks: VbiosP0Clocks) {
+    let (gpc_min_khz, gpc_max_khz, gpc_nom_khz, mclk_khz) = resolve_p0_clock_khz(Some(clocks));
+    put(params, gpc_base, gpc_min_khz);
+    put(params, gpc_base + 4, gpc_min_khz);
+    put(params, gpc_base + 8, gpc_max_khz);
+    put(params, gpc_base + 12, gpc_max_khz);
+    put(params, gpc_base + 16, gpc_nom_khz);
+    put(params, gpc_base + 20, gpc_nom_khz);
+    let mclk_base = gpc_base + 0x38;
+    for i in 0..6 {
+        put(params, mclk_base + i * 4, mclk_khz);
+    }
+}
+
+fn write_vpstate_clocks(
+    params: &mut [u8],
+    first_entry: usize,
+    entry_stride: usize,
+    slot_stride: usize,
+    value_count: usize,
+    clocks: VbiosP0Clocks,
+) {
+    let (base_mhz, boost_mhz, max_mhz, mclk_mhz) = resolve_vpstate_mhz(Some(clocks));
+    let targets = [
+        (0usize, 0usize, base_mhz),
+        (0usize, 2usize, mclk_mhz),
+        (1usize, 0usize, boost_mhz),
+        (2usize, 0usize, base_mhz),
+        (3usize, 0usize, max_mhz),
+    ];
+    for &(entry, slot, mhz) in &targets {
+        let base = first_entry + entry * entry_stride + 6 + slot * slot_stride;
+        for k in 0..value_count {
+            put16(params, base + k * 2, mhz);
+        }
+    }
+}
+
+/// `0x2080a0a7` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_INFO`, 14988 bytes) scaled to parsed
+/// PROM VBIOS P0/VPSTATE clocks when available, falling back to `perf_pstates_info`.
+#[inline(never)]
+pub fn perf_pstates_info_with_clocks(clocks: Option<VbiosP0Clocks>, params: &mut [u8]) -> NvStatus {
+    let st = perf_pstates_info(params);
+    if st == status::OK
+        && let Some(c) = clocks
+    {
+        write_pstate_p0_clocks(params, 0x5a0, c);
+    }
+    st
+}
+
+/// `0x2080a0a8` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_STATUS`, 19724 bytes) scaled to parsed
+/// PROM VBIOS P0/VPSTATE clocks when available, falling back to `perf_pstates_status`.
+#[inline(never)]
+pub fn perf_pstates_status_with_clocks(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
+    let st = perf_pstates_status(params);
+    if st == status::OK
+        && let Some(c) = clocks
+    {
+        write_pstate_p0_clocks(params, 0x750, c);
+    }
+    st
+}
+
+/// `0x2080a0a4` (`NV2080_CTRL_CMD_PERF_VPSTATES_GET_INFO`, 67396 bytes) scaled to parsed
+/// PROM VBIOS P0/VPSTATE clocks when available, falling back to `perf_vpstates_info`.
+#[inline(never)]
+pub fn perf_vpstates_info_with_clocks(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
+    let st = perf_vpstates_info(params);
+    if st == status::OK
+        && let Some(c) = clocks
+    {
+        write_vpstate_clocks(params, 0x4c, 0x108, 8, 4, c);
+    }
+    st
+}
+
+/// `0x2080a0a6` (`NV2080_CTRL_CMD_PERF_VPSTATES_GET_CONTROL`, 34720 bytes) scaled to parsed
+/// PROM VBIOS P0/VPSTATE clocks when available, falling back to `perf_vpstates_control`.
+#[inline(never)]
+pub fn perf_vpstates_control_with_clocks(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
+    let st = perf_vpstates_control(params);
+    if st == status::OK
+        && let Some(c) = clocks
+    {
+        write_vpstate_clocks(params, 0x28, 0x88, 4, 2, c);
+    }
+    st
+}
+
 /// 0x2080a060 `_nv058420rm` (`NV2080_CTRL_CMD_PERF_GET_PSTATES20_DATA` /
 /// boost clock info, 28 bytes).
 #[inline(never)]
@@ -3258,6 +3553,7 @@ pub fn with_vpstate_v10_boost(
         base_gpc_khz: 0,
         boost_gpc_khz: 0,
         cuda_max_gpc_khz: 0,
+        p0_gpc_max_khz: 0,
         p0_mclk_khz: 0,
     });
     merged.boost_gpc_khz = boost_gpc_khz;
@@ -4003,6 +4299,51 @@ mod tests {
         assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), None);
     }
 
+    /// P106-090 VBIOS `86.06.5B.00.0A` BIT `'P'` v2 slot `0x2c` Power Policy Table 3.x:
+    /// header `30 27 36 14 14 00 14 00 0a 0f 02 ...` (`hs=0x27`, `es=0x36`, `n=0x14`,
+    /// `tgpPolicyIdx=2`), entry 2 limits 60000 / 75000 / 75000 mW. Stock 580.196.07
+    /// `nvidia-smi -q` reports Min 60.00 W, Default/Current/Max 75.00 W [O].
+    #[test]
+    fn read_prom_vbios_pwr_limits_reads_p106_tgp_policy_and_rejects_bad_tables() {
+        fn put_u32(buf: &mut [u8], off: usize, value: u32) {
+            buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 12, 6, 1, true);
+        // BIT 'P' v2, data size 0x9c, pointer 0x200: slot 0x2c -> table at 0x300.
+        prom[0x10c..0x112].copy_from_slice(&[0x50, 2, 0x9c, 0x00, 0x00, 0x02]);
+        put_u32(&mut prom, 0x200 + 0x2c, 0x300);
+        prom[0x300..0x30b].copy_from_slice(&[
+            0x30, 0x27, 0x36, 0x14, 0x14, 0x00, 0x14, 0x00, 0x0a, 0x0f, 0x02,
+        ]);
+        let entry = 0x300 + 0x27 + 2 * 0x36;
+        put_u32(&mut prom, entry + 2, 60_000);
+        put_u32(&mut prom, entry + 6, 75_000);
+        put_u32(&mut prom, entry + 10, 75_000);
+        assert_eq!(
+            read_prom_vbios_pwr_limits(prom_reader(&prom)),
+            Some(PwrLimits {
+                min_mw: 60_000,
+                default_mw: 75_000,
+                max_mw: 75_000,
+            })
+        );
+
+        // Out-of-range tgpPolicyIdx, malformed bounds and absent slot fall back to None.
+        let mut bad_idx = prom;
+        bad_idx[0x30a] = 0x14;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&bad_idx)), None);
+        let mut bad_bounds = prom;
+        put_u32(&mut bad_bounds, entry + 6, 50_000);
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&bad_bounds)), None);
+        let mut no_slot = prom;
+        put_u32(&mut no_slot, 0x200 + 0x2c, 0);
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&no_slot)), None);
+        let mut short = prom;
+        short[0x10e] = 0x2c;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&short)), None);
+    }
+
     #[test]
     fn gpu_oem_board_info_from_inforom_populates_live_obd_and_rejects_absent() {
         let mut params = [0xa5u8; 136];
@@ -4142,6 +4483,24 @@ mod tests {
         let gv11b = pwr_limits_for_arch([0x150, 0xb, 0xa2]);
         assert_eq!(gv11b, GV11B_PWR_LIMITS);
         assert_eq!(pwr_limits_for_arch([0x140, 0, 0xa1]), GV100_PWR_LIMITS);
+        // Quadro RTX 6000 (TU102GL 10de:1e30): stock 580.178.04 reports min 100 W,
+        // default/max 260 W [T]; a different Turing board keeps the generic fallback.
+        assert_eq!(
+            pwr_limits_for_board([0x160, 2, 0xa1], 0x1e30_10de),
+            TU102_QUADRO_RTX_6000_PWR_LIMITS
+        );
+        assert_eq!(
+            TU102_QUADRO_RTX_6000_PWR_LIMITS,
+            PwrLimits {
+                min_mw: 100_000,
+                default_mw: 260_000,
+                max_mw: 260_000,
+            }
+        );
+        assert_eq!(
+            pwr_limits_for_board([0x160, 2, 0xa1], 0x1e04_10de),
+            GV100_PWR_LIMITS
+        );
 
         let mut info = [0u8; 8620];
         assert_eq!(
@@ -4325,6 +4684,7 @@ mod tests {
                 base_gpc_khz: 1_303_000,
                 boost_gpc_khz: 1_531_000,
                 cuda_max_gpc_khz: 1_531_000,
+                p0_gpc_max_khz: 1_531_000,
                 p0_mclk_khz: 3_615_000,
             })
         );
@@ -4338,6 +4698,7 @@ mod tests {
                 base_gpc_khz: 1_480_000,
                 boost_gpc_khz: 1_607_000,
                 cuda_max_gpc_khz: 1_607_000,
+                p0_gpc_max_khz: 1_582_000,
                 p0_mclk_khz: 5_505_000,
             })
         );
@@ -4350,6 +4711,7 @@ mod tests {
                 base_gpc_khz: 1_290_000,
                 boost_gpc_khz: 1_530_000,
                 cuda_max_gpc_khz: 1_530_000,
+                p0_gpc_max_khz: 1_530_000,
                 p0_mclk_khz: 877_000,
             })
         );
@@ -4412,6 +4774,7 @@ mod tests {
                 base_gpc_khz: 1_303_500,
                 boost_gpc_khz: 1_531_000,
                 cuda_max_gpc_khz: 1_531_000,
+                p0_gpc_max_khz: 1_531_000,
                 p0_mclk_khz: 3_615_000,
             })
         );
@@ -4460,6 +4823,7 @@ mod tests {
                 base_gpc_khz: 1_480_500,
                 boost_gpc_khz: 1_582_000,
                 cuda_max_gpc_khz: 1_582_000,
+                p0_gpc_max_khz: 1_582_000,
                 p0_mclk_khz: 5_505_000,
             })
         );
@@ -4486,6 +4850,7 @@ mod tests {
                 base_gpc_khz: 1_189_500,
                 boost_gpc_khz: 1_328_500,
                 cuda_max_gpc_khz: 1_328_500,
+                p0_gpc_max_khz: 1_328_500,
                 p0_mclk_khz: 715_000,
             })
         );
@@ -4583,6 +4948,7 @@ mod tests {
                 base_gpc_khz: 1_506_000,
                 boost_gpc_khz: 1_683_000,
                 cuda_max_gpc_khz: 1_683_000,
+                p0_gpc_max_khz: 1_911_000,
                 p0_mclk_khz: 4_004_000,
             })
         );
@@ -4592,6 +4958,7 @@ mod tests {
                 base_gpc_khz: 1_632_500,
                 boost_gpc_khz: 1_835_000,
                 cuda_max_gpc_khz: 1_835_000,
+                p0_gpc_max_khz: 1_911_000,
                 p0_mclk_khz: 4_104_000,
             })
         );
@@ -4620,6 +4987,7 @@ mod tests {
                 base_gpc_khz: 1_480_500,
                 boost_gpc_khz: 1_607_000,
                 cuda_max_gpc_khz: 1_607_000,
+                p0_gpc_max_khz: 1_607_000,
                 p0_mclk_khz: 5_505_000,
             })
         );
@@ -4634,6 +5002,7 @@ mod tests {
                 base_gpc_khz: 1_632_500,
                 boost_gpc_khz: 1_835_000,
                 cuda_max_gpc_khz: 1_835_000,
+                p0_gpc_max_khz: 1_911_000,
                 p0_mclk_khz: 4_004_000,
             })
         );
@@ -4645,6 +5014,7 @@ mod tests {
                 base_gpc_khz: 1_506_000,
                 boost_gpc_khz: 1_683_000,
                 cuda_max_gpc_khz: 1_683_000,
+                p0_gpc_max_khz: 1_911_000,
                 p0_mclk_khz: 4_004_000,
             })
         );
@@ -4724,6 +5094,7 @@ mod tests {
                 base_gpc_khz: 1_515_000,
                 boost_gpc_khz: 1_695_000,
                 cuda_max_gpc_khz: 1_800_000,
+                p0_gpc_max_khz: 1_695_000,
                 p0_mclk_khz: 6_950_000,
             })
         );
@@ -4815,6 +5186,7 @@ mod tests {
                     base_gpc_khz: 0,
                     boost_gpc_khz: 0,
                     cuda_max_gpc_khz: 0,
+                    p0_gpc_max_khz: 0,
                     p0_mclk_khz: khz,
                 })
             );
@@ -4879,6 +5251,7 @@ mod tests {
                 base_gpc_khz: 0,
                 boost_gpc_khz: 901_500,
                 cuda_max_gpc_khz: 0,
+                p0_gpc_max_khz: 0,
                 p0_mclk_khz: 0,
             })
         );
@@ -5501,5 +5874,155 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn perf_pstate_and_vpstate_with_clocks_scale_to_vbios_and_keep_gv100_baseline() {
+        extern crate std;
+        let word =
+            |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let half = |buf: &[u8], off: usize| u16::from_le_bytes([buf[off], buf[off + 1]]);
+
+        // 1. None preserves the four GV100 baseline tables byte-for-byte.
+        let mut p_info_base = std::vec![0u8; 14988];
+        let mut p_info_none = std::vec![0u8; 14988];
+        assert_eq!(perf_pstates_info(&mut p_info_base), status::OK);
+        assert_eq!(
+            perf_pstates_info_with_clocks(None, &mut p_info_none),
+            status::OK
+        );
+        assert_eq!(p_info_base, p_info_none);
+
+        let mut p_stat_base = std::vec![0u8; 19724];
+        let mut p_stat_none = std::vec![0u8; 19724];
+        assert_eq!(perf_pstates_status(&mut p_stat_base), status::OK);
+        assert_eq!(
+            perf_pstates_status_with_clocks(None, &mut p_stat_none),
+            status::OK
+        );
+        assert_eq!(p_stat_base, p_stat_none);
+
+        let mut vp_info_base = std::vec![0u8; 67396];
+        let mut vp_info_none = std::vec![0u8; 67396];
+        assert_eq!(perf_vpstates_info(&mut vp_info_base), status::OK);
+        assert_eq!(
+            perf_vpstates_info_with_clocks(None, &mut vp_info_none),
+            status::OK
+        );
+        assert_eq!(vp_info_base, vp_info_none);
+
+        let mut vp_ctrl_base = std::vec![0u8; 34720];
+        let mut vp_ctrl_none = std::vec![0u8; 34720];
+        assert_eq!(perf_vpstates_control(&mut vp_ctrl_base), status::OK);
+        assert_eq!(
+            perf_vpstates_control_with_clocks(None, &mut vp_ctrl_none),
+            status::OK
+        );
+        assert_eq!(vp_ctrl_base, vp_ctrl_none);
+
+        // 2. GV100-SXM2-32GB VBIOS ratings match the GV100 baseline byte-for-byte.
+        let gv100 = Some(VbiosP0Clocks {
+            base_gpc_khz: 1_290_000,
+            boost_gpc_khz: 1_530_000,
+            cuda_max_gpc_khz: 1_530_000,
+            p0_gpc_max_khz: 1_530_000,
+            p0_mclk_khz: 877_000,
+        });
+        let mut gv_info = std::vec![0u8; 14988];
+        let mut gv_stat = std::vec![0u8; 19724];
+        let mut gv_vp_info = std::vec![0u8; 67396];
+        let mut gv_vp_ctrl = std::vec![0u8; 34720];
+        assert_eq!(
+            perf_pstates_info_with_clocks(gv100, &mut gv_info),
+            status::OK
+        );
+        assert_eq!(
+            perf_pstates_status_with_clocks(gv100, &mut gv_stat),
+            status::OK
+        );
+        assert_eq!(
+            perf_vpstates_info_with_clocks(gv100, &mut gv_vp_info),
+            status::OK
+        );
+        assert_eq!(
+            perf_vpstates_control_with_clocks(gv100, &mut gv_vp_ctrl),
+            status::OK
+        );
+        assert_eq!(gv_info, p_info_base);
+        assert_eq!(gv_stat, p_stat_base);
+        assert_eq!(gv_vp_info, vp_info_base);
+        assert_eq!(gv_vp_ctrl, vp_ctrl_base);
+
+        // 3. Tesla P4 VBIOS ratings (885.5 / 1113.5 MHz base/boost, 1531 MHz P0 max, 3003 MHz MCLK).
+        let p4 = Some(VbiosP0Clocks {
+            base_gpc_khz: 885_500,
+            boost_gpc_khz: 1_113_500,
+            cuda_max_gpc_khz: 1_113_500,
+            p0_gpc_max_khz: 1_531_000,
+            p0_mclk_khz: 3_003_000,
+        });
+        assert_eq!(perf_pstates_info_with_clocks(p4, &mut gv_info), status::OK);
+        assert_eq!(
+            perf_pstates_status_with_clocks(p4, &mut gv_stat),
+            status::OK
+        );
+        for (buf, gpc_base) in [(&gv_info, 0x5a0usize), (&gv_stat, 0x750usize)] {
+            assert_eq!(word(buf, gpc_base), 135_000);
+            assert_eq!(word(buf, gpc_base + 4), 135_000);
+            assert_eq!(word(buf, gpc_base + 8), 1_531_000);
+            assert_eq!(word(buf, gpc_base + 12), 1_531_000);
+            assert_eq!(word(buf, gpc_base + 16), 555_000);
+            assert_eq!(word(buf, gpc_base + 20), 555_000);
+            for i in 0..6 {
+                assert_eq!(word(buf, gpc_base + 0x38 + i * 4), 3_003_000);
+            }
+        }
+        assert_eq!(
+            perf_vpstates_info_with_clocks(p4, &mut gv_vp_info),
+            status::OK
+        );
+        for k in 0..4 {
+            assert_eq!(half(&gv_vp_info, 0x4c + 6 + k * 2), 885);
+            assert_eq!(half(&gv_vp_info, 0x4c + 6 + 16 + k * 2), 3003);
+            assert_eq!(half(&gv_vp_info, 0x154 + 6 + k * 2), 1113);
+            assert_eq!(half(&gv_vp_info, 0x25c + 6 + k * 2), 885);
+            assert_eq!(half(&gv_vp_info, 0x364 + 6 + k * 2), 1531);
+        }
+        assert_eq!(
+            perf_vpstates_control_with_clocks(p4, &mut gv_vp_ctrl),
+            status::OK
+        );
+        for k in 0..2 {
+            assert_eq!(half(&gv_vp_ctrl, 0x28 + 6 + k * 2), 885);
+            assert_eq!(half(&gv_vp_ctrl, 0x28 + 6 + 8 + k * 2), 3003);
+            assert_eq!(half(&gv_vp_ctrl, 0xb0 + 6 + k * 2), 1113);
+            assert_eq!(half(&gv_vp_ctrl, 0x138 + 6 + k * 2), 885);
+            assert_eq!(half(&gv_vp_ctrl, 0x1c0 + 6 + k * 2), 1531);
+        }
+
+        // 4. Maxwell partial VBIOS ratings (no P0 table / base=0 / cuda_max=0 / p0_gpc_max=0).
+        let maxwell = Some(VbiosP0Clocks {
+            base_gpc_khz: 0,
+            boost_gpc_khz: 1_178_000,
+            cuda_max_gpc_khz: 0,
+            p0_gpc_max_khz: 0,
+            p0_mclk_khz: 3_505_000,
+        });
+        assert_eq!(
+            perf_pstates_info_with_clocks(maxwell, &mut gv_info),
+            status::OK
+        );
+        assert_eq!(word(&gv_info, 0x5a0), 135_000);
+        assert_eq!(word(&gv_info, 0x5a8), 1_178_000);
+        assert_eq!(word(&gv_info, 0x5b0), 555_000);
+        assert_eq!(word(&gv_info, 0x5d8), 3_505_000);
+        assert_eq!(
+            perf_vpstates_info_with_clocks(maxwell, &mut gv_vp_info),
+            status::OK
+        );
+        assert_eq!(half(&gv_vp_info, 0x4c + 6), 1178);
+        assert_eq!(half(&gv_vp_info, 0x4c + 6 + 16), 3505);
+        assert_eq!(half(&gv_vp_info, 0x154 + 6), 1178);
+        assert_eq!(half(&gv_vp_info, 0x364 + 6), 1178);
     }
 }

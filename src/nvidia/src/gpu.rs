@@ -32,6 +32,10 @@ pub mod clock_cache;
 pub mod clock_factory;
 pub mod clock_gating;
 pub mod clock_gating_feature_tables;
+#[cfg(test)]
+mod clock_gating_gm200_tables;
+#[cfg(test)]
+mod clock_gating_gm200_tests;
 pub mod clock_gating_providers;
 pub mod clock_gating_tables;
 pub mod clock_inputs;
@@ -153,6 +157,7 @@ pub mod mig_fabric;
 pub mod msgq_gmc;
 pub mod msix;
 pub mod multi_gpu;
+pub mod nafll_clock;
 pub mod nvdec_hs_inputs;
 pub mod nvdec_hs_run;
 pub mod nvkv;
@@ -190,6 +195,7 @@ pub mod pmu_volt;
 pub mod pmu_wait;
 pub mod rc_recovery;
 pub mod rc_watchdog;
+pub mod registry_options;
 pub mod rm_ctrl_cache;
 pub mod rom;
 pub mod rom_acpi;
@@ -211,6 +217,7 @@ pub mod sriov_vgpu;
 pub mod stage;
 pub mod stall_scope;
 pub mod sync_timeline;
+pub mod telemetry_validity;
 #[cfg(test)]
 pub(crate) mod test_mmio;
 pub mod thermal_power;
