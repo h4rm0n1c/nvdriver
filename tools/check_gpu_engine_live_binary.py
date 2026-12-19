@@ -77,7 +77,7 @@ import check_gpu_engine_dispatch_binary as D  # noqa: E402
 from _survey_trace_segments import (transcript_snapshot, CALLBACK_WINDOWS,
                                     CALLBACK_CLASS_IDS,
                                     survey_stop_fields, incomplete_worker_result,
-                                    prepare_trace_comparison)  # noqa: E402,F401
+                                    prepare_trace_comparison, row_is_trace_backed)  # noqa: E402,F401
 from unicorn import UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_MEM_WRITE  # noqa: E402
 from unicorn.x86_const import UC_X86_REG_RIP, UC_X86_REG_RSI, UC_X86_REG_RSP  # noqa: E402
 from rmapi_binary_emulator import ARGS, BASES, CONTINUE, EXT, STACK  # noqa: E402
@@ -1352,18 +1352,7 @@ def survey():
         entry["hardware_comparison"] = trace_comparison(entry) if entry["completed"] else None
         comparison = entry["hardware_comparison"] or {}
         reads = entry.get("read_provenance_counts", {})
-        only_transcript_reads = reads.get("fixture", 0) == 0 and reads.get("other", 0) == 0
-        writes_compared = comparison.get("writes_classification") not in (
-            None, "no_matching_segment")
-        emulation_accesses = entry.get("reads", 0) + entry.get("writes", 0)
-        entry["trace_backed"] = bool(entry["completed"] and emulation_accesses
-                                     and only_transcript_reads
-                                     and writes_compared
-                                     and comparison.get("classification") != "transcript_mismatch"
-                                     and not comparison.get("excluded_ambiguous_segments")
-                                     and bool(comparison.get("segments"))
-                                     and all(item["attribution"] == "execution_window"
-                                             for item in comparison.get("segment_attribution", [])))
+        entry["trace_backed"] = row_is_trace_backed(entry, comparison)
         entry["completed_with_fixtures"] = bool(
             entry["completed"] and reads.get("fixture", 0) > 0)
     comparisons = [entry["hardware_comparison"]["classification"] for entry in results

@@ -17,6 +17,22 @@ from unittest.mock import patch
 
 
 class EngineLiveSurveyTests(unittest.TestCase):
+    def test_trace_backed_requires_verified_complete_worker(self) -> None:
+        entry = {"completed": True, "incomplete": False,
+                 "transcript_identity_verified": True, "reads": 1, "writes": 0,
+                 "read_provenance_counts": {"transcript": 1,
+                                             "transcript-fallback": 0,
+                                             "fixture": 0, "other": 0}}
+        comparison = {"writes_classification": "exact_order_match",
+                      "classification": "exact_order_match", "segments": [1],
+                      "segment_attribution": [{"attribution": "execution_window"}]}
+        self.assertTrue(survey.row_is_trace_backed(entry, comparison))
+        for field, value in (("transcript_identity_verified", False), ("incomplete", True),
+                             ("incomplete", None)):
+            with self.subTest(field=field):
+                self.assertFalse(survey.row_is_trace_backed(
+                    {**entry, field: value}, comparison))
+
     @unittest.skipUnless(importlib.util.find_spec("unicorn"), "stock emulator is optional")
     def test_import_does_not_load_segment_map_for_other_modes(self) -> None:
         code = """

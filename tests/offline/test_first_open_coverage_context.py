@@ -33,6 +33,23 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
             {"completed": False, "earlier_callbacks_context": [],
              "worker_result_state": "returned"}))
 
+    def test_explicit_false_with_missing_context_is_consistently_incomplete(self) -> None:
+        for completed in (False, True):
+            with self.subTest(completed=completed):
+                observed = {"completed": completed, "incomplete": False,
+                            "worker_result_state": "returned",
+                            "earlier_callbacks_context": None,
+                            "stopped": "worker context was omitted"}
+                projected = first_open_coverage.survey_incomplete_projection(observed)
+                self.assertTrue(projected["incomplete"])
+                rendered = first_open_coverage.markdown(self.report_for(observed))
+                self.assertEqual(projected["incomplete"],
+                                 "incomplete (context unknown" in rendered)
+                self.assertIn(
+                    "incomplete (context unknown; earlier-callback context not returned)",
+                    rendered)
+                self.assertNotIn("stops without earlier same-class callbacks", rendered)
+
     def test_timeout_with_missing_context_is_rendered_incomplete(self) -> None:
         report = self.report_for({"completed": False, "worker_result_state": "timeout",
                                   "context_state": "not_returned",
@@ -57,7 +74,6 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
                        "timed_out": 3, "harness_error": 0,
                        "timeout_seconds_per_job": 240},
             "completion_totals": {"completed": 105},
-            "timeout_cause": "unknown; no partial worker diagnostics are returned",
             "timeouts": [{"class": name, "slot": slot,
                           "context_state": "not_returned",
                           "transcript_identity_verified": False,
@@ -66,11 +82,14 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
                                             ("MemorySystem", "PostLoad"),
                                             ("OBJACR", "Load"))],
         }
+        report["survey_worker_results"]["totals"]["timeout_cause"] = (
+            "unknown; no partial worker diagnostics are returned")
         rendered = first_open_coverage.markdown(report)
         for label in ("MemorySystem | Load", "MemorySystem | PostLoad", "OBJACR | Load"):
             self.assertIn(label, rendered)
         self.assertIn("3 timed out at 240 s per job", rendered)
-        self.assertIn("Timeout cause: unknown", rendered)
+        self.assertIn("Timeout cause: unknown; no partial worker diagnostics are returned",
+                      rendered)
 
     def test_empty_context_is_distinct_from_missing_context(self) -> None:
         report = self.report_for({"completed": False, "worker_result_state": "returned",

@@ -140,6 +140,26 @@ def comparison_segments(segments, attributions):
     return [segment for segment in segments if segment["id"] in allowed]
 
 
+def row_is_trace_backed(entry, comparison):
+    """Require a complete, identity-verified worker and execution-window evidence."""
+    reads = entry.get("read_provenance_counts", {})
+    writes_compared = comparison.get("writes_classification") not in (
+        None, "no_matching_segment")
+    return bool(entry.get("completed")
+                and entry.get("transcript_identity_verified")
+                and entry.get("incomplete") is False
+                and entry.get("reads", 0) + entry.get("writes", 0)
+                and reads.get("transcript", 0) + reads.get("transcript-fallback", 0) > 0
+                and reads.get("fixture", 0) == 0
+                and reads.get("other", 0) == 0
+                and writes_compared
+                and comparison.get("classification") != "transcript_mismatch"
+                and not comparison.get("excluded_ambiguous_segments")
+                and comparison.get("segments")
+                and all(item["attribution"] == "execution_window"
+                        for item in comparison.get("segment_attribution", [])))
+
+
 def transcript_snapshot(path):
     """Copy selected input once and return a read-only inherited fd plus its identity."""
     source = path.read_bytes()

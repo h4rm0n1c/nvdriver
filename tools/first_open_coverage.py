@@ -258,6 +258,11 @@ def survey_row_incomplete(observed):
                     ("timeout", "harness_error", "missing_identity"))
 
 
+def survey_incomplete_projection(observed):
+    """Project the shared incomplete-row rule into the coverage JSON schema."""
+    return {"incomplete": survey_row_incomplete(observed)}
+
+
 def build():
     spine = json.loads(SPINE_PATH.read_text())
     names = {child["class_id"]: child["name"] for child in spine["children"]}
@@ -386,10 +391,7 @@ def build():
                           "unresolved_hal_slots": tree.get("unresolved_hal_slots")}
             if tree else None,
             "survey": {"completed": observed.get("completed"),
-                       "incomplete": observed.get("incomplete", (
-                           observed.get("earlier_callbacks_context") is None or
-                           observed.get("worker_result_state") in
-                               ("timeout", "harness_error", "missing_identity"))),
+                       **survey_incomplete_projection(observed),
                        "worker_result_state": observed.get("worker_result_state"),
                        "context_state": observed.get("context_state"),
                        "transcript_identity_verified": observed.get(
@@ -464,7 +466,7 @@ def markdown(report):
              f"at {timeout_limit} s per job; "
              f"{worker_totals.get('harness_error', 'unknown')} harness errors; "
              f"{returned_stopped} returned jobs did not complete their target callback.",
-             f"Timeout cause: {worker_results.get('timeout_cause', 'unknown')}; callback progress "
+             f"Timeout cause: {worker_totals.get('timeout_cause', 'unknown')}; callback progress "
              "is unknown because no partial worker diagnostics are returned.", ""]
     timeouts = worker_results.get("timeouts", [])
     if timeouts:
@@ -508,6 +510,15 @@ def markdown(report):
                       f"({', '.join(window['confidence'])})" if window else "-")
         if not observed:
             outcome = "not a stage callback" if entry["slot"] == "ConstructEngine" else "-"
+        elif survey_row_incomplete(observed):
+            context = observed.get("earlier_callbacks_context")
+            state = observed.get("worker_result_state")
+            detail = ("timeout" if state == "timeout" else state
+                      if state in ("harness_error", "missing_identity") else
+                      "context unknown" if context is None else
+                      state or "worker record incomplete")
+            outcome = (f"incomplete ({detail}; earlier-callback context not returned): "
+                       + (observed.get("stopped") or "")[:70])
         elif observed.get("completed"):
             context = observed.get("earlier_callbacks_context") or []
             qualifier = (" with earlier same-class callbacks as context" if context else
@@ -516,16 +527,9 @@ def markdown(report):
                 observed.get("statuses") or [])
         else:
             context = observed.get("earlier_callbacks_context")
-            state = observed.get("worker_result_state")
-            if state in ("timeout", "harness_error", "missing_identity") or context is None:
-                detail = ("timeout" if state == "timeout" else state
-                          if state in ("harness_error", "missing_identity") else "context unknown")
-                outcome = (f"incomplete ({detail}; earlier-callback context not returned): "
-                          + (observed.get("stopped") or "")[:70])
-            else:
-                qualifier = (" after earlier same-class callbacks as context" if context else
-                             " without earlier same-class callbacks")
-                outcome = "stops" + qualifier + ": " + (observed.get("stopped") or "")[:70]
+            qualifier = (" after earlier same-class callbacks as context" if context else
+                         " without earlier same-class callbacks")
+            outcome = "stops" + qualifier + ": " + (observed.get("stopped") or "")[:70]
         lines.append(
             f"| {entry['rank']} | {entry['class']} {entry['slot']}"
             + (" (part)" if entry["part"] else "")
