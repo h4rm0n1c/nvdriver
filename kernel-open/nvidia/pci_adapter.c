@@ -931,7 +931,7 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
         int error = nv_rs_pci_quiesce_dma_locked(p);
         WRITE_ONCE(p->removed_dma_drained, !error);
         if (error)
-            dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d)\n", error);
+            dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d); this PCI function remains pinned, and unbind alone did not drain DMA\n", error);
     }
     mutex_unlock(&p->access);
 #ifndef NV_RS_PCI_HOST_FIXTURE
@@ -1536,7 +1536,7 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable)
             if (!try_module_get(THIS_MODULE))
                 return -ENODEV;
             p->dma_module_pin = true;
-            dev_info(&p->pdev->dev, "DMA ownership pins nvidia_rs; unbind this GPU before unloading\n");
+            dev_info(&p->pdev->dev, "DMA ownership pins nvidia_rs; unbind this PCI function before unloading and verify its cleanup-complete line; unbind may not drain DMA\n");
         }
         pci_set_master(p->pdev);
         if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) ||
@@ -1678,7 +1678,7 @@ void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
         }
         p->devinit_dma_retained = true;
         nv_rs_pci_track_retained_dma_locked(p);
-        dev_warn(&p->pdev->dev, "Devinit DMA retained; unbind to drain before module unload\n");
+        dev_warn(&p->pdev->dev, "Devinit DMA retained on this PCI function; unbind this function before unloading and verify Devinit DMA cleanup complete; unbind may not drain DMA\n");
     }
     mutex_unlock(&p->access);
 }
