@@ -39,7 +39,7 @@ fn private_oracle_matches_stock_parser_output() {
         return;
     };
     let text = std::fs::read_to_string(path).unwrap();
-    let (mut images, mut entries) = (0, 0);
+    let (mut images, mut entries, mut records) = (0, 0, 0);
     for block in text.split("image ").skip(1) {
         let label = block.lines().next().unwrap();
         let field = |k: &str| -> Vec<&str> {
@@ -50,10 +50,16 @@ fn private_oracle_matches_stock_parser_output() {
         };
         let cstep = unhex(field("cstep_table")[0]);
         let boost = unhex(field("boost_table")[0]);
+        let stock_index = field("index");
+        let stock_entries = field("entry");
         images += 1;
-        if !cstep.is_empty() {
+        if cstep.is_empty() {
+            assert!(
+                stock_index.is_empty() && stock_entries.is_empty(),
+                "{label}: CSTEP records without a CSTEP table"
+            );
+        } else {
             let t = decode_cstep10(&cstep, Some(0)).unwrap().unwrap();
-            let stock_entries = field("entry");
             assert_eq!(t.entry_count(), stock_entries.len(), "{label}");
             for (i, h) in stock_entries.iter().enumerate() {
                 let e = t.entry(i).unwrap();
@@ -64,6 +70,7 @@ fn private_oracle_matches_stock_parser_output() {
                 );
                 assert_eq!(e.request_bytes().as_slice(), &unhex(h)[0x0c..0x1c]);
                 entries += 1;
+                records += 1;
             }
             let mut decoded: Vec<(u8, u8, u8)> = (0..t.index_count())
                 .map(|i| {
@@ -85,23 +92,35 @@ fn private_oracle_matches_stock_parser_output() {
             decoded.sort_unstable();
             stock.sort_unstable();
             assert_eq!(decoded, stock, "{label}");
+            records += stock_index.len();
         }
-        if !boost.is_empty() {
+        let stock_boost = field("boost");
+        if boost.is_empty() {
+            assert!(
+                stock_boost.is_empty(),
+                "{label}: BOOST records without a BOOST table"
+            );
+        } else {
             let t = decode_boost(&boost, Some(0)).unwrap().unwrap();
             let mut decoded: Vec<(u8, u32, u32)> = (0..t.row_count())
                 .map(|i| t.row(i).unwrap())
                 .filter(|r| !r.skipped_by_low5())
                 .map(|r| (r.key_byte(), r.min_khz(), r.max_khz()))
                 .collect();
-            for h in field("boost") {
+            for h in &stock_boost {
                 let b = unhex(h);
                 let row = (b[1], u32_at(&b, 4), u32_at(&b, 8));
                 let at = decoded.iter().position(|d| *d == row);
                 decoded.remove(at.unwrap_or_else(|| panic!("{label}: stock row {row:?}")));
             }
+            records += stock_boost.len();
         }
     }
     assert!(images > 0);
+    assert!(
+        records > 0,
+        "configured private oracle contains no compared records"
+    );
     std::eprintln!("private oracle: {images} images, {entries} CSTEP entries compared");
 }
 

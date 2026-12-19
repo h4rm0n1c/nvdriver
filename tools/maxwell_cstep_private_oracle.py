@@ -65,9 +65,18 @@ def table_bytes(document: dict) -> tuple[bytes, bytes]:
     base = int(document["image_base"], 16)
     stored = document["objvbios_stored"]
 
+    return extract_tables(raw, base, stored)
+
+
+def extract_tables(raw: bytes, base: int, stored: dict) -> tuple[bytes, bytes]:
+    """Extract CSTEP and BOOST bytes from synthetic or image bytes."""
+
     def at(key: str) -> int | None:
         value = stored.get(key)
-        return int(value, 16) if value else None
+        if value is None:
+            return None
+        offset = int(value, 16) if isinstance(value, str) else int(value)
+        return offset or None
 
     cstep = boost = b""
     off = at("0x408")
@@ -78,10 +87,13 @@ def table_bytes(document: dict) -> tuple[bytes, bytes]:
     off = at("0x404")
     if off is not None:
         t = raw[base + off:]
-        header, row_size, sub_size, sub_count, rows = t[1], t[2], t[3], t[4], t[5]
-        if t[0] == 0x10:
-            rows, sub_size, sub_count = t[3], 0, 0
-        boost = t[: header + rows * (row_size + sub_size * sub_count)]
+        version = t[0]
+        if version == 0x10:
+            header, row_size, rows = t[1], t[2], t[3]
+            boost = t[: header + rows * row_size]
+        elif version == 0x11:
+            header, row_size, sub_size, sub_count, rows = t[1], t[2], t[3], t[4], t[5]
+            boost = t[: header + rows * (row_size + sub_size * sub_count)]
     return cstep, boost
 
 
