@@ -619,7 +619,7 @@ mod tests {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             let at = offset.checked_sub(PROM_BASE as u32).ok_or(NvStatus(0x25))? as usize;
             let bytes = self.bytes.get(at..at + 4).ok_or(NvStatus(0x25))?;
-            Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+            Ok(crate::le::u32(bytes, 0))
         }
 
         fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
@@ -788,7 +788,7 @@ mod tests {
                     .bytes
                     .get(at..at + 4)
                     .filter(|_| at + 4 <= end)
-                    .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                    .map(|bytes| crate::le::u32(bytes, 0))
                     .unwrap_or(0xbad0_0000)
             },
             0x3_9600,

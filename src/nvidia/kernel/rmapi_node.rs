@@ -2926,6 +2926,19 @@ fn gp100_inforom_pci_function(node: &Node, gpu_id: u32) -> Option<u8> {
     None
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn gp100_inforom_seed_function(
+    arch: u32,
+    gpu_id: u32,
+    mut pci_bdf: impl FnMut() -> Option<(u32, u8)>,
+) -> Option<u8> {
+    if arch != 0x130 {
+        return None;
+    }
+    let (bdf_gpu_id, function) = pci_bdf()?;
+    (bdf_gpu_id == gpu_id).then_some(function)
+}
+
 /// Copies every semantic field without copying the padded aggregate as bytes.
 /// The exhaustive pattern fails to compile if `Gp100InfoRom` gains a field.
 #[cfg(not(nv_rs_edu_guest))]
@@ -2986,15 +2999,15 @@ fn copy_gp100_inforom(
 /// # Safety
 /// The caller holds the node lock and has unpublished facts and joined the worker if retiring.
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn gp100_inforom_release_slot(gpu_id: u32, function: u8, slot: usize) {
+unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
     // SAFETY: callers hold the node lock, which serializes activation and removal updates to
     // the owner table and ensures no control reader can borrow this slot during clearing.
     let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
-    // SAFETY: the same node lock protects the function identity paired with each owner.
-    let functions = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_FUNCTION) };
-    if owners.get(slot) == Some(&gpu_id) && functions.get(slot) == Some(&function) {
+    // The keyed lookup in the sole caller already verified the PCI function for this slot.
+    if owners.get(slot) == Some(&gpu_id) {
         owners[slot] = 0;
-        functions[slot] = 0;
+        // SAFETY: the same node lock protects the function identity paired with each owner.
+        unsafe { (&mut *ptr::addr_of_mut!(GP100_INFOROM_FUNCTION))[slot] = 0 };
         // SAFETY: same node lock; the slot was owned by this GPU id and its publication is no
         // longer reachable, so no control reader can refer to it during clearing.
         unsafe { (&mut *ptr::addr_of_mut!(GP100_INFOROM))[slot].clear() };
@@ -3023,9 +3036,7 @@ unsafe fn activate_gp100_inforom(
         let Some(node) = (unsafe { node_ptr.as_mut() }) else {
             return false;
         };
-        if node.gpus.facts(gpu_id).is_none() {
-            return false;
-        }
+        // The function lookup below rejects a missing row as well as a mismatched function.
         if gp100_inforom_pci_function(node, gpu_id) != Some(expected_function) {
             return false;
         }
@@ -3075,6 +3086,7 @@ unsafe fn activate_gp100_inforom(
     if gp100_inforom_pci_function(node, gpu_id) != Some(function) {
         return false;
     }
+    // The validated function lookup above proves the row exists while this node lock is held.
     let Some(facts) = node.gpus.facts_mut(gpu_id) else {
         return false;
     };
@@ -3106,7 +3118,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_inforom_remove(gpu_id: u32, function: u
     if let Some(slot) = unsafe { gp100_inforom_owned_slot(gpu_id, function) } {
         // SAFETY: facts were unpublished and the runtime worker joined before this entrypoint;
         // the node lock excludes every control reader while the slot is cleared.
-        unsafe { gp100_inforom_release_slot(gpu_id, function, slot) };
+        unsafe { gp100_inforom_release_slot(gpu_id, slot) };
     }
 }
 
@@ -4188,28 +4200,22 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.vbios_chip_sku =
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
             let [arch, _, _] = facts.arch();
-            if arch == 0x130 {
-                let [architecture, implementation, _] = facts.arch();
-                let pci_device_id = facts.pci_device_id;
-                let probe_boot0 = facts.boot0;
-                let is_p100 = facts.is_gp100() && pci_device_id >> 16 == 0x15f8;
+            let [architecture, implementation, _] = facts.arch();
+            let pci_device_id = facts.pci_device_id;
+            let probe_boot0 = facts.boot0;
+            let is_p100 = facts.is_gp100() && pci_device_id >> 16 == 0x15f8;
+            let function = gp100_inforom_seed_function(arch, gpu_id, || {
                 let mut domain = 0u16;
                 let mut bus = 0u8;
                 let mut dev = 0u8;
                 let mut function = 0u8;
-                if nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut function)
-                    && ((u32::from(domain) << 16) | (u32::from(bus) << 8) | u32::from(dev))
-                        == gpu_id
-                {
-                    inforom_seed = Some((
-                        architecture,
-                        implementation,
-                        pci_device_id,
-                        probe_boot0,
-                        is_p100,
-                        function,
-                    ));
-                }
+                nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut function).then_some((
+                    (u32::from(domain) << 16) | (u32::from(bus) << 8) | u32::from(dev),
+                    function,
+                ))
+            });
+            if let Some(function) = function {
+                inforom_seed = Some((architecture, implementation, pci_device_id, probe_boot0, is_p100, function));
             }
         }
         if let Some((architecture, implementation, pci_device_id, probe_boot0, is_p100, function)) =
@@ -10545,6 +10551,8 @@ mod gp100_inforom_lifetime_tests {
         source.versions[0].subversion = 9;
         source.version_count = source.versions.len() as u8;
         OBSERVE_NODE.with(|cell| cell.set((test_node.node, gpu_id)));
+        // SAFETY: the test serializes the global slot pool and observes it before publication.
+        let slots_before = unsafe { (&*ptr::addr_of!(GP100_INFOROM)).to_vec() };
 
         // SAFETY: the test owns the node and serializes its test-global slot pool.
         unsafe {
@@ -10552,6 +10560,8 @@ mod gp100_inforom_lifetime_tests {
                 reads.set(reads.get() + 1);
                 *private = source;
                 assert!(!test_node_lock_held(), "reader ran under node lock");
+                // SAFETY: activation's node lock is released and the test owns the slot pool.
+                assert_eq!(&*ptr::addr_of!(GP100_INFOROM), slots_before.as_slice());
                 test_after_next_node_lock(observe_before_publication);
                 true
             }));
@@ -10709,6 +10719,13 @@ mod gp100_inforom_lifetime_tests {
                 "function-1 replacement must not reuse function-0's cached record"
             );
 
+            // Both function-specific slots are live for this GPU id until each is retired.
+            let function0_slot = (&*ptr::addr_of!(GP100_INFOROM_OWNER))
+                .iter()
+                .zip((&*ptr::addr_of!(GP100_INFOROM_FUNCTION)).iter())
+                .position(|(&owner, &function)| owner == gpu_id && function == 0)
+                .unwrap();
+
             let _node_guard = RmapiNodeLockGuard::acquire();
             let replacement = &*facts_ptr(test_node.node, gpu_id).unwrap();
             assert_eq!(replacement.area, 0x5678);
@@ -10717,14 +10734,22 @@ mod gp100_inforom_lifetime_tests {
                 .zip((&*ptr::addr_of!(GP100_INFOROM_FUNCTION)).iter())
                 .position(|(&owner, &function)| owner == gpu_id && function == 1)
                 .unwrap();
-            nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
-            assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[replacement_slot], gpu_id);
-            assert_eq!((&*ptr::addr_of!(GP100_INFOROM_FUNCTION))[replacement_slot], 1);
-            assert_eq!((*facts_ptr(test_node.node, gpu_id).unwrap()).area, 0x5678);
-            assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x5a, 0), 0);
             nv_rs_rmapi_gpu_inforom_remove(gpu_id, 1);
+            assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[function0_slot], gpu_id);
             assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[replacement_slot], 0);
+            nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
+            assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[function0_slot], 0);
         }
+    }
+
+    #[test]
+    fn seed_gate_requires_pascal_architecture_and_matching_pci_bdf() {
+        use super::gp100_inforom_seed_function;
+
+        assert_eq!(gp100_inforom_seed_function(0x130, 0x123400, || Some((0x123400, 2))), Some(2));
+        assert_eq!(gp100_inforom_seed_function(0x130, 0x123400, || Some((0x123500, 2))), None);
+        assert_eq!(gp100_inforom_seed_function(0x120, 0x123400, || panic!("non-Pascal queried PCI")), None);
+        assert_eq!(gp100_inforom_seed_function(0x130, 0x123400, || None), None);
     }
 
     #[test]
@@ -10791,7 +10816,7 @@ mod gp100_inforom_lifetime_tests {
                     assert!(!test_node_lock_held());
                     let found = nv_rs_core::gpu::gp100_inforom::read_into(
                         |address| match address - nv_rs_core::gpu::gp100_inforom::PROM_BASE {
-                            0 => u32::from_le_bytes(*b"JFFS"),
+                            0 => 0x5346_464a,
                             4 => 2,
                             8 => 0x100,
                             _ => u32::MAX,
