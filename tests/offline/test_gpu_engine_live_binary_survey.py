@@ -530,11 +530,18 @@ assert check_gpu_engine_live_binary.E is None
         self.assertIn("not an assertion that each callback is a prerequisite",
                       report["method"])
 
+    def test_partial_instance_dispatch_stays_incomplete(self) -> None:
+        result = survey.survey_stop_fields(
+            {}, [{"status": "0"}], None, None, "Load", expected_instances=2)
+        self.assertFalse(result["completed"])
+        self.assertEqual(result["instances_dispatched"], 1)
+        self.assertEqual(result["instances_expected"], 2)
+
     def test_production_entry_uses_master_window_fallback_for_untraced_callback_read(self) -> None:
         import check_gpu_engine_live_binary as production
         offset = 0x10a0a4
         callback = (production.OBJMC, "InitLocked")
-        records = [(40000, "R", offset, 0x11), (48165, "R", offset, 0x22)]
+        records = [(40000, "R", offset, 0x11), (48000, "R", offset, 0x22)]
         selected = []
 
         def production_walk(_name, _callbacks):
@@ -555,8 +562,8 @@ assert check_gpu_engine_live_binary.E is None
                  patch.object(sys, "argv", ["check_gpu_engine_live_binary.py"]), \
                  redirect_stdout(io.StringIO()):
                 self.assertIsNone(production.main())
-            # No 0x10a0a4 sample belongs to this synthetic callback's local trace slice;
-            # master reuses the value recorded in the callback window.
+            # No 0x10a0a4 sample belongs to this callback's window; master reuses the
+            # last earlier transcript value, rather than the earlier pass-floor value.
             self.assertEqual(selected, [0x22])
         finally:
             production.D = production.R = production.E = production.world = None
