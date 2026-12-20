@@ -40,6 +40,37 @@ const NOTE_FB_RANGE: u32 = 0x4449_0003;
 const NOTE_STATUS: u32 = 0x4449_0004;
 
 const DMA_BUF_BYTES: usize = 0x8000;
+
+fn pmu_cpuctl_is_halted(read: Result<u32, i32>) -> bool {
+    read.is_ok_and(|word| {
+        word != u32::MAX && word >> 20 != 0xbad && word & flcn::CPUCTL_HALTED != 0
+    })
+}
+
+fn finish_gv100_devinit_dma(
+    guard: &mut LockedGpuRegisters,
+    mut dma: LinuxDma,
+    code_backing: Backing,
+    code_map: DeviceMapping,
+    data_backing: Backing,
+    data_map: DeviceMapping,
+) -> Result<(), i32> {
+    let halted = pmu_cpuctl_is_halted(guard.read(acr_load::PMU_BASE + flcn::CPUCTL));
+    if !halted {
+        let pci = guard.pci_token();
+        guard.retain_devinit_dma(dma);
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
+        unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 0x8000_0003) };
+        return Err(-5);
+    }
+
+    let _ = dma.unmap(&data_backing, &data_map);
+    let _ = dma.release(&data_backing);
+    let _ = dma.unmap(&code_backing, &code_map);
+    let _ = dma.release(&code_backing);
+    let _ = dma.close();
+    Ok(())
+}
 const SCRATCH_BYTES: usize = 0x2000;
 const MAX_IMEM_WORDS: u32 = 0x4000;
 const PCI_COMMAND: u32 = 0x8_8004;
@@ -368,47 +399,50 @@ fn gp104_devinit_inputs() -> acr_unload::Inputs {
 pub(crate) fn cold_post_if_needed(
     guard: &mut LockedGpuRegisters,
     firmware: Option<&Result<LoadedPack, crate::firmware_pack::Error>>,
-) {
+) -> Result<(), i32> {
+    if guard.devinit_progress().get() == DevinitProgress::DmaRetained {
+        return Err(-5);
+    }
     let pci = guard.pci_token();
     let Ok(post_reg) = guard.read(vbios_devinit::REG_DEVINIT_COMPLETED) else {
-        return;
+        return Ok(());
     };
     // Keep the existing stricter-than-stock refusal for failed reads and
     // all-ones/0xbad PRI-error words at 0x2240c: stock's helper exposes no read
     // error channel and tests bit 1 without filtering those words. No hardware
     // report has observed a 0xbad word at 0x2240c.
     if vbios_devinit::decode_devinit_posted_word(post_reg) != Some(false) {
-        return;
+        return Ok(());
     }
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 1) };
     let Some(Ok(loaded)) = firmware else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0001) };
-        return;
+        return Ok(());
     };
     let Ok(pack) = loaded.pack() else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0001) };
-        return;
+        return Ok(());
     };
 
     let Some(mut rom_buf) = HeapBuf::alloc(GV100_DEVINIT_PROM_BYTES) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0002) };
-        return;
+        return Ok(());
     };
     let Some(mut code_stage) = HeapBuf::alloc(DMA_BUF_BYTES) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0003) };
-        return;
+        return Ok(());
     };
     let Some(mut data_stage) = HeapBuf::alloc(DMA_BUF_BYTES) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0004) };
-        return;
+        return Ok(());
     };
     let Some(mut scratch) = HeapBuf::alloc(SCRATCH_BYTES) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0005) };
-        return;
+        return Ok(());
     };
     let Some(ws_buf) = HeapBuf::alloc(mem::size_of::<Workspace>()) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0006) };
-        return;
+        return Ok(());
     };
 
     // Read 256 KiB of PROM (0x300000..0x340000)
@@ -416,7 +450,7 @@ pub(crate) fn cold_post_if_needed(
     for (idx, chunk) in rom_slice.chunks_exact_mut(4).enumerate() {
         let Ok(w) = guard.read(rom::PROM_BASE + (idx as u32) * 4) else {
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0007) };
-            return;
+            return Ok(());
         };
         chunk.copy_from_slice(&w.to_le_bytes());
     }
@@ -425,7 +459,7 @@ pub(crate) fn cold_post_if_needed(
         Ok(v) => v,
         Err(_) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0008) };
-            return;
+            return Ok(());
         }
     };
     let packed = match vbios_devinit::pack_devinit_buffers(
@@ -437,38 +471,38 @@ pub(crate) fn cold_post_if_needed(
         Ok(v) => v,
         Err(_) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0009) };
-            return;
+            return Ok(());
         }
     };
     let code_size = packed.code_buf_size as usize;
     let data_size = packed.data_buf_size as usize;
     if code_size == 0 || code_size > DMA_BUF_BYTES || data_size == 0 || data_size > DMA_BUF_BYTES {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0009) };
-        return;
+        return Ok(());
     }
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 2) };
 
     let Ok(mut dma) = (unsafe { LinuxDma::from_owned_pci(pci, 32) }) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000a) };
-        return;
+        return Ok(());
     };
     let Ok(code_backing) = dma.allocate(packed.code_buf_size as u64, 0x1000) else {
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000b) };
-        return;
+        return Ok(());
     };
     let Ok(code_map) = dma.map(&code_backing) else {
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000c) };
-        return;
+        return Ok(());
     };
     let Ok(data_backing) = dma.allocate(packed.data_buf_size as u64, 0x1000) else {
         let _ = dma.unmap(&code_backing, &code_map);
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000d) };
-        return;
+        return Ok(());
     };
     let Ok(data_map) = dma.map(&data_backing) else {
         let _ = dma.release(&data_backing);
@@ -476,7 +510,7 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000e) };
-        return;
+        return Ok(());
     };
 
     let dma_ready = unsafe {
@@ -499,7 +533,7 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000f) };
-        return;
+        return Ok(());
     }
 
     let desc = vbios_devinit::build_pmu_bl_desc(&packed, code_map.address, data_map.address);
@@ -514,7 +548,7 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0010) };
-        return;
+        return Ok(());
     }
     let master_was_on = pci_cmd & 4 != 0;
     if !master_was_on && unsafe { nv_rs_pci_bus_master(pci, true) } != 0 {
@@ -524,7 +558,7 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0011) };
-        return;
+        return Ok(());
     }
     // _nv031068rm (GPU+0x780, called in _nv000283rm right before _nv000286rm).
     let _ = guard.write(0x1100, 0xe);
@@ -607,11 +641,14 @@ pub(crate) fn cold_post_if_needed(
         nv_rs_bringup_note(pci, NOTE_FB_RANGE, fb_after);
     }
 
-    let _ = dma.unmap(&data_backing, &data_map);
-    let _ = dma.release(&data_backing);
-    let _ = dma.unmap(&code_backing, &code_map);
-    let _ = dma.release(&code_backing);
-    let _ = dma.close();
+    finish_gv100_devinit_dma(
+        io.guard,
+        dma,
+        code_backing,
+        code_map,
+        data_backing,
+        data_map,
+    )
 }
 
 fn stage_devinit_dma(
@@ -681,12 +718,7 @@ fn run_gp104_devinit(
         &inputs,
         descriptor,
     );
-    let halted = io
-        .guard
-        .read(acr_load::PMU_BASE + flcn::CPUCTL)
-        .is_ok_and(|word| {
-            word != u32::MAX && word >> 20 != 0xbad && word & flcn::CPUCTL_HALTED != 0
-        });
+    let halted = pmu_cpuctl_is_halted(io.guard.read(acr_load::PMU_BASE + flcn::CPUCTL));
     let status = result.as_ref().map_or(0x8000_00ff, |status| status.0);
     unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, status) };
     if !halted {
@@ -897,6 +929,15 @@ pub(crate) fn gp104_runtime_vram(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn pmu_cpuctl_halt_requires_valid_read_and_halted_bit() {
+        assert!(pmu_cpuctl_is_halted(Ok(flcn::CPUCTL_HALTED)));
+        assert!(!pmu_cpuctl_is_halted(Ok(0)));
+        assert!(!pmu_cpuctl_is_halted(Err(-5)));
+        assert!(!pmu_cpuctl_is_halted(Ok(u32::MAX)));
+        assert!(!pmu_cpuctl_is_halted(Ok(0xbad0_0000 | flcn::CPUCTL_HALTED)));
+    }
 
     struct Registers(BTreeMap<u32, u32>);
 

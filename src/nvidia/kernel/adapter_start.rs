@@ -1181,6 +1181,18 @@ struct StageOwner<'a> {
     stage_errno: Option<i32>,
 }
 
+fn record_cold_post_result(
+    stage_errno: &mut Option<i32>,
+    result: Result<(), i32>,
+) -> Result<(), NvStatus> {
+    if let Err(error) = result {
+        *stage_errno = Some(error);
+        Err(NvStatus(0x40))
+    } else {
+        Ok(())
+    }
+}
+
 impl<'a> StageOwner<'a> {
     fn new(
         lease: &'a GpuLease,
@@ -1240,6 +1252,10 @@ impl<'a> StageOwner<'a> {
     fn run_pre_init(&mut self) -> Result<ExecutedStatus, NvStatus> {
         let guard = self.guard.as_mut().ok_or(NvStatus::INVALID_LOCK_STATE)?;
         self.pci_token = guard.pci_token();
+        if guard.devinit_progress().get() == crate::gpu::DevinitProgress::DmaRetained {
+            self.stage_errno = Some(-5);
+            return Err(NvStatus(0x40));
+        }
         // Original _nv000790rm pre-stage order:
         // 1. PTIMER InitLocked (line 649) so PTIMER ticks for Devinit delays.
         // 2. Cold-POST via VBIOS PMU Devinit when the normal-path scratch-0
@@ -1265,7 +1281,10 @@ impl<'a> StageOwner<'a> {
                 crate::devinit_bringup::cold_post_needed(scratch0, pre_devinit);
             if needs_cold_post {
                 let _ = timer_init_locked(self.lease, guard);
-                crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref());
+                record_cold_post_result(
+                    &mut self.stage_errno,
+                    crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref()),
+                )?;
             }
             if verified_cold_reset {
                 guard.retire_gv100_recovery_after_verified_reset();
@@ -3520,7 +3539,8 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 
 #[cfg(test)]
 mod pm_verify_tests {
-    use super::verify_boot0_alive;
+    use super::{record_cold_post_result, verify_boot0_alive};
+    use nv_rs_abi::NvStatus;
 
     #[test]
     fn bar1_diagnostic_requires_bar2_setup_and_confirmed_runtime_retirement() {
@@ -3561,5 +3581,15 @@ mod pm_verify_tests {
         assert_eq!(verify_boot0_alive(GV100_BOOT0, u32::MAX), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0x1680_00a1), Err(-19));
+    }
+
+    #[test]
+    fn cold_post_retention_error_propagates_with_gp104_status_and_errno() {
+        let mut stage_errno = None;
+        assert_eq!(
+            record_cold_post_result(&mut stage_errno, Err(-5)),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(stage_errno, Some(-5));
     }
 }

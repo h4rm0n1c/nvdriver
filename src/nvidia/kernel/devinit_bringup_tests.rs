@@ -14,11 +14,30 @@ unsafe extern "C" {
     fn fixture_mmio_fail_read(offset: u64);
     fn fixture_mmio_fail_read_again(offset: u64);
     fn fixture_mmio_writes() -> u32;
+    fn fixture_live_dma() -> u32;
+    fn fixture_dma_counts_reset();
+    fn fixture_dma_unmap_count() -> u32;
+    fn fixture_dma_release_count() -> u32;
+    fn fixture_dma_close_count() -> u32;
 }
 
 struct Owner {
     storage: *mut MaybeUninit<gpu::KernelGpu>,
     pci: *mut c_void,
+}
+
+trait ColdPostOutcome {
+    fn refused(self) -> bool;
+}
+impl ColdPostOutcome for () {
+    fn refused(self) -> bool {
+        false
+    }
+}
+impl ColdPostOutcome for Result<(), i32> {
+    fn refused(self) -> bool {
+        self.is_err()
+    }
 }
 
 unsafe extern "C" fn destroy(raw: *mut c_void) {
@@ -48,6 +67,21 @@ fn mmio_writes() -> u32 {
 fn mmio_set(offset: u64, value: u32) {
     // SAFETY: the fixture accessor mutates only its isolated test register map.
     unsafe { fixture_mmio_set(offset, value) }
+}
+fn dma_counts() -> (u32, u32, u32, u32) {
+    // SAFETY: fixture counters read only test-local DMA mock state.
+    unsafe {
+        (
+            fixture_live_dma(),
+            fixture_dma_unmap_count(),
+            fixture_dma_release_count(),
+            fixture_dma_close_count(),
+        )
+    }
+}
+fn live_dma() -> u32 {
+    // SAFETY: the fixture accessor reads only test-local DMA mock state.
+    unsafe { fixture_live_dma() }
 }
 fn fail_fixture_read(offset: u64) {
     // SAFETY: the fixture accessor configures a read failure in its isolated test register map.
@@ -136,6 +170,41 @@ impl Fixture {
             result
         }
     }
+    fn finish_gv100_dma(&self, cpuctl: Result<u32, i32>) -> Result<(), i32> {
+        // SAFETY: the fixture retains the GPU and serializes register access for this test.
+        unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(self.raw).unwrap();
+            if let Ok(value) = cpuctl {
+                fixture_mmio_set(acr_load::PMU_BASE as u64 + flcn::CPUCTL as u64, value);
+            } else {
+                fixture_mmio_fail_read(acr_load::PMU_BASE as u64 + flcn::CPUCTL as u64);
+            }
+            fixture_dma_counts_reset();
+            let mut guard = lease.lock_register_io().unwrap();
+            let mut dma = LinuxDma::from_owned_pci(self.pci, 32).unwrap();
+            let code = dma.allocate(4096, 4096).unwrap();
+            let code_map = dma.map(&code).unwrap();
+            let data = dma.allocate(4096, 4096).unwrap();
+            let data_map = dma.map(&data).unwrap();
+            finish_gv100_devinit_dma(&mut guard, dma, code, code_map, data, data_map)
+        }
+    }
+    fn retained_cold_post_retry(&self) -> bool {
+        // SAFETY: the fixture retains the GPU and serializes register access for this test.
+        unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(self.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            cold_post_if_needed(&mut guard, None).refused()
+        }
+    }
+    fn progress(&self) -> DevinitProgress {
+        // SAFETY: the fixture holds the GPU owner and serializes register access.
+        unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(self.raw).unwrap();
+            let guard = lease.lock_register_io().unwrap();
+            guard.devinit_progress().get()
+        }
+    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -206,6 +275,47 @@ fn launched_board_retries_even_with_posted_marker_and_retained_dma_refuses() {
     assert!(mmio_writes() > 0);
     let retained = Fixture::new(0x1c81, DevinitProgress::DmaRetained, 2, false);
     assert_eq!(retained.run(0x1c81, true), Err(-5));
+}
+
+#[test]
+fn gv100_dma_tail_retains_all_mappings_until_halted_is_proven() {
+    for cpuctl in [Ok(0), Err(-5), Ok(u32::MAX), Ok(0xbad0_0000)] {
+        let fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, 0, false);
+        assert_eq!(fixture.finish_gv100_dma(cpuctl), Err(-5));
+        assert_eq!(dma_counts(), (2, 0, 0, 0));
+        assert!(fixture.progress() == DevinitProgress::DmaRetained);
+    }
+}
+
+#[test]
+fn gv100_dma_tail_halted_path_cleans_up_normally() {
+    let fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, 0, false);
+    assert_eq!(
+        fixture.finish_gv100_dma(Ok(flcn::CPUCTL_HALTED)),
+        Ok(())
+    );
+    assert_eq!(dma_counts(), (0, 2, 2, 1));
+}
+
+#[test]
+fn gv100_retained_progress_refuses_retry_without_mmio_or_replacing_owner() {
+    let fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, 0, false);
+    assert_eq!(fixture.finish_gv100_dma(Ok(0)), Err(-5));
+    let writes = mmio_writes();
+    assert_eq!(dma_counts().0, 2);
+    assert!(fixture.retained_cold_post_retry());
+    assert_eq!(mmio_writes(), writes);
+    assert_eq!(dma_counts(), (2, 0, 0, 0));
+}
+
+#[test]
+fn gv100_retained_progress_refuses_cold_post_before_side_effects() {
+    let fixture = Fixture::new(0x1c81, DevinitProgress::DmaRetained, 0, false);
+    let live_before = live_dma();
+    let writes_before = mmio_writes();
+    assert!(fixture.retained_cold_post_retry());
+    assert_eq!(mmio_writes(), writes_before);
+    assert_eq!(live_dma(), live_before);
 }
 
 #[test]
