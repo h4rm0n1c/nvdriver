@@ -222,6 +222,10 @@ fn legacy_reply_assembly_does_not_complete_from_residual_staging_bytes() {
     idx::put_u32(&mut frame, 0x28, 1);
     reseal(&mut frame, total);
     gsp.write_raw(&mut msgq, &frame[..MSG_PAGE_BYTES]);
+    // A later continuation has exactly the 48 bytes needed to make the bounded slice appear complete
+    // if the assembler forgets that those bytes belong after the primary's declared span.
+    let continuation = RpcHeader::continuation(48, 11);
+    gsp.reply_numbered(&mut msgq, 2, &continuation, &[0xCC; 48]);
 
     let mut out = vec![0xEE; payload.len()];
     assert_eq!(
@@ -239,7 +243,70 @@ fn legacy_reply_assembly_does_not_complete_from_residual_staging_bytes() {
     );
     assert!(out[..0x1000 - 0x50].iter().all(|&byte| byte == 0x55));
     assert!(out[0x1000 - 0x50..].iter().all(|&byte| byte == 0xEE));
-    assert_eq!((gsp.msg_tail, idx.rx_seq), (3, 2));
+    assert_eq!((gsp.msg_tail, idx.rx_seq), (4, 3));
+}
+
+#[test]
+fn legacy_reassembled_reply_completes_on_receive_64() {
+    const PAGES: u32 = 128;
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    let mut msgq = vec![0u8; PAGES as usize * MSG_PAGE_BYTES];
+    let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+    let first = RpcHeader {
+        rpc_result: 0,
+        rpc_result_private: 0,
+        ..RpcHeader::request(func::GSP_RM_CONTROL, 1, 50, 0)
+    };
+    gsp.reply(&mut msgq, &first, b"A");
+    for i in 1..64u32 {
+        let cont = RpcHeader::continuation(1, 50 + i);
+        gsp.reply(&mut msgq, &cont, b"x");
+    }
+    let mut out = [0u8; 64];
+    let result = recv_rpc_reassembled(
+        &mut gsp,
+        &mut idx,
+        0,
+        &mut msgq,
+        &mut scratch,
+        func::GSP_RM_CONTROL,
+        50,
+        &mut out,
+    );
+    assert_eq!(result, Ok((NvStatus(0), 64)));
+    assert_eq!(out[0], b'A');
+    assert!(out[1..].iter().all(|&byte| byte == b'x'));
+}
+
+#[test]
+fn legacy_reassembled_incomplete_reply_times_out_after_64_receives() {
+    const PAGES: u32 = 128;
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    let mut msgq = vec![0u8; PAGES as usize * MSG_PAGE_BYTES];
+    let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+    let first = RpcHeader::request(func::GSP_RM_CONTROL, 1, 70, 0);
+    gsp.reply(&mut msgq, &first, b"A");
+    for i in 1..64u32 {
+        let cont = RpcHeader::continuation(1, 70 + i);
+        gsp.reply(&mut msgq, &cont, b"x");
+    }
+    let mut out = [0u8; 65];
+    assert_eq!(
+        recv_rpc_reassembled(
+            &mut gsp,
+            &mut idx,
+            0,
+            &mut msgq,
+            &mut scratch,
+            func::GSP_RM_CONTROL,
+            70,
+            &mut out,
+        ),
+        Err(NvStatus(0x65))
+    );
+    assert_eq!(gsp.msg_tail, gsp.msg_head);
 }
 
 /// A failed consumer-index write is not returned as itself. Stock logs a failed `msgqRxMarkConsumed`
