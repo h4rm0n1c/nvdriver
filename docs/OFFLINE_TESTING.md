@@ -71,6 +71,12 @@ sources: `message_queue_cpu.c` and `kernel_gsp.c` in `src/nvidia/src/kernel/gpu/
   matching continuation or a handled event is refused with our existing `0x25` rule. A sequencer
   stream whose declared command span reaches beyond the view fails its existing length check (`0x25`).
   These are our consumer rules; stock proceeds with the staged bytes.
+  Reply assembly also compares each staged slice with that fragment's declared payload span. A short
+  staged fragment leaves a permanent gap: later continuation bytes cannot move into its missing suffix,
+  and the bounded wait ends with `NV_ERR_TIMEOUT` (`0x65`). The transport still consumes and accounts for
+  the element according to stock. In `recv_rpc_reassembled`, a contiguous reply that completes on receive
+  64 is returned as success; an incomplete stream after 64 consumed receives still times out. The runtime
+  engine's message bound is `max(1, max_poll_iters) + 64` consumed messages.
 - A consumer-index write that fails (`LegacyGsp::fail_msgq_tail_write`): the receive does not return
   the register status. On the final consume it fails with `NV_ERR_GENERIC` (`0xffff`) and the counter
   stays; on the skip of an older element the failure is ignored, the extra read is still granted, and

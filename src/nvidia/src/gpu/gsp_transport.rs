@@ -781,8 +781,12 @@ pub fn recv_rpc_reassembled(
         if !asm.expects(&rpc) {
             continue;
         }
-        asm.push(&rpc, received.payload, out_payload)
+        let done = asm
+            .push(&rpc, received.payload, out_payload)
             .map_err(|_| status::INVALID_DATA)?;
+        if done {
+            return Ok((asm.primary_status(), asm.received_bytes()));
+        }
     }
     Err(status::TIMEOUT)
 }

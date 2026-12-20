@@ -75,3 +75,11 @@ buffer to its consumers without an element-page bound and proceeds using bytes l
 element. The bounded view does not alter the transport's status, consume, or counter results. The 620 receive
 and the separate GA10x path retain their existing behavior. Host consumer tests cover the fake status queue
 and production entry points; they do not establish what firmware sends or exercise hardware.
+
+`ContinuationAssembler::push_with_declared_span` also preserves the declared span for each R580 reply
+fragment. If an element stages fewer bytes than its RPC header declares, the assembler keeps the staged
+prefix at its producer offset, marks the reply incomplete, and does not let later continuation bytes fill
+the gap. The receive path still consumes the element exactly as `recv_rpc` did; this is a defensive
+consumer rule. Such a reply waits for the bounded receive loop to time out (`0x65`) and cannot be copied
+out as a successful, shifted layout. A complete, contiguous stream can still finish on its final permitted
+receive in `recv_rpc_reassembled`.

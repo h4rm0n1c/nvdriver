@@ -1312,7 +1312,13 @@ impl GspRpcEngine {
                     scratch,
                 )
                 .map_err(|st| (st, true))?
-                .map(|(_, rpc, plen)| (rpc, &scratch[MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES..MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + plen])),
+                .map(|(_, rpc, plen)| {
+                    (
+                        rpc,
+                        &scratch[MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES
+                            ..MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + plen],
+                    )
+                }),
                 GspAbiVersion::R580 => gsp_transport::recv_rpc(
                     host,
                     &mut self.indices,
@@ -5189,6 +5195,44 @@ mod tests {
             func::GSP_RM_CONTROL,
             0,
             &payload,
+            1,
+        );
+
+        let result = engine.rpc_call_with_abi_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            func::GSP_RM_CONTROL,
+            &[0; 4],
+            &mut rx,
+            payload.len(),
+            GspAbiVersion::R580,
+        );
+        assert_eq!(result, Err((NvStatus(0x65), true)));
+        assert!(rx[..0x1000 - 0x50].iter().all(|&byte| byte == 0x55));
+        assert!(rx[0x1000 - 0x50..].iter().all(|&byte| byte == 0xEE));
+    }
+
+    #[test]
+    fn runtime_reply_does_not_fill_a_short_declared_primary_from_continuation() {
+        let mut host = MockGspHost::new();
+        let mut engine = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), 1);
+        let mut cmdq = [0u8; GSP_RING_BYTES];
+        let mut msgq = [0u8; GSP_RING_BYTES];
+        let mut scratch = [0u8; GSP_SCRATCH_BYTES];
+        let mut rx = [0xEE; 0x1000 - RPC_HEADER_BYTES];
+        let mut head = 0;
+        let payload = vec![0x55; rx.len()];
+        push_legacy_element(&mut host, &mut msgq, &mut head, 0, func::GSP_RM_CONTROL, 0, &payload, 1);
+        push_legacy_element(
+            &mut host,
+            &mut msgq,
+            &mut head,
+            1,
+            func::CONTINUATION_RECORD,
+            1,
+            &[0xCC; 48],
             1,
         );
 
