@@ -180,6 +180,35 @@ fn inforom_dcb_pointer_and_version_reader_fails_closed() {
     assert_eq!(check(&image[..0x37]), Err(()));
 }
 
+#[test]
+fn inforom_dcb_version_rejects_fault_words_before_byte_extraction() {
+    use crate::gpu::rom_dcb::inforom_version;
+
+    for fault in [u32::MAX, 0xbadf_0040, 0xbad0_0041] {
+        let result = inforom_version(&mut |offset, width| {
+            Ok::<u32, ()>(match (offset, width) {
+                (0x36, 2) => 0x40,
+                (0x40, 4) => fault,
+                (0x40, 1) => fault & 0xff,
+                _ => 0,
+            })
+        });
+        assert_eq!(result, Ok(None), "fault word {fault:#010x} was admitted");
+    }
+
+    for version in [0x40, 0x41, 0x42, 0x43] {
+        let result = inforom_version(&mut |offset, width| {
+            Ok::<u32, ()>(match (offset, width) {
+                (0x36, 2) => 0x40,
+                (0x40, 4) => u32::from(version),
+                (0x40, 1) => u32::from(version),
+                _ => 0,
+            })
+        });
+        assert_eq!(result, Ok(Some(version)));
+    }
+}
+
 /// The P40 (#1468) and V100 (b3 trace) observations as the oracle cases encode them.
 #[test]
 fn observed_tesla_layouts_give_the_observed_superblock_offsets() {

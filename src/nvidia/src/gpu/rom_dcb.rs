@@ -22,7 +22,15 @@ pub fn inforom_version<E>(
     if dcb_offset < 0x40 {
         return Ok(None);
     }
-    let version = read(dcb_offset, 1)? as u8;
+    // Read the containing MMIO word before extracting the byte: PROM reads can
+    // return successful PRI/bus-loss fault words that resemble a valid version
+    // after byte narrowing.
+    let word_offset = dcb_offset & !3;
+    let word = read(word_offset, 4)?;
+    if crate::gpu::bar0_poll::is_pri_fault_word(word) {
+        return Ok(None);
+    }
+    let version = (word >> ((dcb_offset & 3) * 8)) as u8;
     Ok(admits_inforom(version).then_some(version))
 }
 
