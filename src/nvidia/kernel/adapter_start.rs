@@ -1179,7 +1179,19 @@ struct StageOwner<'a> {
     bar1_result: Option<Result<(), i32>>,
     upper_ran: bool,
     stage_errno: Option<i32>,
+    #[cfg(test)]
+    cold_post_override: Option<fn() -> Result<(), i32>>,
 }
+
+#[cfg(test)]
+static PRE_INIT_CONTINUED: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+#[cfg(test)]
+static PRE_INIT_DEVINIT_ENTERED: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+#[cfg(test)]
+static FIRST_OPEN_INIT_LOAD: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
 
 fn run_pre_init_devinit(
     progress: crate::gpu::DevinitProgress,
@@ -1252,6 +1264,8 @@ impl<'a> StageOwner<'a> {
             bar1_result: None,
             upper_ran: false,
             stage_errno: None,
+            #[cfg(test)]
+            cold_post_override: None,
         }
     }
 
@@ -1272,8 +1286,11 @@ impl<'a> StageOwner<'a> {
         // 2. Cold-POST via VBIOS PMU Devinit when the normal-path scratch-0
         //    and 0x2240c posted bits are both clear.
         // 3. Engine reset (_nv043609rm, step 15 A.4).
-        #[cfg(not(nv_rs_edu_guest))]
         run_pre_init_devinit(guard.devinit_progress().get(), &mut self.stage_errno, || {
+            #[cfg(test)]
+            PRE_INIT_DEVINIT_ENTERED.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            #[cfg(not(nv_rs_edu_guest))]
+            {
             // Stock _nv060180rm normally reads scratch 0 (BAR0 0x1580) before
             // _nv000790rm tests 0x2240c. This mirrors only the live scratch
             // bit. On a later call after _nv059933rm sets OBJVBIOS+0x1728,
@@ -1290,17 +1307,30 @@ impl<'a> StageOwner<'a> {
                 matches!(pre_devinit, Ok(w) if crate::gpu::is_verified_cold_reset_word(w));
             let needs_cold_post =
                 crate::devinit_bringup::cold_post_needed(scratch0, pre_devinit);
-            let cold_post = if needs_cold_post {
+            if needs_cold_post {
                 let _ = timer_init_locked(self.lease, guard);
-                crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref())
-            } else {
-                Ok(())
-            };
+                #[cfg(test)]
+                let cold_post = self.cold_post_override.map_or_else(
+                    || crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref()),
+                    |post| post(),
+                );
+                #[cfg(not(test))]
+                let cold_post =
+                    crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref());
+                cold_post?;
+            }
             if verified_cold_reset {
                 guard.retire_gv100_recovery_after_verified_reset();
             }
-            cold_post
+            Ok(())
+            }
+            #[cfg(nv_rs_edu_guest)]
+            {
+                Ok(())
+            }
         })?;
+        #[cfg(test)]
+        PRE_INIT_CONTINUED.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
         let image_fields = unsafe {
             device_software::with(self.lease, guard, |view| {
                 view.parent.with_image(|image| {
@@ -1858,13 +1888,24 @@ fn run_first_open_stages(
     let bar1_option = unsafe { nv_rs_bringup_bar1() };
     let mut stages = StageOwner::new(lease, firmware, level, runtime, inventory, bar1_option);
     let pre_init_outcome = stage::pre_init(&mut stages);
+    #[cfg(not(test))]
     let mut init_outcome = None;
+    #[cfg(test)]
+    let init_outcome = None;
+    #[cfg(not(test))]
     let mut load_outcome = None;
+    #[cfg(test)]
+    let load_outcome = None;
     run_init_load_after_pre_init(level, pre_init_outcome, || {
+        #[cfg(test)]
+        FIRST_OPEN_INIT_LOAD.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        {
         let init = stage::init(&mut stages);
         init_outcome = Some(init);
         if init == Ok(NvStatus::OK) {
             load_outcome = Some(stage::load(&mut stages, 0));
+        }
         }
     });
     stages.finish_result(pre_init_outcome, init_outcome, load_outcome)
@@ -3551,15 +3592,141 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 #[cfg(test)]
 mod pm_verify_tests {
     use super::{
-        run_init_load_after_pre_init, run_pre_init_devinit, verify_boot0_alive,
+        run_first_open_stages, verify_boot0_alive, StageOwner, FIRST_OPEN_INIT_LOAD,
+        PRE_INIT_CONTINUED, PRE_INIT_DEVINIT_ENTERED,
     };
+    use crate::gpu::{self, DevinitProgress, ProbeInfo};
+    use core::{ffi::c_void, mem::MaybeUninit};
     use nv_rs_abi::NvStatus;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_pci_remove(pci: *mut c_void);
         fn fixture_mmio_enable();
         fn fixture_mmio_disable();
         fn fixture_mmio_set(offset: u64, value: u32);
         fn fixture_mmio_writes() -> u32;
+        fn fixture_live_dma() -> u32;
+    }
+
+    struct Owner {
+        storage: *mut MaybeUninit<gpu::KernelGpu>,
+        pci: *mut c_void,
+    }
+    static LOCKED: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" fn destroy(raw: *mut c_void) {
+        // SAFETY: release_driver calls this after all leases and operation guards end.
+        unsafe {
+            let owner = Box::from_raw(raw.cast::<Owner>());
+            assert_eq!(fixture_pci_close(owner.pci), 0);
+            drop(Box::from_raw(owner.storage));
+        }
+    }
+    unsafe extern "C" fn retry(_: *mut c_void) {
+        panic!("unexpected cleanup retry")
+    }
+    unsafe extern "C" fn lock(_: *mut c_void) -> i32 {
+        assert!(!LOCKED.swap(true, Ordering::AcqRel));
+        0
+    }
+    unsafe extern "C" fn unlock(_: *mut c_void) {
+        assert!(LOCKED.swap(false, Ordering::AcqRel));
+    }
+
+    struct MmioFixture;
+    impl Drop for MmioFixture {
+        fn drop(&mut self) {
+            // SAFETY: the fixture exclusively owns this test register map.
+            unsafe { fixture_mmio_disable() };
+        }
+    }
+    struct GpuFixture {
+        mmio: MmioFixture,
+        pci: *mut c_void,
+        raw: *mut gpu::KernelGpu,
+    }
+    impl GpuFixture {
+        fn new(progress: DevinitProgress, posted: u32) -> Self {
+            // SAFETY: this fixture owns fresh PCI and pinned GPU test storage.
+            unsafe {
+                fixture_mmio_enable();
+                let boot_family = 0x1370_0000;
+                let boot0 = boot_family | 0xa1;
+                fixture_mmio_set(0, boot0);
+                fixture_mmio_set(0x2240c, posted);
+                fixture_mmio_set(0x100ce0, 0x209);
+                fixture_mmio_set(0x1140, 0x8c00_01fe);
+                fixture_mmio_set(0x122310, 0x800);
+                fixture_mmio_set(0x12232c, 0x800);
+                fixture_mmio_set(0x1100, 0);
+                fixture_mmio_set(0x9084, 0);
+                let pci = fixture_pci_create();
+                assert!(!pci.is_null());
+                let storage = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
+                let owner = Box::into_raw(Box::new(Owner { storage, pci }));
+                let info = ProbeInfo {
+                    vendor: 0x10de,
+                    device: 0x1c81,
+                    subvendor: 0x10de,
+                    subdevice: 0,
+                    boot0,
+                    boot1: 0,
+                    boot42: boot_family,
+                };
+                assert_eq!(
+                    gpu::nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        storage.cast(),
+                        owner.cast(),
+                        Some(destroy),
+                        Some(retry),
+                        Some(lock),
+                        Some(unlock),
+                    ),
+                    0
+                );
+                let raw = storage.cast::<gpu::KernelGpu>();
+                let lease = gpu::GpuLease::acquire_pinned(raw).unwrap();
+                let guard = lease.lock_register_io().unwrap();
+                guard.devinit_progress().set(progress);
+                drop(guard);
+                drop(lease);
+                Self { mmio: MmioFixture, pci, raw }
+            }
+        }
+
+        fn lease(&self) -> gpu::GpuLease {
+            // SAFETY: the fixture retains the GPU's base reference for its lifetime.
+            unsafe { gpu::GpuLease::acquire_pinned(self.raw).unwrap() }
+        }
+
+        fn writes(&self) -> u32 {
+            // SAFETY: the fixture reads its isolated MMIO write counter.
+            unsafe { fixture_mmio_writes() }
+        }
+
+        fn live_dma(&self) -> u32 {
+            // SAFETY: the fixture reads its isolated DMA mock counter.
+            unsafe { fixture_live_dma() }
+        }
+    }
+    impl Drop for GpuFixture {
+        fn drop(&mut self) {
+            // SAFETY: no leases remain; this retires and releases the test GPU once.
+            unsafe {
+                gpu::nv_rs_gpu_mark_removed(self.raw);
+                fixture_pci_remove(self.pci);
+                gpu::nv_rs_gpu_release_driver(self.raw);
+                let _ = &self.mmio;
+            }
+        }
+    }
+
+    fn fail_cold_post() -> Result<(), i32> {
+        Err(-5)
     }
 
     #[test]
@@ -3605,52 +3772,47 @@ mod pm_verify_tests {
 
     #[test]
     fn pre_init_retention_error_stops_the_stage_before_init_or_load() {
-        let mut stage_errno = None;
-        let mut cold_post_calls = 0;
-        let result = run_pre_init_devinit(
-            crate::gpu::DevinitProgress::Fresh,
-            &mut stage_errno,
-            || {
-                cold_post_calls += 1;
-                Err(-5)
-            },
-        );
-        let mut init_or_load_ran = false;
-        run_init_load_after_pre_init(1, result.map(|_| NvStatus::OK), || {
-            init_or_load_ran = true
-        });
+        let fixture = GpuFixture::new(DevinitProgress::Fresh, 0);
+        let lease = fixture.lease();
+        let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+        // SAFETY: the fixture holds a live GPU lease and serializes test access.
+        stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
+        stages.cold_post_override = Some(fail_cold_post);
+        PRE_INIT_CONTINUED.store(0, Ordering::SeqCst);
+        let result = stages.run_pre_init();
         assert_eq!(result, Err(NvStatus(0x40)));
-        assert_eq!(stage_errno, Some(-5));
-        assert_eq!(cold_post_calls, 1);
-        assert!(!init_or_load_ran);
+        assert_eq!(stages.stage_errno, Some(-5));
+        assert_eq!(PRE_INIT_CONTINUED.load(Ordering::SeqCst), 0);
     }
 
     #[test]
     fn pre_init_retained_progress_refuses_even_with_posted_marker() {
-        // SAFETY: fixture MMIO and its counter are isolated test state.
-        unsafe {
-            fixture_mmio_enable();
-            fixture_mmio_set(0x2240c, 2);
-            let writes_before = fixture_mmio_writes();
-            let mut stage_errno = None;
-            let mut allocations = 0;
-            let mut launches = 0;
-            let result = run_pre_init_devinit(
-                crate::gpu::DevinitProgress::DmaRetained,
-                &mut stage_errno,
-                || {
-                    allocations += 1;
-                    launches += 1;
-                    fixture_mmio_set(0x2240c, 0);
-                    Ok(())
-                },
-            );
-            assert_eq!(result, Err(NvStatus(0x40)));
-            assert_eq!(stage_errno, Some(-5));
-            assert_eq!(fixture_mmio_writes(), writes_before);
-            assert_eq!(allocations, 0);
-            assert_eq!(launches, 0);
-            fixture_mmio_disable();
-        }
+        let fixture = GpuFixture::new(DevinitProgress::DmaRetained, 2);
+        let lease = fixture.lease();
+        let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+        // SAFETY: the fixture holds a live GPU lease and serializes test access.
+        stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
+        let writes_before = fixture.writes();
+        let dma_before = fixture.live_dma();
+        PRE_INIT_CONTINUED.store(0, Ordering::SeqCst);
+        PRE_INIT_DEVINIT_ENTERED.store(0, Ordering::SeqCst);
+        assert_eq!(stages.run_pre_init(), Err(NvStatus(0x40)));
+        assert_eq!(stages.stage_errno, Some(-5));
+        assert_eq!(fixture.writes(), writes_before);
+        assert_eq!(fixture.live_dma(), dma_before);
+        assert_eq!(PRE_INIT_CONTINUED.load(Ordering::SeqCst), 0);
+        assert_eq!(PRE_INIT_DEVINIT_ENTERED.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn first_open_passes_pre_init_failure_to_the_init_load_gate() {
+        let fixture = GpuFixture::new(DevinitProgress::DmaRetained, 2);
+        let _lease = fixture.lease();
+        FIRST_OPEN_INIT_LOAD.store(0, Ordering::SeqCst);
+        assert_eq!(
+            run_first_open_stages(&_lease, false, false, 1),
+            Err(-5)
+        );
+        assert_eq!(FIRST_OPEN_INIT_LOAD.load(Ordering::SeqCst), 0);
     }
 }

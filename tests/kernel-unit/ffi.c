@@ -8,6 +8,33 @@
 
 #include "linux/types.h"
 
+/* Minimal no-op adapters for the first-open stage fixture. */
+u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
+u32 nv_rs_pci_upstream_get_target_gen(void *pci) { (void)pci; return 0; }
+int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen) { (void)pci; (void)gen; return 0; }
+bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
+{
+    (void)pci; *domain = 0; *bus = 0; *dev = 0; *func = 0; return true;
+}
+u32 nv_rs_force_pcie_gen(void) { return 0; }
+size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
+bool nv_rs_bringup_bar1(void) { return false; }
+bool nv_rs_runtime_engines(void) { return false; }
+bool nv_rs_nvlink_enabled(void) { return false; }
+void nv_rs_hardware_inventory_log(void *pci, u32 off, u32 value)
+{ (void)pci; (void)off; (void)value; }
+void nv_rs_hardware_inventory_firmware(void *pci, int error, u32 records, u32 bytes)
+{ (void)pci; (void)error; (void)records; (void)bytes; }
+void nv_rs_clock_system_time(u32 *seconds, u32 *microseconds)
+{ *seconds = 7; *microseconds = 8; }
+int nv_rs_software_manager_lock(void) { return 0; }
+void nv_rs_software_manager_unlock(void) {}
+int nv_rs_firmware_request(void *pci, const uint8_t *name, const uint8_t **data, size_t *size, void **handle)
+{ (void)pci; (void)name; *data = NULL; *size = 0; *handle = NULL; return -2; }
+void nv_rs_firmware_release(void *handle) { (void)handle; }
+int nv_rs_registry_close(void *context) { (void)context; return 0; }
+bool nv_rs_hardware_inventory(void) { return false; }
+
 struct nv_rs_irq_ops;
 struct nv_rs_extent;
 
