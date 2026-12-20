@@ -40,10 +40,14 @@ owner pair is `(gpu_id, function)` because `gpu_id` omits the function. Slot ret
 worker quiescence and rechecks that pair. Normal runtime stop/resume is not removal and keeps
 the successful slot. A failed first read claims no slot, so a later activation can retry.
 Same-function replacement cannot register until the PCI driver's old `.remove` returns and
-joins its worker (`linux-source-6.12/drivers/base/dd.c:1293-1295,1316-1325,1367-1376` and
-`linux-source-6.12/drivers/pci/pci-driver.c:469-488`; this is a source-based serialization
-argument, not a host test). A different admitted PCI function at the same slot can alias the
-ID in code; no such board topology is established (`kernel-open/nvidia/pci_driver.c:148-171`).
+joins its worker: Linux 6.12 serializes probe and release with the device-driver lock
+(`linux-source-6.12/drivers/base/dd.c:1293-1295,1320-1364,1367-1376`), and the PCI bus calls
+the driver's synchronous remove callback at `pci-driver.c:469-488` (line 483). This is a
+source-based serialization argument, not a host test. A different admitted PCI function at
+the same slot can alias the ID in code: the PCI ID table admits all NVIDIA display functions
+(`kernel-open/nvidia/pci_driver.c:1214-1219`), probe records `PCI_FUNC(pdev->devfn)`
+(`kernel-open/nvidia/rmapi_node.c:12718`), and `gpuGenerate32BitId` omits the function from
+the ID (`src/nvidia/kernel/rmapi_node.rs:6585-6586`). No such board topology is established.
 
 The firmware/facts phase, BIOS triple, power limits, PBL ledger and cache handling retain
 upstream master behavior and ordering. The PBL retired-page step follows the InfoROM slot

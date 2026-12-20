@@ -3066,7 +3066,7 @@ unsafe fn activate_gp100_inforom(
     // SAFETY: activation holds the RM API lock, which serializes this staging record; it is
     // private to the in-progress read and is not referenced by any facts row.
     let private = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_READ_SCRATCH) };
-    copy_gp100_inforom(private, &nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY);
+    private.clear();
     let found = if is_p100 {
         read_p100(private)
     } else {
@@ -3086,7 +3086,8 @@ unsafe fn activate_gp100_inforom(
     if gp100_inforom_pci_function(node, gpu_id) != Some(function) {
         return false;
     }
-    // The validated function lookup above proves the row exists while this node lock is held.
+    // The function lookup proves the row exists; facts_mut still checks its facts field
+    // defensively, though no production path can make this lookup succeed with that field absent.
     let Some(facts) = node.gpus.facts_mut(gpu_id) else {
         return false;
     };
