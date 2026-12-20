@@ -33,19 +33,28 @@ SPI path. The existing call-site REA summary is in `src/nvidia/kernel/rmapi_node
 
 In nvdriver, `PciPromRegs::read32` returns the raw BAR0 `readl` value when the PCI access
 returns success; transport/removal/range failures return `Err`, but the read itself does not
-classify a returned PRI or bus-loss word. `rom_prom::Reader::read` masks words to the requested
-width, so a one-byte DCB version read can erase the surrounding fault signature. The corrected
-`rom_dcb::inforom_version` reads the aligned containing 32-bit word first and calls the existing
-`gpu::bar0_poll::is_pri_fault_word`, which recognizes `0xffff_ffff` and
-`0xbad0_0000..=0xbadf_ffff`. It returns `Ok(None)` for either class before extracting the
-version byte; valid versions are unchanged. This is an nvdriver fail-closed check for its MMIO
-aperture read. It does not claim that stock's CPU image reader returns MMIO fault words or that
-stock classifies those words in the same way.
+classify a returned PRI or bus-loss word. The DCB pointer read formerly used
+`Reader::read(0x36, 2)`: that formatted accessor performs one raw read at `PROM_BASE+0x34`,
+then shifts by 16 and masks to 16 bits. A word `0xbadf_0000` therefore became the in-range
+pointer `0xbadf`. The reader could then fetch an ordinary, valid-looking version byte from ROM
+at that address; the later version-word check could not detect the earlier transient pointer
+fault. The corrected `rom_dcb::inforom_version` reads the containing pointer word directly at
+image offset `0x34`, classifies it before extracting the high 16 bits, and returns `Ok(None)` on
+fault. It applies the same pre-narrowing check to the full word containing the version byte.
+The existing `gpu::bar0_poll::is_pri_fault_word` recognizes `0xffff_ffff` and
+`0xbad0_0000..=0xbadf_ffff`. Both checks keep the same `Reader`, aligned raw read, bound, and
+propagated errors as before. This is an nvdriver fail-closed check for its MMIO aperture read.
+It does not claim that stock's CPU image reader returns MMIO fault words or that stock
+classifies those words in the same way.
 
-The regression calls the production `inforom_version` decision function with full-width fault
-words and valid `0x40..=0x43` controls. It fails on the prior implementation because the
-all-ones word is narrowed to `0xff` and admitted. The test does not execute `PciPromRegs` on a
-GPU; real PROM aperture behavior remains unobserved here.
+The regression calls the production `rom_prom::Reader` and `inforom_version` decision for all
+four `dcb_offset & 3` alignments, with valid versions and faulted version words. It separately
+injects a fault only for the raw pointer word `PROM_BASE+0x34`, with a real image byte `0x42` at
+the resulting in-range pointer `0xbadf`; it expects `Ok(None)`. At unchanged `ab97303f0`, the
+test fails for the intended reason: the pointer fault is narrowed, and the later valid byte is
+admitted as `Ok(Some(0x42))`. The corrected code passes the pointer case, all four alignment
+cases, and the end-of-word bound control. The test does not execute `PciPromRegs` on a GPU; real
+PROM aperture behavior remains unobserved here.
 
 ## nvdriver lifetime and synchronization [D/I]
 

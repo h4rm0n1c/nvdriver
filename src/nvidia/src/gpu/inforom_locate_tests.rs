@@ -181,32 +181,98 @@ fn inforom_dcb_pointer_and_version_reader_fails_closed() {
 }
 
 #[test]
-fn inforom_dcb_version_rejects_fault_words_before_byte_extraction() {
-    use crate::gpu::rom_dcb::inforom_version;
+fn dcb_pointer_and_version_faults_rejected_through_production_reader() {
+    use crate::gpu::{
+        registers::RegisterIo,
+        rom::{PromSelection, PROM_BASE},
+        rom_dcb::inforom_version,
+        rom_prom::Reader,
+        RuntimeVariant,
+    };
 
-    for fault in [u32::MAX, 0xbadf_0040, 0xbad0_0041] {
-        let result = inforom_version(&mut |offset, width| {
-            Ok::<u32, ()>(match (offset, width) {
-                (0x36, 2) => 0x40,
-                (0x40, 4) => fault,
-                (0x40, 1) => fault & 0xff,
-                _ => 0,
-            })
-        });
-        assert_eq!(result, Ok(None), "fault word {fault:#010x} was admitted");
+    struct MockProm {
+        image: std::vec::Vec<u8>,
+        fault: Option<(u32, u32)>,
+    }
+    impl RegisterIo for MockProm {
+        fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+            if let Some((fault_offset, value)) = self.fault
+                && offset == PROM_BASE + fault_offset
+            {
+                return Ok(value);
+            }
+            let image_offset = usize::try_from(
+                offset
+                    .checked_sub(PROM_BASE)
+                    .ok_or(nv_rs_abi::NvStatus(1))?,
+            )
+            .map_err(|_| nv_rs_abi::NvStatus(1))?;
+            let end = image_offset.checked_add(4).ok_or(nv_rs_abi::NvStatus(1))?;
+            let bytes = self
+                .image
+                .get(image_offset..end)
+                .ok_or(nv_rs_abi::NvStatus(1))?;
+            Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            panic!("DCB version gate must not write PROM registers")
+        }
     }
 
-    for version in [0x40, 0x41, 0x42, 0x43] {
-        let result = inforom_version(&mut |offset, width| {
-            Ok::<u32, ()>(match (offset, width) {
-                (0x36, 2) => 0x40,
-                (0x40, 4) => u32::from(version),
-                (0x40, 1) => u32::from(version),
-                _ => 0,
-            })
-        });
-        assert_eq!(result, Ok(Some(version)));
+    let selection = PromSelection::select_for_inforom(0x13, 0, RuntimeVariant::PfMonolithic)
+        .expect("Pascal PROM selection");
+    let read = |io: &mut MockProm| {
+        let mut reader = Reader::new(selection, io);
+        inforom_version(&mut |offset, width| reader.read(offset, width))
+    };
+
+    // Each lane exercises the production Reader's aligned read32 and byte extraction.
+    for alignment in 0..4u32 {
+        let dcb_offset = 0x40 + alignment;
+        let mut image = std::vec![0; 0x100];
+        image[0x36..0x38].copy_from_slice(&(dcb_offset as u16).to_le_bytes());
+        image[dcb_offset as usize] = 0x42;
+        let mut io = MockProm { image, fault: None };
+        assert_eq!(read(&mut io), Ok(Some(0x42)), "alignment {alignment}");
+
+        // The selected byte is admission-valid in every lane, so only the raw-word
+        // PRI check can refuse this sample.
+        for fault_word in [u32::MAX, 0xbadf_4242] {
+            let mut image = std::vec![0; 0x100];
+            image[0x36..0x38].copy_from_slice(&(dcb_offset as u16).to_le_bytes());
+            let mut io = MockProm {
+                image,
+                fault: Some((0x40, fault_word)),
+            };
+            assert_eq!(
+                read(&mut io),
+                Ok(None),
+                "faulted version {fault_word:#010x} at alignment {alignment}"
+            );
+        }
     }
+
+    // A pointer-only fault yields an in-range 0xbadf pointer. The byte at that
+    // resulting ROM offset is a valid version, so the pointer check is decisive.
+    let mut image = std::vec![0; 0xbadf + 4];
+    image[0xbadf] = 0x42;
+    let mut io = MockProm {
+        image,
+        fault: Some((0x34, 0xbadf_0000)),
+    };
+    assert_eq!(
+        read(&mut io),
+        Ok(None),
+        "pointer-only PRI fault was admitted"
+    );
+
+    // The final byte in a word keeps the same single-word, bounded read contract.
+    let mut image = std::vec![0; 0x44];
+    image[0x36..0x38].copy_from_slice(&0x43u16.to_le_bytes());
+    image[0x43] = 0x41;
+    let mut io = MockProm { image, fault: None };
+    assert_eq!(read(&mut io), Ok(Some(0x41)));
 }
 
 /// The P40 (#1468) and V100 (b3 trace) observations as the oracle cases encode them.

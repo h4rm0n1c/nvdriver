@@ -18,7 +18,11 @@ pub const fn admits_inforom(version: u8) -> bool {
 pub fn inforom_version<E>(
     read: &mut impl FnMut(u32, u32) -> Result<u32, E>,
 ) -> Result<Option<u8>, E> {
-    let dcb_offset = read(0x36, 2)?;
+    let pointer_word = read(0x34, 4)?;
+    if crate::gpu::bar0_poll::is_pri_fault_word(pointer_word) {
+        return Ok(None);
+    }
+    let dcb_offset = (pointer_word >> 16) as u16 as u32;
     if dcb_offset < 0x40 {
         return Ok(None);
     }
