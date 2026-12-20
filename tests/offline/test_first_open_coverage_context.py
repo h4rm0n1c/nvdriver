@@ -1,0 +1,330 @@
+import sys
+import unittest
+import os
+import subprocess
+import tempfile
+import io
+import json
+import hashlib
+from contextlib import redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+import first_open_coverage  # noqa: E402
+from _gpu_bar1_engine_oracle_check import write_or_check_text  # noqa: E402
+from unittest.mock import patch
+
+
+class FirstOpenCoverageContextTests(unittest.TestCase):
+    def test_check_rejects_wrong_stock_object_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            wrong_object = Path(directory) / "nv-kernel.o_binary"
+            wrong_object.write_bytes(b"not the pinned stock object")
+            environment = dict(os.environ)
+            environment["NV_KERNEL_O_BINARY"] = str(wrong_object)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/first_open_coverage.py"), "--check"],
+                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("SHA-256 mismatch", result.stderr)
+
+    def test_check_skip_says_report_was_not_checked_when_stock_object_missing(self) -> None:
+        environment = dict(os.environ)
+        environment.pop("NV_KERNEL_O_BINARY", None)
+        environment.pop("NV_RS_RM_OBJECT", None)
+        environment.pop("NV_RS_ANALYSIS_ROOT", None)
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/first_open_coverage.py"), "--check"],
+            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("SKIP (coverage report not checked)", result.stdout)
+        self.assertIn("pinned nv-kernel.o_binary missing", result.stdout)
+
+    def test_missing_git_ignored_walk_has_generation_instructions(self) -> None:
+        original = first_open_coverage.LIVE
+        old_argv = sys.argv
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                first_open_coverage.LIVE = Path(directory) / "target/missing-walk.txt"
+                with patch.object(first_open_coverage, "stock_object_snapshot",
+                                  return_value=(Path("stock"), b"", "digest")), \
+                     patch.object(sys, "argv", ["first_open_coverage.py", "--check"]):
+                    with redirect_stdout(io.StringIO()) as output:
+                        result = first_open_coverage.main()
+            self.assertEqual(result, 2)
+            self.assertIn("SKIP (coverage report not checked)", output.getvalue())
+            self.assertIn("generate it with", output.getvalue())
+        finally:
+            first_open_coverage.LIVE = original
+            sys.argv = old_argv
+
+    def test_coverage_entry_reports_read_failure_without_traceback(self) -> None:
+        old_argv = sys.argv
+        with tempfile.TemporaryDirectory() as directory:
+            live = Path(directory) / "walk.txt"
+            live.write_text("present before guarded read")
+            real_read = Path.read_bytes
+            def fail_walk_read(path):
+                if path == live:
+                    raise OSError("injected read failure")
+                return real_read(path)
+            try:
+                with patch.object(first_open_coverage, "LIVE", live), \
+                     patch.object(first_open_coverage, "stock_object_snapshot",
+                                  return_value=(Path("stock"), b"", "digest")), \
+                     patch.object(Path, "read_bytes", fail_walk_read), \
+                     patch.object(sys, "argv", ["first_open_coverage.py", "--check"]), \
+                     redirect_stdout(io.StringIO()) as output:
+                    result = first_open_coverage.main()
+                self.assertEqual(result, 2)
+                self.assertIn("callback walk unreadable: injected read failure", output.getvalue())
+            finally:
+                sys.argv = old_argv
+
+    def test_stopped_row_discloses_earlier_callback_context(self) -> None:
+        report = {
+            "counts_by_pass": {name: {"rows": 0, "instances": 0, "connected": 0,
+                                       "verified-blocked": 0, "part": 0, "none": 0}
+                                for name in ("PreInit", "Init", "PreLoad", "Load", "PostLoad")},
+            "total": {"rows": 0, "instances": 0, "connected": 0,
+                      "verified-blocked": 0, "part": 0, "none": 0},
+            "verified_blocked": [],
+            "ranking": [{"rank": 1, "class": "KernelGraphics", "slot": "PostLoad",
+                         "part": None, "body": "_nv000000rm", "body_bytes": 1,
+                         "call_tree": None, "verified_after_in_walk": 0,
+                         "blocks_count": 0, "survey": {"completed": False,
+                             "earlier_callbacks_context": [{"slot": "InitLocked"}],
+                             "stopped": "target callback was not dispatched"},
+                         "transcript": None}],
+        }
+        rendered = first_open_coverage.markdown(report)
+        self.assertIn("stops after earlier same-class callbacks as context", rendered)
+
+    def test_missing_worker_state_with_missing_context_is_incomplete(self) -> None:
+        self.assertTrue(first_open_coverage.survey_row_incomplete({"completed": False}))
+        self.assertFalse(first_open_coverage.survey_row_incomplete(
+            {"completed": False, "earlier_callbacks_context": [],
+             "worker_result_state": "returned"}))
+
+    def test_explicit_false_with_missing_context_is_consistently_incomplete(self) -> None:
+        for completed in (False, True):
+            with self.subTest(completed=completed):
+                observed = {"completed": completed, "incomplete": False,
+                            "worker_result_state": "returned",
+                            "earlier_callbacks_context": None,
+                            "stopped": "worker context was omitted"}
+                projected = first_open_coverage.survey_incomplete_projection(observed)
+                self.assertTrue(projected["incomplete"])
+                rendered = first_open_coverage.markdown(self.report_for(observed))
+                self.assertEqual(projected["incomplete"],
+                                 "incomplete (context unknown" in rendered)
+                self.assertIn(
+                    "incomplete (context unknown; earlier-callback context not returned)",
+                    rendered)
+                self.assertNotIn("stops without earlier same-class callbacks", rendered)
+
+    def test_timeout_with_missing_context_is_rendered_incomplete(self) -> None:
+        report = self.report_for({"completed": False, "worker_result_state": "timeout",
+                                  "context_state": "not_returned",
+                                  "earlier_callbacks_context": None,
+                                  "stopped": "no end within 240 s; worker record not returned"})
+        rendered = first_open_coverage.markdown(report)
+        self.assertIn("incomplete (timeout; earlier-callback context not returned)", rendered)
+        self.assertNotIn("without earlier same-class callbacks", rendered)
+
+    def test_completed_row_discloses_nonempty_context(self) -> None:
+        report = self.report_for({"completed": True, "statuses": ["0"],
+                                  "earlier_callbacks_context": [{"slot": "InitLocked"}]})
+        self.assertIn("completes with earlier same-class callbacks as context, status 0",
+                      first_open_coverage.markdown(report))
+
+    def test_timeout_summary_lists_all_jobs_outside_the_ranking_too(self) -> None:
+        report = self.report_for({"completed": False, "worker_result_state": "timeout",
+                                  "context_state": "not_returned",
+                                  "earlier_callbacks_context": None})
+        report["survey_worker_results"] = {
+            "totals": {"requested": 146, "returned_identity_verified": 143,
+                       "timed_out": 3, "harness_error": 0,
+                       "missing_identity": 0, "incomplete": 3,
+                       "timeout_seconds_per_job": 240},
+            "completion_totals": {"completed": 105},
+            "timeouts": [{"class": name, "slot": slot,
+                          "worker_result_state": "timeout",
+                          "context_state": "not_returned",
+                          "transcript_identity_verified": False,
+                          "stopped": "timeout"}
+                         for name, slot in (("MemorySystem", "Load"),
+                                            ("MemorySystem", "PostLoad"),
+                                            ("OBJACR", "Load"))],
+        }
+        report["survey_worker_results"]["incomplete_jobs"] = (
+            report["survey_worker_results"]["timeouts"] + [
+                {"class": "KernelCE", "slot": "Load",
+                 "worker_result_state": "missing_identity",
+                 "context_state": "unknown", "transcript_identity_verified": False},
+                {"class": "OBJBUS", "slot": "Load",
+                 "worker_result_state": "harness_error",
+                 "context_state": "not_returned", "transcript_identity_verified": False},
+                {"class": "OBJMC", "slot": "Load",
+                 "worker_result_state": "returned", "stopped": "one of two instances",
+                 "context_state": "returned", "transcript_identity_verified": True},
+            ])
+        report["survey_worker_results"]["totals"]["timeout_cause"] = (
+            "unknown; no partial worker diagnostics are returned")
+        rendered = first_open_coverage.markdown(report)
+        for label in ("MemorySystem | Load", "MemorySystem | PostLoad", "OBJACR | Load"):
+            self.assertIn(label, rendered)
+        self.assertIn("KernelCE | Load | missing_identity", rendered)
+        self.assertIn("OBJBUS | Load | harness_error", rendered)
+        self.assertIn("OBJMC | Load | one of two instances", rendered)
+        self.assertIn("Incomplete survey jobs (all, including jobs outside the ranking):",
+                      rendered)
+        self.assertIn("3 timed out at 240 s per job", rendered)
+        self.assertIn("0 missing identities; 3 incomplete worker rows", rendered)
+        self.assertIn("Timeout cause: unknown; no partial worker diagnostics are returned",
+                      rendered)
+
+    def test_empty_context_is_distinct_from_missing_context(self) -> None:
+        report = self.report_for({"completed": False, "worker_result_state": "returned",
+                                  "earlier_callbacks_context": [], "stopped": "target not dispatched"})
+        self.assertIn("stops without earlier same-class callbacks", first_open_coverage.markdown(report))
+
+    def test_stop_inside_earlier_callback_names_its_slot(self) -> None:
+        report = self.report_for({"completed": False, "incomplete": False,
+                                  "worker_result_state": "returned",
+                                  "earlier_callbacks_context": [{"slot": "InitLocked"}],
+                                  "stopped_in": {"slot": "InitLocked", "body": 42},
+                                  "stopped": "bad read"})
+        self.assertIn("stops in earlier same-class callback InitLocked: bad read",
+                      first_open_coverage.markdown(report))
+
+    def test_build_projects_stopped_in_from_survey_record(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            live_path = root / "target/gpu-stage/original-engine-live.txt"
+            live_path.parent.mkdir(parents=True)
+            live_path.write_text("fixture walk\n")
+            reports = root / "reports"
+            reports.mkdir()
+            survey_path = reports / "gv100-engine-callback-survey.json"
+            spine_path = root / "spine.json"
+            spine_path.write_text(json.dumps({"children": [
+                {"name": "KernelGraphics", "class_id": 1},
+                {"name": "KernelNvlink", "class_id": 2}]}))
+            survey_path.write_text(json.dumps({
+                "callbacks": [{"class": "KernelGraphics", "slot": "ConstructEngine",
+                               "completed": False, "incomplete": False,
+                               "worker_result_state": "returned",
+                               "earlier_callbacks_context": [{"slot": "InitLocked"}],
+                               "stopped_in": {"slot": "InitLocked", "body": 42},
+                               "stopped": "bad read"}]}))
+            (reports / "gv100-engine-call-trees.json").write_text('{"classes": {}}')
+            (reports / "original-trace-b3-segment-map.json").write_text(
+                '{"segments": [], "inputs": {}}')
+            (reports / "first-open-coverage.json").write_text('{}')
+            stock_path = root / "stock.o"
+            stock_path.write_bytes(b"verified object source")
+            captured = {}
+            read_input = first_open_coverage.read_input
+            def replace_after_capture(path, label):
+                data = read_input(path, label)
+                if path == survey_path:
+                    captured["survey_digest"] = hashlib.sha256(data).hexdigest()
+                    survey_path.write_text("replacement after captured snapshot")
+                return data
+            def nm_from_private_copy(path):
+                captured["nm_bytes"] = Path(path).read_bytes()
+                stock_path.write_bytes(b"changed original after snapshot")
+                return {}
+            try:
+                with patch.object(first_open_coverage, "ROOT", root), \
+                     patch.object(first_open_coverage, "LIVE", live_path), \
+                     patch.object(first_open_coverage, "SPINE_PATH", spine_path), \
+                     patch.object(first_open_coverage, "stock_object_snapshot",
+                                  return_value=(stock_path, b"verified object source",
+                                                hashlib.sha256(b"verified object source").hexdigest())), \
+                     patch.object(first_open_coverage, "read_input",
+                                  side_effect=replace_after_capture), \
+                     patch.object(first_open_coverage, "walk", return_value=([], {
+                         1: {"ConstructEngine": 42}})), \
+                     patch.object(first_open_coverage, "connected", return_value={}), \
+                     patch.object(first_open_coverage, "sizes", side_effect=nm_from_private_copy), \
+                     patch.object(first_open_coverage, "COMPUTE_PATH",
+                                  ("KernelGraphics",)):
+                    report = first_open_coverage.build()
+                observed = next(row for row in report["ranking"]
+                                if row["class"] == "KernelGraphics")
+                self.assertEqual(observed["survey"]["stopped_in"],
+                                 {"slot": "InitLocked", "body": 42})
+                self.assertEqual(report["input_identity"]["survey_sha256"],
+                                 captured["survey_digest"])
+                self.assertEqual(captured["nm_bytes"], b"verified object source")
+                self.assertEqual(report["input_identity"]["stock_object_sha256"],
+                                 hashlib.sha256(b"verified object source").hexdigest())
+            finally:
+                pass
+
+    def test_oracle_text_write_preserves_previous_file_when_replace_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.txt"
+            path.write_text("old\n")
+            with patch("_gpu_bar1_engine_oracle_check.os.replace",
+                       side_effect=OSError("forced replace failure")):
+                with self.assertRaisesRegex(OSError, "forced replace failure"):
+                    write_or_check_text(path, "new\n", check=False)
+            self.assertEqual(path.read_text(), "old\n")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_orphaned_atomic_write_temporary_is_cleaned_on_next_write(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.txt"
+            orphan = Path(directory) / ".report.txt.nv-rs-oracle-deadbeef.tmp"
+            unrelated = Path(directory) / ".report.txt.swp"
+            orphan.write_text("orphaned after interrupted writer")
+            unrelated.write_text("unrelated editor swap")
+            os.utime(orphan, (1, 1))
+            os.utime(unrelated, (1, 1))
+            write_or_check_text(path, "new\n", check=False)
+            self.assertFalse(orphan.exists())
+            self.assertTrue(unrelated.exists())
+            self.assertEqual(path.read_text(), "new\n")
+
+    def test_coverage_main_uses_atomic_write_at_its_output_callsite(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "coverage.json"
+            path.write_text("old report\n")
+            old_report, old_argv = first_open_coverage.REPORT, sys.argv
+            report = {"fixture": "new", "total": {}, "ranking": []}
+            text = json.dumps(report, indent=1) + "\n"
+            try:
+                first_open_coverage.REPORT = path
+                with patch.object(first_open_coverage, "build", return_value=report), \
+                     patch.object(first_open_coverage, "atomic_write_text") as atomic, \
+                     patch.object(sys, "argv", ["first_open_coverage.py"]), \
+                     redirect_stdout(io.StringIO()):
+                    self.assertEqual(first_open_coverage.main(), 0)
+                atomic.assert_called_once_with(path, text)
+                self.assertEqual(path.read_text(), "old report\n")
+            finally:
+                first_open_coverage.REPORT = old_report
+                sys.argv = old_argv
+
+    @staticmethod
+    def report_for(survey):
+        return {
+            "counts_by_pass": {name: {"rows": 0, "instances": 0, "connected": 0,
+                                       "verified-blocked": 0, "part": 0, "none": 0}
+                                for name in ("PreInit", "Init", "PreLoad", "Load", "PostLoad")},
+            "total": {"rows": 0, "instances": 0, "connected": 0,
+                      "verified-blocked": 0, "part": 0, "none": 0},
+            "verified_blocked": [],
+            "ranking": [{"rank": 1, "class": "KernelGraphics", "slot": "PostLoad",
+                         "part": None, "body": "_nv000000rm", "body_bytes": 1,
+                         "call_tree": None, "verified_after_in_walk": 0,
+                         "blocks_count": 0, "survey": survey, "transcript": None}],
+        }
+
+
+if __name__ == "__main__":
+    unittest.main()
