@@ -39,8 +39,12 @@ constructor, and trees deeper than client -> child cannot be built here; the fre
 for such trees is not covered by this oracle (see the implementation notes).
 """
 import json
+import hashlib
+import os
 import struct
 import sys
+from pathlib import Path
+from _survey_inputs import resolve_repository_transcript
 
 
 def _require(condition, message=None):
@@ -754,7 +758,7 @@ CE_STAGES = ("objce-preinit", "kce-init", "objce-init", "objce-preload", "kce-lo
 STAGE_FIXTURES = {"os_delay_us": lambda a: 0,
                   "os_get_monotonic_tick_resolution_ns": lambda a: 1000000}
 BAR0 = 0x7000000000
-TRANSCRIPT = ROOT / "target/trace/b3-bar0.txt"
+TRANSCRIPT = resolve_repository_transcript(ROOT)
 # Registers the attach reads, by reader (see the implementation notes, slice 2).
 ATTACH_REGISTERS = (0x0, 0x4, 0xa00, 0x88000, 0x88008, 0x8802c, 0x88084, 0x1373a0, 0x21c04,
                     0x21434, 0x10ac08, 0x15f8, 0x140)
@@ -777,15 +781,21 @@ SWEEP_REGISTERS = (0x200, 0x1074, 0x1100, 0x2004, *range(0x2390, 0x23c8, 4), 0x2
                    0x214f8, 0x21510, 0x21580, 0x21c04, 0x21ed4, 0x22400,
                    *range(0x22700, 0x22800, 4), 0x1373a0, *range(0xa00000, 0xa000dc, 4))
 _first_reads = {}
+_first_reads_identity = None
 
 
 def first_reads():
     """First read of every register in the physical transcript of 0000:b3:00.0."""
-    if not _first_reads:
-        for line in TRANSCRIPT.read_text().splitlines():
+    global _first_reads_identity
+    raw = TRANSCRIPT.read_bytes()
+    identity = (str(TRANSCRIPT), hashlib.sha256(raw).hexdigest())
+    if _first_reads_identity != identity:
+        _first_reads.clear()
+        for line in raw.decode().splitlines():
             parts = line.split()
             if parts[0] == "R":
                 _first_reads.setdefault(int(parts[1], 16), int(parts[2], 16))
+        _first_reads_identity = identity
     return _first_reads
 
 
