@@ -56,18 +56,34 @@ def parse_transcript(data):
     return lines
 
 
-def transcript_register_value(history, offset, floor):
+def transcript_register_value(history, offset, floor, window=None, used=None):
     if not history:
         return None
-    before = [item for item in history if item[0] < floor]
+    start = floor
+    if window:
+        first, last = window
+        inside = [item for item in history if first <= item[0] <= last]
+        position = (used or {}).get(offset, 0)
+        if position < len(inside):
+            if used is not None:
+                used[offset] = position + 1
+            number, value = inside[position]
+            return value, f"transcript:{number}", "window-match"
+        if inside:
+            number, value = inside[-1]
+            return value, f"transcript:{number}", "last-window-value"
+        start = first
+    before = [item for item in history if item[0] < start]
     if before:
         number, value = before[-1]
-        return value, f"transcript-fallback:{number}", "last-before-pass"
+        rule = "last-before-pass-or-window" if window else "last-before-pass"
+        return value, f"transcript-fallback:{number}", rule
     number, value = history[0]
     return value, f"transcript-fallback:{number}", "first-in-transcript"
 
 
-def register_read_value(offset, history, floor, fixtures, bar0_window, bar2_vram):
+def register_read_value(offset, history, floor, fixtures, bar0_window, bar2_vram,
+                        window=None, used=None):
     if 0x700000 <= offset < 0x800000:
         framebuffer_offset = bar0_window + offset - 0x700000
         if framebuffer_offset in bar2_vram:
@@ -78,7 +94,7 @@ def register_read_value(offset, history, floor, fixtures, bar0_window, bar2_vram
             name, value = fixture
             return value, f"fixture:{name}", "constant"
         return None
-    return transcript_register_value(history, offset, floor)
+    return transcript_register_value(history, offset, floor, window, used)
 
 
 def transcript_snapshot(path):

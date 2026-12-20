@@ -483,6 +483,19 @@ LIVE = {
     (OBJFIFO, "Load"): 28309,
 }
 WORKER_TIMEOUT_SECONDS = 240
+# Production register selection inherited from the master live walk. These callback
+# transcript windows control the emulated reads; they are not callback-attribution output.
+WINDOWS = {
+    (OBJBUS, "PreInitLocked"): (37591, 37603),
+    (OBJACR, "PreInitLocked"): (37713, 37722),
+    (OBJMC, "InitLocked"): (48161, 48181),
+    (OBJTMR, "InitLocked"): (48182, 48184),
+    (OBJBUS, "InitLocked"): (107714, 107727),
+    (OBJMC, "Load"): (139243, 139246),
+    (KERNEL_MC, "Load"): (139247, 139248),
+    (OBJTMR, "Load"): (139250, 139259),
+    (OBJBUS, "Load"): (140573, 140587),
+}
 # Transcript floor for each pass, using the repository's transcript input.
 PASS_START = {"_nv031220rm": 37296, "_nv031215rm": 47967, "_nv031217rm": 138803}
 # Callees whose result is also a value they leave behind: name -> (argument index, bytes).
@@ -703,15 +716,18 @@ class Registers:
         for number, kind, offset, value in self.lines:
             if kind == "R":
                 self.reads.setdefault(offset, []).append((number, value))
+        self.window = None
         self.floor = 0
+        self.used = {}
 
-    def enter(self, floor):
-        self.floor = floor
+    def enter(self, window, floor):
+        self.window, self.floor, self.used = window, floor, {}
 
     def read(self, offset):
         history = self.reads.get(offset)
         result = register_read_value(offset, history, self.floor,
-                                     READ_FIXTURES_BY_OFFSET, BAR0_WIN[0], BAR2_VRAM)
+                                     READ_FIXTURES_BY_OFFSET, BAR0_WIN[0], BAR2_VRAM,
+                                     self.window, self.used)
         require(result is not None, f"register {offset:#x} has no transcript value")
         return result
 
@@ -865,7 +881,10 @@ def live_hook(emu, address, size, unused):
     require(expected in (None, number), f"{descriptor:x} {slot} dispatches to {number}")
     emit(f"live {descriptor:x} {slot} {D.number(D.symbol(target))} {number} "
          f"{int(world['locked'])}")
-    live["registers"].enter(PASS_START[live["pass"]])
+    # The production walk selects the full LIVE table. Survey workers select one target
+    # and context slots and keep their pass-floor-only behavior.
+    window = WINDOWS.get(key) if live.get("selected") == LIVE else None
+    live["registers"].enter(window, PASS_START[live["pass"]])
     live["transparent"] = PLUMBING | set(TRANSPARENT.get(number, ())) | {D.symbol(body),
                                                                 D.symbol(target)}
     live.update(active=key, active_body=number, callee=None, scope="body", accesses=[],
@@ -1023,7 +1042,7 @@ def construct(selected):
     replace("os_get_monotonic_time_ns", monotonic_time_ns)
     replace("os_get_monotonic_time_ns_hr", monotonic_time_ns)
     live["registers"] = Registers()
-    live["registers"].enter(0)
+    live["registers"].enter(None, 0)
     live["objects"] = objects()
     gpu = world["gpu"]
     for table, slot, target in world["stubs"]:

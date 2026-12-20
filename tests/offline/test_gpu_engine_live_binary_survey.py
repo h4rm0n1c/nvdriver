@@ -530,6 +530,37 @@ assert check_gpu_engine_live_binary.E is None
         self.assertIn("not an assertion that each callback is a prerequisite",
                       report["method"])
 
+    def test_production_entry_uses_master_window_fallback_for_untraced_callback_read(self) -> None:
+        import check_gpu_engine_live_binary as production
+        offset = 0x10a0a4
+        callback = (production.OBJMC, "InitLocked")
+        records = [(40000, "R", offset, 0x11), (48165, "R", offset, 0x22)]
+        selected = []
+
+        def production_walk(_name, _callbacks):
+            registers = production.Registers()
+            registers.lines = records
+            registers.reads = {offset: [(line, value) for line, kind, address, value in records
+                                        if kind == "R" and address == offset]}
+            registers.enter(production.WINDOWS.get(callback),
+                            production.PASS_START["_nv031215rm"])
+            selected.append(registers.read(offset)[0])
+            return ["case first-open-live"]
+
+        try:
+            with patch.object(production, "initialize_emulator"), \
+                 patch.object(production, "load_transcript", return_value=records), \
+                 patch.object(production, "case", side_effect=production_walk), \
+                 patch.object(production, "write_or_check_text"), \
+                 patch.object(sys, "argv", ["check_gpu_engine_live_binary.py"]), \
+                 redirect_stdout(io.StringIO()):
+                self.assertIsNone(production.main())
+            # No 0x10a0a4 sample belongs to this synthetic callback's local trace slice;
+            # master reuses the value recorded in the callback window.
+            self.assertEqual(selected, [0x22])
+        finally:
+            production.D = production.R = production.E = production.world = None
+
 
 if __name__ == "__main__":
     unittest.main()
