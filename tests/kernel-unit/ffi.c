@@ -34,6 +34,10 @@ int nv_rs_firmware_request(void *pci, const uint8_t *name, const uint8_t **data,
 void nv_rs_firmware_release(void *handle) { (void)handle; }
 int nv_rs_registry_close(void *context) { (void)context; return 0; }
 bool nv_rs_hardware_inventory(void) { return false; }
+void fixture_gpu_owner_destroy(void *owner) { (void)owner; }
+void fixture_gpu_owner_retry(void *owner) { (void)owner; }
+int fixture_gpu_owner_lock(void *owner) { (void)owner; return 0; }
+void fixture_gpu_owner_unlock(void *owner) { (void)owner; }
 
 struct nv_rs_irq_ops;
 struct nv_rs_extent;

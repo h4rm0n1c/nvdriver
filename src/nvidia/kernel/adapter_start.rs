@@ -74,6 +74,30 @@ unsafe extern "C" {
         records: u32,
         bytes: u32,
     );
+    #[cfg(test)]
+    fn fixture_pci_create() -> *mut core::ffi::c_void;
+    #[cfg(test)]
+    fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+    #[cfg(test)]
+    fn fixture_pci_remove(pci: *mut core::ffi::c_void);
+    #[cfg(test)]
+    fn fixture_mmio_enable();
+    #[cfg(test)]
+    fn fixture_mmio_disable();
+    #[cfg(test)]
+    fn fixture_mmio_set(offset: u64, value: u32);
+    #[cfg(test)]
+    fn fixture_mmio_writes() -> u32;
+    #[cfg(test)]
+    fn fixture_live_dma() -> u32;
+    #[cfg(test)]
+    fn fixture_gpu_owner_destroy(owner: *mut core::ffi::c_void);
+    #[cfg(test)]
+    fn fixture_gpu_owner_retry(owner: *mut core::ffi::c_void);
+    #[cfg(test)]
+    fn fixture_gpu_owner_lock(owner: *mut core::ffi::c_void) -> i32;
+    #[cfg(test)]
+    fn fixture_gpu_owner_unlock(owner: *mut core::ffi::c_void);
     #[cfg(nv_rs_edu_guest)]
     fn vm_verify_open_irq(pci: *mut core::ffi::c_void, mode: u32) -> i32;
 }
@@ -3592,48 +3616,17 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 #[cfg(test)]
 mod pm_verify_tests {
     use super::{
+        fixture_live_dma, fixture_mmio_disable, fixture_mmio_enable, fixture_mmio_set,
+        fixture_mmio_writes, fixture_pci_close, fixture_pci_create, fixture_pci_remove,
+        fixture_gpu_owner_destroy, fixture_gpu_owner_lock, fixture_gpu_owner_retry,
+        fixture_gpu_owner_unlock,
         run_first_open_stages, verify_boot0_alive, StageOwner, FIRST_OPEN_INIT_LOAD,
         PRE_INIT_CONTINUED, PRE_INIT_DEVINIT_ENTERED,
     };
     use crate::gpu::{self, DevinitProgress, ProbeInfo};
     use core::{ffi::c_void, mem::MaybeUninit};
     use nv_rs_abi::NvStatus;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    unsafe extern "C" {
-        fn fixture_pci_create() -> *mut c_void;
-        fn fixture_pci_close(pci: *mut c_void) -> i32;
-        fn fixture_pci_remove(pci: *mut c_void);
-        fn fixture_mmio_enable();
-        fn fixture_mmio_disable();
-        fn fixture_mmio_set(offset: u64, value: u32);
-        fn fixture_mmio_writes() -> u32;
-        fn fixture_live_dma() -> u32;
-    }
-
-    struct Owner {
-        storage: *mut MaybeUninit<gpu::KernelGpu>,
-        pci: *mut c_void,
-    }
-    static LOCKED: AtomicBool = AtomicBool::new(false);
-    unsafe extern "C" fn destroy(raw: *mut c_void) {
-        // SAFETY: release_driver calls this after all leases and operation guards end.
-        unsafe {
-            let owner = Box::from_raw(raw.cast::<Owner>());
-            assert_eq!(fixture_pci_close(owner.pci), 0);
-            drop(Box::from_raw(owner.storage));
-        }
-    }
-    unsafe extern "C" fn retry(_: *mut c_void) {
-        panic!("unexpected cleanup retry")
-    }
-    unsafe extern "C" fn lock(_: *mut c_void) -> i32 {
-        assert!(!LOCKED.swap(true, Ordering::AcqRel));
-        0
-    }
-    unsafe extern "C" fn unlock(_: *mut c_void) {
-        assert!(LOCKED.swap(false, Ordering::AcqRel));
-    }
+    use std::sync::atomic::Ordering;
 
     struct MmioFixture;
     impl Drop for MmioFixture {
@@ -3665,7 +3658,6 @@ mod pm_verify_tests {
                 let pci = fixture_pci_create();
                 assert!(!pci.is_null());
                 let storage = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
-                let owner = Box::into_raw(Box::new(Owner { storage, pci }));
                 let info = ProbeInfo {
                     vendor: 0x10de,
                     device: 0x1c81,
@@ -3680,11 +3672,11 @@ mod pm_verify_tests {
                         pci,
                         &info,
                         storage.cast(),
-                        owner.cast(),
-                        Some(destroy),
-                        Some(retry),
-                        Some(lock),
-                        Some(unlock),
+                        storage.cast(),
+                        Some(fixture_gpu_owner_destroy),
+                        Some(fixture_gpu_owner_retry),
+                        Some(fixture_gpu_owner_lock),
+                        Some(fixture_gpu_owner_unlock),
                     ),
                     0
                 );
@@ -3720,6 +3712,8 @@ mod pm_verify_tests {
                 gpu::nv_rs_gpu_mark_removed(self.raw);
                 fixture_pci_remove(self.pci);
                 gpu::nv_rs_gpu_release_driver(self.raw);
+                assert_eq!(fixture_pci_close(self.pci), 0);
+                drop(Box::from_raw(self.raw.cast::<MaybeUninit<gpu::KernelGpu>>()));
                 let _ = &self.mmio;
             }
         }
