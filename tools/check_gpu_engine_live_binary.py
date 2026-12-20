@@ -1532,18 +1532,32 @@ def _survey_with_snapshot(snapshot_fd, snapshot_digest):
                   "survey does not infer a prerequisite edge between them.",
         "callbacks": results,
     }
-    write_or_check_json(
-        ROOT / "reports/gv100-engine-callback-survey.json",
-        report,
-        check="--check" in sys.argv,
-        indent=1,
-    )
-    R.TRANSCRIPT = original_transcript
-    print(json.dumps({"report": "reports/gv100-engine-callback-survey.json",
-                      "completion_totals": completion_totals,
-                      "worker_result_totals": report["worker_result_totals"]}))
-    return (1 if "--check" not in sys.argv
-            and any(entry.get("incomplete") for entry in results)
+    incomplete_jobs = [{"class": entry["class"], "slot": entry["slot"],
+                        "state": entry.get("worker_result_state"),
+                        "stopped": entry.get("stopped")}
+                       for entry in results if entry.get("incomplete")]
+    summary = {"report": "reports/gv100-engine-callback-survey.json",
+               "report_status": "current" if "--check" in sys.argv else "written",
+               "run_completeness": "incomplete" if incomplete_jobs else "complete",
+               "incomplete_jobs": incomplete_jobs,
+               "completion_totals": completion_totals,
+               "worker_result_totals": report["worker_result_totals"]}
+    try:
+        write_or_check_json(
+            ROOT / "reports/gv100-engine-callback-survey.json",
+            report,
+            check="--check" in sys.argv,
+            indent=1,
+        )
+    except SystemExit as error:
+        summary["report_status"] = "not_current"
+        summary["report_error"] = str(error)
+        print(json.dumps(summary))
+        raise
+    finally:
+        R.TRANSCRIPT = original_transcript
+    print(json.dumps(summary))
+    return (1 if any(entry.get("incomplete") for entry in results)
             and "--allow-incomplete" not in sys.argv else 0)
 
 
