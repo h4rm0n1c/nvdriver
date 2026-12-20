@@ -22,6 +22,31 @@ slot ownership/publication lifetime is the same; this does not establish scan or
 answer parity with a stock mounted filesystem. Stock SPI flag/device construction failures
 are deliberately outside this change.
 
+## DCB version fault-word gate [D/I]
+
+The DCB version gate reads the legacy DCB pointer at image offset `0x36`, then uses the version
+byte to decide whether to mount the InfoROM. Stock's `_nv021800rm` reads image+`0x36` into
+OBJVBIOS+`0x514`; `_nv000063rm` reads image+offset, `_nv000055rm` stores the byte at
+OBJVBIOS+`0x510`/`0x17c`, and `_nv000059rm` compares the version with `0x3f` before the InfoROM
+SPI path. The existing call-site REA summary is in `src/nvidia/kernel/rmapi_node.rs` above
+`mount_ri_block_fs`.
+
+In nvdriver, `PciPromRegs::read32` returns the raw BAR0 `readl` value when the PCI access
+returns success; transport/removal/range failures return `Err`, but the read itself does not
+classify a returned PRI or bus-loss word. `rom_prom::Reader::read` masks words to the requested
+width, so a one-byte DCB version read can erase the surrounding fault signature. The corrected
+`rom_dcb::inforom_version` reads the aligned containing 32-bit word first and calls the existing
+`gpu::bar0_poll::is_pri_fault_word`, which recognizes `0xffff_ffff` and
+`0xbad0_0000..=0xbadf_ffff`. It returns `Ok(None)` for either class before extracting the
+version byte; valid versions are unchanged. This is an nvdriver fail-closed check for its MMIO
+aperture read. It does not claim that stock's CPU image reader returns MMIO fault words or that
+stock classifies those words in the same way.
+
+The regression calls the production `inforom_version` decision function with full-width fault
+words and valid `0x40..=0x43` controls. It fails on the prior implementation because the
+all-ones word is narrowed to `0xff` and admitted. The test does not execute `PciPromRegs` on a
+GPU; real PROM aperture behavior remains unobserved here.
+
 ## nvdriver lifetime and synchronization [D/I]
 
 `activate_legacy_runtime` in `src/nvidia/kernel/rmapi_node.rs` is called by the legacy worker
