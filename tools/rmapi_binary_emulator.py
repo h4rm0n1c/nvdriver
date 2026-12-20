@@ -89,6 +89,14 @@ def _resolve_original() -> Path:
     return path
 
 
+def _matches_digest(path: Path) -> bool:
+    """Compatibility check for callers that validate an object path."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest() == DIGEST
+    except OSError:
+        return False
+
+
 def read_elf64_sections(raw: bytes) -> tuple[dict[str, int], dict[str, tuple[int, int, bytes]]]:
     """Parse ELF64 little-endian section headers using only stdlib `struct`.
 
