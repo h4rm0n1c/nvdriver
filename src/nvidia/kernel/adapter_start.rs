@@ -1181,15 +1181,30 @@ struct StageOwner<'a> {
     stage_errno: Option<i32>,
 }
 
-fn record_cold_post_result(
+fn run_pre_init_devinit(
+    progress: crate::gpu::DevinitProgress,
     stage_errno: &mut Option<i32>,
-    result: Result<(), i32>,
+    cold_post: impl FnOnce() -> Result<(), i32>,
 ) -> Result<(), NvStatus> {
-    if let Err(error) = result {
+    if progress == crate::gpu::DevinitProgress::DmaRetained {
+        *stage_errno = Some(-5);
+        return Err(NvStatus(0x40));
+    }
+    if let Err(error) = cold_post() {
         *stage_errno = Some(error);
         Err(NvStatus(0x40))
     } else {
         Ok(())
+    }
+}
+
+fn run_init_load_after_pre_init(
+    level: u32,
+    pre_init: Result<NvStatus, NvStatus>,
+    run: impl FnOnce(),
+) {
+    if level >= 1 && pre_init == Ok(NvStatus::OK) {
+        run();
     }
 }
 
@@ -1252,17 +1267,13 @@ impl<'a> StageOwner<'a> {
     fn run_pre_init(&mut self) -> Result<ExecutedStatus, NvStatus> {
         let guard = self.guard.as_mut().ok_or(NvStatus::INVALID_LOCK_STATE)?;
         self.pci_token = guard.pci_token();
-        if guard.devinit_progress().get() == crate::gpu::DevinitProgress::DmaRetained {
-            self.stage_errno = Some(-5);
-            return Err(NvStatus(0x40));
-        }
         // Original _nv000790rm pre-stage order:
         // 1. PTIMER InitLocked (line 649) so PTIMER ticks for Devinit delays.
         // 2. Cold-POST via VBIOS PMU Devinit when the normal-path scratch-0
         //    and 0x2240c posted bits are both clear.
         // 3. Engine reset (_nv043609rm, step 15 A.4).
         #[cfg(not(nv_rs_edu_guest))]
-        {
+        run_pre_init_devinit(guard.devinit_progress().get(), &mut self.stage_errno, || {
             // Stock _nv060180rm normally reads scratch 0 (BAR0 0x1580) before
             // _nv000790rm tests 0x2240c. This mirrors only the live scratch
             // bit. On a later call after _nv059933rm sets OBJVBIOS+0x1728,
@@ -1279,17 +1290,17 @@ impl<'a> StageOwner<'a> {
                 matches!(pre_devinit, Ok(w) if crate::gpu::is_verified_cold_reset_word(w));
             let needs_cold_post =
                 crate::devinit_bringup::cold_post_needed(scratch0, pre_devinit);
-            if needs_cold_post {
+            let cold_post = if needs_cold_post {
                 let _ = timer_init_locked(self.lease, guard);
-                record_cold_post_result(
-                    &mut self.stage_errno,
-                    crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref()),
-                )?;
-            }
+                crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref())
+            } else {
+                Ok(())
+            };
             if verified_cold_reset {
                 guard.retire_gv100_recovery_after_verified_reset();
             }
-        }
+            cold_post
+        })?;
         let image_fields = unsafe {
             device_software::with(self.lease, guard, |view| {
                 view.parent.with_image(|image| {
@@ -1849,13 +1860,13 @@ fn run_first_open_stages(
     let pre_init_outcome = stage::pre_init(&mut stages);
     let mut init_outcome = None;
     let mut load_outcome = None;
-    if level >= 1 && pre_init_outcome == Ok(NvStatus::OK) {
+    run_init_load_after_pre_init(level, pre_init_outcome, || {
         let init = stage::init(&mut stages);
         init_outcome = Some(init);
         if init == Ok(NvStatus::OK) {
             load_outcome = Some(stage::load(&mut stages, 0));
         }
-    }
+    });
     stages.finish_result(pre_init_outcome, init_outcome, load_outcome)
 }
 
@@ -3539,8 +3550,17 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 
 #[cfg(test)]
 mod pm_verify_tests {
-    use super::{record_cold_post_result, verify_boot0_alive};
+    use super::{
+        run_init_load_after_pre_init, run_pre_init_devinit, verify_boot0_alive,
+    };
     use nv_rs_abi::NvStatus;
+
+    unsafe extern "C" {
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+        fn fixture_mmio_writes() -> u32;
+    }
 
     #[test]
     fn bar1_diagnostic_requires_bar2_setup_and_confirmed_runtime_retirement() {
@@ -3584,12 +3604,53 @@ mod pm_verify_tests {
     }
 
     #[test]
-    fn cold_post_retention_error_propagates_with_gp104_status_and_errno() {
+    fn pre_init_retention_error_stops_the_stage_before_init_or_load() {
         let mut stage_errno = None;
-        assert_eq!(
-            record_cold_post_result(&mut stage_errno, Err(-5)),
-            Err(NvStatus(0x40))
+        let mut cold_post_calls = 0;
+        let result = run_pre_init_devinit(
+            crate::gpu::DevinitProgress::Fresh,
+            &mut stage_errno,
+            || {
+                cold_post_calls += 1;
+                Err(-5)
+            },
         );
+        let mut init_or_load_ran = false;
+        run_init_load_after_pre_init(1, result.map(|_| NvStatus::OK), || {
+            init_or_load_ran = true
+        });
+        assert_eq!(result, Err(NvStatus(0x40)));
         assert_eq!(stage_errno, Some(-5));
+        assert_eq!(cold_post_calls, 1);
+        assert!(!init_or_load_ran);
+    }
+
+    #[test]
+    fn pre_init_retained_progress_refuses_even_with_posted_marker() {
+        // SAFETY: fixture MMIO and its counter are isolated test state.
+        unsafe {
+            fixture_mmio_enable();
+            fixture_mmio_set(0x2240c, 2);
+            let writes_before = fixture_mmio_writes();
+            let mut stage_errno = None;
+            let mut allocations = 0;
+            let mut launches = 0;
+            let result = run_pre_init_devinit(
+                crate::gpu::DevinitProgress::DmaRetained,
+                &mut stage_errno,
+                || {
+                    allocations += 1;
+                    launches += 1;
+                    fixture_mmio_set(0x2240c, 0);
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Err(NvStatus(0x40)));
+            assert_eq!(stage_errno, Some(-5));
+            assert_eq!(fixture_mmio_writes(), writes_before);
+            assert_eq!(allocations, 0);
+            assert_eq!(launches, 0);
+            fixture_mmio_disable();
+        }
     }
 }
