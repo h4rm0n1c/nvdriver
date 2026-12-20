@@ -17,6 +17,17 @@ from unittest.mock import patch
 
 
 class FirstOpenCoverageContextTests(unittest.TestCase):
+    def test_coverage_invariant_is_non_elidable_under_optimized_python(self) -> None:
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = str(ROOT / "tools")
+        result = subprocess.run(
+            [sys.executable, "-O", "-c",
+             "from _gpu_bar1_engine_oracle_check import require; "
+             "require(False, 'required coverage invariant')"],
+            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("required coverage invariant", result.stderr)
+
     def test_check_rejects_wrong_stock_object_identity(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             wrong_object = Path(directory) / "nv-kernel.o_binary"
