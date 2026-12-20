@@ -58,6 +58,7 @@ What it does not prove: that a recorded callee has a Rust producer; that the sta
 see equals a physical first open's, where the earlier callbacks and pre-stage steps of
 _nv000790rm ran; anything about hardware.
 """
+import difflib
 import hashlib
 import json
 import os
@@ -847,9 +848,27 @@ def register_read(a):
     offset = a[2] & 0xffffffff
     value, provenance, detail = live["registers"].read(offset)
     if live.get("active") is not None:
-        live["accesses"].append(("R", offset, value, provenance, detail))
-        emit(("in " if live["callee"] else "")
-             + f"r {offset:x} {value:x} {provenance} {detail}")
+        if live.get("production_walk"):
+            live["accesses"].append(("R", offset, value))
+            if provenance.startswith("transcript:"):
+                source = "t" + provenance.removeprefix("transcript:")
+            elif provenance.startswith("transcript-fallback:"):
+                prefix = "f" if detail == "first-in-transcript" else "p"
+                source = prefix + provenance.removeprefix("transcript-fallback:")
+            elif provenance == "fixture:bar2_vram_state":
+                source = "vram"
+            elif provenance.startswith("fixture:v100_tpc_0x"):
+                source = "v100_tpc_" + provenance.removeprefix("fixture:v100_tpc_0x")
+            elif provenance.startswith("fixture:gr_init_0x"):
+                source = "gr_init_" + provenance.removeprefix("fixture:gr_init_0x")
+            else:
+                source = provenance.removeprefix("fixture:")
+            emit(("in " if live["callee"] else "")
+                 + f"r {offset:x} {value:x} {source}")
+        else:
+            live["accesses"].append(("R", offset, value, provenance, detail))
+            emit(("in " if live["callee"] else "")
+                 + f"r {offset:x} {value:x} {provenance} {detail}")
     return value
 
 
@@ -870,6 +889,35 @@ def register_write(a):
     return 0
 
 
+def compare_with_transcript(key):
+    """Compare the production callback's accesses with its master transcript window."""
+    window = WINDOWS.get(key)
+    if window is None:
+        return "transcript - " + ("none" if not live["accesses"] else
+                                  f"no-window {len(live['accesses'])}")
+    physical = [(kind, offset, value) for number, kind, offset, value in load_transcript()
+                if window[0] <= number <= window[1]]
+    emulated = [(entry[0], entry[1], entry[2]) for entry in live["accesses"]]
+    mine = [f"{kind}{offset:x}" for kind, offset, _value in emulated]
+    theirs = [f"{kind}{offset:x}" for kind, offset, _value in physical]
+    if mine == theirs:
+        differing = [f"{offset:x}:{value:x}/{other:x}"
+                     for (_kind, offset, value), (_k, _o, other)
+                     in zip(emulated, physical) if value != other]
+        verdict = ("same-accesses-other-values " + " ".join(differing) if differing
+                   else "equal")
+    else:
+        notes = []
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+                None, mine, theirs, autojunk=False).get_opcodes():
+            if tag in ("delete", "replace"):
+                notes += ["+" + entry for entry in mine[i1:i2]]
+            if tag in ("insert", "replace"):
+                notes += ["-" + entry for entry in theirs[j1:j2]]
+        verdict = f"differs emulated={len(mine)} physical={len(theirs)} " + " ".join(notes)
+    return f"transcript {window[0]}-{window[1]} {verdict}"
+
+
 def live_hook(emu, address, size, unused):
     table, slot, target = live["stubs"][(address - LIVE_STUBS) // 16]
     engstate = emu.reg_read(UC_X86_REG_RSI)
@@ -881,9 +929,9 @@ def live_hook(emu, address, size, unused):
     require(expected in (None, number), f"{descriptor:x} {slot} dispatches to {number}")
     emit(f"live {descriptor:x} {slot} {D.number(D.symbol(target))} {number} "
          f"{int(world['locked'])}")
-    # The production walk selects the full LIVE table. Survey workers select one target
-    # and context slots and keep their pass-floor-only behavior.
-    window = WINDOWS.get(key) if live.get("selected") == LIVE else None
+    # Survey workers select one target and context slots and keep their pass-floor-only
+    # behavior. The no-argument production walk uses master's callback windows.
+    window = WINDOWS.get(key) if live.get("production_walk") else None
     live["registers"].enter(window, PASS_START[live["pass"]])
     live["transparent"] = PLUMBING | set(TRANSPARENT.get(number, ())) | {D.symbol(body),
                                                                 D.symbol(target)}
@@ -896,6 +944,8 @@ def live_hook(emu, address, size, unused):
     def after(value):
         require(live["callee"] is None, f"{live['callee']} did not return")
         body_delta()
+        if live.get("production_walk"):
+            emit(compare_with_transcript(key))
         emit(f"status {value & 0xffffffff:x}")
         event[6] = value & 0xffffffff
         live["last_callback"] = {"slot": slot, "body": number}
@@ -1072,6 +1122,7 @@ def construct(selected):
 
 def case(name, selected):
     lines = [f"case {name}"] + construct(selected)
+    live["production_walk"] = True
     R.state["diag"].clear()
     for entry, arguments in (("_nv031220rm", ()), ("_nv031215rm", ()), ("_nv031217rm", (0,))):
         live["pass"] = entry

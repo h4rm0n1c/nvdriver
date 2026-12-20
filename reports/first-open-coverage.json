@@ -3,7 +3,7 @@
  "tool": "tools/first_open_coverage.py",
  "input_identity": {
   "stock_object_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
-  "callback_walk_sha256": "0ed62f13632b50dd5b9c261ae2c251d6f9159955effa82c0bc82f1ada3d58256",
+  "callback_walk_sha256": "a8bfb75fc719681c0ee04de9da24ffa4bf7347356ba5525b860ffac0bd3fdcd3",
   "spine_sha256": "1bb08d8530410faed1732070f78673c8cad80eed3765cd5e821ecdb3578d51d6",
   "survey_sha256": "a0f18aa48f0e1466325ad6110292b4bd66b1737d3f8e267ca94abdeab516c891",
   "call_trees_sha256": "346fd9d9b910469a0b49955fa8468bf894d5c94362ab24e209a7be0aa28c273d",

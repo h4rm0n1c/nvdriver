@@ -537,6 +537,50 @@ assert check_gpu_engine_live_binary.E is None
         self.assertEqual(result["instances_dispatched"], 1)
         self.assertEqual(result["instances_expected"], 2)
 
+    def test_production_entry_emits_transcript_record_for_live_callback(self) -> None:
+        import check_gpu_engine_live_binary as production
+        callback = (production.OBJMC, "InitLocked")
+        body = production.LIVE[callback]
+        engstate = 0x9000
+
+        def one_live_callback(_name, _callbacks):
+            dispatch = SimpleNamespace(
+                class_body=lambda _state, target: (target,),
+                number=lambda _symbol: body,
+                symbol=lambda _target: "test-body")
+            engine = SimpleNamespace(nested=lambda _target, _args, after: after(0))
+            production.D, production.R, production.E = dispatch, SimpleNamespace(), engine
+            production.ARGS = ()
+            production.world = {"engstates": {engstate: callback[0] << 8}, "locked": True}
+            production.world["events"] = []
+            production.live.clear()
+            production.live.update(
+                stubs=[(0x1000, callback[1], body)], selected=production.LIVE,
+                lines=[], active=None, callee=None, snapshot={},
+                registers=SimpleNamespace(enter=lambda *_args: None),
+                production_walk=True,
+                **{"pass": "_nv031215rm"})
+            production.live_hook(SimpleNamespace(reg_read=lambda _reg: engstate),
+                                 production.LIVE_STUBS, 1, None)
+            return production.live["lines"]
+
+        try:
+            with patch.object(production, "initialize_emulator"), \
+                 patch.object(production, "case", side_effect=one_live_callback), \
+                 patch.object(production, "body_delta"), \
+                 patch.object(production, "snapshot", return_value={}), \
+                 patch.object(production, "compare_with_transcript",
+                              return_value="transcript 48161-48181 equal"), \
+                 patch.object(production, "write_or_check_text"), \
+                 patch.object(sys, "argv", ["check_gpu_engine_live_binary.py"]), \
+                 redirect_stdout(io.StringIO()) as output:
+                production.main()
+            report = json.loads(output.getvalue())
+            self.assertEqual(report["live_callbacks"], 1)
+            self.assertIn("transcript 48161-48181 equal", production.live["lines"])
+        finally:
+            production.D = production.R = production.E = production.world = None
+
     def test_production_entry_uses_master_window_fallback_for_untraced_callback_read(self) -> None:
         import check_gpu_engine_live_binary as production
         offset = 0x10a0a4
