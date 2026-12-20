@@ -1987,6 +1987,13 @@ mod tests {
         assert!(!asm.push(&primary, b"ABCD", &mut out).unwrap());
         assert!(!asm.is_complete());
         assert_eq!(asm.received_bytes(), 4);
+        let continuation = RpcHeader::continuation(2, 31);
+        assert!(
+            !asm.push(&continuation, b"EF", &mut out).unwrap(),
+            "a later continuation must not clear the over-declaration gap"
+        );
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 4);
         assert_eq!(&out, b"ABCD");
     }
 
