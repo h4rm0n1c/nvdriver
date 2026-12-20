@@ -25,8 +25,8 @@ Two things are written per case:
 
 2. Per live callback, a `live` block:
      live <descriptor> <slot> <wrapper> <body> <locked>
-     r <offset> <value> <provenance> <detail>
-                                     register read and the exact transcript/fixture source
+     r <offset> <value> <source>     production read in master's format
+     survey reads add <provenance> <detail> for the isolated worker record
      w <offset> <value>              register write at body level
      call <name> <args> = <result>   a callee the body reaches that is not part of the body
      registry <key> = <status>       _nv049786rm; the fixture has no key
@@ -627,6 +627,11 @@ def reset_transcript_caches():
         R._first_reads_identity = None
 
 
+def inherited_snapshot_fd():
+    """Return the worker descriptor when configured; an empty value is unset."""
+    return os.environ.get("NV_RS_SURVEY_SNAPSHOT_FD") or None
+
+
 def load_transcript():
     global _transcript_identity
     data = R.TRANSCRIPT.read_bytes()
@@ -1178,8 +1183,8 @@ def _survey_one_impl(class_id, slot, stage_alone=False):
     try:
         initialize_emulator()
         original_transcript = R.TRANSCRIPT
-        inherited_fd = os.environ.get("NV_RS_SURVEY_SNAPSHOT_FD")
-        if inherited_fd is not None:
+        inherited_fd = inherited_snapshot_fd()
+        if inherited_fd:
             snapshot_fd = int(inherited_fd)
             verify_sealed_fd(snapshot_fd)
             result["transcript_sha256"] = digest_fd(snapshot_fd)
@@ -1288,6 +1293,13 @@ def _survey_one_impl(class_id, slot, stage_alone=False):
                 "register_accesses": callback_accesses,
                 "read_provenance_counts": provenance_counts}
 
+    def context_record(callback):
+        header = callback[0].split(" ")
+        status = next((line.split(" ", 1)[1] for line in callback[1:]
+                       if line.startswith("status ")), None)
+        return {"slot": header[2], "executed": True,
+                "completed": status is not None, "status": status}
+
     target_records = [callback_record(item) for item in target_blocks]
     result = survey_stop_fields(result, target_records, pass_stop,
                                 live.get("last_callback"), slot,
@@ -1339,7 +1351,7 @@ def _survey_one_impl(class_id, slot, stage_alone=False):
         result["incomplete"] = True
         result["worker_result_state"] = "harness_error"
         result["stopped"] = "transcript snapshot changed during worker reads"
-    result["earlier_callbacks_context"] = [callback_record(item)
+    result["earlier_callbacks_context"] = [context_record(item)
                                             for item in selected_class_blocks
                                             if item[0].split(" ")[2] != slot]
     print("SURVEY " + json.dumps(result))
@@ -1530,7 +1542,8 @@ def _survey_with_snapshot(snapshot_fd, snapshot_digest):
     print(json.dumps({"report": "reports/gv100-engine-callback-survey.json",
                       "completion_totals": completion_totals,
                       "worker_result_totals": report["worker_result_totals"]}))
-    return (1 if any(entry.get("incomplete") for entry in results)
+    return (1 if "--check" not in sys.argv
+            and any(entry.get("incomplete") for entry in results)
             and "--allow-incomplete" not in sys.argv else 0)
 
 

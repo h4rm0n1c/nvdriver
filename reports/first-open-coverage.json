@@ -5,7 +5,7 @@
   "stock_object_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
   "callback_walk_sha256": "a8bfb75fc719681c0ee04de9da24ffa4bf7347356ba5525b860ffac0bd3fdcd3",
   "spine_sha256": "1bb08d8530410faed1732070f78673c8cad80eed3765cd5e821ecdb3578d51d6",
-  "survey_sha256": "a0f18aa48f0e1466325ad6110292b4bd66b1737d3f8e267ca94abdeab516c891",
+  "survey_sha256": "3d057c578d90eb5135c717c4a6b89a4b92e7b3d9cfdfbc86d31e43cbb2d223a2",
   "call_trees_sha256": "346fd9d9b910469a0b49955fa8468bf894d5c94362ab24e209a7be0aa28c273d",
   "segment_map_sha256": "38fb18d4736d2d973bc42f83323b51f0e348fc111103a3d96e1df028171a94ad"
  },
@@ -2518,7 +2518,6 @@
     "registers_written": null
    },
    "transcript": {
-    "attribution": "segment_map_candidate",
     "first_line": 139260,
     "last_line": 140404,
     "segments": [
@@ -2833,42 +2832,16 @@
     },
     "earlier_callbacks_context": [
      {
-      "descriptor": "ea3fa900",
       "slot": "InitLocked",
-      "wrapper": 3845,
-      "body": 41066,
-      "locked": "1",
-      "status": "0",
-      "reads": 0,
-      "writes": 0,
-      "register_reads": [],
-      "register_writes": [],
-      "register_accesses": [],
-      "read_provenance_counts": {
-       "transcript": 0,
-       "transcript-fallback": 0,
-       "fixture": 0,
-       "other": 0
-      }
+      "executed": true,
+      "completed": true,
+      "status": "0"
      },
      {
-      "descriptor": "ea3fa900",
       "slot": "Load",
-      "wrapper": 3846,
-      "body": 41067,
-      "locked": "1",
-      "status": "0",
-      "reads": 0,
-      "writes": 0,
-      "register_reads": [],
-      "register_writes": [],
-      "register_accesses": [],
-      "read_provenance_counts": {
-       "transcript": 0,
-       "transcript-fallback": 0,
-       "fixture": 0,
-       "other": 0
-      }
+      "executed": true,
+      "completed": true,
+      "status": "0"
      }
     ],
     "reads": 41,
@@ -2903,7 +2876,6 @@
     "registers_written": []
    },
    "transcript": {
-    "attribution": "segment_map_candidate",
     "first_line": 166380,
     "last_line": 167097,
     "segments": [

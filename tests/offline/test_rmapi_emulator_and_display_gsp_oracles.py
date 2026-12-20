@@ -1,6 +1,8 @@
 import importlib.util
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -17,6 +19,22 @@ def _load_module(relpath: str, name: str):
 
 
 class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
+    def test_rmapi_check_reports_named_skips_without_object_or_unicorn(self):
+        with tempfile.TemporaryDirectory() as home:
+            environment = {"PATH": "/usr/bin:/bin", "HOME": home,
+                           "PYTHONPATH": str(ROOT / "tools")}
+            for flags in (["-S"], []):
+                result = subprocess.run(
+                    [sys.executable, *flags, str(ROOT / "tools/check_rmapi_binary.py"),
+                     "--check"], cwd=ROOT, env=environment,
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("SKIP (RMAPI oracle not checked)", result.stdout)
+                self.assertTrue(any(reason in result.stdout for reason in
+                                    ("Unicorn (`unicorn`) is required",
+                                     "pinned nv-kernel.o_binary missing")))
+                self.assertNotIn("Traceback", result.stderr)
+
     def test_rmapi_emulator_imports_and_reads_580_elf64_without_pyelftools(self):
         emu_mod = _load_module("tools/rmapi_binary_emulator.py", "rmapi_binary_emulator_test")
         with self.assertRaises(ValueError):

@@ -17,6 +17,29 @@ from unittest.mock import patch
 
 
 class FirstOpenCoverageContextTests(unittest.TestCase):
+    def test_malformed_json_input_is_a_named_coverage_skip(self) -> None:
+        old_argv = sys.argv
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            live = root / "walk.txt"
+            live.write_text("callback walk\n")
+            spine = root / "spine.json"
+            spine.write_text("{bad")
+            try:
+                with patch.object(first_open_coverage, "ROOT", root), \
+                     patch.object(first_open_coverage, "LIVE", live), \
+                     patch.object(first_open_coverage, "SPINE_PATH", spine), \
+                     patch.object(first_open_coverage, "stock_object_snapshot",
+                                  return_value=(Path("stock"), b"stock", "digest")), \
+                     patch.object(sys, "argv", ["first_open_coverage.py", "--check"]), \
+                     redirect_stdout(io.StringIO()) as output:
+                    result = first_open_coverage.main()
+                self.assertEqual(result, 2)
+                self.assertIn("SKIP (coverage report not checked)", output.getvalue())
+                self.assertIn("first-open spine malformed JSON", output.getvalue())
+            finally:
+                sys.argv = old_argv
+
     def test_coverage_invariant_is_non_elidable_under_optimized_python(self) -> None:
         environment = dict(os.environ)
         environment["PYTHONPATH"] = str(ROOT / "tools")
@@ -34,11 +57,35 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
             wrong_object.write_bytes(b"not the pinned stock object")
             environment = dict(os.environ)
             environment["NV_KERNEL_O_BINARY"] = str(wrong_object)
+            environment.pop("NV_RS_RM_OBJECT", None)
             result = subprocess.run(
                 [sys.executable, str(ROOT / "tools/first_open_coverage.py"), "--check"],
                 cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 1)
         self.assertIn("SHA-256 mismatch", result.stderr)
+
+    def test_primary_object_override_cannot_be_masked_by_secondary_override(self) -> None:
+        from _file_digest import PINNED_RM_OBJECT_SHA256, file_sha256, stock_object_candidates
+        candidates = list(stock_object_candidates())
+        candidates.extend(Path(os.environ[key]).expanduser() for key in
+                          ("NV_KERNEL_O_BINARY", "NV_RS_RM_OBJECT") if os.environ.get(key))
+        valid_object = next((path for path in candidates
+                             if path.is_file() and
+                             file_sha256(path) == PINNED_RM_OBJECT_SHA256), None)
+        if valid_object is None:
+            self.skipTest("pinned stock object unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            wrong_object = Path(directory) / "wrong.o_binary"
+            wrong_object.write_bytes(b"not the pinned stock object")
+            environment = dict(os.environ)
+            environment["NV_KERNEL_O_BINARY"] = str(wrong_object)
+            environment["NV_RS_RM_OBJECT"] = str(valid_object)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/first_open_coverage.py"), "--check"],
+                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(PINNED_RM_OBJECT_SHA256, result.stderr)
+        self.assertIn("SHA-256 mismatch for explicit NV_KERNEL_O_BINARY", result.stderr)
 
     def test_check_skip_says_report_was_not_checked_when_stock_object_missing(self) -> None:
         environment = dict(os.environ)
@@ -245,7 +292,9 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
                     survey_path.write_text("replacement after captured snapshot")
                 return data
             def nm_from_private_copy(path):
-                captured["nm_bytes"] = Path(path).read_bytes()
+                nm_path = Path(path)
+                captured["nm_path"] = nm_path
+                captured["nm_bytes"] = nm_path.read_bytes()
                 stock_path.write_bytes(b"changed original after snapshot")
                 return {}
             try:
@@ -271,6 +320,8 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
                 self.assertEqual(report["input_identity"]["survey_sha256"],
                                  captured["survey_digest"])
                 self.assertEqual(captured["nm_bytes"], b"verified object source")
+                self.assertNotEqual(captured["nm_path"], stock_path)
+                self.assertFalse(captured["nm_path"].exists())
                 self.assertEqual(report["input_identity"]["stock_object_sha256"],
                                  hashlib.sha256(b"verified object source").hexdigest())
             finally:

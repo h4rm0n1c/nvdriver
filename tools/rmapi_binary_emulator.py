@@ -150,7 +150,18 @@ def read_elf64_section(path: Path, section_name: str) -> bytes:
 
 ORIGINAL_BYTES = b""
 ORIGINAL_SHA256 = None
-ORIGINAL = _resolve_original()
+
+
+def _original_path_hint() -> Path:
+    for variable in ("NV_KERNEL_O_BINARY", "NV_RS_RM_OBJECT"):
+        value = os.environ.get(variable)
+        if value:
+            return Path(value).expanduser()
+    candidates = _candidate_originals()
+    return next((path for path in candidates if path.is_file()), candidates[0])
+
+
+ORIGINAL = _original_path_hint()
 BASES = {".text": 0x10000000, ".data": 0x20000000, ".rodata": 0x30000000, ".bss": 0x38000000}
 EXT, HEAP, STACK, STOP = 0x08000000, 0x40000000, 0x4c000000, 0x4d000000
 HEAP_SIZE = 0xb000000
@@ -164,6 +175,8 @@ class Emulator:
             raise RuntimeError(
                 "Unicorn (`unicorn`) is required to run Emulator"
             ) from _UNICORN_IMPORT_ERROR
+        if not ORIGINAL_BYTES:
+            _resolve_original()
         raw = ORIGINAL_BYTES
         index, sec_map = read_elf64_sections(raw)
         sections = {}

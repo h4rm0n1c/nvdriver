@@ -40,10 +40,8 @@ for such trees is not covered by this oracle (see the implementation notes).
 """
 import json
 import hashlib
-import os
 import struct
 import sys
-from pathlib import Path
 from _survey_inputs import resolve_repository_transcript
 
 
@@ -51,17 +49,20 @@ def _require(condition, message=None):
     if not condition:
         raise AssertionError(message if message is not None else 'check failed')
 
-from unicorn import UC_HOOK_CODE
-from unicorn.x86_const import UC_X86_REG_RDI, UC_X86_REG_RDX, UC_X86_REG_RSI
+try:
+    from unicorn import UC_HOOK_CODE
+    from unicorn.x86_const import UC_X86_REG_RDI, UC_X86_REG_RDX, UC_X86_REG_RSI
+    _UNICORN_IMPORT_ERROR = None
+except ImportError as error:
+    UC_HOOK_CODE = UC_X86_REG_RDI = UC_X86_REG_RDX = UC_X86_REG_RSI = None
+    _UNICORN_IMPORT_ERROR = error
 
 from rmapi_binary_emulator import DIGEST, ROOT, STOP, Emulator
 
 LOCK = STOP + 0x800
 OUT = ROOT / "target/rmapi"
 
-E = Emulator()
-if "DEBUG" in sys.argv:
-    E.trace_calls()
+E = None
 state = {"admin": 0, "diag": [], "purge": 0, "gpu_flags": {}, "called": None, "freed": [],
          "generator": None}
 
@@ -164,7 +165,7 @@ FIXTURES = {
     "_nv030277rm": lambda a: state["gpu_flags"].get(a[0], {}).get("kind", 0),
     "_nv030607rm": lambda a: 1, "_nv030593rm": lambda a: 0,
 }
-HOOKS = {name: E.install(name, handler) for name, handler in FIXTURES.items()}
+HOOKS = {}
 
 
 def observe_free(emu, address, size, unused):
@@ -179,13 +180,24 @@ def observe_generator(emu, address, size, unused):
                           E.q(client + 0xb0))
 
 
-E.cpu.hook_add(UC_HOOK_CODE, observe_free, begin=E.by_name["_nv019537rm"],
-               end=E.by_name["_nv019537rm"])
-E.cpu.hook_add(UC_HOOK_CODE, observe_generator, begin=E.by_name["_nv019538rm"],
-               end=E.by_name["_nv019538rm"])
+SERVER = SYSTEM_SLOT = None
 
-SERVER = E.by_name["_nv029076rm"]
-SYSTEM_SLOT = E.by_name["_nv029075rm"]
+
+def initialize_emulator():
+    global E, HOOKS, SERVER, SYSTEM_SLOT
+    if _UNICORN_IMPORT_ERROR is not None:
+        raise RuntimeError("Unicorn (`unicorn`) is required to run the RMAPI oracle") \
+            from _UNICORN_IMPORT_ERROR
+    E = Emulator()
+    if "DEBUG" in sys.argv:
+        E.trace_calls()
+    HOOKS = {name: E.install(name, handler) for name, handler in FIXTURES.items()}
+    E.cpu.hook_add(UC_HOOK_CODE, observe_free, begin=E.by_name["_nv019537rm"],
+                   end=E.by_name["_nv019537rm"])
+    E.cpu.hook_add(UC_HOOK_CODE, observe_generator, begin=E.by_name["_nv019538rm"],
+                   end=E.by_name["_nv019538rm"])
+    SERVER = E.by_name["_nv029076rm"]
+    SYSTEM_SLOT = E.by_name["_nv029075rm"]
 
 
 def setup(probed=(), attached=()):
@@ -1906,6 +1918,11 @@ def _verify_or_write_oracle(path, text, check, label):
 
 
 def main():
+    try:
+        initialize_emulator()
+    except (FileNotFoundError, RuntimeError, ValueError) as error:
+        print(f"SKIP (RMAPI oracle not checked): {error}")
+        return 2
     check = "--check" in sys.argv
     lines = ["# Original RM API escape path under instruction emulation; see "
              "tools/check_rmapi_binary.py", f"# original sha256 {DIGEST}"]
@@ -1934,4 +1951,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

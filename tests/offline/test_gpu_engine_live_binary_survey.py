@@ -21,6 +21,11 @@ from unittest.mock import patch
 
 
 class EngineLiveSurveyTests(unittest.TestCase):
+    def test_empty_internal_snapshot_fd_is_unset(self) -> None:
+        import check_gpu_engine_live_binary as production
+        with patch.dict(os.environ, {"NV_RS_SURVEY_SNAPSHOT_FD": ""}):
+            self.assertIsNone(production.inherited_snapshot_fd())
+
     def test_setup_failure_emits_stopped_survey_record(self) -> None:
         environment = dict(os.environ)
         environment["NV_KERNEL_O_BINARY"] = "/missing/stock-object"
@@ -226,7 +231,7 @@ class EngineLiveSurveyTests(unittest.TestCase):
 
     def test_production_worker_rejects_unsealed_inherited_descriptor(self) -> None:
         import check_gpu_engine_live_binary as production
-        read_fd, write_fd = os.pipe()
+        read_fd = os.memfd_create("nv-rs-unsealed-test", os.MFD_ALLOW_SEALING)
         old_argv = sys.argv
         old_fd = os.environ.get("NV_RS_SURVEY_SNAPSHOT_FD")
         try:
@@ -234,12 +239,14 @@ class EngineLiveSurveyTests(unittest.TestCase):
             with patch.object(sys, "argv", ["check_gpu_engine_live_binary.py",
                                              "SURVEY-ONE", "9aad0e", "Load"]), \
                  patch.object(production, "initialize_emulator"), \
-                 patch.object(production, "R", SimpleNamespace(TRANSCRIPT=Path("unused"))), \
+                 patch.object(production, "R", SimpleNamespace(TRANSCRIPT=Path("unused"),
+                                                                _first_reads={},
+                                                                _first_reads_identity=None)), \
                  patch.object(production, "live", {}), \
                  redirect_stdout(io.StringIO()) as output:
                 result = production.main()
             self.assertEqual(result, 1)
-            self.assertIn("cannot be verified sealed", output.getvalue())
+            self.assertIn("lacks write/grow/shrink seals", output.getvalue())
             self.assertIn('"worker_result_state": "harness_error"', output.getvalue())
         finally:
             sys.argv = old_argv
@@ -248,7 +255,6 @@ class EngineLiveSurveyTests(unittest.TestCase):
             else:
                 os.environ["NV_RS_SURVEY_SNAPSHOT_FD"] = old_fd
             os.close(read_fd)
-            os.close(write_fd)
             production.R = None
 
     def test_shared_oracle_loader_ignores_survey_transcript_override(self) -> None:
@@ -542,6 +548,7 @@ assert check_gpu_engine_live_binary.E is None
         callback = (production.OBJMC, "InitLocked")
         body = production.LIVE[callback]
         engstate = 0x9000
+        entered_windows = []
 
         def one_live_callback(_name, _callbacks):
             dispatch = SimpleNamespace(
@@ -557,7 +564,8 @@ assert check_gpu_engine_live_binary.E is None
             production.live.update(
                 stubs=[(0x1000, callback[1], body)], selected=production.LIVE,
                 lines=[], active=None, callee=None, snapshot={},
-                registers=SimpleNamespace(enter=lambda *_args: None),
+                registers=SimpleNamespace(enter=lambda window, _floor:
+                                          entered_windows.append(window)),
                 production_walk=True,
                 **{"pass": "_nv031215rm"})
             production.live_hook(SimpleNamespace(reg_read=lambda _reg: engstate),
@@ -577,7 +585,11 @@ assert check_gpu_engine_live_binary.E is None
                 production.main()
             report = json.loads(output.getvalue())
             self.assertEqual(report["live_callbacks"], 1)
-            self.assertIn("transcript 48161-48181 equal", production.live["lines"])
+            # `case()` calls this same production live_hook path; its enter() argument
+            # must carry the master callback window into read selection.
+            lines, windows = production.live["lines"], entered_windows
+            self.assertIn("transcript 48161-48181 equal", lines)
+            self.assertEqual(windows, [(48161, 48181)])
         finally:
             production.D = production.R = production.E = production.world = None
 

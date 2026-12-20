@@ -25,8 +25,7 @@ Statuses of a callback:
 restate the module headers under src/nvidia/src and
 analysis/closed-driver-580/first-open-integration-plan.md section 2; the compute path is the
 plan's level table (section 3.1) plus the engines whose state those bodies take; the
-segment-map candidate lines are label evidence, not proof of callback execution. The survey's
-recorded callback windows determine whether the candidate can be used for a comparison.
+segment-map candidate lines are label evidence, not proof of callback execution.
 
 Ranking. A missing body m (a stage callback up to PostLoad, or a ConstructEngine without a
 verified Rust constructor) of a compute-path engine blocks a verified callback v when
@@ -71,6 +70,14 @@ def read_input(path: Path, label: str) -> bytes:
         return path.read_bytes()
     except OSError as error:
         raise MissingCoverageInput(f"coverage was not checked; {label} unreadable: {error}") from error
+
+
+def parse_json_input(raw: bytes, label: str):
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise MissingCoverageInput(f"coverage was not checked; {label} malformed JSON: {error}") \
+            from error
 
 
 def find_original_rm_object():
@@ -293,7 +300,7 @@ def build():
     walk_bytes = read_input(LIVE, "callback walk")
     walk_digest = hashlib.sha256(walk_bytes).hexdigest()
     spine_bytes = read_input(SPINE_PATH, "first-open spine")
-    spine = json.loads(spine_bytes)
+    spine = parse_json_input(spine_bytes, "first-open spine")
     names = {child["class_id"]: child["name"] for child in spine["children"]}
     callbacks, classes = walk(walk_bytes)
     answered = connected()
@@ -306,7 +313,7 @@ def build():
         object_copy.unlink(missing_ok=True)
     survey_bytes = read_input(ROOT / "reports/gv100-engine-callback-survey.json",
                               "callback survey")
-    survey_report = json.loads(survey_bytes)
+    survey_report = parse_json_input(survey_bytes, "callback survey")
     survey = {(entry["class"], entry["slot"]): entry
               for entry in survey_report["callbacks"]}
     timeout_rows = [{key: entry.get(key) for key in
@@ -322,11 +329,11 @@ def build():
                        or entry.get("worker_result_state") in
                        ("timeout", "harness_error", "missing_identity")]
     trees_bytes = read_input(ROOT / "reports/gv100-engine-call-trees.json", "call trees")
-    trees = json.loads(trees_bytes)["classes"]
+    trees = parse_json_input(trees_bytes, "call trees")["classes"]
     segment_map_bytes = read_input(ROOT / "reports/original-trace-b3-segment-map.json",
                                    "segment map")
     segments = {segment["id"]: segment for segment in
-                json.loads(segment_map_bytes)["segments"]}
+                parse_json_input(segment_map_bytes, "segment map")["segments"]}
     by_name = {name: class_id for class_id, name in names.items()}
 
     def status_of(name, slot, class_id, body):
@@ -460,8 +467,7 @@ def build():
                        "registers_read": observed.get("registers_read"),
                        "registers_written": observed.get("registers_written")}
             if observed else None,
-            "transcript": {"attribution": "segment_map_candidate",
-                           "first_line": window[0], "last_line": window[1],
+            "transcript": {"first_line": window[0], "last_line": window[1],
                            "segments": list(window[2]),
                            "confidence": sorted({segments[number]["confidence"]
                                                  for number in window[2]})}
