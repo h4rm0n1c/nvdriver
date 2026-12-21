@@ -2998,7 +2998,6 @@ unsafe fn publish_vbios_thermal_device(
     }
 }
 
-/// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM_FUNCTION: [u8; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
 
