@@ -14,6 +14,11 @@ unsafe extern "C" {
     fn fixture_mmio_get(offset: u64) -> u32;
     fn fixture_mmio_fail_read(offset: u64);
     fn fixture_mmio_fail_read_again(offset: u64);
+    fn fixture_mmio_fail_read_nth(offset: u64, nth: u32);
+    fn fixture_mmio_after_reads(offset: u64, reads: u32, value: u32);
+    fn fixture_mmio_after_reads_second(offset: u64, reads: u32, value: u32);
+    fn fixture_mmio_halt_on_write(offset: u64, mask: u32);
+    fn fixture_mmio_fail_after_write(offset: u64);
     fn fixture_mmio_writes() -> u32;
     fn fixture_live_dma() -> u32;
     fn fixture_dma_counts_reset();
@@ -400,6 +405,85 @@ fn cold_post_real_launch_retains_dma_when_pmu_does_not_halt() {
         fixture_firmware_set(core::ptr::null(), 0);
         fixture_prom_set(core::ptr::null(), 0);
     }
+}
+
+#[test]
+fn cold_post_real_halted_launch_requires_zero_status_and_valid_set_post() {
+    let cases = [
+        ("success", Some(2), false, false, false, Ok(())),
+        ("clear post", Some(0), false, false, false, Err(-5)),
+        ("post clears after launch", Some(2), false, false, true, Err(-5)),
+        ("all ones post", Some(u32::MAX), false, false, false, Err(-5)),
+        ("bad post", Some(0xbad0_0000), false, false, false, Err(-5)),
+        ("post read error", Some(2), true, false, false, Err(-5)),
+        ("launch read error", Some(2), false, true, false, Err(-5)),
+    ];
+    for (name, post, fail_post_read, fail_launch_read, clear_after_launch, expected) in cases {
+        let firmware = synthetic_gv100_firmware();
+        let prom = synthetic_gv100_prom();
+        // SAFETY: both fixture pointers remain valid for this iteration.
+        unsafe {
+            fixture_firmware_set(firmware.as_ptr(), firmware.len());
+            fixture_prom_set(prom.as_ptr(), prom.len());
+        }
+        let fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, 0, false);
+        for (offset, value) in [
+            (0x1728, 0), (0x1724, 0x4000_0000), (0x1594, 0x5000),
+            (0x1598, 0x1000), (0x1584, 0), (0x10a100, 0),
+        ] {
+            mmio_set(offset, value);
+        }
+        let cpuctl = acr_load::PMU_BASE as u64 + flcn::CPUCTL as u64;
+        let posted = vbios_devinit::REG_DEVINIT_COMPLETED as u64;
+        // SAFETY: fixture controls only this test's MMIO map.
+        unsafe {
+            fixture_mmio_halt_on_write(cpuctl, flcn::CPUCTL_HALTED);
+            if let Some(value) = post {
+                fixture_mmio_after_reads(posted, 2, value);
+            }
+            if clear_after_launch {
+                fixture_mmio_after_reads_second(posted, 3, 0);
+            }
+            if fail_post_read {
+                fixture_mmio_fail_read_nth(posted, 3);
+            }
+            if fail_launch_read {
+                fixture_mmio_fail_after_write(cpuctl);
+            }
+        }
+        // SAFETY: fixture owns the live PCI object for the firmware request.
+        let loaded = unsafe { LoadedPack::request_gv100(fixture.pci) };
+        // SAFETY: the fixture serializes this production-path cold-POST call.
+        let result = unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            fixture_dma_counts_reset();
+            cold_post_if_needed(&mut guard, Some(&loaded))
+        };
+        assert_eq!(result, expected, "case={name}");
+        assert_eq!(dma_counts(), (0, 2, 2, 1), "case={name}");
+        assert!(fixture.progress() == DevinitProgress::Fresh, "case={name}");
+        // SAFETY: remove pointers before their backing Vec values leave scope.
+        unsafe {
+            fixture_firmware_set(core::ptr::null(), 0);
+            fixture_prom_set(core::ptr::null(), 0);
+        }
+    }
+}
+
+#[test]
+fn cold_post_entry_marker_read_error_fails_closed() {
+    let fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, 0, true);
+    // SAFETY: the fixture owns the GPU and serializes the register call.
+    let result = unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        fixture_dma_counts_reset();
+        cold_post_if_needed(&mut guard, None)
+    };
+    assert_eq!(result, Err(-5));
+    assert!(fixture.progress() == DevinitProgress::Fresh);
+    assert_eq!(dma_counts(), (0, 0, 0, 0));
 }
 
 #[test]

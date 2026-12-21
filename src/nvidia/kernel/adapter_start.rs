@@ -3725,13 +3725,6 @@ mod pm_verify_tests {
         Err(-5)
     }
 
-    static UNRESOLVED_UUID_COLD_POST_CALLED: core::sync::atomic::AtomicBool =
-        core::sync::atomic::AtomicBool::new(false);
-    fn record_cold_post_call() -> Result<(), i32> {
-        UNRESOLVED_UUID_COLD_POST_CALLED.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-
     #[test]
     fn bar1_diagnostic_requires_bar2_setup_and_confirmed_runtime_retirement() {
         use super::{bar1_diagnostic_status, bar2_setup};
@@ -3786,6 +3779,11 @@ mod pm_verify_tests {
         assert_eq!(result, Err(NvStatus(0x40)));
         assert_eq!(stages.stage_errno, Some(-5));
         assert_eq!(PRE_INIT_CONTINUED.load(Ordering::SeqCst), 0);
+        let mut init_or_load_called = false;
+        super::run_init_load_after_pre_init(1, result.map(|_| NvStatus::OK), || {
+            init_or_load_called = true
+        });
+        assert!(!init_or_load_called);
     }
 
     #[test]
@@ -3841,26 +3839,19 @@ mod pm_verify_tests {
     }
 
     #[test]
-    fn verified_reset_with_unresolved_uuid_keeps_unattributable_record_and_proceeds() {
-        let uuid = [0x73; 16];
-        let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1400_0000);
+    fn unverified_reset_does_not_retire_waiting_gv100_recovery() {
+        let uuid = [0x74; 16];
+        let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1400_0000);
         let lease = fixture.lease();
-        // SAFETY: fixture retains the owner; seed and clear identity under its operation guard.
+        // SAFETY: the fixture retains the owner and this test is serial.
         let generation = unsafe { gpu::fixture_seed_waiting_gv100_recovery(fixture.raw, uuid) };
-        assert!(gpu::fixture_waiting_gv100_recovery(uuid));
-        // SAFETY: the live fixture storage is owned by `lease`.
-        // SAFETY: fixture UUID is isolated test state and the fixture is serialized here.
-        unsafe { gpu::fixture_clear_gv100_uuid(fixture.raw) };
         let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
-        stages.cold_post_override = Some(record_cold_post_call);
-        // SAFETY: the live fixture lease owns the GPU and serializes its register guard.
+        stages.cold_post_override = Some(fail_cold_post);
+        // SAFETY: the live fixture lease owns and serializes the GPU's register access.
         stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
-        UNRESOLVED_UUID_COLD_POST_CALLED.store(false, Ordering::SeqCst);
         let _ = stages.run_pre_init();
-        assert!(UNRESOLVED_UUID_COLD_POST_CALLED.load(Ordering::SeqCst));
         assert!(gpu::fixture_waiting_gv100_recovery(uuid));
         assert!(generation != 0);
-        // Explicit cleanup keeps the process-wide recovery table and module pin balanced.
         assert!(gpu::fixture_retire_gv100_recovery(uuid, generation));
     }
 
