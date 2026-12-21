@@ -22,6 +22,10 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
     def test_rmapi_initializer_failure_does_not_publish_partial_state(self):
         if not os.environ.get("NV_KERNEL_O_BINARY"):
             self.skipTest("NV_KERNEL_O_BINARY not configured")
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            self.skipTest("Unicorn unavailable")
         import check_rmapi_binary as production
         state = (production.E, production.HOOKS, production.SERVER, production.SYSTEM_SLOT)
         attempts = {"hook": 0}
@@ -120,6 +124,24 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
                 env=dict(os.environ, PYTHONPATH=str(ROOT / "tools") + os.pathsep +
                          os.environ.get("PYTHONPATH", "")), capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_explicit_wrong_object_reaches_sibling_importer(self):
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            self.skipTest("Unicorn unavailable")
+        with tempfile.TemporaryDirectory() as temp:
+            wrong = Path(temp) / "wrong.o"
+            wrong.write_bytes(b"wrong explicit object")
+            environment = dict(os.environ)
+            environment["NV_KERNEL_O_BINARY"] = str(wrong)
+            environment.pop("NV_RS_RM_OBJECT", None)
+            result = subprocess.run(
+                [sys.executable, "-c", "import check_rmapi_memory_binary"], cwd=ROOT,
+                env=environment, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("SHA-256 mismatch for explicit NV_KERNEL_O_BINARY",
+                          result.stderr)
 
     def test_rmapi_emulator_imports_and_reads_580_elf64_without_pyelftools(self):
         emu_mod = _load_module("tools/rmapi_binary_emulator.py", "rmapi_binary_emulator_test")
