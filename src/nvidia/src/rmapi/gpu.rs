@@ -3255,14 +3255,17 @@ impl GpuFacts {
         }
     }
     /// Stock `_nv057824rm`'s `0x20800188` answer for chips whose GMMU page properties
-    /// are modeled here. The sparse-texture predicate is separate: stock uses
-    /// `gpu+0x92c` for that control, while `_nv040816rm` uses KernelGmmu+0x4e8.
-    /// `_nv040666rm` is the
-    /// KernelGmmu `ConstructEngine` body; when existing `gpu+0x52fc` (`cache_only_mode`)
+    /// are modeled here. Stock's `_nv040816rm` fallback returns 128 KiB when KernelGmmu
+    /// `+0x4e8` is set (GM200/GM204/GM206, from `_nv054326rm`), otherwise KernelGmmu `+0x498`.
+    /// On GM107/GM108, `_nv040636rm` computes `+0x498` from the same framebuffer threshold as
+    /// `gpu+0x92c`, so the handler reuses `sparse_texture_compute_default` there.
+    /// `_nv040666rm` is the KernelGmmu `ConstructEngine` body; when existing
+    /// `gpu+0x52fc` (`cache_only_mode`)
     /// is set it clears the `+0x6728/+0x6729` tiers. This runs after GPU construction and
-    /// before GMMU InitLocked/Load. The dormant confidential-compute 2 MiB override and
-    /// registry `+0x4e0` page-size override are not modeled; neither are the exact
-    /// `gpu+0x965` / `kgmmu+0x4e8` bypass values. [E] GV100 returns 2 MiB in all three
+    /// before GMMU InitLocked/Load. The dormant confidential-compute 2 MiB override,
+    /// registry `RMFermiBigPageSize` (`+0x4e0`) and
+    /// `RmDisableBigPagePerAddressSpace` (clears `+0x4e8`), and the `gpu+0x965` bypass value,
+    /// are not modeled. [E] GV100 returns 2 MiB in all three
     /// stock UVM input states (the recorded GV100 stock UVM replies).
     pub fn max_supported_page_size(&self) -> u64 {
         let [architecture, implementation, _] = self.arch();

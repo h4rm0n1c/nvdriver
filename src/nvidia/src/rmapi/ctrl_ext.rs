@@ -531,8 +531,9 @@ pub fn dev_gpu_get_sparse_texture_compute_mode(
 
 /// Whether stock's default sparse-texture/compute mode is enabled for this Maxwell GPU.
 /// `_nv005825rm` establishes the Maxwell chip property and `_nv040636rm` applies the
-/// framebuffer threshold (more than 250 MiB). Shared with the page-size control because both read
-/// that same `gpu+0x92c` property.
+/// framebuffer threshold (more than 250 MiB). The page-size control reuses this predicate only
+/// for GM107/GM108: it stands in for stock KernelGmmu `+0x498`, which `_nv040636rm` sets from the
+/// same threshold when `+0x4e8` is clear. GM200/GM204/GM206 do not use this predicate.
 pub fn sparse_texture_compute_default(
     architecture: u32,
     implementation: u32,
