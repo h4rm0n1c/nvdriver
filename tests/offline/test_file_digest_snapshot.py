@@ -305,7 +305,8 @@ class FileDigestSnapshotTests(unittest.TestCase):
         source = Path(__file__).read_text()
         offenders = [f"line {number}: {line.strip()}"
                      for number, line in enumerate(source.splitlines(), 1)
-                     if line.lstrip().startswith('"') and "assert " in line]
+                     if line.lstrip().startswith("assert ")
+                     or (line.lstrip().startswith('"') and "assert " in line)]
         self.assertEqual(offenders, [],
                          "child scripts must use require() so -O cannot drop their checks")
 
@@ -476,7 +477,7 @@ if sys.argv[2]=="rbe": import rmapi_binary_emulator
 elif sys.argv[2]=="modeset": import oracle_display_modeset
 elif sys.argv[2]=="advanced": import oracle_display_advanced_e2e
 else: import check_rmapi_binary
-assert not opened, opened
+if opened: raise AssertionError(opened)
 '''
         for module in ("rbe", "check", "modeset", "advanced"):
             env = dict(os.environ, PYTHONPATH=str(ROOT / "tools"),
