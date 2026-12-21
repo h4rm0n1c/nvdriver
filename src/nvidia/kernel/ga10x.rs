@@ -2076,6 +2076,77 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).has_posted_events() }
     }
 
+    /// The oldest `RC_TRIGGERED` whose channel's error notifier CPU-RM writes (`Ga10xGsp::peek_rc_notify`); it
+    /// stays queued until [`Self::pop_rc_notify`].
+    pub(crate) fn peek_rc_notify(&self) -> Option<crate::ga10x_gsp::RcNotify> {
+        if self.gsp.is_null() {
+            None
+        } else {
+            // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, a heap allocation of its own that teardown
+            // (`fini`, `abandon_dma`) frees only after it set the pointer to null; this shared read holds it only for
+            // the call.
+            unsafe { (*self.gsp).peek_rc_notify() }
+        }
+    }
+
+    /// A pass found the head of the RC queue busy at `now_ns`: whether the GPU's Xid lines still wait for it
+    /// (`Ga10xGsp::rc_busy_holds_xids`); `false` without GSP-RM state.
+    pub(crate) fn rc_busy_holds_xids(&mut self, now_ns: u64) -> bool {
+        if self.gsp.is_null() {
+            return false;
+        }
+        // SAFETY: as in `pop_rc_notify`.
+        unsafe { (*self.gsp).rc_busy_holds_xids(now_ns) }
+    }
+
+    /// A pass wrote every queued RC without a busy write (`Ga10xGsp::rc_not_busy`).
+    pub(crate) fn rc_not_busy(&mut self) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).rc_not_busy() };
+        }
+    }
+
+    /// Keeps the record [`Self::peek_rc_notify`] returned queued with its progress (`Ga10xGsp::keep_rc_notify`).
+    pub(crate) fn keep_rc_notify(&mut self, rc: crate::ga10x_gsp::RcNotify) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).keep_rc_notify(rc) };
+        }
+    }
+
+    /// A channel was allocated with `alloc_seq` `last + 1`: the queued RCs reach no TSG member allocated from now on
+    /// (`Ga10xGsp::limit_rc_notify_members`).
+    pub(crate) fn limit_rc_notify_members(&mut self, last: u64) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).limit_rc_notify_members(last) };
+        }
+    }
+
+    /// Drops the record [`Self::peek_rc_notify`] returned.
+    pub(crate) fn pop_rc_notify(&mut self) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `peek_rc_notify`; `&mut self` holds the GPU exclusively for the call.
+            unsafe { (*self.gsp).pop_rc_notify() };
+        }
+    }
+
+    /// The channel with `chid` and instance block `inst` is freed, or a new channel takes them: the RCs still queued
+    /// for them are dropped ([`crate::ga10x_gsp::Ga10xGsp::purge_rc_notify`]).
+    pub(crate) fn purge_rc_notify(&mut self, chid: u32, inst: u64) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).purge_rc_notify(chid, inst) };
+        }
+    }
+
+    /// True while RC records wait for [`Self::peek_rc_notify`].
+    pub(crate) fn has_rc_notify(&self) -> bool {
+        // SAFETY: as in `peek_rc_notify`.
+        !self.gsp.is_null() && unsafe { (*self.gsp).has_rc_notify() }
+    }
+
     /// An `ECC_NOTIFIER_WRITE_ACK` is still owed to GSP-RM (`Ga10xGsp::ecc_ack_owed`): a deferred pass sends it.
     pub(crate) fn ecc_ack_owed(&self) -> bool {
         // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, a heap allocation of its own that teardown (`fini`,
@@ -2539,13 +2610,15 @@ impl Ga10xGpu {
         ] {
             fw::wr32(b, o, v).map_err(|_| EINVAL)?;
         }
-        let (res, _) = self.rpc_scratch(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
+        let (res, n) = self.rpc_scratch(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
+        if res != 0 {
+            return Ok(res);
+        }
+        if n < DUP_OBJECT_PAYLOAD_BYTES {
+            return Err(EIO);
+        }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 24).unwrap_or(0x40)
-        })
+        Ok(fw::rd32(b, 24).unwrap_or(0x40))
     }
 
     /// A control on GSP-RM's internal subdevice that keeps the RM status: a teardown log built from this
@@ -7142,4 +7215,42 @@ mod tests {
 
         reset_slots_for_test();
     }
+
+    #[test]
+    fn rm_dup_object_rejects_short_success_reply() {
+        let gpu_id = 0x0007_0101u32;
+        let client = 0xc1e0_0101u32;
+        // rpc_result = 0 with fewer payload bytes than the 28-byte DUP_OBJECT reply: the RM
+        // status field would otherwise be read from the zeroed request scratch and look like Ok(0).
+        let short = [0u8; 12];
+        let dup_res = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::DUP_OBJECT, &short)],
+            |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    g.rm_dup_object(client, client, 0, client, 0x1234, 0)
+                })
+            },
+        );
+        assert_eq!(dup_res, Err(EIO));
+    }
+
+    #[test]
+    fn rm_dup_object_reads_status_from_complete_reply() {
+        let gpu_id = 0x0007_0102u32;
+        let client = 0xc1e0_0102u32;
+        let mut dup_reply = [0u8; DUP_OBJECT_PAYLOAD_BYTES];
+        fw::wr32(&mut dup_reply, 24, 0x57).unwrap();
+        let dup_res = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::DUP_OBJECT, &dup_reply)],
+            |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    g.rm_dup_object(client, client, 0, client, 0x1234, 0)
+                })
+            },
+        );
+        assert_eq!(dup_res, Ok(0x57));
+    }
+
 }
