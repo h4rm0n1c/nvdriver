@@ -1331,6 +1331,9 @@ impl<'a> StageOwner<'a> {
                 matches!(pre_devinit, Ok(w) if crate::gpu::is_verified_cold_reset_word(w));
             let needs_cold_post =
                 crate::devinit_bringup::cold_post_needed(scratch0, pre_devinit);
+            if verified_cold_reset {
+                guard.retire_gv100_recovery_after_verified_reset();
+            }
             if needs_cold_post {
                 let _ = timer_init_locked(self.lease, guard);
                 #[cfg(test)]
@@ -1342,9 +1345,6 @@ impl<'a> StageOwner<'a> {
                 let cold_post =
                     crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref());
                 cold_post?;
-            }
-            if verified_cold_reset {
-                guard.retire_gv100_recovery_after_verified_reset();
             }
             Ok(())
             }
@@ -3725,6 +3725,13 @@ mod pm_verify_tests {
         Err(-5)
     }
 
+    static UNRESOLVED_UUID_COLD_POST_CALLED: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    fn record_cold_post_call() -> Result<(), i32> {
+        UNRESOLVED_UUID_COLD_POST_CALLED.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
     #[test]
     fn bar1_diagnostic_requires_bar2_setup_and_confirmed_runtime_retirement() {
         use super::{bar1_diagnostic_status, bar2_setup};
@@ -3801,7 +3808,7 @@ mod pm_verify_tests {
     }
 
     #[test]
-    fn verified_cold_reset_retires_recovery_only_after_cold_post_succeeds() {
+    fn verified_cold_reset_retires_recovery_before_cold_post_result() {
         {
             let uuid = [0x71; 16];
             let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1400_0000);
@@ -3814,8 +3821,8 @@ mod pm_verify_tests {
             // SAFETY: the fixture holds a live GPU lease and serializes test access.
             stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
             assert_eq!(stages.run_pre_init(), Err(NvStatus(0x40)));
-            assert!(gpu::fixture_waiting_gv100_recovery(uuid));
-            assert!(gpu::fixture_retire_gv100_recovery(uuid, generation));
+            assert!(!gpu::fixture_waiting_gv100_recovery(uuid));
+            assert!(generation != 0);
         }
         {
             let uuid = [0x72; 16];
@@ -3831,6 +3838,28 @@ mod pm_verify_tests {
             assert!(!gpu::fixture_waiting_gv100_recovery(uuid));
             assert!(generation != 0);
         }
+    }
+
+    #[test]
+    fn verified_reset_with_unresolved_uuid_keeps_unattributable_record_and_proceeds() {
+        let uuid = [0x73; 16];
+        let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1400_0000);
+        let lease = fixture.lease();
+        // SAFETY: fixture retains the owner; seed and clear identity under its operation guard.
+        let generation = unsafe { gpu::fixture_seed_waiting_gv100_recovery(fixture.raw, uuid) };
+        assert!(gpu::fixture_waiting_gv100_recovery(uuid));
+        // SAFETY: the live fixture storage is owned by `lease`.
+        unsafe { gpu::fixture_clear_gv100_uuid(fixture.raw) };
+        let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+        stages.cold_post_override = Some(record_cold_post_call);
+        stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
+        UNRESOLVED_UUID_COLD_POST_CALLED.store(false, Ordering::SeqCst);
+        let _ = stages.run_pre_init();
+        assert!(UNRESOLVED_UUID_COLD_POST_CALLED.load(Ordering::SeqCst));
+        assert!(gpu::fixture_waiting_gv100_recovery(uuid));
+        assert!(generation != 0);
+        // Explicit cleanup keeps the process-wide recovery table and module pin balanced.
+        assert!(gpu::fixture_retire_gv100_recovery(uuid, generation));
     }
 
     #[test]

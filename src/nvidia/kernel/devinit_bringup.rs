@@ -405,7 +405,7 @@ pub(crate) fn cold_post_if_needed(
     }
     let pci = guard.pci_token();
     let Ok(post_reg) = guard.read(vbios_devinit::REG_DEVINIT_COMPLETED) else {
-        return Ok(());
+        return Err(-5);
     };
     // Keep the existing stricter-than-stock refusal for failed reads and
     // all-ones/0xbad PRI-error words at 0x2240c: stock's helper exposes no read
@@ -630,14 +630,11 @@ pub(crate) fn cold_post_if_needed(
         Ok(s) => s.0,
         Err(_) => 0x8000_00ff,
     };
-    let post_after = io
-        .guard
-        .read(vbios_devinit::REG_DEVINIT_COMPLETED)
-        .unwrap_or(0);
+    let post_after = io.guard.read(vbios_devinit::REG_DEVINIT_COMPLETED);
     let fb_after = io.guard.read(0x10_0ce0).unwrap_or(0);
     unsafe {
         nv_rs_bringup_note(pci, NOTE_STATUS, st);
-        nv_rs_bringup_note(pci, NOTE_POST_REG, post_after);
+        nv_rs_bringup_note(pci, NOTE_POST_REG, post_after.unwrap_or(0));
         nv_rs_bringup_note(pci, NOTE_FB_RANGE, fb_after);
     }
 
@@ -648,7 +645,16 @@ pub(crate) fn cold_post_if_needed(
         code_map,
         data_backing,
         data_map,
-    )
+    )?;
+    if st != 0
+        || post_after
+            .ok()
+            .and_then(vbios_devinit::decode_devinit_posted_word)
+            != Some(true)
+    {
+        return Err(-5);
+    }
+    Ok(())
 }
 
 fn stage_devinit_dma(

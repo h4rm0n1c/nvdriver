@@ -1892,6 +1892,12 @@ pub(crate) fn fixture_waiting_gv100_recovery(uuid: [u8; 16]) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) unsafe fn fixture_clear_gv100_uuid(storage: *mut KernelGpu) {
+    // SAFETY: caller provides a live fixture GPU while holding its operation guard.
+    unsafe { (*storage).gv100_silicon_uuid.set(None) };
+}
+
+#[cfg(test)]
 pub(crate) fn fixture_retire_gv100_recovery(uuid: [u8; 16], generation: u64) -> bool {
     retire_waiting_gv100_recovery_after_verified_reset_with_hooks(
         Some(uuid),
