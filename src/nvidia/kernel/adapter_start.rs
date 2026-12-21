@@ -3849,6 +3849,7 @@ mod pm_verify_tests {
         let generation = unsafe { gpu::fixture_seed_waiting_gv100_recovery(fixture.raw, uuid) };
         assert!(gpu::fixture_waiting_gv100_recovery(uuid));
         // SAFETY: the live fixture storage is owned by `lease`.
+        // SAFETY: fixture UUID is isolated test state and the fixture is serialized here.
         unsafe { gpu::fixture_clear_gv100_uuid(fixture.raw) };
         let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
         stages.cold_post_override = Some(record_cold_post_call);
