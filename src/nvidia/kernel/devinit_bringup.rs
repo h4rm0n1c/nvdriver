@@ -447,32 +447,32 @@ pub(crate) fn cold_post_if_needed(
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 1) };
     let Some(Ok(loaded)) = firmware else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0001) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     };
     let Ok(pack) = loaded.pack() else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0001) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     };
 
     let Some(mut rom_buf) = HeapBuf::alloc(GV100_DEVINIT_PROM_BYTES) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0002) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     };
     let Some(mut code_stage) = HeapBuf::alloc(DMA_BUF_BYTES) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0003) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     };
     let Some(mut data_stage) = HeapBuf::alloc(DMA_BUF_BYTES) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0004) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     };
     let Some(mut scratch) = HeapBuf::alloc(SCRATCH_BYTES) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0005) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     };
     let Some(ws_buf) = HeapBuf::alloc(mem::size_of::<Workspace>()) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0006) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     };
 
     // Read 256 KiB of PROM (0x300000..0x340000)
@@ -480,7 +480,7 @@ pub(crate) fn cold_post_if_needed(
     for (idx, chunk) in rom_slice.chunks_exact_mut(4).enumerate() {
         let Ok(w) = guard.read(rom::PROM_BASE + (idx as u32) * 4) else {
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0007) };
-            return Ok(());
+            return setup_exit(retrying_unconfirmed);
         };
         chunk.copy_from_slice(&w.to_le_bytes());
     }
@@ -489,7 +489,7 @@ pub(crate) fn cold_post_if_needed(
         Ok(v) => v,
         Err(_) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0008) };
-            return Ok(());
+            return setup_exit(retrying_unconfirmed);
         }
     };
     let packed = match vbios_devinit::pack_devinit_buffers(
@@ -501,38 +501,38 @@ pub(crate) fn cold_post_if_needed(
         Ok(v) => v,
         Err(_) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0009) };
-            return Ok(());
+            return setup_exit(retrying_unconfirmed);
         }
     };
     let code_size = packed.code_buf_size as usize;
     let data_size = packed.data_buf_size as usize;
     if code_size == 0 || code_size > DMA_BUF_BYTES || data_size == 0 || data_size > DMA_BUF_BYTES {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0009) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     }
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 2) };
 
     let Ok(mut dma) = (unsafe { LinuxDma::from_owned_pci(pci, 32) }) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000a) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     };
     let Ok(code_backing) = dma.allocate(packed.code_buf_size as u64, 0x1000) else {
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000b) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     };
     let Ok(code_map) = dma.map(&code_backing) else {
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000c) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     };
     let Ok(data_backing) = dma.allocate(packed.data_buf_size as u64, 0x1000) else {
         let _ = dma.unmap(&code_backing, &code_map);
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000d) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     };
     let Ok(data_map) = dma.map(&data_backing) else {
         let _ = dma.release(&data_backing);
@@ -540,7 +540,7 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000e) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     };
 
     let dma_ready = unsafe {
@@ -563,7 +563,7 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000f) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     }
 
     let desc = vbios_devinit::build_pmu_bl_desc(&packed, code_map.address, data_map.address);
@@ -578,7 +578,7 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0010) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     }
     let master_was_on = pci_cmd & 4 != 0;
     if !master_was_on && unsafe { nv_rs_pci_bus_master(pci, true) } != 0 {
@@ -588,7 +588,7 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0011) };
-        return Ok(());
+        return setup_exit(retrying_unconfirmed);
     }
     // _nv031068rm (GPU+0x780, called in _nv000283rm right before _nv000286rm).
     let _ = guard.write(0x1100, 0xe);
@@ -694,6 +694,14 @@ pub(crate) fn cold_post_if_needed(
         guard.devinit_progress().set(DevinitProgress::Idle);
     }
     Ok(())
+}
+
+fn setup_exit(retrying_unconfirmed: bool) -> Result<(), i32> {
+    if retrying_unconfirmed {
+        Err(-5)
+    } else {
+        Ok(())
+    }
 }
 
 fn stage_devinit_dma(

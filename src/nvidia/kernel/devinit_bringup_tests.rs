@@ -22,6 +22,7 @@ unsafe extern "C" {
     fn fixture_mmio_writes() -> u32;
     fn fixture_live_dma() -> u32;
     fn fixture_dma_counts_reset();
+    fn fixture_fail_nth_dma(n: u32);
     fn fixture_dma_unmap_count() -> u32;
     fn fixture_dma_release_count() -> u32;
     fn fixture_dma_close_count() -> u32;
@@ -491,6 +492,53 @@ fn cold_post_real_halted_launch_requires_zero_status_and_valid_set_post() {
 }
 
 #[test]
+fn missing_firmware_preserves_fresh_behavior_and_refuses_unconfirmed_retry() {
+    for (state, expected) in [
+        (DevinitProgress::Fresh, Ok(())),
+        (DevinitProgress::PostUnconfirmed, Err(-5)),
+    ] {
+        // SAFETY: this clears any stale fixture pointer before passing no firmware.
+        unsafe { fixture_firmware_set(core::ptr::null(), 0) };
+        let fixture = Fixture::new(0x1c81, state, 0, false);
+        let result = unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            cold_post_if_needed(&mut guard, None)
+        };
+        assert_eq!(result, expected);
+        assert!(fixture.progress() == state);
+    }
+}
+
+#[test]
+fn unresolved_post_retry_dma_allocate_failure_stays_unconfirmed() {
+    let firmware = synthetic_gv100_firmware(true);
+    let prom = synthetic_gv100_prom();
+    // SAFETY: fixture pointers remain valid for this test.
+    unsafe {
+        fixture_firmware_set(firmware.as_ptr(), firmware.len());
+        fixture_prom_set(prom.as_ptr(), prom.len());
+    }
+    let fixture = Fixture::new(0x1c81, DevinitProgress::PostUnconfirmed, 0, false);
+    let loaded = unsafe { LoadedPack::request_gv100(fixture.pci) };
+    let result = unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        fixture_dma_counts_reset();
+        fixture_fail_nth_dma(1);
+        cold_post_if_needed(&mut guard, Some(&loaded))
+    };
+    assert_eq!(result, Err(-5));
+    assert!(fixture.progress() == DevinitProgress::PostUnconfirmed);
+    assert_eq!(dma_counts(), (0, 0, 0, 1));
+    // SAFETY: remove pointers before their backing Vec values leave scope.
+    unsafe {
+        fixture_firmware_set(core::ptr::null(), 0);
+        fixture_prom_set(core::ptr::null(), 0);
+    }
+}
+
+#[test]
 fn unresolved_post_retry_with_clear_marker_relaunches_and_finishes_idle() {
     let firmware = synthetic_gv100_firmware(true);
     let prom = synthetic_gv100_prom();
@@ -558,11 +606,12 @@ fn unresolved_post_retry_requires_valid_completion_evidence() {
         // SAFETY: fixture controls only this test's MMIO map.
         unsafe {
             fixture_mmio_halt_on_write(cpuctl, flcn::CPUCTL_HALTED);
+            fixture_mmio_after_reads(posted, 2, 2);
             if let Some(value) = post_after {
-                fixture_mmio_after_reads(posted, 2, value);
+                fixture_mmio_after_reads_second(posted, 3, value);
             }
             if fail_post_read {
-                fixture_mmio_fail_read_nth(posted, 2);
+                fixture_mmio_fail_read_nth(posted, 3);
             }
         }
         // SAFETY: fixture owns the live PCI object for the firmware request.
