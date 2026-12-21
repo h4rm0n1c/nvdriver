@@ -72,23 +72,27 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
                            "NV_RS_KERNEL_SRC": str(Path(home) / "missing-src"),
                            "NV_RS_ANALYSIS_ROOT": str(Path(home) / "missing-analysis")}
             for flags in (["-S"], []):
+                child_environment = dict(environment)
+                if not flags:
+                    child_environment["PYTHONPATH"] = os.pathsep.join(
+                        [str(ROOT / "tools"), *sys.path])
                 result = subprocess.run(
                     [sys.executable, *flags, str(ROOT / "tools/check_rmapi_binary.py"),
-                     "--check"], cwd=ROOT, env=environment,
+                     "--check"], cwd=ROOT, env=child_environment,
                     capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn("SKIP (RMAPI oracle not checked)", result.stdout)
                 self.assertTrue(any(reason in result.stdout for reason in
                                     ("Unicorn (`unicorn`) is required",
-                                     "pinned nv-kernel.o_binary missing")))
+                                     "explicit NV_KERNEL_O_BINARY object is missing")),
+                                result.stdout)
                 self.assertNotIn("Traceback", result.stderr)
 
     def test_rmapi_missing_object_diagnostic_with_prerequisites_present(self):
         try:
             import unicorn  # noqa: F401
-            import elftools  # noqa: F401
         except ImportError:
-            self.skipTest("Unicorn and pyelftools unavailable")
+            self.skipTest("Unicorn unavailable")
         with tempfile.TemporaryDirectory() as home:
             environment = {"PATH": "/usr/bin:/bin", "HOME": home,
                            "PYTHONPATH": os.pathsep.join(
@@ -103,6 +107,23 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
         self.assertIn("explicit NV_KERNEL_O_BINARY object is missing", result.stdout)
         self.assertNotIn("Unicorn (`unicorn`) is required", result.stdout)
         self.assertNotIn("Traceback", result.stderr)
+
+    def test_matches_digest_rejects_large_unverified_object_with_bounded_memory(self):
+        import tracemalloc
+        if str(ROOT / "tools") not in sys.path:
+            sys.path.insert(0, str(ROOT / "tools"))
+        emu_mod = _load_module("tools/rmapi_binary_emulator.py", "rmapi_bounded_digest")
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory) / "oversized.o"
+            with candidate.open("wb") as stream:
+                stream.truncate(64 * 1024 * 1024)
+            tracemalloc.start()
+            try:
+                self.assertFalse(emu_mod._matches_digest(candidate))
+                _current, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+        self.assertLess(peak, 8 * 1024 * 1024, "unverified path was read into memory")
 
     def test_original_prefers_later_digest_matching_candidate(self):
         emu_mod = _load_module("tools/rmapi_binary_emulator.py", "rmapi_candidate_priority")

@@ -6,7 +6,6 @@ a harness installs fixtures on the ones its path reaches and every other one
 raises. No hardware and no kernel are involved.
 """
 import bisect
-import hashlib
 import os
 import struct
 import warnings
@@ -80,20 +79,22 @@ def _candidate_originals() -> list[Path]:
 
 
 def _resolve_original() -> Path:
-    global ORIGINAL_BYTES, ORIGINAL_SHA256
+    global ORIGINAL, ORIGINAL_BYTES, ORIGINAL_SHA256
     try:
         path, ORIGINAL_BYTES, ORIGINAL_SHA256 = pinned_object_snapshot(
             _candidate_originals(), DIGEST)
+        ORIGINAL = path
     except (FileNotFoundError, ValueError) as error:
         raise RuntimeError(str(error)) from error
     return path
 
 
 def _matches_digest(path: Path) -> bool:
-    """Compatibility check for callers that validate an object path."""
+    """Compatibility check through the shared bounded stock-object resolver."""
     try:
-        return hashlib.sha256(Path(path).read_bytes()).hexdigest() == DIGEST
-    except OSError:
+        pinned_object_snapshot([Path(path)], DIGEST, {})
+        return True
+    except (OSError, ValueError):
         return False
 
 

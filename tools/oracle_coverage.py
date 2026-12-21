@@ -214,7 +214,12 @@ def profile_oracle_script(script_path: Path, *, symbols: list[str] | None = None
 
     emu = instances[0]
     target_syms = symbols or executed_functions(emu.functions, all_executed)
-    disasm = disassemble_binary(rbe.ORIGINAL, target_syms)
+    from _file_digest import private_object_copy
+    object_copy = private_object_copy(rbe.ORIGINAL_BYTES)
+    try:
+        disasm = disassemble_binary(object_copy, target_syms)
+    finally:
+        object_copy.unlink(missing_ok=True)
     reports = [
         compute_function_coverage(sym, disasm[sym], all_executed)
         for sym in target_syms

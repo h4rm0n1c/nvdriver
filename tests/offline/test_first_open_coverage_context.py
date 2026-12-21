@@ -35,13 +35,64 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
                             "unverified candidate was retained in memory")
 
     def test_explicit_fifo_is_rejected_without_blocking_and_reports_selection(self) -> None:
-        from _file_digest import pinned_object_snapshot
         with tempfile.TemporaryDirectory() as directory:
             fifo = Path(directory) / "selected.pipe"
             os.mkfifo(fifo)
-            with self.assertRaisesRegex(ValueError, "explicit NV_RS_RM_OBJECT.*not a regular file"):
-                pinned_object_snapshot([], "0" * 64,
-                                       {"NV_RS_RM_OBJECT": str(fifo)})
+            code = (
+                "from pathlib import Path; from _file_digest import pinned_object_snapshot; "
+                f"fifo=Path({str(fifo)!r}); "
+                "pinned_object_snapshot([], '0' * 64, {'NV_RS_RM_OBJECT': str(fifo)})")
+            result = subprocess.run(
+                [sys.executable, "-c", code],
+                env=dict(os.environ, PYTHONPATH=str(ROOT / "tools") + os.pathsep +
+                         os.environ.get("PYTHONPATH", "")),
+                capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("explicit NV_RS_RM_OBJECT object is unreadable", result.stderr)
+            self.assertIn("not a regular file", result.stderr)
+
+    def test_oracle_coverage_disassembles_private_verified_snapshot(self) -> None:
+        import oracle_coverage
+        import rmapi_binary_emulator as rbe
+        original = rbe.ORIGINAL
+        raw = rbe.ORIGINAL_BYTES
+        with tempfile.TemporaryDirectory() as directory:
+            rbe.ORIGINAL = Path(directory) / "replaced.o"
+            rbe.ORIGINAL_BYTES = b"verified"
+            observed = {}
+
+            def capture(path, _symbols):
+                observed["path"] = Path(path)
+                observed["bytes"] = Path(path).read_bytes()
+                return {}
+
+            class FakeEmulator:
+                functions = []
+                def __init__(self): pass
+                def enable_coverage(self): pass
+                def call(self): pass
+                def reset(self): pass
+                def executed_addresses(self): return set()
+
+            old_runpy = oracle_coverage.runpy.run_path
+            old_disassemble = oracle_coverage.disassemble_binary
+            old_emulator = rbe.Emulator
+            try:
+                def run_oracle(*_args, **_kwargs):
+                    instance = rbe.Emulator()
+                    instance.call()
+                oracle_coverage.runpy.run_path = run_oracle
+                oracle_coverage.disassemble_binary = capture
+                rbe.Emulator = FakeEmulator
+                report = oracle_coverage.profile_oracle_script(Path("unused.py"))
+                self.assertEqual(report.get("functions_profiled"), 0)
+                self.assertEqual(observed["bytes"], b"verified")
+                self.assertNotEqual(observed["path"], rbe.ORIGINAL)
+            finally:
+                oracle_coverage.runpy.run_path = old_runpy
+                oracle_coverage.disassemble_binary = old_disassemble
+                rbe.Emulator = old_emulator
+                rbe.ORIGINAL, rbe.ORIGINAL_BYTES = original, raw
 
     def test_automatic_candidates_report_digest_rejections_and_fall_through(self) -> None:
         from _file_digest import pinned_object_snapshot
