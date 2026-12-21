@@ -198,6 +198,207 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
                     self.assertIn("SKIP (coverage report not checked)", output.getvalue())
                     self.assertIn(message, output.getvalue())
 
+    def test_schema_field_types_and_stage_members_are_named_coverage_skips(self) -> None:
+        named = [{"class_id": 1, "name": "KernelGraphics"},
+                 {"class_id": 2, "name": "KernelNvlink"}]
+        defaults = {
+            "spine.json": json.dumps({"children": named}),
+            "reports/gv100-engine-callback-survey.json": '{"callbacks": []}',
+            "reports/gv100-engine-call-trees.json": '{"classes": {}}',
+            "reports/original-trace-b3-segment-map.json": '{"segments": []}',
+        }
+        cases = (
+            ("spine.json", json.dumps({"children": [
+                {"class_id": "1", "name": "KernelGraphics"}] + named[1:]})),
+            ("spine.json", json.dumps({"children": [
+                {"class_id": True, "name": "KernelGraphics"}] + named[1:]})),
+            ("spine.json", json.dumps({"children": [
+                {"class_id": 1, "name": []}] + named[1:]})),
+            ("reports/gv100-engine-callback-survey.json",
+             '{"callbacks": [{"class": [], "slot": "Load"}]}'),
+            ("reports/gv100-engine-callback-survey.json",
+             '{"callbacks": [{"class": "X", "slot": true}]}'),
+            ("reports/gv100-engine-call-trees.json",
+             '{"classes": {"X": {"stages": []}}}'),
+            ("reports/gv100-engine-call-trees.json",
+             '{"classes": {"X": {"stages": {"Load": "tree"}}}}'),
+            ("reports/original-trace-b3-segment-map.json", '{"segments": [{"id": "1"}]}'),
+        )
+        for name, content in cases:
+            with self.subTest(name=name, content=content):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    live = root / "walk.txt"
+                    live.write_text("")
+                    for relative, default in defaults.items():
+                        path = root / relative
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(default)
+                    (root / name).write_text(content)
+                    old_argv = sys.argv
+                    try:
+                        with patch.object(first_open_coverage, "ROOT", root), \
+                             patch.object(first_open_coverage, "LIVE", live), \
+                             patch.object(first_open_coverage, "SPINE_PATH",
+                                          root / "spine.json"), \
+                             patch.object(first_open_coverage, "COMPUTE_PATH",
+                                          ("KernelGraphics",)), \
+                             patch.object(first_open_coverage, "stock_object_snapshot",
+                                          return_value=(Path("stock"), b"stock", "digest")), \
+                             patch.object(first_open_coverage, "connected", return_value={}), \
+                             patch.object(first_open_coverage, "sizes", return_value={}), \
+                             patch.object(sys, "argv", ["first_open_coverage.py", "--check"]), \
+                             redirect_stdout(io.StringIO()) as output:
+                            result = first_open_coverage.main()
+                    finally:
+                        sys.argv = old_argv
+                    self.assertEqual(result, 2)
+                    self.assertIn("SKIP (coverage report not checked)", output.getvalue())
+                    self.assertIn("schema", output.getvalue())
+
+    def test_transcript_confidence_without_a_string_is_a_named_coverage_skip(self) -> None:
+        cases = (('{"segments": [{"id": 7}]}',
+                  "segment map segment 7 has no string confidence"),
+                 ('{"segments": []}', "segment map has no segment 7"))
+        for segment_map, message in cases:
+            with self.subTest(segment_map=segment_map):
+                old_argv = sys.argv
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    live = root / "target/gpu-stage/original-engine-live.txt"
+                    live.parent.mkdir(parents=True)
+                    live.write_text("fixture walk\n")
+                    reports = root / "reports"
+                    reports.mkdir()
+                    (reports / "gv100-engine-callback-survey.json").write_text(
+                        '{"callbacks": []}')
+                    (reports / "gv100-engine-call-trees.json").write_text('{"classes": {}}')
+                    (reports / "original-trace-b3-segment-map.json").write_text(segment_map)
+                    spine = root / "spine.json"
+                    spine.write_text(json.dumps({"children": [
+                        {"name": "KernelGraphics", "class_id": 1},
+                        {"name": "KernelNvlink", "class_id": 2}]}))
+                    try:
+                        with patch.object(first_open_coverage, "ROOT", root), \
+                             patch.object(first_open_coverage, "LIVE", live), \
+                             patch.object(first_open_coverage, "SPINE_PATH", spine), \
+                             patch.object(first_open_coverage, "TRANSCRIPT",
+                                          {("KernelGraphics", "ConstructEngine"):
+                                           (1, 2, (7,))}), \
+                             patch.object(first_open_coverage, "COMPUTE_PATH",
+                                          ("KernelGraphics",)), \
+                             patch.object(first_open_coverage, "stock_object_snapshot",
+                                          return_value=(Path("stock"), b"stock", "digest")), \
+                             patch.object(first_open_coverage, "walk",
+                                          return_value=([], {1: {"ConstructEngine": 42}})), \
+                             patch.object(first_open_coverage, "connected", return_value={}), \
+                             patch.object(first_open_coverage, "sizes", return_value={}), \
+                             patch.object(sys, "argv", ["first_open_coverage.py", "--check"]), \
+                             redirect_stdout(io.StringIO()) as output:
+                            result = first_open_coverage.main()
+                    finally:
+                        sys.argv = old_argv
+                    self.assertEqual(result, 2)
+                    self.assertIn("SKIP (coverage report not checked)", output.getvalue())
+                    self.assertIn(message, output.getvalue())
+
+    def test_malformed_callback_walk_is_a_named_coverage_skip(self) -> None:
+        cases = (
+            (b"callback 1 Name\n", "callback walk line 1 malformed"),
+            (b"class zz 1\n", "callback walk line 1 malformed"),
+            (b"class 1 1 Slot=2\n", "callback walk line 1 malformed"),
+            (b"\xff\xfe\n", "callback walk is not UTF-8 text"),
+        )
+        for content, message in cases:
+            with self.subTest(content=content):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    live = root / "walk.txt"
+                    live.write_bytes(content)
+                    spine = root / "spine.json"
+                    spine.write_text('{"children": []}')
+                    old_argv = sys.argv
+                    try:
+                        with patch.object(first_open_coverage, "ROOT", root), \
+                             patch.object(first_open_coverage, "LIVE", live), \
+                             patch.object(first_open_coverage, "SPINE_PATH", spine), \
+                             patch.object(first_open_coverage, "stock_object_snapshot",
+                                          return_value=(Path("stock"), b"stock", "digest")), \
+                             patch.object(sys, "argv", ["first_open_coverage.py", "--check"]), \
+                             redirect_stdout(io.StringIO()) as output:
+                            result = first_open_coverage.main()
+                    finally:
+                        sys.argv = old_argv
+                    self.assertEqual(result, 2)
+                    self.assertIn("SKIP (coverage report not checked)", output.getvalue())
+                    self.assertIn(message, output.getvalue())
+
+    def test_incomplete_jobs_uses_the_shared_incomplete_rule(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            live = root / "target/gpu-stage/original-engine-live.txt"
+            live.parent.mkdir(parents=True)
+            live.write_text("fixture walk\n")
+            reports = root / "reports"
+            reports.mkdir()
+            (reports / "gv100-engine-callback-survey.json").write_text(json.dumps({
+                "callbacks": [
+                    {"class": "KernelGraphics", "slot": "ConstructEngine",
+                     "completed": True, "incomplete": False,
+                     "worker_result_state": "returned",
+                     "earlier_callbacks_context": None,
+                     "context_state": "not_returned"},
+                    {"class": "KernelGraphics", "slot": "Load",
+                     "completed": True, "incomplete": False,
+                     "worker_result_state": "returned",
+                     "earlier_callbacks_context": []}]}))
+            (reports / "gv100-engine-call-trees.json").write_text('{"classes": {}}')
+            (reports / "original-trace-b3-segment-map.json").write_text('{"segments": []}')
+            spine = root / "spine.json"
+            spine.write_text(json.dumps({"children": [
+                {"name": "KernelGraphics", "class_id": 1},
+                {"name": "KernelNvlink", "class_id": 2}]}))
+            with patch.object(first_open_coverage, "ROOT", root), \
+                 patch.object(first_open_coverage, "LIVE", live), \
+                 patch.object(first_open_coverage, "SPINE_PATH", spine), \
+                 patch.object(first_open_coverage, "stock_object_snapshot",
+                              return_value=(Path("stock"), b"stock", "digest")), \
+                 patch.object(first_open_coverage, "COMPUTE_PATH", ("KernelGraphics",)), \
+                 patch.object(first_open_coverage, "connected", return_value={}), \
+                 patch.object(first_open_coverage, "sizes", return_value={}):
+                report = first_open_coverage.build()
+            self.assertEqual(report["survey_worker_results"]["incomplete_jobs"],
+                             [{"class": "KernelGraphics", "slot": "ConstructEngine",
+                               "worker_result_state": "returned", "stopped": None,
+                               "context_state": "not_returned",
+                               "transcript_identity_verified": None}])
+
+    def test_private_object_staging_failure_is_a_named_coverage_skip(self) -> None:
+        old_argv = sys.argv
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            live = root / "walk.txt"
+            live.write_text("")
+            spine = root / "spine.json"
+            spine.write_text('{"children": []}')
+            try:
+                with patch.object(first_open_coverage, "ROOT", root), \
+                     patch.object(first_open_coverage, "LIVE", live), \
+                     patch.object(first_open_coverage, "SPINE_PATH", spine), \
+                     patch.object(first_open_coverage, "stock_object_snapshot",
+                                  return_value=(Path("stock"), b"stock", "digest")), \
+                     patch.object(first_open_coverage, "connected", return_value={}), \
+                     patch.object(first_open_coverage, "private_object_copy",
+                                  side_effect=OSError("injected staging failure")), \
+                     patch.object(sys, "argv", ["first_open_coverage.py", "--check"]), \
+                     redirect_stdout(io.StringIO()) as output:
+                    result = first_open_coverage.main()
+            finally:
+                sys.argv = old_argv
+            self.assertEqual(result, 2)
+            self.assertIn("SKIP (coverage report not checked)", output.getvalue())
+            self.assertIn("nm input unavailable: injected staging failure", output.getvalue())
+
     def test_coverage_invariant_is_non_elidable_under_optimized_python(self) -> None:
         environment = dict(os.environ)
         environment["PYTHONPATH"] = str(ROOT / "tools")

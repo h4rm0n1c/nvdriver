@@ -81,8 +81,13 @@ def parse_json_input(raw: bytes, label: str):
             from error
 
 
-def json_section(parsed, key: str, label: str, kind: type, required=()):
-    """Return a checked container of a parsed coverage input, or raise MissingCoverageInput."""
+def json_section(parsed, key: str, label: str, kind: type, required=None, members=None):
+    """Return a checked container of a parsed coverage input, or raise MissingCoverageInput.
+
+    `required` maps each field the consumer reads to the exact types it accepts (`bool` is
+    not an `int`). `members` maps a field to the exact types its mapping values must have;
+    the field itself may be absent.
+    """
     try:
         if not isinstance(parsed, dict):
             raise TypeError(f"top-level value is {type(parsed).__name__}, not an object")
@@ -93,9 +98,22 @@ def json_section(parsed, key: str, label: str, kind: type, required=()):
         for entry in entries:
             if not isinstance(entry, dict):
                 raise TypeError(f"{key} entry is {type(entry).__name__}, not an object")
-            for name in required:
+            for name, accepted in (required or {}).items():
                 if name not in entry:
                     raise KeyError(f"{key} entry lacks {name!r}")
+                if type(entry[name]) not in accepted:
+                    raise TypeError(f"{key} entry {name!r} is {type(entry[name]).__name__}")
+            for name, accepted in (members or {}).items():
+                if name not in entry:
+                    continue
+                nested = entry[name]
+                if not isinstance(nested, dict):
+                    raise TypeError(f"{key} entry {name!r} is {type(nested).__name__}, "
+                                    "not an object")
+                for member, value in nested.items():
+                    if type(value) not in accepted:
+                        raise TypeError(f"{key} entry {name!r} {member!r} is "
+                                        f"{type(value).__name__}")
     except (KeyError, TypeError) as error:
         raise MissingCoverageInput(f"coverage was not checked; {label} schema: {error}") from error
     return section
@@ -276,18 +294,28 @@ def connected():
 
 def walk(raw):
     """The first-open walk and the slot tables from the live oracle."""
+    try:
+        text = raw.decode()
+    except UnicodeDecodeError as error:
+        raise MissingCoverageInput(
+            f"coverage was not checked; callback walk is not UTF-8 text: {error}") from error
     callbacks, classes = [], {}
-    for line in raw.decode().splitlines():
+    for number, line in enumerate(text.splitlines(), 1):
         fields = line.split(" ")
-        if fields[0] == "class":
-            slots = {}
-            for item in fields[3:]:
-                if item != "-":
-                    name, value = item.split("=")
-                    slots[name] = int(value.split(":")[1])
-            classes[int(fields[1], 16)] = slots
-        elif fields[0] == "callback":
-            callbacks.append((int(fields[1], 16), fields[2], int(fields[4])))
+        try:
+            if fields[0] == "class":
+                slots = {}
+                for item in fields[3:]:
+                    if item != "-":
+                        name, value = item.split("=")
+                        slots[name] = int(value.split(":")[1])
+                classes[int(fields[1], 16)] = slots
+            elif fields[0] == "callback":
+                callbacks.append((int(fields[1], 16), fields[2], int(fields[4])))
+        except (IndexError, ValueError) as error:
+            raise MissingCoverageInput(
+                f"coverage was not checked; callback walk line {number} malformed: "
+                f"{line!r}") from error
     return callbacks, classes
 
 
@@ -322,21 +350,24 @@ def build():
     spine_bytes = read_input(SPINE_PATH, "first-open spine")
     spine = parse_json_input(spine_bytes, "first-open spine")
     names = {child["class_id"]: child["name"] for child in
-             json_section(spine, "children", "first-open spine", list, ("class_id", "name"))}
+             json_section(spine, "children", "first-open spine", list,
+                          {"class_id": (int,), "name": (str, type(None))})}
     callbacks, classes = walk(walk_bytes)
     answered = connected()
-    object_copy = private_object_copy(original_bytes)
+    object_copy = None
     try:
+        object_copy = private_object_copy(original_bytes)
         size = sizes(object_copy)
     except (OSError, subprocess.CalledProcessError) as error:
         raise MissingCoverageInput(f"coverage was not checked; nm input unavailable: {error}") from error
     finally:
-        object_copy.unlink(missing_ok=True)
+        if object_copy is not None:
+            object_copy.unlink(missing_ok=True)
     survey_bytes = read_input(ROOT / "reports/gv100-engine-callback-survey.json",
                               "callback survey")
     survey_report = parse_json_input(survey_bytes, "callback survey")
     callbacks_json = json_section(survey_report, "callbacks", "callback survey", list,
-                                  ("class", "slot"))
+                                  {"class": (str,), "slot": (str,)})
     survey = {(entry["class"], entry["slot"]): entry for entry in callbacks_json}
     timeout_rows = [{key: entry.get(key) for key in
                      ("class", "slot", "stopped", "context_state",
@@ -347,17 +378,15 @@ def build():
                         ("class", "slot", "worker_result_state", "stopped",
                          "context_state", "transcript_identity_verified")}
                        for entry in callbacks_json
-                       if entry.get("completed") is False or entry.get("incomplete")
-                       or entry.get("worker_result_state") in
-                       ("timeout", "harness_error", "missing_identity")]
+                       if entry.get("completed") is False or survey_row_incomplete(entry)]
     trees_bytes = read_input(ROOT / "reports/gv100-engine-call-trees.json", "call trees")
     trees = json_section(parse_json_input(trees_bytes, "call trees"), "classes", "call trees",
-                         dict)
+                         dict, members={"stages": (dict,)})
     segment_map_bytes = read_input(ROOT / "reports/original-trace-b3-segment-map.json",
                                    "segment map")
     segments = {segment["id"]: segment for segment in
                 json_section(parse_json_input(segment_map_bytes, "segment map"),
-                             "segments", "segment map", list, ("id",))}
+                             "segments", "segment map", list, {"id": (int,)})}
     by_name = {name: class_id for class_id, name in names.items()}
 
     def status_of(name, slot, class_id, body):
@@ -434,6 +463,22 @@ def build():
                 found |= needs(producer, seen + (key,))
         return found
 
+    def transcript_of(window):
+        """The segment-map evidence of one transcript window, checked before use."""
+        for number in window[2]:
+            segment = segments.get(number)
+            if segment is None:
+                raise MissingCoverageInput(
+                    f"coverage was not checked; segment map has no segment {number}")
+            if type(segment.get("confidence")) is not str:
+                raise MissingCoverageInput(
+                    f"coverage was not checked; segment map segment {number} has no "
+                    f"string confidence: {segment.get('confidence')!r}")
+        return {"first_line": window[0], "last_line": window[1],
+                "segments": list(window[2]),
+                "confidence": sorted({segments[number]["confidence"]
+                                      for number in window[2]})}
+
     walk_verified = [position for position, (descriptor, slot, _body) in enumerate(callbacks)
                      if (names[descriptor >> 8], slot) in verified
                      and names[descriptor >> 8] in COMPUTE_PATH]
@@ -491,11 +536,7 @@ def build():
                        "registers_read": observed.get("registers_read"),
                        "registers_written": observed.get("registers_written")}
             if observed else None,
-            "transcript": {"first_line": window[0], "last_line": window[1],
-                           "segments": list(window[2]),
-                           "confidence": sorted({segments[number]["confidence"]
-                                                 for number in window[2]})}
-            if window else None,
+            "transcript": transcript_of(window) if window else None,
         }
         ranking.append(entry)
     ranking.sort(key=lambda entry: (-entry["blocks_count"],
