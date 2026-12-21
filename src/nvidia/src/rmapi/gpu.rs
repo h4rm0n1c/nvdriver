@@ -3255,8 +3255,9 @@ impl GpuFacts {
         }
     }
     /// Stock `_nv057824rm`'s `0x20800188` answer for chips whose GMMU page properties
-    /// are modeled here. The Maxwell predicate is shared with the sparse-texture
-    /// control because both use stock's `gpu+0x92c` property. `_nv040666rm` is the
+    /// are modeled here. The sparse-texture predicate is separate: stock uses
+    /// `gpu+0x92c` for that control, while `_nv040816rm` uses KernelGmmu+0x4e8.
+    /// `_nv040666rm` is the
     /// KernelGmmu `ConstructEngine` body; when existing `gpu+0x52fc` (`cache_only_mode`)
     /// is set it clears the `+0x6728/+0x6729` tiers. This runs after GPU construction and
     /// before GMMU InitLocked/Load. The dormant confidential-compute 2 MiB override and
@@ -3266,7 +3267,8 @@ impl GpuFacts {
     pub fn max_supported_page_size(&self) -> u64 {
         let [architecture, implementation, _] = self.arch();
         match (architecture, implementation) {
-            (0x110, 7 | 8) | (0x120, 0 | 4 | 6) => {
+            (0x120, 0 | 4 | 6) => 0x2_0000,
+            (0x110, 7 | 8) => {
                 if ctrl_ext::sparse_texture_compute_default(
                     architecture,
                     implementation,

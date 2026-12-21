@@ -14077,6 +14077,80 @@ fn max_supported_page_size_is_chip_aware_through_subdevice_dispatch() {
     assert_eq!(u64::from_le_bytes(reply[..8].try_into().unwrap()), 0);
 }
 
+#[test]
+fn max_supported_page_size_matches_stock_for_all_maxwell_framebuffer_states() {
+    use crate::rmapi::ctrl_ext5;
+
+    for (boot0, pci, gm20x) in [
+        (0x1170_00a1, 0x1380_10de, false), // GM107
+        (0x1180_00a1, 0x1340_10de, false), // GM108
+        (0x1200_00a1, 0x17c8_10de, true),  // GM200
+        (0x1240_00a1, 0x13c2_10de, true),  // GM204
+        (0x1260_00a1, 0x1401_10de, true),  // GM206
+    ] {
+        for (fb_mib, expected) in [(250, 0x10000), (251, 0x20000), (2048, 0x20000)] {
+            let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+            sub.facts().vram_total_bytes = fb_mib * 1024 * 1024;
+            let mut reply = std::vec![0xaau8; 8];
+            assert_eq!(
+                sub.control(ctrl_ext5::CMD_GPU_0188, &mut reply),
+                status::OK.0
+            );
+            let expected = if gm20x { 0x20000 } else { expected };
+            assert_eq!(
+                u64::from_le_bytes(reply[..8].try_into().unwrap()),
+                expected,
+                "chip {boot0:#x}, framebuffer {fb_mib} MiB"
+            );
+        }
+
+        let mut unset = Gp100Subdevice::with_chip(boot0, pci);
+        let mut reply = std::vec![0xaau8; 8];
+        assert_eq!(
+            unset.control(ctrl_ext5::CMD_GPU_0188, &mut reply),
+            status::OK.0
+        );
+        assert_eq!(
+            u64::from_le_bytes(reply[..8].try_into().unwrap()),
+            if gm20x { 0x20000 } else { 0x10000 },
+            "chip {boot0:#x}, unknown framebuffer"
+        );
+    }
+}
+
+#[test]
+fn maxwell_page_size_rule_does_not_change_sparse_texture_control() {
+    use crate::rmapi::ctrl_ext::dev_gpu_get_sparse_texture_compute_mode;
+    use crate::rmapi::status as ext_status;
+
+    for (architecture, implementation) in
+        [(0x110, 7), (0x110, 8), (0x120, 0), (0x120, 4), (0x120, 6)]
+    {
+        for (fb, expected) in [(250, ext_status::NOT_SUPPORTED), (251, ext_status::OK)] {
+            let mut params = [0xaau8; 12];
+            let got = dev_gpu_get_sparse_texture_compute_mode(
+                &mut params,
+                architecture,
+                implementation,
+                fb * 1024 * 1024,
+            );
+            assert_eq!(
+                got, expected,
+                "{architecture:#x}/{implementation}, {fb} MiB"
+            );
+            assert_eq!(
+                params,
+                if fb == 251 {
+                    [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+                } else {
+                    [0xaa; 12]
+                },
+                "{architecture:#x}/{implementation}, {fb} MiB reply"
+            );
+        }
+    }
+}
+
 /// A GP100 InfoROM as `gp100_inforom::read_into` leaves it (made-up values, no card data).
 fn gp100_test_inforom() -> &'static crate::gpu::gp100_inforom::Gp100InfoRom {
     use crate::gpu::gp100_inforom::{Gp100InfoRom, ObjectVersion};
