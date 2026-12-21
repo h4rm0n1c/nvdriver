@@ -565,6 +565,7 @@ fn unresolved_post_retry_with_clear_marker_relaunches_and_finishes_idle() {
     }
     // SAFETY: fixture owns the live PCI object for the firmware request.
     let loaded = unsafe { LoadedPack::request_gv100(fixture.pci) };
+    // SAFETY: the fixture retains the GPU and serializes register access for this production call.
     let result = unsafe {
         let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
         let mut guard = lease.lock_register_io().unwrap();
@@ -725,6 +726,7 @@ fn unresolved_post_successive_retries_release_dma_until_valid_completion() {
         mmio_set(vbios_devinit::REG_DEVINIT_COMPLETED as u64, 0);
         // SAFETY: each schedule applies only to this fixture's marker reads.
         unsafe { fixture_mmio_after_reads(posted, 2, 0xbad0_0000) };
+        // SAFETY: the fixture owns the GPU and serializes the production retry call.
         let result = unsafe {
             let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
             let mut guard = lease.lock_register_io().unwrap();
@@ -739,6 +741,7 @@ fn unresolved_post_successive_retries_release_dma_until_valid_completion() {
     mmio_set(posted, 0);
     // SAFETY: this schedule applies to the next two marker reads only.
     unsafe { fixture_mmio_after_reads(posted, 2, 2) };
+    // SAFETY: the fixture owns the GPU and serializes the production retry call.
     let result = unsafe {
         let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
         let mut guard = lease.lock_register_io().unwrap();

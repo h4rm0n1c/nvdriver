@@ -90,6 +90,8 @@ unsafe extern "C" {
     fn fixture_mmio_fail_read_nth(offset: u64, nth: u32);
     fn fixture_mmio_after_reads(offset: u64, reads: u32, value: u32);
     #[cfg(test)]
+    fn fixture_mmio_after_reads_seen_count() -> u32;
+    #[cfg(test)]
     fn fixture_module_pins() -> u32;
     #[cfg(test)]
     fn fixture_mmio_writes() -> u32;
@@ -3626,7 +3628,8 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 mod pm_verify_tests {
     use super::{
         fixture_live_dma, fixture_mmio_disable, fixture_mmio_enable, fixture_mmio_set,
-        fixture_mmio_fail_read_nth, fixture_mmio_writes, fixture_module_pins,
+        fixture_mmio_fail_read_nth, fixture_mmio_writes, fixture_mmio_after_reads_seen_count,
+        fixture_module_pins,
         fixture_pci_close, fixture_pci_create, fixture_pci_remove,
         fixture_gpu_owner_destroy, fixture_gpu_owner_lock, fixture_gpu_owner_retry,
         fixture_gpu_owner_unlock,
@@ -3820,13 +3823,14 @@ mod pm_verify_tests {
         use super::{fixture_mmio_after_reads, fixture_mmio_fail_read_nth};
         let post = nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED as u64;
         let scratch = nv_rs_core::gpu::acr_inputs::SCRATCH_BASE as u64;
-        for (name, caller_scratch, caller_post, callee_post, expected) in [
-            ("clear to set", 0, 0, 2, -2),
-            ("clear to invalid", 0, 0, u32::MAX, -5),
-            ("set scratch to clear", 1, 0, 0, -2),
-            ("unreadable scratch to clear", 0, 0, 0, -2),
+        for (name, state, caller_scratch, caller_post, callee_post, expected, callee_entered) in [
+            ("clear to set", DevinitProgress::Fresh, 0, 0, 2, -2, true),
+            ("clear to invalid", DevinitProgress::Fresh, 0, 0, u32::MAX, -5, true),
+            ("set scratch to clear", DevinitProgress::Fresh, 1, 0, 0, -2, false),
+            ("unreadable scratch to clear", DevinitProgress::Fresh, 0, 0, 0, -2, false),
+            ("unconfirmed scratch set", DevinitProgress::PostUnconfirmed, 1, 0, 0, -5, true),
         ] {
-            let fixture = GpuFixture::new(DevinitProgress::Fresh, caller_post);
+            let fixture = GpuFixture::new(state, caller_post);
             // SAFETY: configure only this fixture's isolated MMIO map; the value changes after
             // the caller's first marker read, before the callee's re-read.
             unsafe {
@@ -3842,6 +3846,9 @@ mod pm_verify_tests {
             stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
             let _ = stages.run_pre_init();
             assert_eq!(stages.stage_errno, Some(expected), "case={name}");
+            // SAFETY: this reads the isolated MMIO fixture's scheduled-read counter.
+            let marker_reads = unsafe { fixture_mmio_after_reads_seen_count() };
+            assert_eq!(marker_reads == 2, callee_entered, "callee entry: {name}");
             assert_eq!(fixture.live_dma(), 0, "missing firmware must not allocate DMA: {name}");
         }
     }
