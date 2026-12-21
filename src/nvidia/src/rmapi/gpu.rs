@@ -3262,7 +3262,7 @@ impl GpuFacts {
     /// before GMMU InitLocked/Load. The dormant confidential-compute 2 MiB override and
     /// registry `+0x4e0` page-size override are not modeled; neither are the exact
     /// `gpu+0x965` / `kgmmu+0x4e8` bypass values. [E] GV100 returns 2 MiB in all three
-    /// stock UVM input states (`/home/harri/macbook-air-debian/wk/gm107-world.out/gm107.out/gv100-stock-replies.jsonl`).
+    /// stock UVM input states (the recorded GV100 stock UVM replies).
     pub fn max_supported_page_size(&self) -> u64 {
         let [architecture, implementation, _] = self.arch();
         match (architecture, implementation) {

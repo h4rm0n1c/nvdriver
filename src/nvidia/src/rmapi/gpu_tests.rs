@@ -14044,7 +14044,7 @@ fn max_supported_page_size_is_chip_aware_through_subdevice_dispatch() {
     for (boot0, pci, expected) in [
         (0x1300_00a1, 0x15f8_10de, 0x200000), // GP100
         (0x1320_00a1, 0x1b06_10de, 0x200000), // GP102
-        // [E] GV100 stock UVM replies (`/home/harri/macbook-air-debian/wk/gm107-world.out/gm107.out/gv100-stock-replies.jsonl`):
+        // [E] GV100 stock UVM replies (recorded stock UVM replies):
         // zero, nonzero_one, and boundary_ff all return 2 MiB.
         (0x1400_00a1, 0x1db5_10de, 0x200000),
     ] {
