@@ -444,6 +444,12 @@ pub(crate) fn cold_post_if_needed(
         return Ok(());
     }
     let retrying_unconfirmed = guard.devinit_progress().get() == DevinitProgress::PostUnconfirmed;
+    if retrying_unconfirmed {
+        let scratch0 = guard.read(nv_rs_core::gpu::acr_inputs::SCRATCH_BASE);
+        if !cold_post_needed(scratch0, Ok(post_reg)) {
+            return Err(-5);
+        }
+    }
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 1) };
     let Some(Ok(loaded)) = firmware else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0001) };

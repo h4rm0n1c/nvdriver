@@ -582,6 +582,64 @@ fn unresolved_post_retry_with_clear_marker_relaunches_and_finishes_idle() {
 }
 
 #[test]
+fn unresolved_post_clear_marker_requires_scratch_zero_admission() {
+    let firmware = synthetic_gv100_firmware(true);
+    let prom = synthetic_gv100_prom();
+    // SAFETY: fixture pointers remain valid throughout the loop.
+    unsafe {
+        fixture_firmware_set(firmware.as_ptr(), firmware.len());
+        fixture_prom_set(prom.as_ptr(), prom.len());
+    }
+    for (name, scratch0, unreadable) in [
+        ("unreadable", 0, true),
+        ("all ones", u32::MAX, false),
+        ("bit set", 1, false),
+    ] {
+        let fixture = Fixture::new(0x1c81, DevinitProgress::PostUnconfirmed, 0, false);
+        mmio_set(nv_rs_core::gpu::acr_inputs::SCRATCH_BASE as u64, scratch0);
+        if unreadable {
+            // SAFETY: fixture accessor configures only this fixture's scratch read.
+            unsafe { fixture_mmio_fail_read(nv_rs_core::gpu::acr_inputs::SCRATCH_BASE as u64) };
+        }
+        // SAFETY: fixture owns the live PCI object for the firmware request.
+        let loaded = unsafe { LoadedPack::request_gv100(fixture.pci) };
+        // SAFETY: the fixture owns the GPU and serializes this production-path call.
+        let result = unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            fixture_dma_counts_reset();
+            cold_post_if_needed(&mut guard, Some(&loaded))
+        };
+        assert_eq!(result, Err(-5), "case={name}");
+        assert!(fixture.progress() == DevinitProgress::PostUnconfirmed, "case={name}");
+        assert_eq!(dma_counts(), (0, 0, 0, 0), "case={name}: no launch");
+    }
+    // SAFETY: remove pointers before their backing Vec values leave scope.
+    unsafe {
+        fixture_firmware_set(core::ptr::null(), 0);
+        fixture_prom_set(core::ptr::null(), 0);
+    }
+}
+
+#[test]
+fn unresolved_post_set_marker_resolves_without_scratch_admission() {
+    for scratch0 in [u32::MAX, 1] {
+        let fixture = Fixture::new(0x1c81, DevinitProgress::PostUnconfirmed, 2, false);
+        mmio_set(nv_rs_core::gpu::acr_inputs::SCRATCH_BASE as u64, scratch0);
+        // SAFETY: the fixture owns the GPU and serializes this production-path call.
+        let result = unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            fixture_dma_counts_reset();
+            cold_post_if_needed(&mut guard, None)
+        };
+        assert_eq!(result, Ok(()));
+        assert!(fixture.progress() == DevinitProgress::Idle);
+        assert_eq!(dma_counts(), (0, 0, 0, 0));
+    }
+}
+
+#[test]
 fn unresolved_post_retry_requires_valid_completion_evidence() {
     let cases = [
         ("clear after launch", Some(0), false),
