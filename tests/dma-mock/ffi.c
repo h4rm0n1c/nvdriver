@@ -85,6 +85,9 @@ static u32 fixture_register_value;
 static bool fixture_mmio_enabled;
 static struct fixture_mmio_reg { u64 offset; u32 value; bool used; } fixture_mmio_regs[512];
 static unsigned fixture_mmio_write_count;
+static const uint8_t *fixture_prom_bytes;
+static size_t fixture_prom_size;
+void fixture_prom_set(const uint8_t *bytes,size_t size){fixture_prom_bytes=bytes;fixture_prom_size=size;}
 static u64 fixture_mmio_fail_read_offset;
 static u64 fixture_mmio_fail_read_again_offset;
 static bool fixture_mmio_fail_read_enabled;
@@ -161,6 +164,10 @@ int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
      (fixture_mmio_fail_read_again_enabled&&offset==fixture_mmio_fail_read_again_offset))return -EIO;
   for(unsigned i=0;i<sizeof(fixture_mmio_regs)/sizeof(fixture_mmio_regs[0]);i++)
    if(fixture_mmio_regs[i].used&&fixture_mmio_regs[i].offset==offset){*value=fixture_mmio_regs[i].value;return 0;}
+  if(fixture_prom_bytes&&offset>=0x300000&&offset-0x300000+4<=fixture_prom_size){
+   size_t at=(size_t)(offset-0x300000);*value=(u32)fixture_prom_bytes[at]|(u32)fixture_prom_bytes[at+1]<<8|
+    (u32)fixture_prom_bytes[at+2]<<16|(u32)fixture_prom_bytes[at+3]<<24;return 0;
+  }
   *value=0;return 0;
  }
  if(fixture_vram_enabled)return fixture_vram_read(offset,value);

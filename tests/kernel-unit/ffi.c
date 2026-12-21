@@ -29,8 +29,12 @@ void nv_rs_clock_system_time(u32 *seconds, u32 *microseconds)
 { *seconds = 7; *microseconds = 8; }
 int nv_rs_software_manager_lock(void) { return 0; }
 void nv_rs_software_manager_unlock(void) {}
+static const uint8_t *fixture_firmware_data;
+static size_t fixture_firmware_size;
+void fixture_firmware_set(const uint8_t *data, size_t size)
+{ fixture_firmware_data = data; fixture_firmware_size = size; }
 int nv_rs_firmware_request(void *pci, const uint8_t *name, const uint8_t **data, size_t *size, void **handle)
-{ (void)pci; (void)name; *data = NULL; *size = 0; *handle = NULL; return -2; }
+{ (void)pci; (void)name; if (!fixture_firmware_data) return -2; *data = fixture_firmware_data; *size = fixture_firmware_size; *handle = (void *)fixture_firmware_data; return 0; }
 void nv_rs_firmware_release(void *handle) { (void)handle; }
 int nv_rs_registry_close(void *context) { (void)context; return 0; }
 bool nv_rs_hardware_inventory(void) { return false; }

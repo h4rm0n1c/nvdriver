@@ -3642,10 +3642,12 @@ mod pm_verify_tests {
     }
     impl GpuFixture {
         fn new(progress: DevinitProgress, posted: u32) -> Self {
+            Self::new_with_boot(progress, posted, 0x1370_0000)
+        }
+        fn new_with_boot(progress: DevinitProgress, posted: u32, boot_family: u32) -> Self {
             // SAFETY: this fixture owns fresh PCI and pinned GPU test storage.
             unsafe {
                 fixture_mmio_enable();
-                let boot_family = 0x1370_0000;
                 let boot0 = boot_family | 0xa1;
                 fixture_mmio_set(0, boot0);
                 fixture_mmio_set(0x2240c, posted);
@@ -3796,6 +3798,39 @@ mod pm_verify_tests {
         assert_eq!(fixture.live_dma(), dma_before);
         assert_eq!(PRE_INIT_CONTINUED.load(Ordering::SeqCst), 0);
         assert_eq!(PRE_INIT_DEVINIT_ENTERED.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn verified_cold_reset_retires_recovery_only_after_cold_post_succeeds() {
+        {
+            let uuid = [0x71; 16];
+            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1400_0000);
+            let lease = fixture.lease();
+            // SAFETY: the fixture retains the GPU owner and this test runs serially.
+            let generation = unsafe { gpu::fixture_seed_waiting_gv100_recovery(fixture.raw, uuid) };
+            assert!(gpu::fixture_waiting_gv100_recovery(uuid));
+            let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+            stages.cold_post_override = Some(fail_cold_post);
+            // SAFETY: the fixture holds a live GPU lease and serializes test access.
+            stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
+            assert_eq!(stages.run_pre_init(), Err(NvStatus(0x40)));
+            assert!(gpu::fixture_waiting_gv100_recovery(uuid));
+            assert!(gpu::fixture_retire_gv100_recovery(uuid, generation));
+        }
+        {
+            let uuid = [0x72; 16];
+            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1400_0000);
+            let lease = fixture.lease();
+            // SAFETY: the fixture retains the GPU owner and this test runs serially.
+            let generation = unsafe { gpu::fixture_seed_waiting_gv100_recovery(fixture.raw, uuid) };
+            let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+            stages.cold_post_override = Some(|| Ok(()));
+            // SAFETY: the fixture holds a live GPU lease and serializes test access.
+            stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
+            let _ = stages.run_pre_init();
+            assert!(!gpu::fixture_waiting_gv100_recovery(uuid));
+            assert!(generation != 0);
+        }
     }
 
     #[test]

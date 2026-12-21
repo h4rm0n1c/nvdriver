@@ -1856,6 +1856,51 @@ fn has_any_waiting_gv100_recovery() -> bool {
     slots.iter().any(|slot| slot.occupied && !slot.reserved)
 }
 
+#[cfg(test)]
+pub(crate) unsafe fn fixture_seed_waiting_gv100_recovery(
+    storage: *mut KernelGpu,
+    uuid: [u8; 16],
+) -> u64 {
+    // SAFETY: caller provides a live fixture GPU while holding its operation guard.
+    unsafe { (*storage).gv100_silicon_uuid.set(Some(uuid)) };
+    // SAFETY: the same live fixture GPU owns this generation for the call.
+    let (boot0, generation) = unsafe { ((*storage).boot.boot0, (*storage).gv100_owner_gen) };
+    let (ok, _, _, _) = reserve_gv100_recovery_payload_with_hooks(
+        uuid,
+        boot0,
+        generation,
+        real_gv100_module_get,
+        real_gv100_module_put,
+    );
+    assert!(ok);
+    handoff_gv100_recovery_payload_at_removal_with_hooks(
+        generation,
+        None,
+        Some(PendingPmuVoltRestore { cur_uv: 900_000, target_uv: 850_000 }),
+        None,
+        real_gv100_module_put,
+    );
+    generation
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_waiting_gv100_recovery(uuid: [u8; 16]) -> bool {
+    let _guard = Gv100RetentionGuard::lock();
+    // SAFETY: the retention guard excludes concurrent mutation of this table.
+    let slots = unsafe { &*RETAINED_GV100_RECOVERY.0.get() };
+    slots.iter().any(|slot| slot.occupied && !slot.reserved && slot.silicon_uuid == uuid)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_retire_gv100_recovery(uuid: [u8; 16], generation: u64) -> bool {
+    retire_waiting_gv100_recovery_after_verified_reset_with_hooks(
+        Some(uuid),
+        nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100,
+        generation,
+        real_gv100_module_put,
+    )
+}
+
 /// Returns `true` when `REG_DEVINIT_COMPLETED` (`0x2240c`) reads a valid non-PRI-error
 /// register value with `DEVINIT_COMPLETED_BIT` (bit 1) clear, proving a hardware cold reset
 /// wiped prior P0 clock and PMU VOLT overrides.

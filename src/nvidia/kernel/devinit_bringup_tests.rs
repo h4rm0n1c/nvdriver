@@ -19,6 +19,8 @@ unsafe extern "C" {
     fn fixture_dma_unmap_count() -> u32;
     fn fixture_dma_release_count() -> u32;
     fn fixture_dma_close_count() -> u32;
+    fn fixture_prom_set(bytes: *const u8, size: usize);
+    fn fixture_firmware_set(bytes: *const u8, size: usize);
 }
 
 struct Owner {
@@ -206,6 +208,65 @@ impl Fixture {
         }
     }
 }
+
+fn synthetic_gv100_firmware() -> Vec<u8> {
+    let payload_start = 48 + 2 * 64;
+    let header_payload = [0u8; 16];
+    let mut loader_header = header_payload;
+    loader_header[0..4].copy_from_slice(&1u32.to_le_bytes());
+    loader_header[12..16].copy_from_slice(&0x100u32.to_le_bytes());
+    let loader_code = [0x5au8; 0x100];
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"NVRSFW01");
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&2u32.to_le_bytes());
+    bytes.extend_from_slice(&[0; 32]);
+    for (descriptor, payload, offset) in [
+        (0x114_fb00u32, loader_header.as_slice(), payload_start),
+        (0x114_fb18u32, loader_code.as_slice(), payload_start + loader_header.len()),
+    ] {
+        for word in [descriptor, 0, 0, payload.len() as u32, payload.len() as u32, 0, offset as u32, 0] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0; 32]);
+    }
+    bytes.extend_from_slice(&loader_header);
+    bytes.extend_from_slice(&loader_code);
+    bytes
+}
+
+fn synthetic_gv100_prom() -> Vec<u8> {
+    let mut rom = vec![0u8; GV100_DEVINIT_PROM_BYTES];
+    rom[0x100..0x106].copy_from_slice(b"\xff\xb8BIT\0");
+    rom[0x108] = 12;
+    rom[0x109] = 6;
+    rom[0x10a] = 1;
+    rom[0x10c] = 0x70;
+    rom[0x10d] = 2;
+    rom[0x10e..0x110].copy_from_slice(&4u16.to_le_bytes());
+    rom[0x110..0x112].copy_from_slice(&0x200u16.to_le_bytes());
+    rom[0x200..0x204].copy_from_slice(&0x300u32.to_le_bytes());
+    rom[0x300..0x306].copy_from_slice(&[1, 6, 6, 1, 4, 1]);
+    rom[0x306..0x30c].copy_from_slice(&[4, 1, 0, 4, 0, 0]);
+    rom[0x400..0x404].copy_from_slice(&0x104u32.to_le_bytes());
+    // The descriptor fields are deliberately synthetic, compact and bounded.
+    for (at, value) in [
+        (0x40c, 0u32), (0x410, 0u32), (0x414, 0x100u32), (0x418, 0u32),
+        (0x41c, 0u32), (0x420, 0u32), (0x424, 0x100u32), (0x428, 0u32),
+        (0x42c, 4u32),
+    ] {
+        rom[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    rom[0x530..0x534].copy_from_slice(&[1, 4, 8, 1]);
+    rom[0x534..0x53c].copy_from_slice(&[1, 0, 0, 0, 0x20, 0, 0, 0]);
+    rom[0x550..0x552].copy_from_slice(&1u16.to_le_bytes());
+    rom[0x558..0x55c].copy_from_slice(&4u32.to_le_bytes());
+    rom[0x55c..0x560].copy_from_slice(&0x600u32.to_le_bytes());
+    rom[0x560..0x564].copy_from_slice(&8u32.to_le_bytes());
+    rom[0x564..0x568].copy_from_slice(&0x610u32.to_le_bytes());
+    rom[0x56c..0x56e].copy_from_slice(&4u16.to_le_bytes());
+    rom
+}
 impl Drop for Fixture {
     fn drop(&mut self) {
         // SAFETY: no leases remain; removal consumes the fixture's base reference once.
@@ -295,6 +356,45 @@ fn gv100_dma_tail_halted_path_cleans_up_normally() {
         Ok(())
     );
     assert_eq!(dma_counts(), (0, 2, 2, 1));
+}
+
+#[test]
+fn cold_post_real_launch_retains_dma_when_pmu_does_not_halt() {
+    let firmware = synthetic_gv100_firmware();
+    let prom = synthetic_gv100_prom();
+    let image = nv_rs_core::gpu::vbios_devinit::parse_devinit_from_rom(&prom).unwrap();
+    let mut code = vec![0u8; 0x8000];
+    let mut data = vec![0u8; 0x8000];
+    let packed = nv_rs_core::gpu::vbios_devinit::pack_devinit_buffers(&prom, &image, &mut code, &mut data).unwrap();
+    assert_eq!(packed.code_buf_size, 0x100);
+    // SAFETY: both fixture pointers remain valid for the duration of this test.
+    unsafe {
+        fixture_firmware_set(firmware.as_ptr(), firmware.len());
+        fixture_prom_set(prom.as_ptr(), prom.len());
+    }
+    let fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, 0, false);
+    for (offset, value) in [
+        (0x1728, 0), (0x1724, 0x4000_0000), (0x1594, 0x5000),
+        (0x1598, 0x1000), (0x1584, 0), (0x10a100, 0),
+    ] {
+        mmio_set(offset, value);
+    }
+    // SAFETY: the fixture owns this GPU and serializes register access.
+    let loaded = unsafe { LoadedPack::request_gv100(fixture.pci) };
+    let result = unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        fixture_dma_counts_reset();
+        cold_post_if_needed(&mut guard, Some(&loaded))
+    };
+    assert_eq!(result, Err(-5));
+    assert!(fixture.progress() == DevinitProgress::DmaRetained);
+    assert_eq!(dma_counts(), (2, 0, 0, 0));
+    // SAFETY: clearing the mock pointers prevents later tests from observing these local buffers.
+    unsafe {
+        fixture_firmware_set(core::ptr::null(), 0);
+        fixture_prom_set(core::ptr::null(), 0);
+    }
 }
 
 #[test]
