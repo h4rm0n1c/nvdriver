@@ -17,6 +17,46 @@ from unittest.mock import patch
 
 
 class FirstOpenCoverageContextTests(unittest.TestCase):
+    def test_automatic_wrong_candidate_hashing_is_chunk_bounded(self) -> None:
+        import tracemalloc
+        from _file_digest import pinned_object_snapshot
+        with tempfile.TemporaryDirectory() as directory:
+            oversized = Path(directory) / "oversized.o"
+            with oversized.open("wb") as stream:
+                stream.truncate(64 * 1024 * 1024)
+            tracemalloc.start()
+            try:
+                with self.assertRaises(FileNotFoundError):
+                    pinned_object_snapshot([oversized], "0" * 64, {})
+                _current, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, 8 * 1024 * 1024,
+                            "unverified candidate was retained in memory")
+
+    def test_explicit_fifo_is_rejected_without_blocking_and_reports_selection(self) -> None:
+        from _file_digest import pinned_object_snapshot
+        with tempfile.TemporaryDirectory() as directory:
+            fifo = Path(directory) / "selected.pipe"
+            os.mkfifo(fifo)
+            with self.assertRaisesRegex(ValueError, "explicit NV_RS_RM_OBJECT.*not a regular file"):
+                pinned_object_snapshot([], "0" * 64,
+                                       {"NV_RS_RM_OBJECT": str(fifo)})
+
+    def test_automatic_candidates_report_digest_rejections_and_fall_through(self) -> None:
+        from _file_digest import pinned_object_snapshot
+        with tempfile.TemporaryDirectory() as directory:
+            wrong = Path(directory) / "wrong.o"
+            good = Path(directory) / "good.o"
+            wrong.write_bytes(b"wrong")
+            good.write_bytes(b"pinned")
+            path, snapshot, digest = pinned_object_snapshot(
+                [wrong, good], hashlib.sha256(b"pinned").hexdigest(), {})
+            self.assertEqual((path, snapshot, digest),
+                             (good, b"pinned", hashlib.sha256(b"pinned").hexdigest()))
+            with self.assertRaisesRegex(FileNotFoundError, "wrong.o: SHA-256 mismatch"):
+                pinned_object_snapshot([wrong], "0" * 64, {})
+
     def test_private_object_copy_removes_file_when_materialization_fails(self) -> None:
         import _file_digest
         with tempfile.TemporaryDirectory() as directory:

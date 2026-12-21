@@ -141,8 +141,9 @@ def read_elf64_sections(raw: bytes) -> tuple[dict[str, int], dict[str, tuple[int
 
 
 def read_elf64_section(path: Path, section_name: str) -> bytes:
-    """Read a single named section from an ELF64 file without pyelftools."""
-    _, sections = read_elf64_sections(path.read_bytes())
+    """Read a section from a pinned object snapshot without reopening it later."""
+    _selected, raw, _digest = pinned_object_snapshot([Path(path)], DIGEST, {})
+    _, sections = read_elf64_sections(raw)
     if section_name not in sections:
         raise KeyError(f"Section {section_name!r} not found in {path}")
     return sections[section_name][2]

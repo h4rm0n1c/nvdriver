@@ -5,7 +5,7 @@
   "stock_object_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
   "callback_walk_sha256": "a8bfb75fc719681c0ee04de9da24ffa4bf7347356ba5525b860ffac0bd3fdcd3",
   "spine_sha256": "1bb08d8530410faed1732070f78673c8cad80eed3765cd5e821ecdb3578d51d6",
-  "survey_sha256": "3d057c578d90eb5135c717c4a6b89a4b92e7b3d9cfdfbc86d31e43cbb2d223a2",
+  "survey_sha256": "e119f7bc2c8d5ed048aa91511a225ef96efc44fad9994332eea2f88ff15b1486",
   "call_trees_sha256": "346fd9d9b910469a0b49955fa8468bf894d5c94362ab24e209a7be0aa28c273d",
   "segment_map_sha256": "38fb18d4736d2d973bc42f83323b51f0e348fc111103a3d96e1df028171a94ad"
  },
@@ -2495,8 +2495,8 @@
    "survey": {
     "completed": false,
     "incomplete": true,
-    "target_attempted": false,
-    "target_dispatched": false,
+    "target_attempted": null,
+    "target_dispatched": null,
     "target_statuses": [],
     "target_error": "no end within 240 s; worker record not returned",
     "instances": null,

@@ -83,6 +83,27 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
                                      "pinned nv-kernel.o_binary missing")))
                 self.assertNotIn("Traceback", result.stderr)
 
+    def test_rmapi_missing_object_diagnostic_with_prerequisites_present(self):
+        try:
+            import unicorn  # noqa: F401
+            import elftools  # noqa: F401
+        except ImportError:
+            self.skipTest("Unicorn and pyelftools unavailable")
+        with tempfile.TemporaryDirectory() as home:
+            environment = {"PATH": "/usr/bin:/bin", "HOME": home,
+                           "PYTHONPATH": os.pathsep.join(
+                               [str(ROOT / "tools"), *sys.path]),
+                           "NV_KERNEL_O_BINARY": str(Path(home) / "missing.o"),
+                           "NV_RS_KERNEL_SRC": str(Path(home) / "missing-src"),
+                           "NV_RS_ANALYSIS_ROOT": str(Path(home) / "missing-analysis")}
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/check_rmapi_binary.py"), "--check"],
+                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("explicit NV_KERNEL_O_BINARY object is missing", result.stdout)
+        self.assertNotIn("Unicorn (`unicorn`) is required", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_original_prefers_later_digest_matching_candidate(self):
         emu_mod = _load_module("tools/rmapi_binary_emulator.py", "rmapi_candidate_priority")
         valid = Path(os.environ.get("NV_KERNEL_O_BINARY", ""))
@@ -130,14 +151,19 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
                     "e.ORIGINAL_BYTES=b''; "
                     "patcher=patch.object(e, 'stock_object_candidates', "
                     "return_value=[fifo, valid]); patcher.start(); "
-                    "assert e._resolve_original() == valid; "
-                    "assert e.ORIGINAL_BYTES == valid.read_bytes()")
+                    "resolved=e._resolve_original(); "
+                    "exec(\"if resolved != valid: raise RuntimeError('wrong resolved path')\"); "
+                    "exec(\"if e.ORIGINAL_BYTES != valid.read_bytes(): "
+                    "raise RuntimeError('wrong verified snapshot')\"); "
+                    "print('verified snapshot bytes:', len(e.ORIGINAL_BYTES))")
             result = subprocess.run(
-                [sys.executable, "-c", code], cwd=ROOT,
+                [sys.executable, "-O", "-c", code], cwd=ROOT,
                 env=dict(os.environ, PYTHONPATH=str(ROOT / "tools") + os.pathsep +
                          os.environ.get("PYTHONPATH", ""), NV_KERNEL_O_BINARY="",
                          NV_RS_RM_OBJECT=""), capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.strip(),
+                             f"verified snapshot bytes: {valid.stat().st_size}")
 
     def test_rmapi_consumers_import_with_full_prerequisites(self):
         if not os.environ.get("NV_KERNEL_O_BINARY"):
