@@ -21,6 +21,81 @@ from unittest.mock import patch
 
 
 class EngineLiveSurveyTests(unittest.TestCase):
+    def test_survey_with_snapshot_completeness_and_drift_contract(self) -> None:
+        import check_gpu_engine_live_binary as production
+
+        def invoke(incomplete=False, allow=False, drift=False):
+            captured = {}
+            transcript = Path("/original/transcript")
+            class FakeRM:
+                TRANSCRIPT = transcript
+            class FakeDispatch:
+                RECORDED = ("Load",)
+                @staticmethod
+                def construct():
+                    return None
+            class FakeEngine:
+                @staticmethod
+                def q(_address):
+                    return 0x9000
+            entry = {"class_id": "2a", "slot": "Load", "completed": True,
+                     "instances_dispatched": 1, "instances_expected": 1,
+                     "target_callbacks": [{"status": "0"}], "statuses": ["0"],
+                     "register_accesses": [], "transcript_sha256": "digest"}
+            stdout = "" if incomplete else "SURVEY " + json.dumps(entry) + "\n"
+            process = SimpleNamespace(returncode=1 if incomplete else 0, stdout=stdout)
+            def write(_path, report, **_kwargs):
+                captured["report"] = report
+                if drift:
+                    raise SystemExit("drift")
+            argv = ["check_gpu_engine_live_binary.py"]
+            if drift or not allow:
+                argv.append("--check")
+            if allow:
+                argv.append("--allow-incomplete")
+            with (patch.object(production, "R", FakeRM),
+                  patch.object(production, "D", FakeDispatch),
+                  patch.object(production, "E", FakeEngine),
+                  patch.object(production, "world", {"stubs": [(0x9000, "Load", 1)],
+                                                        "engstates": {0x9100: 42 << 8}}),
+                  patch.object(production, "CHILDREN", {42: {"gv100_instances": 1}}),
+                  patch.object(production, "SPINE", {"children": [{"class_id": 42,
+                                                                       "name": "test-engine"}]}),
+                  patch.object(production, "READ_POLICY_TEXT", "read"),
+                  patch.object(production, "WRITE_POLICY_TEXT", "write"),
+                  patch.object(production, "READ_FIXTURE_SOURCES", {}),
+                  patch.object(production, "WORKER_TIMEOUT_SECONDS", 1),
+                  patch.object(production, "reset_transcript_caches"),
+                  patch.object(production, "write_or_check_json", side_effect=write),
+                  patch("subprocess.run", return_value=process),
+                  patch.object(sys, "argv", argv)):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    if drift:
+                        with self.assertRaisesRegex(SystemExit, "drift"):
+                            production._survey_with_snapshot(4, "digest")
+                    else:
+                        result = production._survey_with_snapshot(4, "digest")
+                return result if not drift else None, captured, output.getvalue(), FakeRM.TRANSCRIPT
+
+        result, report, _output, restored = invoke()
+        self.assertEqual(result, 0, report)
+        self.assertEqual(report["report"]["callbacks"][0]["completed"], True)
+        self.assertEqual(restored, Path("/original/transcript"))
+        result, report, _output, restored = invoke(incomplete=True)
+        self.assertEqual(result, 1)
+        self.assertIn("test-engine", report["report"]["callbacks"][0]["class"])
+        self.assertEqual(restored, Path("/original/transcript"))
+        result, report, output, restored = invoke(incomplete=True, allow=True)
+        self.assertEqual(result, 0, report)
+        self.assertIn("test-engine", output)
+        self.assertTrue(report["report"]["callbacks"][0]["incomplete"])
+        self.assertEqual(restored, Path("/original/transcript"))
+        _, report, output, restored = invoke(incomplete=True, drift=True)
+        self.assertEqual(json.loads(output.splitlines()[0])["report_status"], "not_current")
+        self.assertTrue(report["report"]["callbacks"][0]["incomplete"])
+        self.assertEqual(restored, Path("/original/transcript"))
+
     def test_empty_internal_snapshot_fd_is_unset(self) -> None:
         import check_gpu_engine_live_binary as production
         with patch.dict(os.environ, {"NV_RS_SURVEY_SNAPSHOT_FD": ""}):
@@ -376,7 +451,7 @@ class EngineLiveSurveyTests(unittest.TestCase):
                     "harness_error"),
                 (0, f'SURVEY {{"class_id":"{class_id:x}","slot":"Load",'
                     '"completed":false,"instances_dispatched":0,"instances_expected":1,'
-                    '"target_callbacks":[],"statuses":[],"stopped":7,\n'
+                    '"target_callbacks":[],"statuses":[],"stopped":7,'
                     f'"transcript_sha256":"{digest}"}}\n', "harness_error"),
                 (0, f'SURVEY {{"class_id":"{class_id:x}","slot":"Load",'
                     '"completed":false,"instances_dispatched":0,"instances_expected":1,'

@@ -158,7 +158,11 @@ def _original_path_hint() -> Path:
         if value:
             return Path(value).expanduser()
     candidates = _candidate_originals()
-    return next((path for path in candidates if path.is_file()), candidates[0])
+    try:
+        path, _raw, _digest = pinned_object_snapshot(candidates, DIGEST)
+        return path
+    except (FileNotFoundError, ValueError):
+        return next((path for path in candidates if path.is_file()), candidates[0])
 
 
 ORIGINAL = _original_path_hint()

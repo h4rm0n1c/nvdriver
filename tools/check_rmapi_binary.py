@@ -40,6 +40,7 @@ for such trees is not covered by this oracle (see the implementation notes).
 """
 import json
 import hashlib
+import os
 import struct
 import sys
 from _survey_inputs import resolve_repository_transcript
@@ -185,19 +186,32 @@ SERVER = SYSTEM_SLOT = None
 
 def initialize_emulator():
     global E, HOOKS, SERVER, SYSTEM_SLOT
+    if E is not None:
+        return
     if _UNICORN_IMPORT_ERROR is not None:
-        raise RuntimeError("Unicorn (`unicorn`) is required to run the RMAPI oracle") \
-            from _UNICORN_IMPORT_ERROR
-    E = Emulator()
+        error = RuntimeError("Unicorn (`unicorn`) is required to run the RMAPI oracle")
+        raise error from _UNICORN_IMPORT_ERROR
+    emulator = Emulator()
     if "DEBUG" in sys.argv:
-        E.trace_calls()
-    HOOKS = {name: E.install(name, handler) for name, handler in FIXTURES.items()}
-    E.cpu.hook_add(UC_HOOK_CODE, observe_free, begin=E.by_name["_nv019537rm"],
-                   end=E.by_name["_nv019537rm"])
-    E.cpu.hook_add(UC_HOOK_CODE, observe_generator, begin=E.by_name["_nv019538rm"],
-                   end=E.by_name["_nv019538rm"])
-    SERVER = E.by_name["_nv029076rm"]
-    SYSTEM_SLOT = E.by_name["_nv029075rm"]
+        emulator.trace_calls()
+    hooks = {name: emulator.install(name, handler) for name, handler in FIXTURES.items()}
+    emulator.cpu.hook_add(UC_HOOK_CODE, observe_free,
+                          begin=emulator.by_name["_nv019537rm"],
+                          end=emulator.by_name["_nv019537rm"])
+    emulator.cpu.hook_add(UC_HOOK_CODE, observe_generator,
+                          begin=emulator.by_name["_nv019538rm"],
+                          end=emulator.by_name["_nv019538rm"])
+    server = emulator.by_name["_nv029076rm"]
+    system_slot = emulator.by_name["_nv029075rm"]
+    E, HOOKS, SERVER, SYSTEM_SLOT = emulator, hooks, server, system_slot
+
+
+try:
+    initialize_emulator()
+except (FileNotFoundError, RuntimeError, ValueError) as error:
+    if (__name__ != "__main__"
+            and (os.environ.get("NV_KERNEL_O_BINARY") or os.environ.get("NV_RS_RM_OBJECT"))):
+        raise
 
 
 def setup(probed=(), attached=()):

@@ -19,6 +19,47 @@ def _load_module(relpath: str, name: str):
 
 
 class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
+    def test_rmapi_initializer_failure_does_not_publish_partial_state(self):
+        if not os.environ.get("NV_KERNEL_O_BINARY"):
+            self.skipTest("NV_KERNEL_O_BINARY not configured")
+        import check_rmapi_binary as production
+        state = (production.E, production.HOOKS, production.SERVER, production.SYSTEM_SLOT)
+        attempts = {"hook": 0}
+
+        class FakeCpu:
+            def hook_add(self, *_args, **_kwargs):
+                attempts["hook"] += 1
+                if attempts["hook"] == 1:
+                    raise RuntimeError("synthetic hook failure")
+
+        class FakeEmulator:
+            by_name = {"_nv019537rm": 1, "_nv019538rm": 2,
+                       "_nv029076rm": 3, "_nv029075rm": 4}
+            cpu = FakeCpu()
+
+            def install(self, name, _handler):
+                return name
+
+        try:
+            production.E, production.HOOKS = None, {}
+            production.SERVER = production.SYSTEM_SLOT = None
+            with (mock.patch.object(production, "Emulator", FakeEmulator),
+                  mock.patch.dict(os.environ, {"NV_KERNEL_O_BINARY": "/pinned"})):
+                with self.assertRaisesRegex(RuntimeError, "synthetic hook failure"):
+                    production.initialize_emulator()
+                self.assertIsNone(production.E)
+                self.assertEqual(production.HOOKS, {})
+                self.assertIsNone(production.SERVER)
+                self.assertIsNone(production.SYSTEM_SLOT)
+                production.initialize_emulator()
+                self.assertIsInstance(production.E, FakeEmulator)
+                self.assertEqual(production.SERVER, 3)
+                self.assertEqual(production.SYSTEM_SLOT, 4)
+                production.initialize_emulator()
+                self.assertEqual(attempts["hook"], 3)
+        finally:
+            production.E, production.HOOKS, production.SERVER, production.SYSTEM_SLOT = state
+
     def test_rmapi_check_reports_named_skips_without_object_or_unicorn(self):
         with tempfile.TemporaryDirectory() as home:
             environment = {"PATH": "/usr/bin:/bin", "HOME": home,
@@ -34,6 +75,51 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
                                     ("Unicorn (`unicorn`) is required",
                                      "pinned nv-kernel.o_binary missing")))
                 self.assertNotIn("Traceback", result.stderr)
+
+    def test_original_prefers_later_digest_matching_candidate(self):
+        emu_mod = _load_module("tools/rmapi_binary_emulator.py", "rmapi_candidate_priority")
+        valid = Path(os.environ.get("NV_KERNEL_O_BINARY", ""))
+        if not valid.is_file() or not emu_mod._matches_digest(valid):
+            self.skipTest("pinned nv-kernel.o_binary unavailable")
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            self.skipTest("Unicorn unavailable")
+        with tempfile.TemporaryDirectory() as temp:
+            wrong = Path(temp) / "wrong.o"
+            wrong.write_bytes(b"wrong")
+            old_original, old_bytes, old_digest = (emu_mod.ORIGINAL, emu_mod.ORIGINAL_BYTES,
+                                                    emu_mod.ORIGINAL_SHA256)
+            try:
+                with mock.patch.object(emu_mod, "stock_object_candidates",
+                                       return_value=[wrong, valid]), \
+                     mock.patch.dict(os.environ, {}, clear=True):
+                    emu_mod.ORIGINAL = emu_mod._original_path_hint()
+                    emu_mod.ORIGINAL_BYTES = b""
+                    selected_by_emulator = emu_mod._resolve_original()
+                    emulator = emu_mod.Emulator()
+                    self.assertEqual(emu_mod.ORIGINAL, valid)
+                    self.assertEqual(selected_by_emulator, emu_mod.ORIGINAL)
+                    self.assertEqual(emu_mod.ORIGINAL_BYTES, valid.read_bytes())
+                    self.assertIn("_nv000800rm", emulator.by_name)
+            finally:
+                emu_mod.ORIGINAL, emu_mod.ORIGINAL_BYTES, emu_mod.ORIGINAL_SHA256 = (
+                    old_original, old_bytes, old_digest)
+
+    def test_rmapi_consumers_import_with_full_prerequisites(self):
+        if not os.environ.get("NV_KERNEL_O_BINARY"):
+            self.skipTest("NV_KERNEL_O_BINARY not configured")
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            self.skipTest("Unicorn unavailable")
+        for module in ("check_rmapi_memory_binary", "check_uvm_gpu_ops_binary",
+                       "check_uvm_gpu_ops2_binary", "check_rmapi_channel_binary"):
+            result = subprocess.run(
+                [sys.executable, "-c", f"import {module}"], cwd=ROOT,
+                env=dict(os.environ, PYTHONPATH=str(ROOT / "tools") + os.pathsep +
+                         os.environ.get("PYTHONPATH", "")), capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_rmapi_emulator_imports_and_reads_580_elf64_without_pyelftools(self):
         emu_mod = _load_module("tools/rmapi_binary_emulator.py", "rmapi_binary_emulator_test")
