@@ -190,8 +190,9 @@ def pinned_object_snapshot(candidates: list[Path], expected: str,
                     raise ValueError(
                         f"changed while reading verified snapshot (got {snapshot_digest})"
                     )
-                keep_snapshot = True
-                return path, view, snapshot_digest
+                result = (path, view, snapshot_digest)
+            keep_snapshot = True
+            return result
         except ValueError as error:
             if variable:
                 raise

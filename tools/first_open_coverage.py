@@ -81,6 +81,26 @@ def parse_json_input(raw: bytes, label: str):
             from error
 
 
+def json_section(parsed, key: str, label: str, kind: type, required=()):
+    """Return a checked container of a parsed coverage input, or raise MissingCoverageInput."""
+    try:
+        if not isinstance(parsed, dict):
+            raise TypeError(f"top-level value is {type(parsed).__name__}, not an object")
+        section = parsed[key]
+        if not isinstance(section, kind):
+            raise TypeError(f"{key} is {type(section).__name__}, not {kind.__name__}")
+        entries = section.values() if isinstance(section, dict) else section
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise TypeError(f"{key} entry is {type(entry).__name__}, not an object")
+            for name in required:
+                if name not in entry:
+                    raise KeyError(f"{key} entry lacks {name!r}")
+    except (KeyError, TypeError) as error:
+        raise MissingCoverageInput(f"coverage was not checked; {label} schema: {error}") from error
+    return section
+
+
 def find_original_rm_object():
     """Return an explicit override, or the shared ordered automatic candidate list."""
     override = selected_object_override()
@@ -301,7 +321,8 @@ def build():
     walk_digest = hashlib.sha256(walk_bytes).hexdigest()
     spine_bytes = read_input(SPINE_PATH, "first-open spine")
     spine = parse_json_input(spine_bytes, "first-open spine")
-    names = {child["class_id"]: child["name"] for child in spine["children"]}
+    names = {child["class_id"]: child["name"] for child in
+             json_section(spine, "children", "first-open spine", list, ("class_id", "name"))}
     callbacks, classes = walk(walk_bytes)
     answered = connected()
     object_copy = private_object_copy(original_bytes)
@@ -314,26 +335,29 @@ def build():
     survey_bytes = read_input(ROOT / "reports/gv100-engine-callback-survey.json",
                               "callback survey")
     survey_report = parse_json_input(survey_bytes, "callback survey")
-    survey = {(entry["class"], entry["slot"]): entry
-              for entry in survey_report["callbacks"]}
+    callbacks_json = json_section(survey_report, "callbacks", "callback survey", list,
+                                  ("class", "slot"))
+    survey = {(entry["class"], entry["slot"]): entry for entry in callbacks_json}
     timeout_rows = [{key: entry.get(key) for key in
                      ("class", "slot", "stopped", "context_state",
                       "transcript_identity_verified")}
-                    for entry in survey_report["callbacks"]
+                    for entry in callbacks_json
                     if entry.get("worker_result_state") == "timeout"]
     incomplete_jobs = [{key: entry.get(key) for key in
                         ("class", "slot", "worker_result_state", "stopped",
                          "context_state", "transcript_identity_verified")}
-                       for entry in survey_report["callbacks"]
+                       for entry in callbacks_json
                        if entry.get("completed") is False or entry.get("incomplete")
                        or entry.get("worker_result_state") in
                        ("timeout", "harness_error", "missing_identity")]
     trees_bytes = read_input(ROOT / "reports/gv100-engine-call-trees.json", "call trees")
-    trees = parse_json_input(trees_bytes, "call trees")["classes"]
+    trees = json_section(parse_json_input(trees_bytes, "call trees"), "classes", "call trees",
+                         dict)
     segment_map_bytes = read_input(ROOT / "reports/original-trace-b3-segment-map.json",
                                    "segment map")
     segments = {segment["id"]: segment for segment in
-                parse_json_input(segment_map_bytes, "segment map")["segments"]}
+                json_section(parse_json_input(segment_map_bytes, "segment map"),
+                             "segments", "segment map", list, ("id",))}
     by_name = {name: class_id for class_id, name in names.items()}
 
     def status_of(name, slot, class_id, body):

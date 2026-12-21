@@ -207,6 +207,38 @@ class FileDigestSnapshotTests(unittest.TestCase):
         self.assertEqual(len(mappings), 1)
         self.assertIsNone(mappings[0](), "exception traceback retained the failed mapping")
 
+    def test_close_failure_releases_verified_snapshot(self):
+        data = b"verified before close failure"
+        path = self.candidate("close-fails.o", data)
+        real_fdopen = fd.os.fdopen
+        class ClosingStream:
+            def __init__(self, raw): self.raw = raw
+            def __enter__(self): self.raw.__enter__(); return self
+            def __exit__(self, *args):
+                self.raw.__exit__(*args)
+                raise OSError("injected close failure")
+            def read(self, size=-1): return self.raw.read(size)
+            def seek(self, *args): return self.raw.seek(*args)
+        mappings = []
+        real_mapper = fd._private_snapshot_mapping
+        def track_mapping(size):
+            mapping = real_mapper(size)
+            mappings.append(weakref.ref(mapping))
+            return mapping
+        caught = None
+        with mock.patch.object(fd.os, "fdopen",
+                               lambda number, mode: ClosingStream(real_fdopen(number, mode))), \
+             mock.patch.object(fd, "_private_snapshot_mapping", side_effect=track_mapping):
+            try:
+                fd.pinned_object_snapshot([], hashlib.sha256(data).hexdigest(),
+                                          {"NV_KERNEL_O_BINARY": str(path)})
+            except ValueError as error:
+                caught = error
+        self.assertIsNotNone(caught)
+        self.assertIn("explicit NV_KERNEL_O_BINARY object is unreadable", str(caught))
+        self.assertEqual(len(mappings), 1)
+        self.assertIsNone(mappings[0](), "close failure retained the verified snapshot")
+
     def test_override_expansion_only_touches_selected_value(self):
         data = b"override"
         path = self.candidate("valid.o", data)
@@ -230,14 +262,15 @@ class FileDigestSnapshotTests(unittest.TestCase):
 
     def test_named_bad_selected_override_through_consumers(self):
         script = "\n".join((
+            "from _gpu_bar1_engine_oracle_check import require",
             "import rmapi_binary_emulator as r",
-            "assert not r.ORIGINAL.is_file()",
+            "require(not r.ORIGINAL.is_file(), 'bad selected override resolved a file')",
             "try: r._resolve_original()",
-            "except RuntimeError as error: assert 'NV_KERNEL_O_BINARY' in str(error)",
+            "except RuntimeError as error: require('NV_KERNEL_O_BINARY' in str(error), str(error))",
             "else: raise AssertionError('bad selected override succeeded')",
             "import first_open_coverage as f",
             "try: f.stock_object_snapshot()",
-            "except SystemExit as error: assert 'NV_KERNEL_O_BINARY' in str(error)",
+            "except SystemExit as error: require('NV_KERNEL_O_BINARY' in str(error), str(error))",
             "else: raise AssertionError('bad selected override succeeded')",
         ))
         environment = dict(os.environ, PYTHONPATH=str(ROOT / "tools"),
@@ -250,13 +283,14 @@ class FileDigestSnapshotTests(unittest.TestCase):
         candidate = self.candidate("wrong-version.o", b"not pinned")
         script = "\n".join((
             "from pathlib import Path",
+            "from _gpu_bar1_engine_oracle_check import require",
             "import rmapi_binary_emulator as r",
             f"r.stock_object_candidates = lambda: [Path({str(candidate)!r})]",
             "p = r.ORIGINAL",
-            "assert isinstance(p, Path)",
-            "assert p == Path('/nonexistent/nv-kernel.o_binary')",
-            "assert not p.is_file()",
-            "assert r.ORIGINAL is p",
+            "require(isinstance(p, Path), 'ORIGINAL is not a Path')",
+            "require(p == Path('/nonexistent/nv-kernel.o_binary'), f'unexpected sentinel {p}')",
+            "require(not p.is_file(), 'sentinel unexpectedly exists')",
+            "require(r.ORIGINAL is p, 'ORIGINAL lookup is not cached')",
             "try: r.__missing_name__",
             "except AttributeError: pass",
             "else: raise AssertionError('unknown module name did not raise AttributeError')",
@@ -266,6 +300,14 @@ class FileDigestSnapshotTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-c", script], env=environment,
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_child_scripts_do_not_rely_on_optimization_elidable_asserts(self):
+        source = Path(__file__).read_text()
+        offenders = [f"line {number}: {line.strip()}"
+                     for number, line in enumerate(source.splitlines(), 1)
+                     if line.lstrip().startswith('"') and "assert " in line]
+        self.assertEqual(offenders, [],
+                         "child scripts must use require() so -O cannot drop their checks")
 
     def test_bad_automatic_path_environment_is_skipped(self):
         candidates = fd.stock_object_candidates({

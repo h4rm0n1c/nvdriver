@@ -266,8 +266,7 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
         finally:
             emu_mod.ORIGINAL, emu_mod.ORIGINAL_BYTES, emu_mod.ORIGINAL_SHA256 = old
 
-    def test_modeset_include_root_uses_usr_src_when_original_is_sentinel(self):
-        modeset = _load_module("tools/oracle_display_modeset.py", "oracle_modeset_sentinel")
+    def _assert_usr_src_fallback(self, modeset):
         sentinel = Path("/nonexistent/nv-kernel.o_binary")
         expected = Path("/usr/src/nvidia-580.178.04")
         target_header = expected / "nvidia-drm/nvidia-drm-ioctl.h"
@@ -276,9 +275,21 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
             if path == target_header:
                 return True
             return original_is_file(path)
-        with mock.patch.object(modeset.rbe, "ORIGINAL", sentinel, create=True), \
+        environment = {key: value for key, value in os.environ.items()
+                       if key != "STOCK_NVIDIA_SRC"}
+        with mock.patch.dict(os.environ, environment, clear=True), \
+             mock.patch.object(modeset.rbe, "ORIGINAL", sentinel, create=True), \
              mock.patch.object(Path, "is_file", sentinel_fallback_is_file):
             self.assertEqual(modeset.stock_drm_include_root(), expected)
+
+    def test_modeset_include_root_uses_usr_src_when_original_is_sentinel(self):
+        self._assert_usr_src_fallback(
+            _load_module("tools/oracle_display_modeset.py", "oracle_modeset_sentinel"))
+
+    def test_modeset_include_root_fallback_ignores_stock_src_override(self):
+        modeset = _load_module("tools/oracle_display_modeset.py", "oracle_modeset_override")
+        with mock.patch.dict(os.environ, {"STOCK_NVIDIA_SRC": "/nonexistent/stock/tree"}):
+            self._assert_usr_src_fallback(modeset)
 
     def test_gsp_oracle_imports_cleanly_under_O(self):
         gsp = _load_module("tools/oracle_gsp_rm.py", "oracle_gsp_test")

@@ -153,6 +153,51 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
             finally:
                 sys.argv = old_argv
 
+    def test_schema_invalid_json_input_is_a_named_coverage_skip(self) -> None:
+        defaults = {
+            "spine.json": '{"children": []}',
+            "reports/gv100-engine-callback-survey.json": '{"callbacks": []}',
+            "reports/gv100-engine-call-trees.json": '{"classes": {}}',
+            "reports/original-trace-b3-segment-map.json": '{"segments": []}',
+        }
+        cases = (
+            ("spine.json", "{}", "first-open spine schema"),
+            ("reports/gv100-engine-callback-survey.json", '{"callbacks": {}}',
+             "callback survey schema"),
+            ("reports/gv100-engine-call-trees.json", '{"classes": []}', "call trees schema"),
+            ("reports/original-trace-b3-segment-map.json", '{"segments": [{}]}',
+             "segment map schema"),
+        )
+        for name, content, message in cases:
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    live = root / "walk.txt"
+                    live.write_text("")
+                    for relative, default in defaults.items():
+                        path = root / relative
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(default)
+                    (root / name).write_text(content)
+                    old_argv = sys.argv
+                    try:
+                        with patch.object(first_open_coverage, "ROOT", root), \
+                             patch.object(first_open_coverage, "LIVE", live), \
+                             patch.object(first_open_coverage, "SPINE_PATH",
+                                          root / "spine.json"), \
+                             patch.object(first_open_coverage, "stock_object_snapshot",
+                                          return_value=(Path("stock"), b"stock", "digest")), \
+                             patch.object(first_open_coverage, "connected", return_value={}), \
+                             patch.object(first_open_coverage, "sizes", return_value={}), \
+                             patch.object(sys, "argv", ["first_open_coverage.py", "--check"]), \
+                             redirect_stdout(io.StringIO()) as output:
+                            result = first_open_coverage.main()
+                    finally:
+                        sys.argv = old_argv
+                    self.assertEqual(result, 2)
+                    self.assertIn("SKIP (coverage report not checked)", output.getvalue())
+                    self.assertIn(message, output.getvalue())
+
     def test_coverage_invariant_is_non_elidable_under_optimized_python(self) -> None:
         environment = dict(os.environ)
         environment["PYTHONPATH"] = str(ROOT / "tools")
