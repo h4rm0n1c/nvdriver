@@ -12,7 +12,7 @@ import warnings
 from pathlib import Path
 
 from _file_digest import (PINNED_RM_OBJECT_SHA256, pinned_object_snapshot,
-                          stock_object_candidates)
+                          selected_object_override, stock_object_candidates)
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -127,7 +127,7 @@ def read_elf64_sections(raw: bytes) -> tuple[dict[str, int], dict[str, tuple[int
         for i in range(e_shnum)
     ]
     _, _, _, _, shstr_off, shstr_size, _, _, _, _ = headers[e_shstrndx]
-    shstr = raw[shstr_off : shstr_off + shstr_size]
+    shstr = bytes(raw[shstr_off : shstr_off + shstr_size])
 
     index_by_name: dict[str, int] = {}
     sections_by_name: dict[str, tuple[int, int, bytes]] = {}
@@ -136,7 +136,7 @@ def read_elf64_sections(raw: bytes) -> tuple[dict[str, int], dict[str, tuple[int
         end = shstr.find(b"\0", sh_name)
         name = shstr[sh_name : end if end != -1 else len(shstr)].decode("utf-8", errors="replace")
         index_by_name[name] = number
-        data = b"" if sh_type == SHT_NOBITS else raw[sh_offset : sh_offset + sh_size]
+        data = b"" if sh_type == SHT_NOBITS else bytes(raw[sh_offset : sh_offset + sh_size])
         sections_by_name[name] = (sh_type, sh_size, data)
     return index_by_name, sections_by_name
 
@@ -165,18 +165,15 @@ ORIGINAL_SHA256 = None
 
 
 def _original_path_hint() -> Path:
-    for variable in ("NV_KERNEL_O_BINARY", "NV_RS_RM_OBJECT"):
-        value = os.environ.get(variable)
-        if value:
-            return Path(value).expanduser()
+    """Return an unverified path hint; byte consumers must resolve a snapshot."""
+    override = selected_object_override()
+    if override:
+        return override[1]
     candidates = _candidate_originals()
-    try:
-        path, _raw, _digest = pinned_object_snapshot(candidates, DIGEST)
-        return path
-    except (FileNotFoundError, ValueError):
-        return next((path for path in candidates if path.is_file()), candidates[0])
+    return next((path for path in candidates if path.is_file()), candidates[0])
 
 
+# This compatibility path hint is deliberately not a digest verification.
 ORIGINAL = _original_path_hint()
 BASES = {".text": 0x10000000, ".data": 0x20000000, ".rodata": 0x30000000, ".bss": 0x38000000}
 EXT, HEAP, STACK, STOP = 0x08000000, 0x40000000, 0x4c000000, 0x4d000000

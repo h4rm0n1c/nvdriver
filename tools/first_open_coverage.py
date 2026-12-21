@@ -55,6 +55,7 @@ TOOLS = Path(__file__).resolve().parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 from _file_digest import (PINNED_RM_OBJECT_SHA256, private_object_copy,
+                          selected_object_override,
                           pinned_object_snapshot, stock_object_candidates)
 from _gpu_bar1_engine_oracle_check import atomic_write_text, require
 
@@ -82,10 +83,9 @@ def parse_json_input(raw: bytes, label: str):
 
 def find_original_rm_object():
     """Return an explicit override, or the shared ordered automatic candidate list."""
-    for variable in ("NV_KERNEL_O_BINARY", "NV_RS_RM_OBJECT"):
-        value = os.environ.get(variable)
-        if value:
-            return Path(value).expanduser()
+    override = selected_object_override()
+    if override:
+        return override[1]
     return stock_object_candidates()
 
 
