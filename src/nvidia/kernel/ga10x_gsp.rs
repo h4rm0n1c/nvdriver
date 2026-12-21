@@ -72,6 +72,13 @@ unsafe extern "C" {
     fn nv_rs_ga10x_cfg_read32(pci: *mut c_void, offset: u32, value: *mut u32) -> i32;
     fn nv_rs_ga10x_cfg_write32(pci: *mut c_void, offset: u32, value: u32) -> i32;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
+    fn nv_rs_ga10x_bridge_subsystem(
+        domain: u32,
+        vendor: u16,
+        device: u16,
+        subvendor: *mut u16,
+        subdevice: *mut u16,
+    ) -> bool;
     fn nv_rs_ga10x_fill_acpi_sysinfo(pci: *mut c_void, sysinfo: *mut u8, len: u32);
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
@@ -259,7 +266,9 @@ pub(crate) struct PciInfo {
     pub fhb_subvendor_id: u16,
     /// `nv->primary_vga` (nv-pci.c): the ROM resource is the shadowed boot VGA ROM.
     pub primary_vga: u8,
-    pub pad2: [u8; 5],
+    pub upstream_l1_supported: u8,
+    pub upstream_ltr_supported: u8,
+    pub pad2: [u8; 3],
     /// `nv_get_screen_info`'s size of a firmware framebuffer console mapped on this GPU, 0 without one.
     pub console_fb_size: u64,
     pub pf0_device_control2: u32,
@@ -4053,7 +4062,7 @@ impl Ga10xGsp {
         } else {
             info.bar[3]
         };
-        let s = fw::SystemInfo {
+        let mut s = fw::SystemInfo {
             bar0: info.bar[0],
             bar1: info.bar[1],
             bar3,
@@ -4095,7 +4104,26 @@ impl Ga10xGsp {
             is_passthru: info.is_passthru != 0,
             link_cap: info.link_cap,
             host_page_size: info.page_size,
+            ..fw::SystemInfo::default()
         };
+        if !is_zero_fb {
+            s.set_pcie_chipset(
+                info.upstream_l1_supported != 0,
+                info.upstream_ltr_supported != 0,
+                info.chipset_l1ss_enable,
+                |vendor, device| {
+                    let (mut subvendor, mut subdevice) = (0, 0);
+                    // SAFETY: the two distinct outputs are live through this synchronous
+                    // PCI lookup. It retains neither pointer or any device reference.
+                    unsafe {
+                        nv_rs_ga10x_bridge_subsystem(
+                            info.domain, vendor, device, &mut subvendor, &mut subdevice,
+                        )
+                    }
+                    .then_some((subvendor, subdevice))
+                },
+            );
+        }
         note(
             self.pci,
             b"sysinfo (hypervisor, passthru, fhb vid:did, up_aspm_dis)\0",
@@ -6436,6 +6464,11 @@ pub(crate) fn with_test_running_no_send_transport<T>(run: impl FnOnce(&mut Ga10x
 
 #[cfg(test)]
 impl Ga10xGsp {
+    /// Number of CMDQ pages written since test transport initialization.
+    pub(crate) fn test_cmdq_writes(&self) -> u32 {
+        self.shm_rd32(self.queues.cmdq_write_ptr())
+    }
+
     /// The first `len` payload bytes (after the element and RPC headers) of the RPC element at CMDQ page `page`.
     pub(crate) fn test_cmdq_payload(&mut self, page: u32, len: usize) -> std::vec::Vec<u8> {
         let off = fw::element_header_bytes(RPC_ABI) + fw::RPC_HEADER_BYTES;
