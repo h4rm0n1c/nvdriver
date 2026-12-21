@@ -1332,6 +1332,7 @@ impl<'a> StageOwner<'a> {
             let needs_cold_post =
                 crate::devinit_bringup::cold_post_needed(scratch0, pre_devinit);
             if verified_cold_reset {
+                guard.mark_gv100_verified_cold_reset_seen();
                 guard.retire_gv100_recovery_after_verified_reset();
             }
             if needs_cold_post {
