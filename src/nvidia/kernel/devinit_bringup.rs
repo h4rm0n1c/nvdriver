@@ -443,9 +443,7 @@ pub(crate) fn cold_post_if_needed(
         }
         return Ok(());
     }
-    if guard.devinit_progress().get() == DevinitProgress::PostUnconfirmed {
-        return Err(-5);
-    }
+    let retrying_unconfirmed = guard.devinit_progress().get() == DevinitProgress::PostUnconfirmed;
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 1) };
     let Some(Ok(loaded)) = firmware else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0001) };
@@ -691,6 +689,9 @@ pub(crate) fn cold_post_if_needed(
             guard.devinit_progress().set(DevinitProgress::PostUnconfirmed);
         }
         return Err(-5);
+    }
+    if retrying_unconfirmed {
+        guard.devinit_progress().set(DevinitProgress::Idle);
     }
     Ok(())
 }

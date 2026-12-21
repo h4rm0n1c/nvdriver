@@ -491,6 +491,47 @@ fn cold_post_real_halted_launch_requires_zero_status_and_valid_set_post() {
 }
 
 #[test]
+fn unresolved_post_retry_with_clear_marker_relaunches_and_finishes_idle() {
+    let firmware = synthetic_gv100_firmware(true);
+    let prom = synthetic_gv100_prom();
+    // SAFETY: fixture pointers remain valid for this test.
+    unsafe {
+        fixture_firmware_set(firmware.as_ptr(), firmware.len());
+        fixture_prom_set(prom.as_ptr(), prom.len());
+    }
+    let fixture = Fixture::new(0x1c81, DevinitProgress::PostUnconfirmed, 0, false);
+    for (offset, value) in [
+        (0x1728, 0), (0x1724, 0x4000_0000), (0x1594, 0x5000),
+        (0x1598, 0x1000), (0x1584, 0), (0x10a100, 0),
+    ] {
+        mmio_set(offset, value);
+    }
+    let cpuctl = acr_load::PMU_BASE as u64 + flcn::CPUCTL as u64;
+    let posted = vbios_devinit::REG_DEVINIT_COMPLETED as u64;
+    // SAFETY: fixture controls only this test's MMIO map.
+    unsafe {
+        fixture_mmio_halt_on_write(cpuctl, flcn::CPUCTL_HALTED);
+        fixture_mmio_after_reads(posted, 2, 2);
+    }
+    // SAFETY: fixture owns the live PCI object for the firmware request.
+    let loaded = unsafe { LoadedPack::request_gv100(fixture.pci) };
+    let result = unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        fixture_dma_counts_reset();
+        cold_post_if_needed(&mut guard, Some(&loaded))
+    };
+    assert_eq!(result, Ok(()), "clear marker must relaunch");
+    assert!(fixture.progress() == DevinitProgress::Idle, "successful retry must finish idle");
+    assert_eq!(dma_counts(), (0, 2, 2, 1));
+    // SAFETY: remove pointers before their backing Vec values leave scope.
+    unsafe {
+        fixture_firmware_set(core::ptr::null(), 0);
+        fixture_prom_set(core::ptr::null(), 0);
+    }
+}
+
+#[test]
 fn cold_post_entry_marker_read_error_fails_closed() {
     let fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, 0, true);
     // SAFETY: the fixture owns the GPU and serializes the register call.
