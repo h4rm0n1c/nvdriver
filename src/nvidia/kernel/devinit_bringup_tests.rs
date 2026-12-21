@@ -520,7 +520,9 @@ fn unresolved_post_retry_dma_allocate_failure_stays_unconfirmed() {
         fixture_prom_set(prom.as_ptr(), prom.len());
     }
     let fixture = Fixture::new(0x1c81, DevinitProgress::PostUnconfirmed, 0, false);
+    // SAFETY: fixture owns the live PCI object for the firmware request.
     let loaded = unsafe { LoadedPack::request_gv100(fixture.pci) };
+    // SAFETY: the fixture owns this GPU and serializes the production-path cold-POST call.
     let result = unsafe {
         let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
         let mut guard = lease.lock_register_io().unwrap();
