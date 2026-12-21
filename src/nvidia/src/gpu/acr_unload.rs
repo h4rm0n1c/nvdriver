@@ -144,6 +144,8 @@ pub struct PmuState {
     pub byte_42f: bool,
     /// +f60: type of the image started last, `NO_IMAGE` afterwards.
     pub word_f60: u32,
+    /// Whether this launch wrote the PMU DMA index words for its descriptor.
+    pub dma_addresses_published: bool,
 }
 
 /// OBJACR bytes.
@@ -689,6 +691,7 @@ fn launch<S: Services>(
     descriptor: &[u8; 0x54],
     image_type: u32,
 ) -> Result<NvStatus, Error> {
+    pmu_state.dma_addresses_published = false;
     let falcon = pmu();
     if !inputs.mc_present {
         return Ok(NvStatus::NOT_SUPPORTED);
@@ -729,6 +732,7 @@ fn launch<S: Services>(
     interrupt_mask(io, &falcon, false)?;
     // PMU+278 and +280: indexes 0 and 2 for the framebuffer, 1 unused, 3
     // and 4 for system memory.
+    pmu_state.dma_addresses_published = true;
     for (index, value) in [4, 0, 4, 5, 6].into_iter().enumerate() {
         io.write32(DMA_WORDS + index as u32 * 4, value)?;
     }

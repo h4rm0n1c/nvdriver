@@ -386,6 +386,7 @@ fn gv100_devinit_preos_timeout_sets_request_then_attempts_launch() {
         Err(Error::Layout)
     );
     assert_eq!(pmu.word_f60, 0);
+    assert!(!pmu.dma_addresses_published);
     assert!(io.trace.contains(&"w:1584:323".to_string()));
     assert!(io.trace.contains(&"r:10a040:300".to_string()));
 }

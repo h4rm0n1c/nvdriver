@@ -67,6 +67,7 @@ pub(crate) enum DevinitProgress {
     Fresh,
     Idle,
     LaunchIncomplete,
+    PostUnconfirmed,
     BusPending,
     DmaRetained,
 }

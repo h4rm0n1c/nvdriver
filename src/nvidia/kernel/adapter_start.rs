@@ -1333,8 +1333,11 @@ impl<'a> StageOwner<'a> {
             let pre_devinit = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED);
             let verified_cold_reset =
                 matches!(pre_devinit, Ok(w) if crate::gpu::is_verified_cold_reset_word(w));
-            let needs_cold_post =
-                crate::devinit_bringup::cold_post_needed(scratch0, pre_devinit);
+            let needs_cold_post = crate::devinit_bringup::cold_post_required(
+                scratch0,
+                pre_devinit,
+                guard.devinit_progress().get(),
+            );
             if verified_cold_reset {
                 guard.mark_gv100_verified_cold_reset_seen();
                 guard.retire_gv100_recovery_after_verified_reset();

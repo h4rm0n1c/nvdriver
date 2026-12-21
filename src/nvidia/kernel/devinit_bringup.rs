@@ -49,12 +49,16 @@ fn pmu_cpuctl_is_halted(read: Result<u32, i32>) -> bool {
 
 fn finish_gv100_devinit_dma(
     guard: &mut LockedGpuRegisters,
-    mut dma: LinuxDma,
+    dma: LinuxDma,
     code_backing: Backing,
     code_map: DeviceMapping,
     data_backing: Backing,
     data_map: DeviceMapping,
+    dma_addresses_published: bool,
 ) -> Result<(), i32> {
+    if !dma_addresses_published {
+        return release_gv100_devinit_dma(dma, code_backing, code_map, data_backing, data_map);
+    }
     let halted = pmu_cpuctl_is_halted(guard.read(acr_load::PMU_BASE + flcn::CPUCTL));
     if !halted {
         let pci = guard.pci_token();
@@ -64,6 +68,16 @@ fn finish_gv100_devinit_dma(
         return Err(-5);
     }
 
+    release_gv100_devinit_dma(dma, code_backing, code_map, data_backing, data_map)
+}
+
+fn release_gv100_devinit_dma(
+    mut dma: LinuxDma,
+    code_backing: Backing,
+    code_map: DeviceMapping,
+    data_backing: Backing,
+    data_map: DeviceMapping,
+) -> Result<(), i32> {
     let _ = dma.unmap(&data_backing, &data_map);
     let _ = dma.release(&data_backing);
     let _ = dma.unmap(&code_backing, &code_map);
@@ -96,6 +110,14 @@ pub(crate) fn cold_post_needed(
                 .and_then(vbios_devinit::decode_devinit_posted_word),
             Some(false)
         )
+}
+
+pub(crate) fn cold_post_required(
+    scratch0: Result<u32, i32>,
+    post_reg: Result<u32, i32>,
+    progress: DevinitProgress,
+) -> bool {
+    cold_post_needed(scratch0, post_reg) || progress == DevinitProgress::PostUnconfirmed
 }
 
 pub(crate) struct HeapBuf {
@@ -412,7 +434,17 @@ pub(crate) fn cold_post_if_needed(
     // error channel and tests bit 1 without filtering those words. No hardware
     // report has observed a 0xbad word at 0x2240c.
     if vbios_devinit::decode_devinit_posted_word(post_reg) != Some(false) {
+        if guard.devinit_progress().get() == DevinitProgress::PostUnconfirmed {
+            if vbios_devinit::decode_devinit_posted_word(post_reg) == Some(true) {
+                guard.devinit_progress().set(DevinitProgress::Idle);
+                return Ok(());
+            }
+            return Err(-5);
+        }
         return Ok(());
+    }
+    if guard.devinit_progress().get() == DevinitProgress::PostUnconfirmed {
+        return Err(-5);
     }
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 1) };
     let Some(Ok(loaded)) = firmware else {
@@ -611,6 +643,7 @@ pub(crate) fn cold_post_if_needed(
         saved_mailbox: None,
         byte_42f: false,
         word_f60: acr_unload::NO_IMAGE,
+        dma_addresses_published: false,
     };
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
     let mut io = DevinitIo {
@@ -630,6 +663,7 @@ pub(crate) fn cold_post_if_needed(
         Ok(s) => s.0,
         Err(_) => 0x8000_00ff,
     };
+    let dma_addresses_published = pmu_state.dma_addresses_published;
     let post_after = io.guard.read(vbios_devinit::REG_DEVINIT_COMPLETED);
     let fb_after = io.guard.read(0x10_0ce0).unwrap_or(0);
     unsafe {
@@ -645,6 +679,7 @@ pub(crate) fn cold_post_if_needed(
         code_map,
         data_backing,
         data_map,
+        dma_addresses_published,
     )?;
     if st != 0
         || post_after
@@ -652,6 +687,9 @@ pub(crate) fn cold_post_if_needed(
             .and_then(vbios_devinit::decode_devinit_posted_word)
             != Some(true)
     {
+        if dma_addresses_published {
+            guard.devinit_progress().set(DevinitProgress::PostUnconfirmed);
+        }
         return Err(-5);
     }
     Ok(())

@@ -178,7 +178,11 @@ impl Fixture {
             result
         }
     }
-    fn finish_gv100_dma(&self, cpuctl: Result<u32, i32>) -> Result<(), i32> {
+    fn finish_gv100_dma(
+        &self,
+        cpuctl: Result<u32, i32>,
+        dma_addresses_published: bool,
+    ) -> Result<(), i32> {
         // SAFETY: the fixture retains the GPU and serializes register access for this test.
         unsafe {
             let lease = gpu::GpuLease::acquire_pinned(self.raw).unwrap();
@@ -194,7 +198,15 @@ impl Fixture {
             let code_map = dma.map(&code).unwrap();
             let data = dma.allocate(4096, 4096).unwrap();
             let data_map = dma.map(&data).unwrap();
-            finish_gv100_devinit_dma(&mut guard, dma, code, code_map, data, data_map)
+            finish_gv100_devinit_dma(
+                &mut guard,
+                dma,
+                code,
+                code_map,
+                data,
+                data_map,
+                dma_addresses_published,
+            )
         }
     }
     fn retained_cold_post_retry(&self) -> bool {
@@ -215,7 +227,7 @@ impl Fixture {
     }
 }
 
-fn synthetic_gv100_firmware() -> Vec<u8> {
+fn synthetic_gv100_firmware(include_loader_header: bool) -> Vec<u8> {
     let payload_start = 48 + 2 * 64;
     let header_payload = [0u8; 16];
     let mut loader_header = header_payload;
@@ -225,12 +237,13 @@ fn synthetic_gv100_firmware() -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"NVRSFW01");
     bytes.extend_from_slice(&1u32.to_le_bytes());
-    bytes.extend_from_slice(&2u32.to_le_bytes());
+    bytes.extend_from_slice(&(if include_loader_header { 2u32 } else { 1u32 }).to_le_bytes());
     bytes.extend_from_slice(&[0; 32]);
-    for (descriptor, payload, offset) in [
+    let descriptors = [
         (0x114_fb00u32, loader_header.as_slice(), payload_start),
         (0x114_fb18u32, loader_code.as_slice(), payload_start + loader_header.len()),
-    ] {
+    ];
+    for (descriptor, payload, offset) in descriptors.into_iter().skip(usize::from(!include_loader_header)) {
         for word in [descriptor, 0, 0, payload.len() as u32, payload.len() as u32, 0, offset as u32, 0] {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
@@ -348,7 +361,7 @@ fn launched_board_retries_even_with_posted_marker_and_retained_dma_refuses() {
 fn gv100_dma_tail_retains_all_mappings_until_halted_is_proven() {
     for cpuctl in [Ok(0), Err(-5), Ok(u32::MAX), Ok(0xbad0_0000)] {
         let fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, 0, false);
-        assert_eq!(fixture.finish_gv100_dma(cpuctl), Err(-5));
+        assert_eq!(fixture.finish_gv100_dma(cpuctl, true), Err(-5));
         assert_eq!(dma_counts(), (2, 0, 0, 0));
         assert!(fixture.progress() == DevinitProgress::DmaRetained);
     }
@@ -358,7 +371,7 @@ fn gv100_dma_tail_retains_all_mappings_until_halted_is_proven() {
 fn gv100_dma_tail_halted_path_cleans_up_normally() {
     let fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, 0, false);
     assert_eq!(
-        fixture.finish_gv100_dma(Ok(flcn::CPUCTL_HALTED)),
+        fixture.finish_gv100_dma(Ok(flcn::CPUCTL_HALTED), true),
         Ok(())
     );
     assert_eq!(dma_counts(), (0, 2, 2, 1));
@@ -366,7 +379,7 @@ fn gv100_dma_tail_halted_path_cleans_up_normally() {
 
 #[test]
 fn cold_post_real_launch_retains_dma_when_pmu_does_not_halt() {
-    let firmware = synthetic_gv100_firmware();
+    let firmware = synthetic_gv100_firmware(true);
     let prom = synthetic_gv100_prom();
     let image = nv_rs_core::gpu::vbios_devinit::parse_devinit_from_rom(&prom).unwrap();
     let mut code = vec![0u8; 0x8000];
@@ -387,6 +400,7 @@ fn cold_post_real_launch_retains_dma_when_pmu_does_not_halt() {
     }
     // SAFETY: the fixture owns this GPU and serializes register access.
     let loaded = unsafe { LoadedPack::request_gv100(fixture.pci) };
+    assert!(loaded.is_ok(), "synthetic loader-code-only firmware must load");
     let result = unsafe {
         let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
         let mut guard = lease.lock_register_io().unwrap();
@@ -419,7 +433,7 @@ fn cold_post_real_halted_launch_requires_zero_status_and_valid_set_post() {
         ("launch read error", Some(2), false, true, false, Err(-5)),
     ];
     for (name, post, fail_post_read, fail_launch_read, clear_after_launch, expected) in cases {
-        let firmware = synthetic_gv100_firmware();
+        let firmware = synthetic_gv100_firmware(true);
         let prom = synthetic_gv100_prom();
         // SAFETY: both fixture pointers remain valid for this iteration.
         unsafe {
@@ -462,7 +476,12 @@ fn cold_post_real_halted_launch_requires_zero_status_and_valid_set_post() {
         };
         assert_eq!(result, expected, "case={name}");
         assert_eq!(dma_counts(), (0, 2, 2, 1), "case={name}");
-        assert!(fixture.progress() == DevinitProgress::Fresh, "case={name}");
+        let expected_progress = if matches!(name, "success") {
+            DevinitProgress::Fresh
+        } else {
+            DevinitProgress::PostUnconfirmed
+        };
+        assert!(fixture.progress() == expected_progress, "case={name}");
         // SAFETY: remove pointers before their backing Vec values leave scope.
         unsafe {
             fixture_firmware_set(core::ptr::null(), 0);
@@ -487,9 +506,46 @@ fn cold_post_entry_marker_read_error_fails_closed() {
 }
 
 #[test]
+fn unresolved_post_retry_refuses_unreadable_marker_but_warm_post_is_noop() {
+    assert!(cold_post_required(
+        Ok(0),
+        Err(-5),
+        DevinitProgress::PostUnconfirmed
+    ));
+    assert!(!cold_post_required(Ok(0), Err(-5), DevinitProgress::Fresh));
+    let fixture = Fixture::new(0x1c81, DevinitProgress::PostUnconfirmed, 0, true);
+    // SAFETY: the fixture owns the GPU and serializes the register call.
+    let first = unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        cold_post_if_needed(&mut guard, None)
+    };
+    assert_eq!(first, Err(-5));
+    assert!(fixture.progress() == DevinitProgress::PostUnconfirmed);
+
+    let warm_fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, 2, false);
+    // SAFETY: the fixture owns the GPU and serializes the register call.
+    let warm = unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(warm_fixture.raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        cold_post_if_needed(&mut guard, None)
+    };
+    assert_eq!(warm, Ok(()));
+    assert!(warm_fixture.progress() == DevinitProgress::Fresh);
+}
+
+#[test]
+fn gv100_unpublished_dma_cleanup_does_not_require_pmu_halt() {
+    let fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, 0, false);
+    assert_eq!(fixture.finish_gv100_dma(Ok(0), false), Ok(()));
+    assert!(fixture.progress() == DevinitProgress::Fresh);
+    assert_eq!(dma_counts(), (0, 2, 2, 1));
+}
+
+#[test]
 fn gv100_retained_progress_refuses_retry_without_mmio_or_replacing_owner() {
     let fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, 0, false);
-    assert_eq!(fixture.finish_gv100_dma(Ok(0)), Err(-5));
+    assert_eq!(fixture.finish_gv100_dma(Ok(0), true), Err(-5));
     let writes = mmio_writes();
     assert_eq!(dma_counts().0, 2);
     assert!(fixture.retained_cold_post_retry());
