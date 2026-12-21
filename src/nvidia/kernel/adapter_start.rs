@@ -88,6 +88,7 @@ unsafe extern "C" {
     fn fixture_mmio_set(offset: u64, value: u32);
     #[cfg(test)]
     fn fixture_mmio_fail_read_nth(offset: u64, nth: u32);
+    fn fixture_mmio_after_reads(offset: u64, reads: u32, value: u32);
     #[cfg(test)]
     fn fixture_module_pins() -> u32;
     #[cfg(test)]
@@ -3812,6 +3813,37 @@ mod pm_verify_tests {
         assert_eq!(fixture.live_dma(), dma_before);
         assert_eq!(PRE_INIT_CONTINUED.load(Ordering::SeqCst), 0);
         assert_eq!(PRE_INIT_DEVINIT_ENTERED.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn pre_init_marker_changes_follow_admission_and_callee_recheck() {
+        use super::{fixture_mmio_after_reads, fixture_mmio_fail_read_nth};
+        let post = nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED as u64;
+        let scratch = nv_rs_core::gpu::acr_inputs::SCRATCH_BASE as u64;
+        for (name, caller_scratch, caller_post, callee_post, expected) in [
+            ("clear to set", 0, 0, 2, -2),
+            ("clear to invalid", 0, 0, u32::MAX, -5),
+            ("set scratch to clear", 1, 0, 0, -2),
+            ("unreadable scratch to clear", 0, 0, 0, -2),
+        ] {
+            let fixture = GpuFixture::new(DevinitProgress::Fresh, caller_post);
+            // SAFETY: configure only this fixture's isolated MMIO map; the value changes after
+            // the caller's first marker read, before the callee's re-read.
+            unsafe {
+                fixture_mmio_set(scratch, caller_scratch);
+                fixture_mmio_after_reads(post, 2, callee_post);
+                if name == "unreadable scratch to clear" {
+                    fixture_mmio_fail_read_nth(scratch, 1);
+                }
+            }
+            let lease = fixture.lease();
+            let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+            // SAFETY: the fixture holds a live GPU lease and serializes register access.
+            stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
+            let _ = stages.run_pre_init();
+            assert_eq!(stages.stage_errno, Some(expected), "case={name}");
+            assert_eq!(fixture.live_dma(), 0, "missing firmware must not allocate DMA: {name}");
+        }
     }
 
     #[test]

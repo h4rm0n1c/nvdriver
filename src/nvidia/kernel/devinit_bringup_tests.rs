@@ -771,6 +771,89 @@ fn cold_post_entry_marker_read_error_fails_closed() {
 }
 
 #[test]
+fn cold_post_fresh_invalid_entry_marker_fails_closed() {
+    for word in [u32::MAX, 0xbadf_3000] {
+        let fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, word, false);
+        // SAFETY: the fixture owns the GPU and serializes the register call.
+        let result = unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            fixture_dma_counts_reset();
+            cold_post_if_needed(&mut guard, None)
+        };
+        assert_eq!(result, Err(-5), "word={word:#x}");
+        assert!(fixture.progress() == DevinitProgress::Fresh);
+        assert_eq!(dma_counts(), (0, 0, 0, 0));
+    }
+}
+
+#[test]
+fn cold_post_progress_marker_and_retry_scratch_row_matrix() {
+    let rows = [
+        ("fresh read error", DevinitProgress::Fresh, None, true, Err(-5), DevinitProgress::Fresh),
+        ("fresh ones", DevinitProgress::Fresh, Some(u32::MAX), false, Err(-5), DevinitProgress::Fresh),
+        ("fresh bad", DevinitProgress::Fresh, Some(0xbadf_3000), false, Err(-5), DevinitProgress::Fresh),
+        ("fresh clear", DevinitProgress::Fresh, Some(0), false, Ok(()), DevinitProgress::Fresh),
+        ("fresh set", DevinitProgress::Fresh, Some(2), false, Ok(()), DevinitProgress::Fresh),
+        ("idle read error", DevinitProgress::Idle, None, true, Err(-5), DevinitProgress::Idle),
+        ("idle ones", DevinitProgress::Idle, Some(u32::MAX), false, Err(-5), DevinitProgress::Idle),
+        ("idle bad", DevinitProgress::Idle, Some(0xbadf_3000), false, Err(-5), DevinitProgress::Idle),
+        ("idle clear", DevinitProgress::Idle, Some(0), false, Ok(()), DevinitProgress::Idle),
+        ("idle set", DevinitProgress::Idle, Some(2), false, Ok(()), DevinitProgress::Idle),
+        ("retry read error", DevinitProgress::PostUnconfirmed, None, true, Err(-5), DevinitProgress::PostUnconfirmed),
+        ("retry ones", DevinitProgress::PostUnconfirmed, Some(u32::MAX), false, Err(-5), DevinitProgress::PostUnconfirmed),
+        ("retry bad", DevinitProgress::PostUnconfirmed, Some(0xbadf_3000), false, Err(-5), DevinitProgress::PostUnconfirmed),
+        ("retry clear", DevinitProgress::PostUnconfirmed, Some(0), false, Err(-5), DevinitProgress::PostUnconfirmed),
+        ("retry set", DevinitProgress::PostUnconfirmed, Some(2), false, Ok(()), DevinitProgress::Idle),
+    ];
+    for (name, state, marker, unreadable, expected, expected_state) in rows {
+        let fixture = Fixture::new(0x1c81, state, marker.unwrap_or(0), unreadable);
+        // SAFETY: this configures only the isolated fixture MMIO map.
+        unsafe {
+            fixture_dma_counts_reset();
+            if state == DevinitProgress::PostUnconfirmed && marker == Some(0) {
+                fixture_mmio_set(nv_rs_core::gpu::acr_inputs::SCRATCH_BASE as u64, 0);
+            }
+        }
+        // SAFETY: the fixture owns the GPU and serializes the production call.
+        let result = unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            cold_post_if_needed(&mut guard, None)
+        };
+        assert_eq!(result, expected, "case={name}");
+        assert!(fixture.progress() == expected_state, "case={name}");
+        assert_eq!(dma_counts(), (0, 0, 0, 0), "case={name}: no firmware launch");
+    }
+
+    for (name, scratch, unreadable) in [
+        ("retry scratch error", 0, true),
+        ("retry scratch ones", u32::MAX, false),
+        ("retry scratch bit set", 1, false),
+        ("retry scratch valid", 0, false),
+    ] {
+        let fixture = Fixture::new(0x1c81, DevinitProgress::PostUnconfirmed, 0, false);
+        // SAFETY: configure only the isolated retry scratch read.
+        unsafe {
+            fixture_mmio_set(nv_rs_core::gpu::acr_inputs::SCRATCH_BASE as u64, scratch);
+            if unreadable {
+                fixture_mmio_fail_read(nv_rs_core::gpu::acr_inputs::SCRATCH_BASE as u64);
+            }
+            fixture_dma_counts_reset();
+        }
+        // SAFETY: the fixture owns the GPU and serializes the production call.
+        let result = unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            cold_post_if_needed(&mut guard, None)
+        };
+        assert_eq!(result, Err(-5), "case={name}");
+        assert!(fixture.progress() == DevinitProgress::PostUnconfirmed, "case={name}");
+        assert_eq!(dma_counts(), (0, 0, 0, 0), "case={name}: no launch");
+    }
+}
+
+#[test]
 fn unresolved_post_retry_refuses_unreadable_marker_but_warm_post_is_noop() {
     assert!(cold_post_required(
         Ok(0),

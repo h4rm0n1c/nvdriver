@@ -433,15 +433,15 @@ pub(crate) fn cold_post_if_needed(
     // all-ones/0xbad PRI-error words at 0x2240c: stock's helper exposes no read
     // error channel and tests bit 1 without filtering those words. No hardware
     // report has observed a 0xbad word at 0x2240c.
-    if vbios_devinit::decode_devinit_posted_word(post_reg) != Some(false) {
-        if guard.devinit_progress().get() == DevinitProgress::PostUnconfirmed {
-            if vbios_devinit::decode_devinit_posted_word(post_reg) == Some(true) {
+    match vbios_devinit::decode_devinit_posted_word(post_reg) {
+        None => return Err(-5),
+        Some(true) => {
+            if guard.devinit_progress().get() == DevinitProgress::PostUnconfirmed {
                 guard.devinit_progress().set(DevinitProgress::Idle);
-                return Ok(());
             }
-            return Err(-5);
+            return Ok(());
         }
-        return Ok(());
+        Some(false) => {}
     }
     let retrying_unconfirmed = guard.devinit_progress().get() == DevinitProgress::PostUnconfirmed;
     if retrying_unconfirmed {
