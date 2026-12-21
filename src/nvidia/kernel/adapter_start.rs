@@ -3853,6 +3853,7 @@ mod pm_verify_tests {
         unsafe { gpu::fixture_clear_gv100_uuid(fixture.raw) };
         let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
         stages.cold_post_override = Some(record_cold_post_call);
+        // SAFETY: the live fixture lease owns the GPU and serializes its register guard.
         stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
         UNRESOLVED_UUID_COLD_POST_CALLED.store(false, Ordering::SeqCst);
         let _ = stages.run_pre_init();
