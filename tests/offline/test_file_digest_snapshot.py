@@ -140,20 +140,17 @@ class FileDigestSnapshotTests(unittest.TestCase):
             with self.assertRaisesRegex(FileNotFoundError, "grew during digest pass"):
                 fd.pinned_object_snapshot([path], hashlib.sha256(data).hexdigest(), {})
 
-    def test_read_only_snapshot_is_hashable_and_writable_to_private_copy(self):
+    def test_private_anonymous_snapshot_is_hashable_and_writable_to_private_copy(self):
         data = b"snapshot for path-only consumer"
         path = self.candidate("bytes-like.o", data)
         real_mmap = fd.mmap.mmap
         def checked_private_map(*args, **kwargs):
-            self.assertEqual(kwargs.get("flags"), fd.mmap.MAP_PRIVATE)
+            self.assertEqual(kwargs.get("flags"), fd.mmap.MAP_PRIVATE | fd.mmap.MAP_ANONYMOUS)
             return real_mmap(*args, **kwargs)
         with mock.patch.object(fd.mmap, "mmap", side_effect=checked_private_map):
             selected, snapshot, digest = fd.pinned_object_snapshot(
                 [path], hashlib.sha256(data).hexdigest(), {})
         self.assertIsInstance(snapshot, memoryview)
-        self.assertTrue(snapshot.readonly)
-        with self.assertRaises((TypeError, ValueError, BufferError)):
-            snapshot.obj.write(b"cannot mutate")
         self.assertEqual(hashlib.sha256(snapshot).hexdigest(), digest)
         private = fd.private_object_copy(snapshot)
         try:
@@ -178,7 +175,7 @@ class FileDigestSnapshotTests(unittest.TestCase):
             buffer = bytearray(len(data))
             return buffer
         expected = real_hash(data).hexdigest()
-        with mock.patch.object(fd, "_private_readonly_mapping", side_effect=lambda _file, _size: allocate()), \
+        with mock.patch.object(fd, "_private_snapshot_mapping", side_effect=lambda _size: allocate()), \
              mock.patch.object(fd.hashlib, "sha256", side_effect=hash_factory):
             with self.assertRaisesRegex(FileNotFoundError, "changed while reading verified snapshot"):
                 fd.pinned_object_snapshot([path], expected, {})
@@ -186,10 +183,10 @@ class FileDigestSnapshotTests(unittest.TestCase):
     def test_explicit_error_releases_mapping_despite_exception_traceback(self):
         data = b"verified then tampered"
         path = self.candidate("explicit-tamper.o", data)
-        real_mapper = fd._private_readonly_mapping
+        real_mapper = fd._private_snapshot_mapping
         mappings = []
-        def track_mapping(stream, size):
-            mapping = real_mapper(stream, size)
+        def track_mapping(size):
+            mapping = real_mapper(size)
             mappings.append(weakref.ref(mapping))
             return mapping
         real_hash = fd.hashlib.sha256
@@ -202,7 +199,7 @@ class FileDigestSnapshotTests(unittest.TestCase):
             if calls == 3: return WrongDigest()
             return real_hash(*args, **kwargs)
         expected = real_hash(data).hexdigest()
-        with mock.patch.object(fd, "_private_readonly_mapping", side_effect=track_mapping), \
+        with mock.patch.object(fd, "_private_snapshot_mapping", side_effect=track_mapping), \
              mock.patch.object(fd.hashlib, "sha256", side_effect=hash_factory):
             with self.assertRaisesRegex(ValueError, "explicit NV_KERNEL_O_BINARY"):
                 fd.pinned_object_snapshot([], expected,
@@ -220,9 +217,21 @@ class FileDigestSnapshotTests(unittest.TestCase):
             fd.pinned_object_snapshot([], hashlib.sha256(data).hexdigest(),
                                       {"NV_KERNEL_O_BINARY": "~nosuchuser/x"})
 
+    def test_path_and_snapshot_share_candidate_open_digest_helper(self):
+        data = b"shared resolver candidate"
+        path = self.candidate("shared.o", data)
+        with mock.patch.object(fd, "_verified_candidate", wraps=fd._verified_candidate) as checked:
+            self.assertEqual(fd.pinned_object_path([path], hashlib.sha256(data).hexdigest(), {}), path)
+            selected, snapshot, _digest = fd.pinned_object_snapshot(
+                [path], hashlib.sha256(data).hexdigest(), {})
+        self.assertEqual(selected, path)
+        self.assertEqual(snapshot, data)
+        self.assertEqual(checked.call_count, 2)
+
     def test_named_bad_selected_override_through_consumers(self):
         script = "\n".join((
             "import rmapi_binary_emulator as r",
+            "assert not r.ORIGINAL.is_file()",
             "try: r._resolve_original()",
             "except RuntimeError as error: assert 'NV_KERNEL_O_BINARY' in str(error)",
             "else: raise AssertionError('bad selected override succeeded')",
@@ -237,6 +246,27 @@ class FileDigestSnapshotTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_original_lookup_caches_missing_path_sentinel(self):
+        candidate = self.candidate("wrong-version.o", b"not pinned")
+        script = "\n".join((
+            "from pathlib import Path",
+            "import rmapi_binary_emulator as r",
+            f"r.stock_object_candidates = lambda: [Path({str(candidate)!r})]",
+            "p = r.ORIGINAL",
+            "assert isinstance(p, Path)",
+            "assert p == Path('/nonexistent/nv-kernel.o_binary')",
+            "assert not p.is_file()",
+            "assert r.ORIGINAL is p",
+            "try: r.__missing_name__",
+            "except AttributeError: pass",
+            "else: raise AssertionError('unknown module name did not raise AttributeError')",
+        ))
+        environment = dict(os.environ, PYTHONPATH=str(ROOT / "tools"),
+                           NV_KERNEL_O_BINARY="", NV_RS_RM_OBJECT="")
+        result = subprocess.run([sys.executable, "-c", script], env=environment,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_bad_automatic_path_environment_is_skipped(self):
         candidates = fd.stock_object_candidates({
             "NV_RS_KERNEL_SRC": "~nosuchuser/src",
@@ -244,6 +274,14 @@ class FileDigestSnapshotTests(unittest.TestCase):
         })
         self.assertTrue(candidates)
         self.assertTrue(all("nosuchuser" not in str(path) for path in candidates))
+
+    def test_missing_home_does_not_break_stock_candidate_list(self):
+        with mock.patch.object(Path, "home", side_effect=RuntimeError("no home")):
+            candidates = fd.stock_object_candidates({})
+        self.assertEqual(candidates, [
+            Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"),
+            Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary"),
+        ])
 
     def test_explicit_override_skips_bad_automatic_environment(self):
         import rmapi_binary_emulator
@@ -331,12 +369,18 @@ class FileDigestSnapshotTests(unittest.TestCase):
                     output.write(block)
         script = r'''import hashlib,os,sys
 from pathlib import Path
+import weakref
 sys.path.insert(0,sys.argv[1])
 import _file_digest as d
 bad,good=Path(sys.argv[2]),Path(sys.argv[3]); expected=sys.argv[4]
 real=d.os.fdopen; changed=False
+real_map=d._private_snapshot_mapping; mappings=[]
 def hwm(): return next(int(x.split()[1]) for x in open('/proc/self/status') if x.startswith('VmHWM:'))
 before=hwm()
+def checked_map(size):
+ if mappings and mappings[-1]() is not None: raise RuntimeError('rejected candidate mapping still live')
+ mapping=real_map(size); mappings.append(weakref.ref(mapping)); return mapping
+d._private_snapshot_mapping=checked_map
 class Wrapper:
  def __init__(self,raw): self.raw=raw
  def __enter__(self): self.raw.__enter__(); return self
@@ -387,10 +431,12 @@ sys.meta_path.insert(0,BlockUnicorn())
 import _file_digest as digest
 digest.stock_object_candidates=lambda:[valid]
 if sys.argv[2]=="rbe": import rmapi_binary_emulator
+elif sys.argv[2]=="modeset": import oracle_display_modeset
+elif sys.argv[2]=="advanced": import oracle_display_advanced_e2e
 else: import check_rmapi_binary
 assert not opened, opened
 '''
-        for module in ("rbe", "check"):
+        for module in ("rbe", "check", "modeset", "advanced"):
             env = dict(os.environ, PYTHONPATH=str(ROOT / "tools"),
                        NV_KERNEL_O_BINARY="", NV_RS_RM_OBJECT="")
             result = subprocess.run([sys.executable, "-c", script, str(candidate), module],

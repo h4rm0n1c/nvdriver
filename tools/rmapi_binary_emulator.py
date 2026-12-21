@@ -167,42 +167,21 @@ ORIGINAL_BYTES = b""
 ORIGINAL_SHA256 = None
 
 
-class _LazyOriginalPath:
-    """Resolve ORIGINAL to a digest-matching path only when path data is used."""
-    def __init__(self, environment):
-        self._environment = dict(environment)
-        self._resolved = None
-
-    def _path(self):
-        if self._resolved is None:
-            override = selected_object_override(self._environment)
-            candidates = [] if override else stock_object_candidates(self._environment)
-            self._resolved = pinned_object_path(candidates, DIGEST, self._environment)
-        return self._resolved
-
-    def __fspath__(self):
-        return os.fspath(self._path())
-
-    def __getattr__(self, name):
-        return getattr(self._path(), name)
-
-    def __str__(self):
-        return str(self._path())
-
-    def __repr__(self):
-        return repr(self._path())
-
-    def __eq__(self, other):
-        return self._path() == other
+_ORIGINAL_MISSING = Path("/nonexistent/nv-kernel.o_binary")
 
 
-def _original_path_hint():
-    """Return a lazy path that resolves to the first digest-matching object."""
-    return _LazyOriginalPath(os.environ)
-
-
-# This lazy compatibility path verifies by bounded hashing on first access.
-ORIGINAL = _original_path_hint()
+def __getattr__(name):
+    """Resolve ORIGINAL on first access; it is verified or a missing sentinel."""
+    if name != "ORIGINAL":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    try:
+        override = selected_object_override()
+        candidates = [] if override else _candidate_originals()
+        path = pinned_object_path(candidates, DIGEST)
+    except (OSError, ValueError):
+        path = _ORIGINAL_MISSING
+    globals()[name] = path
+    return path
 BASES = {".text": 0x10000000, ".data": 0x20000000, ".rodata": 0x30000000, ".bss": 0x38000000}
 EXT, HEAP, STACK, STOP = 0x08000000, 0x40000000, 0x4c000000, 0x4d000000
 HEAP_SIZE = 0xb000000

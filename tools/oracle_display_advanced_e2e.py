@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from rmapi_binary_emulator import Emulator, ORIGINAL, read_original_section  # noqa: E402
+from rmapi_binary_emulator import Emulator, read_original_section  # noqa: E402
 
 NV_OK = 0x0000
 NV_ERR_INVALID_ARGUMENT = 0x001F

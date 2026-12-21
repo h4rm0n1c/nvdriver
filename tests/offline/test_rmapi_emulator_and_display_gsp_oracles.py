@@ -143,7 +143,8 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
                 with mock.patch.object(emu_mod, "stock_object_candidates",
                                        return_value=[wrong, valid]), \
                      mock.patch.dict(os.environ, {}, clear=True):
-                    emu_mod.ORIGINAL = emu_mod._original_path_hint()
+                    if "ORIGINAL" in vars(emu_mod):
+                        delattr(emu_mod, "ORIGINAL")
                     emu_mod.ORIGINAL_BYTES = b""
                     self.assertEqual(emu_mod.ORIGINAL, valid)
                     self.assertEqual(emu_mod.ORIGINAL_BYTES, b"")
@@ -264,6 +265,20 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
                 self.assertEqual(emu_mod.read_original_section(".rodata"), expected)
         finally:
             emu_mod.ORIGINAL, emu_mod.ORIGINAL_BYTES, emu_mod.ORIGINAL_SHA256 = old
+
+    def test_modeset_include_root_uses_usr_src_when_original_is_sentinel(self):
+        modeset = _load_module("tools/oracle_display_modeset.py", "oracle_modeset_sentinel")
+        sentinel = Path("/nonexistent/nv-kernel.o_binary")
+        expected = Path("/usr/src/nvidia-580.178.04")
+        target_header = expected / "nvidia-drm/nvidia-drm-ioctl.h"
+        original_is_file = Path.is_file
+        def sentinel_fallback_is_file(path):
+            if path == target_header:
+                return True
+            return original_is_file(path)
+        with mock.patch.object(modeset.rbe, "ORIGINAL", sentinel, create=True), \
+             mock.patch.object(Path, "is_file", sentinel_fallback_is_file):
+            self.assertEqual(modeset.stock_drm_include_root(), expected)
 
     def test_gsp_oracle_imports_cleanly_under_O(self):
         gsp = _load_module("tools/oracle_gsp_rm.py", "oracle_gsp_test")
