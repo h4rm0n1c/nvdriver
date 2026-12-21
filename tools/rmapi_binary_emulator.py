@@ -12,7 +12,8 @@ import warnings
 from pathlib import Path
 
 from _file_digest import (PINNED_RM_OBJECT_SHA256, pinned_object_snapshot,
-                          selected_object_override, stock_object_candidates)
+                          pinned_object_path, selected_object_override,
+                          stock_object_candidates)
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -81,8 +82,10 @@ def _candidate_originals() -> list[Path]:
 def _resolve_original() -> Path:
     global ORIGINAL, ORIGINAL_BYTES, ORIGINAL_SHA256
     try:
+        override = selected_object_override()
+        candidates = [] if override else _candidate_originals()
         path, ORIGINAL_BYTES, ORIGINAL_SHA256 = pinned_object_snapshot(
-            _candidate_originals(), DIGEST)
+            candidates, DIGEST)
         ORIGINAL = path
     except (FileNotFoundError, ValueError) as error:
         raise RuntimeError(str(error)) from error
@@ -164,16 +167,41 @@ ORIGINAL_BYTES = b""
 ORIGINAL_SHA256 = None
 
 
-def _original_path_hint() -> Path:
-    """Return an unverified path hint; byte consumers must resolve a snapshot."""
-    override = selected_object_override()
-    if override:
-        return override[1]
-    candidates = _candidate_originals()
-    return next((path for path in candidates if path.is_file()), candidates[0])
+class _LazyOriginalPath:
+    """Resolve ORIGINAL to a digest-matching path only when path data is used."""
+    def __init__(self, environment):
+        self._environment = dict(environment)
+        self._resolved = None
+
+    def _path(self):
+        if self._resolved is None:
+            override = selected_object_override(self._environment)
+            candidates = [] if override else stock_object_candidates(self._environment)
+            self._resolved = pinned_object_path(candidates, DIGEST, self._environment)
+        return self._resolved
+
+    def __fspath__(self):
+        return os.fspath(self._path())
+
+    def __getattr__(self, name):
+        return getattr(self._path(), name)
+
+    def __str__(self):
+        return str(self._path())
+
+    def __repr__(self):
+        return repr(self._path())
+
+    def __eq__(self, other):
+        return self._path() == other
 
 
-# This compatibility path hint is deliberately not a digest verification.
+def _original_path_hint():
+    """Return a lazy path that resolves to the first digest-matching object."""
+    return _LazyOriginalPath(os.environ)
+
+
+# This lazy compatibility path verifies by bounded hashing on first access.
 ORIGINAL = _original_path_hint()
 BASES = {".text": 0x10000000, ".data": 0x20000000, ".rodata": 0x30000000, ".bss": 0x38000000}
 EXT, HEAP, STACK, STOP = 0x08000000, 0x40000000, 0x4c000000, 0x4d000000

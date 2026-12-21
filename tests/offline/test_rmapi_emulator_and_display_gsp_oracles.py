@@ -145,6 +145,8 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
                      mock.patch.dict(os.environ, {}, clear=True):
                     emu_mod.ORIGINAL = emu_mod._original_path_hint()
                     emu_mod.ORIGINAL_BYTES = b""
+                    self.assertEqual(emu_mod.ORIGINAL, valid)
+                    self.assertEqual(emu_mod.ORIGINAL_BYTES, b"")
                     selected_by_emulator = emu_mod._resolve_original()
                     emulator = emu_mod.Emulator()
                     self.assertEqual(emu_mod.ORIGINAL, valid)
