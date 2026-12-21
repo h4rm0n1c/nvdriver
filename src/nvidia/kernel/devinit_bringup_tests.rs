@@ -532,6 +532,121 @@ fn unresolved_post_retry_with_clear_marker_relaunches_and_finishes_idle() {
 }
 
 #[test]
+fn unresolved_post_retry_requires_valid_completion_evidence() {
+    let cases = [
+        ("clear after launch", Some(0), false),
+        ("invalid after launch", Some(0xbad0_0000), false),
+        ("unreadable after launch", None, true),
+    ];
+    for (name, post_after, fail_post_read) in cases {
+        let firmware = synthetic_gv100_firmware(true);
+        let prom = synthetic_gv100_prom();
+        // SAFETY: both fixture pointers remain valid for this iteration.
+        unsafe {
+            fixture_firmware_set(firmware.as_ptr(), firmware.len());
+            fixture_prom_set(prom.as_ptr(), prom.len());
+        }
+        let fixture = Fixture::new(0x1c81, DevinitProgress::PostUnconfirmed, 0, false);
+        for (offset, value) in [
+            (0x1728, 0), (0x1724, 0x4000_0000), (0x1594, 0x5000),
+            (0x1598, 0x1000), (0x1584, 0), (0x10a100, 0),
+        ] {
+            mmio_set(offset, value);
+        }
+        let cpuctl = acr_load::PMU_BASE as u64 + flcn::CPUCTL as u64;
+        let posted = vbios_devinit::REG_DEVINIT_COMPLETED as u64;
+        // SAFETY: fixture controls only this test's MMIO map.
+        unsafe {
+            fixture_mmio_halt_on_write(cpuctl, flcn::CPUCTL_HALTED);
+            if let Some(value) = post_after {
+                fixture_mmio_after_reads(posted, 2, value);
+            }
+            if fail_post_read {
+                fixture_mmio_fail_read_nth(posted, 2);
+            }
+        }
+        // SAFETY: fixture owns the live PCI object for the firmware request.
+        let loaded = unsafe { LoadedPack::request_gv100(fixture.pci) };
+        // SAFETY: the fixture serializes this production-path cold-POST call.
+        let result = unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            fixture_dma_counts_reset();
+            cold_post_if_needed(&mut guard, Some(&loaded))
+        };
+        assert_eq!(result, Err(-5), "case={name}");
+        assert!(
+            fixture.progress() == DevinitProgress::PostUnconfirmed,
+            "case={name}: retry without completion evidence must stay unconfirmed"
+        );
+        assert!(fixture.progress() != DevinitProgress::Idle, "case={name}: must not enter idle");
+        assert_eq!(dma_counts(), (0, 2, 2, 1), "case={name}");
+        // SAFETY: remove pointers before their backing Vec values leave scope.
+        unsafe {
+            fixture_firmware_set(core::ptr::null(), 0);
+            fixture_prom_set(core::ptr::null(), 0);
+        }
+    }
+}
+
+#[test]
+fn unresolved_post_successive_retries_release_dma_until_valid_completion() {
+    let firmware = synthetic_gv100_firmware(true);
+    let prom = synthetic_gv100_prom();
+    // SAFETY: fixture pointers remain valid for this test.
+    unsafe {
+        fixture_firmware_set(firmware.as_ptr(), firmware.len());
+        fixture_prom_set(prom.as_ptr(), prom.len());
+    }
+    let fixture = Fixture::new(0x1c81, DevinitProgress::PostUnconfirmed, 0, false);
+    for (offset, value) in [
+        (0x1728, 0), (0x1724, 0x4000_0000), (0x1594, 0x5000),
+        (0x1598, 0x1000), (0x1584, 0), (0x10a100, 0),
+    ] {
+        mmio_set(offset, value);
+    }
+    let cpuctl = acr_load::PMU_BASE as u64 + flcn::CPUCTL as u64;
+    let posted = vbios_devinit::REG_DEVINIT_COMPLETED as u64;
+    // SAFETY: fixture controls only this test's MMIO map.
+    unsafe { fixture_mmio_halt_on_write(cpuctl, flcn::CPUCTL_HALTED) };
+    // SAFETY: fixture owns the live PCI object for the firmware request.
+    let loaded = unsafe { LoadedPack::request_gv100(fixture.pci) };
+    for attempt in 1..=2 {
+        // The first marker read is clear, and the post-launch read is invalid.
+        mmio_set(vbios_devinit::REG_DEVINIT_COMPLETED as u64, 0);
+        // SAFETY: each schedule applies only to this fixture's marker reads.
+        unsafe { fixture_mmio_after_reads(posted, 2, 0xbad0_0000) };
+        let result = unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            fixture_dma_counts_reset();
+            cold_post_if_needed(&mut guard, Some(&loaded))
+        };
+        assert_eq!(result, Err(-5), "attempt={attempt}");
+        assert!(fixture.progress() == DevinitProgress::PostUnconfirmed, "attempt={attempt}");
+        assert_eq!(dma_counts(), (0, 2, 2, 1), "attempt={attempt}: DMA must be released");
+    }
+    // A third attempt sees a clear entry marker and a valid set completion marker.
+    mmio_set(posted, 0);
+    // SAFETY: this schedule applies to the next two marker reads only.
+    unsafe { fixture_mmio_after_reads(posted, 2, 2) };
+    let result = unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        fixture_dma_counts_reset();
+        cold_post_if_needed(&mut guard, Some(&loaded))
+    };
+    assert_eq!(result, Ok(()));
+    assert!(fixture.progress() == DevinitProgress::Idle);
+    assert_eq!(dma_counts(), (0, 2, 2, 1));
+    // SAFETY: remove pointers before their backing Vec values leave scope.
+    unsafe {
+        fixture_firmware_set(core::ptr::null(), 0);
+        fixture_prom_set(core::ptr::null(), 0);
+    }
+}
+
+#[test]
 fn cold_post_entry_marker_read_error_fails_closed() {
     let fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, 0, true);
     // SAFETY: the fixture owns the GPU and serializes the register call.
