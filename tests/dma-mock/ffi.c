@@ -106,6 +106,12 @@ void fixture_mmio_set(u64 offset,u32 value)
   if(!fixture_mmio_regs[i].used||fixture_mmio_regs[i].offset==offset){fixture_mmio_regs[i]=(struct fixture_mmio_reg){offset,value,true};return;}
  abort();
 }
+u32 fixture_mmio_get(u64 offset)
+{
+ for(unsigned i=0;i<sizeof(fixture_mmio_regs)/sizeof(fixture_mmio_regs[0]);i++)
+  if(fixture_mmio_regs[i].used&&fixture_mmio_regs[i].offset==offset)return fixture_mmio_regs[i].value;
+ return 0;
+}
 void fixture_mmio_fail_read(u64 offset){fixture_mmio_fail_read_enabled=true;fixture_mmio_fail_read_offset=offset;}
 void fixture_mmio_fail_read_again(u64 offset){fixture_mmio_fail_read_again_enabled=true;fixture_mmio_fail_read_again_offset=offset;}
 unsigned fixture_mmio_writes(void){return fixture_mmio_write_count;}

@@ -11,6 +11,7 @@ unsafe extern "C" {
     fn fixture_mmio_enable();
     fn fixture_mmio_disable();
     fn fixture_mmio_set(offset: u64, value: u32);
+    fn fixture_mmio_get(offset: u64) -> u32;
     fn fixture_mmio_fail_read(offset: u64);
     fn fixture_mmio_fail_read_again(offset: u64);
     fn fixture_mmio_writes() -> u32;
@@ -390,6 +391,10 @@ fn cold_post_real_launch_retains_dma_when_pmu_does_not_halt() {
     assert_eq!(result, Err(-5));
     assert!(fixture.progress() == DevinitProgress::DmaRetained);
     assert_eq!(dma_counts(), (2, 0, 0, 0));
+    // The CPUCTL START bit remains set because the test PMU never reports HALTED.
+    // SAFETY: the fixture accessor reads only its isolated register map.
+    let cpuctl = unsafe { fixture_mmio_get(acr_load::PMU_BASE as u64 + flcn::CPUCTL as u64) };
+    assert_ne!(cpuctl & flcn::CPUCTL_STARTCPU, 0);
     // SAFETY: clearing the mock pointers prevents later tests from observing these local buffers.
     unsafe {
         fixture_firmware_set(core::ptr::null(), 0);
