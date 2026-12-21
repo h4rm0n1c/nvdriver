@@ -87,6 +87,10 @@ unsafe extern "C" {
     #[cfg(test)]
     fn fixture_mmio_set(offset: u64, value: u32);
     #[cfg(test)]
+    fn fixture_mmio_fail_read_nth(offset: u64, nth: u32);
+    #[cfg(test)]
+    fn fixture_module_pins() -> u32;
+    #[cfg(test)]
     fn fixture_mmio_writes() -> u32;
     #[cfg(test)]
     fn fixture_live_dma() -> u32;
@@ -3618,7 +3622,8 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 mod pm_verify_tests {
     use super::{
         fixture_live_dma, fixture_mmio_disable, fixture_mmio_enable, fixture_mmio_set,
-        fixture_mmio_writes, fixture_pci_close, fixture_pci_create, fixture_pci_remove,
+        fixture_mmio_fail_read_nth, fixture_mmio_writes, fixture_module_pins,
+        fixture_pci_close, fixture_pci_create, fixture_pci_remove,
         fixture_gpu_owner_destroy, fixture_gpu_owner_lock, fixture_gpu_owner_retry,
         fixture_gpu_owner_unlock,
         run_first_open_stages, verify_boot0_alive, StageOwner, FIRST_OPEN_INIT_LOAD,
@@ -3854,6 +3859,107 @@ mod pm_verify_tests {
         assert!(gpu::fixture_waiting_gv100_recovery(uuid));
         assert!(generation != 0);
         assert!(gpu::fixture_retire_gv100_recovery(uuid, generation));
+    }
+
+    #[test]
+    fn production_late_uuid_paths_retire_before_pmu_retry_and_reservation_import() {
+        fn set_test_uuid_fuses() -> [u8; 16] {
+            let fields = [0x12345, 0x23456, 0x34567, 0x45678, 0x56789, 0x6789a, 0x789ab];
+            for (offset, value) in [
+                0x2125c, 0x21260, 0x21264, 0x21268, 0x2126c, 0x21270, 0x21274,
+            ]
+            .into_iter()
+            .zip(fields)
+            {
+                // SAFETY: the fixture exclusively owns this test's mock PCI register map.
+                unsafe { fixture_mmio_set(offset, value) };
+            }
+            // SAFETY: the fixture exclusively owns this test's mock PCI register map.
+            unsafe { fixture_mmio_set(0xa00, 0x1400_0000) };
+            nv_rs_core::rmapi::gpu::compute_gpu_uuid_from_fuses(
+                fields[0],
+                fields[1],
+                fields[2],
+                fields[3],
+                fields[4],
+                fields[5],
+                fields[6],
+                nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100,
+                0x1400_0000,
+            )
+        }
+        fn module_pins() -> u32 {
+            // SAFETY: the host fixture exposes an atomic pin counter for assertions only.
+            unsafe { fixture_module_pins() }
+        }
+
+        assert_eq!(module_pins(), 0);
+        {
+            let seed = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1400_0000);
+            // SAFETY: the fixture owns its live GPU and the recovery table is test-serialized.
+            let generation = unsafe {
+                gpu::fixture_seed_waiting_gv100_recovery(seed.raw, set_test_uuid_fuses())
+            };
+            assert_ne!(generation, 0);
+            assert_eq!(module_pins(), 1);
+        }
+
+        {
+            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1400_0000);
+            let expected_uuid = set_test_uuid_fuses();
+            // Fail the first fuse read during probe; this one-shot fixture fault clears itself.
+            // SAFETY: the fixture owns the MMIO map and confines the injected fault to one read.
+            unsafe { fixture_mmio_fail_read_nth(0x2125c, 1) };
+            assert!(gpu::fixture_waiting_gv100_recovery(expected_uuid));
+            // SAFETY: this test exclusively owns the unpublished, initialized GPU storage.
+            assert_eq!(unsafe { gpu::nv_rs_gpu_set_probe_identity(fixture.raw, 0, 0, 1, 0, 0) }, 0);
+            assert!(gpu::fixture_waiting_gv100_recovery(expected_uuid));
+            assert_eq!(module_pins(), 1);
+
+            let lease = fixture.lease();
+            // SAFETY: the live lease serializes the production PMU retry path.
+            let mut guard = unsafe { lease.lock_register_io().unwrap() };
+            let pins_before_retry = module_pins();
+            guard.try_claim_retained_gv100_recovery();
+            assert!(!gpu::fixture_waiting_gv100_recovery(expected_uuid), "production PMU retry must retire the late-resolved superseded record");
+            assert_eq!(module_pins() + 1, pins_before_retry, "production PMU retry must release exactly the retired record pin");
+            assert_eq!(guard.retained_gv100_p0(), None, "production PMU retry must not import stale P0 state");
+            assert_eq!(guard.retained_gv100_pmu_volt(), None, "production PMU retry must not import stale voltage state");
+            assert_eq!(guard.retained_gv100_idle_pcie_gen(), None, "production PMU retry must not import stale PCIe state");
+        }
+        assert_eq!(module_pins(), 0);
+
+        {
+            let seed = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1400_0000);
+            let reserve_uuid = set_test_uuid_fuses();
+            // SAFETY: the fixture owns its live GPU and the recovery table is test-serialized.
+            let _ = unsafe { gpu::fixture_seed_waiting_gv100_recovery(seed.raw, reserve_uuid) };
+            assert_eq!(module_pins(), 1);
+        }
+
+        {
+            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1400_0000);
+            let expected_uuid = set_test_uuid_fuses();
+            // SAFETY: the fixture owns the MMIO map and confines the injected fault to one read.
+            unsafe { fixture_mmio_fail_read_nth(0x2125c, 1) };
+            let lease = fixture.lease();
+            // SAFETY: the live lease serializes the production reservation path.
+            let mut guard = unsafe { lease.lock_register_io().unwrap() };
+            guard.mark_gv100_verified_cold_reset_seen();
+            let pins_before_unreadable_reserve = module_pins();
+            assert!(!guard.reserve_gv100_recovery_slot(), "reservation with unreadable UUID must leave the waiting record untouched");
+            assert!(gpu::fixture_waiting_gv100_recovery(expected_uuid));
+            assert_eq!(module_pins(), pins_before_unreadable_reserve);
+            let pins_before_late_reserve = module_pins();
+            assert!(guard.reserve_gv100_recovery_slot(), "later production reservation must retire first, then reserve a fresh slot");
+            assert!(!gpu::fixture_waiting_gv100_recovery(expected_uuid), "production reservation must retire the late-resolved superseded record");
+            assert_eq!(module_pins(), pins_before_late_reserve, "fresh reservation must balance the retired slot pin");
+            assert_eq!(guard.retained_gv100_p0(), None, "production reservation must not import stale P0 state");
+            assert_eq!(guard.retained_gv100_pmu_volt(), None, "production reservation must not import stale voltage state");
+            assert_eq!(guard.retained_gv100_idle_pcie_gen(), None, "production reservation must not import stale PCIe state");
+            guard.release_clean_gv100_recovery_slot();
+            assert_eq!(module_pins() + 1, pins_before_late_reserve);
+        }
     }
 
     #[test]
