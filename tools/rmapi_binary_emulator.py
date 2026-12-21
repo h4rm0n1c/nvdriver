@@ -148,6 +148,16 @@ def read_elf64_section(path: Path, section_name: str) -> bytes:
     return sections[section_name][2]
 
 
+def read_original_section(section_name: str) -> bytes:
+    """Read metadata from the same verified bytes the emulator consumes."""
+    if not ORIGINAL_BYTES:
+        _resolve_original()
+    _, sections = read_elf64_sections(ORIGINAL_BYTES)
+    if section_name not in sections:
+        raise KeyError(f"Section {section_name!r} not found in pinned stock object")
+    return sections[section_name][2]
+
+
 ORIGINAL_BYTES = b""
 ORIGINAL_SHA256 = None
 

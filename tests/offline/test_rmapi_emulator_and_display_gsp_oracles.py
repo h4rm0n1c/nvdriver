@@ -67,7 +67,10 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
     def test_rmapi_check_reports_named_skips_without_object_or_unicorn(self):
         with tempfile.TemporaryDirectory() as home:
             environment = {"PATH": "/usr/bin:/bin", "HOME": home,
-                           "PYTHONPATH": str(ROOT / "tools")}
+                           "PYTHONPATH": str(ROOT / "tools"),
+                           "NV_KERNEL_O_BINARY": str(Path(home) / "missing.o"),
+                           "NV_RS_KERNEL_SRC": str(Path(home) / "missing-src"),
+                           "NV_RS_ANALYSIS_ROOT": str(Path(home) / "missing-analysis")}
             for flags in (["-S"], []):
                 result = subprocess.run(
                     [sys.executable, *flags, str(ROOT / "tools/check_rmapi_binary.py"),
@@ -110,6 +113,32 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
                 emu_mod.ORIGINAL, emu_mod.ORIGINAL_BYTES, emu_mod.ORIGINAL_SHA256 = (
                     old_original, old_bytes, old_digest)
 
+    def test_automatic_fifo_candidate_does_not_block_before_valid_object(self):
+        try:
+            import unicorn  # noqa: F401
+        except ImportError:
+            self.skipTest("Unicorn unavailable")
+        valid = Path(os.environ.get("NV_KERNEL_O_BINARY", ""))
+        if not valid.is_file():
+            self.skipTest("pinned nv-kernel.o_binary unavailable")
+        with tempfile.TemporaryDirectory() as temp:
+            fifo = Path(temp) / "candidate.pipe"
+            os.mkfifo(fifo)
+            code = ("from pathlib import Path; from unittest.mock import patch; "
+                    "import rmapi_binary_emulator as e; "
+                    f"fifo=Path({str(fifo)!r}); valid=Path({str(valid)!r}); "
+                    "e.ORIGINAL_BYTES=b''; "
+                    "patcher=patch.object(e, 'stock_object_candidates', "
+                    "return_value=[fifo, valid]); patcher.start(); "
+                    "assert e._resolve_original() == valid; "
+                    "assert e.ORIGINAL_BYTES == valid.read_bytes()")
+            result = subprocess.run(
+                [sys.executable, "-c", code], cwd=ROOT,
+                env=dict(os.environ, PYTHONPATH=str(ROOT / "tools") + os.pathsep +
+                         os.environ.get("PYTHONPATH", ""), NV_KERNEL_O_BINARY="",
+                         NV_RS_RM_OBJECT=""), capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_rmapi_consumers_import_with_full_prerequisites(self):
         if not os.environ.get("NV_KERNEL_O_BINARY"):
             self.skipTest("NV_KERNEL_O_BINARY not configured")
@@ -135,6 +164,7 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
             wrong.write_bytes(b"wrong explicit object")
             environment = dict(os.environ)
             environment["NV_KERNEL_O_BINARY"] = str(wrong)
+            environment["PYTHONPATH"] = str(ROOT / "tools") + os.pathsep + environment.get("PYTHONPATH", "")
             environment.pop("NV_RS_RM_OBJECT", None)
             result = subprocess.run(
                 [sys.executable, "-c", "import check_rmapi_memory_binary"], cwd=ROOT,
@@ -167,6 +197,24 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
         self.assertEqual(res1["cases"], 13)
         res2 = modeset.check_rodata_class_db_and_nv0073_table()
         self.assertTrue(res2["passed"], f"modeset rodata diffs: {res2['diffs']}")
+
+    def test_display_metadata_reads_verified_snapshot_not_replaced_path(self):
+        emu_mod = _load_module("tools/rmapi_binary_emulator.py", "rmapi_snapshot_metadata")
+        valid = Path(os.environ.get("NV_KERNEL_O_BINARY", ""))
+        if not valid.is_file():
+            self.skipTest("pinned nv-kernel.o_binary unavailable")
+        wrong = b"replaced object"
+        old = (emu_mod.ORIGINAL, emu_mod.ORIGINAL_BYTES, emu_mod.ORIGINAL_SHA256)
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                replacement = Path(directory) / "replacement.o"
+                replacement.write_bytes(wrong)
+                emu_mod.ORIGINAL = replacement
+                emu_mod.ORIGINAL_BYTES = valid.read_bytes()
+                expected = emu_mod.read_elf64_section(valid, ".rodata")
+                self.assertEqual(emu_mod.read_original_section(".rodata"), expected)
+        finally:
+            emu_mod.ORIGINAL, emu_mod.ORIGINAL_BYTES, emu_mod.ORIGINAL_SHA256 = old
 
     def test_gsp_oracle_imports_cleanly_under_O(self):
         gsp = _load_module("tools/oracle_gsp_rm.py", "oracle_gsp_test")

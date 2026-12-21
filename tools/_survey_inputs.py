@@ -195,5 +195,5 @@ def incomplete_worker_result(class_id, slot, state, stopped):
             "incomplete": True, "mode": "context", "worker_result_state": state,
             "context_state": "not_returned", "earlier_callbacks_context": None,
             "transcript_identity_verified": False, "stopped": stopped,
-            "target_attempted": False, "target_dispatched": False,
+            "target_attempted": None, "target_dispatched": None,
             "target_statuses": [], "target_error": stopped}

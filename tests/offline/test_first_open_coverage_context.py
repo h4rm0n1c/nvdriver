@@ -17,6 +17,28 @@ from unittest.mock import patch
 
 
 class FirstOpenCoverageContextTests(unittest.TestCase):
+    def test_private_object_copy_removes_file_when_materialization_fails(self) -> None:
+        import _file_digest
+        with tempfile.TemporaryDirectory() as directory:
+            private_path = Path(directory) / "nv-rs-object-injected.o_binary"
+            private_path.write_bytes(b"partial")
+
+            class FailingStream:
+                name = str(private_path)
+
+                def write(self, _data):
+                    raise OSError("injected write failure")
+
+                def close(self):
+                    pass
+
+            with patch.object(_file_digest.tempfile, "NamedTemporaryFile",
+                              return_value=FailingStream()):
+                with self.assertRaisesRegex(OSError, "injected write failure"):
+                    _file_digest.private_object_copy(b"snapshot")
+            self.assertFalse(private_path.exists(),
+                             "failed materialization must remove its private copy")
+
     def test_malformed_json_input_is_a_named_coverage_skip(self) -> None:
         old_argv = sys.argv
         with tempfile.TemporaryDirectory() as directory:
@@ -88,16 +110,19 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
         self.assertIn("SHA-256 mismatch for explicit NV_KERNEL_O_BINARY", result.stderr)
 
     def test_check_skip_says_report_was_not_checked_when_stock_object_missing(self) -> None:
-        environment = dict(os.environ)
-        environment.pop("NV_KERNEL_O_BINARY", None)
-        environment.pop("NV_RS_RM_OBJECT", None)
-        environment.pop("NV_RS_ANALYSIS_ROOT", None)
-        result = subprocess.run(
-            [sys.executable, str(ROOT / "tools/first_open_coverage.py"), "--check"],
-            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("SKIP (coverage report not checked)", result.stdout)
-        self.assertIn("pinned nv-kernel.o_binary missing", result.stdout)
+        old_argv = sys.argv
+        try:
+            with patch.object(first_open_coverage, "stock_object_snapshot",
+                              side_effect=first_open_coverage.MissingCoverageInput(
+                                  "isolated missing candidates")), \
+                    patch.object(sys, "argv", ["first_open_coverage.py", "--check"]):
+                with redirect_stdout(io.StringIO()) as output:
+                    result = first_open_coverage.main()
+            self.assertEqual(result, 2)
+            self.assertIn("SKIP (coverage report not checked)", output.getvalue())
+            self.assertIn("isolated missing candidates", output.getvalue())
+        finally:
+            sys.argv = old_argv
 
     def test_missing_git_ignored_walk_has_generation_instructions(self) -> None:
         original = first_open_coverage.LIVE

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 from pathlib import Path
 import tempfile
 
@@ -47,7 +48,20 @@ def pinned_object_snapshot(candidates: list[Path], expected: str,
     first_error = None
     for variable, path in selected:
         try:
-            data = path.read_bytes()
+            if variable:
+                data = path.read_bytes()
+            else:
+                # Avoid blocking on FIFOs/devices while retaining regular-file fallback.
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        continue
+                    with os.fdopen(fd, "rb") as stream:
+                        fd = -1
+                        data = stream.read()
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
         except OSError as error:
             first_error = first_error or error
             if variable:
@@ -68,10 +82,16 @@ def private_object_copy(data: bytes):
     """Materialize verified bytes for path-only tools such as nm."""
     stream = tempfile.NamedTemporaryFile(prefix="nv-rs-object-", suffix=".o_binary",
                                          delete=False)
+    path = Path(stream.name)
     try:
         stream.write(data)
         stream.flush()
         os.fchmod(stream.fileno(), 0o400)
-    finally:
         stream.close()
-    return Path(stream.name)
+    except BaseException:
+        try:
+            stream.close()
+        finally:
+            path.unlink(missing_ok=True)
+        raise
+    return path

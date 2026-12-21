@@ -557,6 +557,8 @@ assert check_gpu_engine_live_binary.E is None
         self.assertIsNone(row["earlier_callbacks_context"])
         self.assertFalse(row["transcript_identity_verified"])
         self.assertEqual(row["context_state"], "not_returned")
+        self.assertIsNone(row["target_attempted"])
+        self.assertIsNone(row["target_dispatched"])
 
     def test_not_dispatched_callback_is_not_reported_as_stopped_in(self) -> None:
         result = survey.target_not_dispatched_fields(
