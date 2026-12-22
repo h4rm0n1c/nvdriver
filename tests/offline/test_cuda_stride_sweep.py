@@ -336,7 +336,9 @@ class StrideSweepTests(unittest.TestCase):
     def test_pattern_matrix_counts(self):
         cases = ((2 << 30, 2 * MIB, 0, 0), (2 << 30, 2 * MIB, self.M2000M_VA, 0),
                  (64 * MIB, 64 << 10, 0x7f0000f000, 0), (64 * MIB, 64 << 10, 0x7f0000f000 + 256, 0),
-                 (2 << 30, 2 * MIB, self.M2000M_VA, MIB), (64 * MIB, 64 << 10, 0x1000, 4))
+                 (2 << 30, 2 * MIB, self.M2000M_VA, MIB), (64 * MIB, 64 << 10, 0x1000, 4),
+                 # The last window of this allocation ends past the 64-bit range.
+                 (8 << 10, 4 << 10, 2**64 - (16 << 10), 2 << 10), (8 << 10, 4 << 10, 2**64 - (12 << 10) - 4, 2 << 10))
         for span, group, va, offset in cases:
             with self.subTest(span=span, group=group, va=hex(va), offset=offset):
                 rows = self.pattern_matrix("--pattern-span", str(span), "--pattern-group", str(group),
@@ -346,7 +348,7 @@ class StrideSweepTests(unittest.TestCase):
                     self.assertEqual(int(row["va"], 16), va)
                     for key, value in self.reference_counts(name, va, span, group, offset).items():
                         self.assertEqual(int(row[key]), value, (name, key))
-                    if offset == 0:
+                    if offset == 0 and span // group == 1024:
                         counts = tuple(int(row[k]) for k in ("addresses", "groups_aligned", "windows_unaligned"))
                         self.assertEqual(counts, self.PATTERN_COUNTS[name], name)
         # The defaults are S = 2 GiB and G = 2 MiB; at the M2000M VA P2 has 1,024 addresses in 512
@@ -374,6 +376,9 @@ class StrideSweepTests(unittest.TestCase):
                ["--address-pattern", "P1", "--pattern-va", "0x1000"],
                ["--address-pattern", "P1", "--pattern-va", "0x1002", "--print-matrix"],
                ["--address-pattern", "P1", "--pattern-va", "-1", "--print-matrix"],
+               # S + G bytes from this address pass the end of the 64-bit range.
+               ["--address-pattern", "P4", "--pattern-span", "8K", "--pattern-group", "4K", "--pattern-offset", "2K",
+                "--pattern-va", "0xffffffffffffe000", "--print-matrix"],
                ["--address-pattern", "P1", "--launch-counts", "1"],
                ["--pattern-span", "64M"], ["--pattern-group", "64K", "--print-matrix"])
         for args in bad:
@@ -488,6 +493,17 @@ class StrideSweepTests(unittest.TestCase):
                                   env={"FAKE_VIRTUAL_MS_STEP": "60"})
         self.assertEqual(done.returncode, 3, done.stderr)
         self.assertEqual([line for line in trace if line.startswith("mem_alloc")], ["mem_alloc 32768 0"])
+
+    def test_address_pattern_fill_that_ends_past_the_deadline_uploads_no_table(self):
+        args = ("--address-pattern", "P1", *self.SMALL_PATTERNS, "--reps", "1", "--max-seconds", "0.5")
+        copies = lambda trace: sum(line.startswith("copy_to_device") for line in trace)
+        done, trace = self.traced(*args, env={"FAKE_VIRTUAL_MS_STEP": "0"})
+        self.assertEqual((done.returncode, copies(trace)), (0, 1), done.stderr)
+        done, trace = self.traced(*args, env={"FAKE_VIRTUAL_MS_STEP": "1", "FAKE_VIRTUAL_FILL_MS": "1000"})
+        self.assertEqual((done.returncode, copies(trace)), (3, 0), done.stderr)
+        header, rows = self.parse(done.stdout)
+        self.assertEqual((header["complete"], rows), ("0", []))
+        self.assertIn("pattern allocation", done.stdout)                # the fill was started
 
     def test_one_allocation_and_one_context_serve_the_whole_sweep(self):
         done = self.run_tool("--max-span", "16M", "--loads", "65536", "--no-legacy")

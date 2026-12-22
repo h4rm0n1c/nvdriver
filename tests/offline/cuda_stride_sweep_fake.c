@@ -17,9 +17,9 @@
  * loads this library with LD_PRELOAD as well, so the tool's clock_gettime is the one below.
  * Time then moves only in two ways: 1 microsecond per clock read, and n times the step, in
  * milliseconds, for sweep_read launch number n (from 1). FAKE_VIRTUAL_SYNC_MS adds that many
- * milliseconds to every cuCtxSynchronize, and FAKE_VIRTUAL_ALLOC_MS to every cuMemAlloc of
- * 1 MiB or more. Nothing sleeps, so scheduling cannot change what
- * the tool measures or when its deadline passes. */
+ * milliseconds to every cuCtxSynchronize, FAKE_VIRTUAL_FILL_MS to every sweep_fill launch, and
+ * FAKE_VIRTUAL_ALLOC_MS to every cuMemAlloc of 1 MiB or more. Nothing sleeps, so scheduling
+ * cannot change what the tool measures or when its deadline passes. */
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -139,7 +139,10 @@ int cuMemFree_v2(uint64_t pointer) {
     return trace("mem_free", 0, getenv("FAKE_FAIL_FREE") ? 1 : 0);
 }
 int cuMemcpyDtoH_v2(void *host, uint64_t device, size_t bytes) { memcpy(host, (void *)(uintptr_t)device, bytes); return 0; }
-int cuMemcpyHtoD_v2(uint64_t device, const void *host, size_t bytes) { memcpy((void *)(uintptr_t)device, host, bytes); return 0; }
+int cuMemcpyHtoD_v2(uint64_t device, const void *host, size_t bytes) {
+    memcpy((void *)(uintptr_t)device, host, bytes);
+    return trace("copy_to_device", bytes, 0);
+}
 
 /* The module must be the tool's PTX, retargeted to this device (sm_70 stays for Volta and up). */
 int cuModuleLoadData(void **module, const void *image) {
@@ -181,6 +184,7 @@ int cuLaunchKernel(void *function, unsigned gx, unsigned gy, unsigned gz, unsign
         long corrupt = env_long("FAKE_CORRUPT_WORD", -1);
         if (corrupt >= 0 && (unsigned long)corrupt < count)
             words[corrupt] ^= 1;
+        virtual_ns += env_long("FAKE_VIRTUAL_FILL_MS", 0) * 1000000ll;
     } else if (!strcmp(name, "sweep_read") || !strcmp(name, "pattern_read")) {
         /* pattern_read: (words, table, loads, slot_mask, out); the word index comes from the table. */
         int pattern = !strcmp(name, "pattern_read");

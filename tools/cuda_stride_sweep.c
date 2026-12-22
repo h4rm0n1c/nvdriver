@@ -686,7 +686,7 @@ static void count_pattern(const uint32_t *words, unsigned count, uint64_t va, ui
         c->lines += !i || at / 128 != last / 128;
         c->pages_4k += !i || (at >> 12) != (last >> 12);
         c->pages_128k += !i || (at >> 17) != (last >> 17);
-        if (!i || at >= window + group) {
+        if (!i || at - window >= group) {
             window = at / page * page;
             c->windows++;
         }
@@ -798,6 +798,10 @@ static double run_patterns(CUfunction fill, CUfunction read, CUdeviceptr out, co
         CU(cu.ctx_sync());
     }
     for (unsigned c = 0; c < o->pattern_n && !result; c++) {
+        if (past_deadline()) {      /* also after the fill: no table upload starts late */
+            result = STOPPED;
+            break;
+        }
         struct pattern_cell cell = {o, o->patterns[c], words, {0}};
         unsigned count = pattern_words(cell.id, o, words, words_of);
         count_pattern(words_of, count, words, o->pattern_group, &cell.counts);
@@ -1091,10 +1095,11 @@ int main(int argc, char **argv) {
     if (o.pattern_n && (o.launch_count_n || o.pattern_span > MAX_SPAN || o.pattern_group < 4096 ||
                         o.pattern_group > o.pattern_span / 2 || o.pattern_span / o.pattern_group > MAX_PATTERN_GROUPS ||
                         o.pattern_offset % 4 || o.pattern_offset > o.pattern_group / 2 ||
-                        (o.has_pattern_va && (!o.print_matrix || o.pattern_va % 4)))) {
+                        (o.has_pattern_va && (!o.print_matrix || o.pattern_va % 4 ||
+                                              o.pattern_va > UINT64_MAX - pattern_bytes(&o))))) {
         fprintf(stderr, "error: address-pattern mode needs a group from 4K to span/2, at most %d groups, an offset\n"
-                "of at most group/2 in steps of 4, no --launch-counts, and --pattern-va (a multiple of 4)\n"
-                "only with --print-matrix\n", MAX_PATTERN_GROUPS);
+                "of at most group/2 in steps of 4, no --launch-counts, and --pattern-va (a multiple of 4,\n"
+                "with the allocation inside 64 bits) only with --print-matrix\n", MAX_PATTERN_GROUPS);
         return 2;
     }
     if (o.pattern_n && o.print_matrix) {
