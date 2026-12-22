@@ -3361,7 +3361,8 @@ unsafe fn populate_live_inforom(
 }
 
 /// Locates and mounts the VBIOS RI block filesystem for Pascal. The
-/// P100 15f8 board keeps its existing magic scan because its VBIOS has no RI record.
+/// P100 PCIe 16 GB (15f8) also has an `RI` record, and on two boards it gives the offset and size
+/// that the magic scan finds (#1454). It keeps the scan because the `RI` path has no run on that board.
 ///
 /// Stock's gates (`inforom_locate::Gates`): `gpu+0x898` is evaluated from `NV_PMC_BOOT_1`.
 /// Stock GP102..GP108 and GM10x..GV100 child tables contain Pmgr (`0x894574`,
@@ -4569,7 +4570,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         if !nv_rs_core::gpu::inforom_locate::gpu_lost(now, probe_boot0))
                 },
                 |ir| {
-                    // This Dell VBIOS has no RI record, so retain the established P100 scan.
+                    // The scan finds the area that the board's `RI` record locates (#1454); the `RI`
+                    // path has no run on this board, so the established P100 scan stays.
                     let inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
                     nv_rs_core::gpu::gp100_inforom::read_into(inforom_rd, ir)
                 },
