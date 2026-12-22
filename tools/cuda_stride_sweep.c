@@ -1096,7 +1096,7 @@ int main(int argc, char **argv) {
                         o.pattern_group > o.pattern_span / 2 || o.pattern_span / o.pattern_group > MAX_PATTERN_GROUPS ||
                         o.pattern_offset % 4 || o.pattern_offset > o.pattern_group / 2 ||
                         (o.has_pattern_va && (!o.print_matrix || o.pattern_va % 4 ||
-                                              o.pattern_va > UINT64_MAX - pattern_bytes(&o))))) {
+                                              o.pattern_va > UINT64_MAX - (pattern_bytes(&o) - 1))))) {
         fprintf(stderr, "error: address-pattern mode needs a group from 4K to span/2, at most %d groups, an offset\n"
                 "of at most group/2 in steps of 4, no --launch-counts, and --pattern-va (a multiple of 4,\n"
                 "with the allocation inside 64 bits) only with --print-matrix\n", MAX_PATTERN_GROUPS);

@@ -337,8 +337,8 @@ class StrideSweepTests(unittest.TestCase):
         cases = ((2 << 30, 2 * MIB, 0, 0), (2 << 30, 2 * MIB, self.M2000M_VA, 0),
                  (64 * MIB, 64 << 10, 0x7f0000f000, 0), (64 * MIB, 64 << 10, 0x7f0000f000 + 256, 0),
                  (2 << 30, 2 * MIB, self.M2000M_VA, MIB), (64 * MIB, 64 << 10, 0x1000, 4),
-                 # The last window of this allocation ends past the 64-bit range.
-                 (8 << 10, 4 << 10, 2**64 - (16 << 10), 2 << 10), (8 << 10, 4 << 10, 2**64 - (12 << 10) - 4, 2 << 10))
+                 # The last window ends past the 64-bit range; the second allocation ends at its last byte.
+                 (8 << 10, 4 << 10, 2**64 - (16 << 10), 2 << 10), (8 << 10, 4 << 10, 2**64 - (12 << 10), 2 << 10))
         for span, group, va, offset in cases:
             with self.subTest(span=span, group=group, va=hex(va), offset=offset):
                 rows = self.pattern_matrix("--pattern-span", str(span), "--pattern-group", str(group),
@@ -379,6 +379,8 @@ class StrideSweepTests(unittest.TestCase):
                # S + G bytes from this address pass the end of the 64-bit range.
                ["--address-pattern", "P4", "--pattern-span", "8K", "--pattern-group", "4K", "--pattern-offset", "2K",
                 "--pattern-va", "0xffffffffffffe000", "--print-matrix"],
+               ["--address-pattern", "P1", "--pattern-span", "8K", "--pattern-group", "4K",
+                "--pattern-va", "0xffffffffffffd004", "--print-matrix"],
                ["--address-pattern", "P1", "--launch-counts", "1"],
                ["--pattern-span", "64M"], ["--pattern-group", "64K", "--print-matrix"])
         for args in bad:
