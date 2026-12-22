@@ -308,13 +308,15 @@ fn exercise_image_chain(img: &[u8]) -> (ChainReach, Option<Remap>) {
     .unwrap_or(0);
     // The ACPI reader's flags: 0x4 stops after the first image.
     let _ = rom_validate::validate(rom, packed_pci, 0x27, false, [0; 0x58]);
-    // The PROM reader's flags: every image up to the last one.
-    reach.valid = rom_validate::validate(rom, packed_pci, 0x21, false, [0; 0x58])
+    // The PROM reader's flags: up to the last image, or to an EFI image, where it stops.
+    let accepted = rom_validate::validate(rom, packed_pci, 0x21, false, [0; 0x58])
         .is_ok_and(|v| v.status == NvStatus::OK);
     // Seven images, as the driver's capture.
     let Ok(list) = rom_descriptors::parse_owned_gv100::<7>(rom) else {
         return (reach, None);
     };
+    // The list goes past an EFI image, so only both together cover the whole chain.
+    reach.valid = accepted;
     let images = list.entries();
     reach.images = images.len();
     let (expansion, base) = gr_level::vbios_expansion(
@@ -324,6 +326,13 @@ fn exercise_image_chain(img: &[u8]) -> (ChainReach, Option<Remap>) {
     );
     reach.pmu_groups = exercise_pmu_tables(rom, (base, expansion));
     (reach, Some((base, expansion)))
+}
+
+/// `exercise_pmu_tables` on a file that can have a prefix: the remap is relative to the image.
+fn exercise_pmu_tables_of_file(file: &[u8], remap: Remap) -> usize {
+    let mut owned = file.to_vec();
+    nv_rs_core::gpu::rom_descriptors::normalize_prefix(&mut owned)
+        .map_or(0, |n| exercise_pmu_tables(&owned[..n.bytes], remap))
 }
 
 /// Builds every GV100 PMU table group and returns how many were accepted. The driver does this on
@@ -439,7 +448,11 @@ fn mutate_region(
         (m.len(), m[lo..hi].to_vec())
     };
     let unchanged = ident(img);
-    let (_, remap) = exercise_image_chain(img);
+    let (reach, remap) = exercise_image_chain(img);
+    if let Some(remap) = remap {
+        // The mutants reach the PMU readers with the same layout as the unchanged image.
+        assert_eq!(exercise_pmu_tables_of_file(img, remap), reach.pmu_groups);
+    }
     // Structure fields that get boundary values: the BIT version, sizes and count and each token's
     // version, size and pointer; or the first 0x80 bytes of the DCB (header and first entries).
     let mut fields: Vec<usize> = if bit_region {
@@ -488,7 +501,7 @@ fn mutate_region(
             if m.len() != img.len() {
                 exercise_image_chain(&m);
             } else if let Some(remap) = remap {
-                exercise_pmu_tables(&m, remap);
+                exercise_pmu_tables_of_file(&m, remap);
             }
         };
         if catch_unwind(AssertUnwindSafe(run)).is_err() {
@@ -599,6 +612,15 @@ fn harness_reaches_the_image_chain_parsers() {
     chain.extend_from_slice(&img);
     assert!(exercise_image_chain(&chain).0.valid);
     chain[0x440] = 0;
+    assert_eq!(exercise_image_chain(&chain).0, ChainReach::default());
+    // The same with an EFI image between them, where `validate` stops and accepts.
+    chain[0x440] = b'P';
+    chain[0x454] = 3;
+    chain[0x455] = 0;
+    chain.extend_from_slice(&img);
+    let (reach, _) = exercise_image_chain(&chain);
+    assert_eq!((reach.valid, reach.images), (true, 3));
+    chain[0x840] = 0;
     assert_eq!(exercise_image_chain(&chain).0, ChainReach::default());
     img[0x3ff] = img[0x3ff].wrapping_add(img[0x40]); // keep the image checksum
     img[0x40] = 0;
