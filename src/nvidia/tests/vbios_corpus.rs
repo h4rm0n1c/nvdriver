@@ -306,7 +306,10 @@ fn exercise_image_chain(img: &[u8]) -> (ChainReach, Option<Remap>) {
         Some(u32::from_le_bytes(rom.get(at..at + 4)?.try_into().ok()?))
     })()
     .unwrap_or(0);
-    reach.valid = rom_validate::validate(rom, packed_pci, 0x27, false, [0; 0x58])
+    // The ACPI reader's flags: 0x4 stops after the first image.
+    let _ = rom_validate::validate(rom, packed_pci, 0x27, false, [0; 0x58]);
+    // The PROM reader's flags: every image up to the last one.
+    reach.valid = rom_validate::validate(rom, packed_pci, 0x21, false, [0; 0x58])
         .is_ok_and(|v| v.status == NvStatus::OK);
     // Seven images, as the driver's capture.
     let Ok(list) = rom_descriptors::parse_owned_gv100::<7>(rom) else {
@@ -589,6 +592,14 @@ fn harness_reaches_the_image_chain_parsers() {
     assert_eq!((reach.valid, reach.images), (true, 1));
     let d = describe(&img);
     assert!(d.contains("\"chain\":{\"valid\":true,\"images\":1,"), "{d}");
+    // A good first image does not make the chain valid when the second one has no PCIR header.
+    let mut chain = img.clone();
+    chain[0x55] = 0; // not the last image
+    chain[0x3ff] = chain[0x3ff].wrapping_add(0x80); // keep the image checksum
+    chain.extend_from_slice(&img);
+    assert!(exercise_image_chain(&chain).0.valid);
+    chain[0x440] = 0;
+    assert_eq!(exercise_image_chain(&chain).0, ChainReach::default());
     img[0x3ff] = img[0x3ff].wrapping_add(img[0x40]); // keep the image checksum
     img[0x40] = 0;
     assert_eq!(exercise_image_chain(&img).0, ChainReach::default());
