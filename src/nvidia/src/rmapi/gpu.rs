@@ -2491,6 +2491,9 @@ pub struct FbTopology {
     pub ram_type: u32,
     pub fbp_count: u32,
     pub fbp_mask: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_PARTITION_MASK` (`0x14`), the present-FBPA mask.
+    /// `NV2080_CTRL_FB_INFO_INDEX_PARTITION_COUNT` (`0x4`) is its popcount.
+    pub partition_mask: u32,
     pub ltc_count: u32,
     pub ltc_mask: u32,
     pub lts_count: u32,
@@ -2512,6 +2515,11 @@ pub struct FbGeometry {
     pub fbp_count: u32,
     /// `NV2080_CTRL_FB_INFO_INDEX_FBP_MASK` (`0x1a`).
     pub fbp_mask: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_PARTITION_MASK` (`0x14`), the present-FBPA mask: what
+    /// `_nv030402rm` returns, the complement of fuse `0xff000033` masked to
+    /// `NV_PTOP_SCAL_NUM_FBPAS` bits. `NV2080_CTRL_FB_INFO_INDEX_PARTITION_COUNT`
+    /// (`0x4`) is its popcount (`_nv045244rm`).
+    pub partition_mask: u32,
     /// `NV2080_CTRL_FB_INFO_INDEX_L2CACHE_SIZE` (`0x1b`), in bytes.
     pub l2_cache_bytes: u32,
     /// `NV2080_CTRL_FB_INFO_INDEX_LTC_COUNT` (`0x22`).
@@ -2543,6 +2551,7 @@ impl FbGeometry {
             ram_type: 0x0f,
             fbp_count: 8,
             fbp_mask: 0xff,
+            partition_mask: 0xffff,
             l2_cache_bytes: 0x60_0000,
             ltc_count: 0x10,
             lts_count: 0x40,
@@ -2665,6 +2674,7 @@ impl FbGeometry {
             ram_type,
             fbp_count,
             fbp_mask,
+            partition_mask: fbio_mask,
             l2_cache_bytes,
             ltc_count,
             lts_count,
@@ -2819,9 +2829,21 @@ pub struct GpuFacts {
     /// active Fan Cooler (`type == 1 || type == 2`); `Some(false)` suppresses PWM polling on
     /// passive/headless cards so `0x2080852e`/`0x2080852f` report no cooler (`Fan Speed : N/A`).
     pub vbios_fan_cooler_built: Option<bool>,
-    /// Live shared thermal fan PWM duty (`NV_THERM_PWM0`/`PWM1` `0x200d8`/`0x200dc`)
+    /// Primary active cooler PWM polarity from VBIOS DCB 4.1 GPIO (`true` = active-low).
+    pub vbios_fan_pwm_inverted: bool,
+    /// Live fan PWM duty (`NV_PGC6_SCI_FAN` / PMU `FAN_COOLER` / `NV_THERM_PWM0`/`PWM1`)
     /// encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
     pub live_fan_pwm_fxp16: Option<u32>,
+    /// Active GV100 cooler slot and host type, retained across transient PMU `GET_STATUS`
+    /// fallbacks (`None` on legacy Maxwell/Pascal BAR0 path).
+    pub live_fan_cooler_identity: Option<crate::gpu::fan_cooler::LiveFanCoolerIdentity>,
+    /// Live PMU `FAN_COOLER` `GET_STATUS` extended fields (`rpmCurr`, `pwmRequested`,
+    /// `bMaxFanActive`, type-2 tach-corr `pwmActual`/`rpmTarget`/`rpmLast`, and bounds);
+    /// `None` on legacy Maxwell/Pascal BAR0 `THERM_PWM` readout.
+    pub live_fan_pmu_status: Option<crate::gpu::fan_cooler::LivePmuFanStatus>,
+    /// Non-zero activation generation binding this GPU's RM fan fields to its active runtime
+    /// publication slot (`0` when stopped/retired so stale samples are never applied).
+    pub live_fan_gen: u32,
     /// Live BAR0 GV100 FBPA DRAM ECC counters refreshed at 1 Hz (volatile deltas since
     /// module load, baselined on first snapshot so sticky hardware latches clear on reload).
     pub live_ecc_dram_sbe: u64,
@@ -3151,7 +3173,11 @@ impl GpuFacts {
             vbios_volt3x_built: None,
             volt_legacy_block: None,
             vbios_fan_cooler_built: None,
+            vbios_fan_pwm_inverted: false,
             live_fan_pwm_fxp16: None,
+            live_fan_cooler_identity: None,
+            live_fan_pmu_status: None,
+            live_fan_gen: 0,
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
             live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],
@@ -4239,7 +4265,11 @@ fn fb_info_index_val(
 ) -> Result<u32, NvStatus> {
     let val = match idx {
         0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
-        0x4 | 0x19 => match topology {
+        0x4 => match topology {
+            Some(t) => t.partition_mask.count_ones(),
+            None => return Err(status::NOT_SUPPORTED),
+        },
+        0x19 => match topology {
             Some(t) => t.fbp_count,
             None => return Err(status::NOT_SUPPORTED),
         },
@@ -4264,7 +4294,18 @@ fn fb_info_index_val(
         0x11 => heap_base_kib,
         0x12 => largest_free_kib,
         0x13 => largest_base_kib,
-        0x14 | 0x1a => match topology {
+        0x14 => match topology {
+            Some(t) => t.partition_mask,
+            None => return Err(status::NOT_SUPPORTED),
+        },
+        // PARTITION_MASK_1, the high 32 bits of the same FBPA mask: no chip has more than
+        // 32 FBPAs, so stock answers 0 wherever 0x14 is answered. LTC_MASK_1 (0x38) is the
+        // high half of LTC_MASK (0x2b) in the same way.
+        0x37 | 0x38 => match topology {
+            Some(_) => 0,
+            None => return Err(status::NOT_SUPPORTED),
+        },
+        0x1a => match topology {
             Some(t) => t.fbp_mask,
             None => return Err(status::NOT_SUPPORTED),
         },
@@ -4328,6 +4369,7 @@ fn fb_topology_from_geometry(geo: FbGeometry) -> FbTopology {
         ram_type: geo.ram_type,
         fbp_count: geo.fbp_count,
         fbp_mask: geo.fbp_mask,
+        partition_mask: geo.partition_mask,
         ltc_count: geo.ltc_count,
         ltc_mask,
         lts_count: geo.lts_count,
@@ -14080,13 +14122,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_system_execute_v2(gpu.temp_celsius, params)
             }
             // 0x2080852e `_nv057638rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_INFO (528 B R580 / 1432 B R620).
-            ctrl_ext4::CMD_THERM_852E => {
-                crate::rmapi::nvml_ctrl::fan_cooler_get_info(gpu.live_fan_pwm_fxp16, params)
-            }
+            ctrl_ext4::CMD_THERM_852E => crate::rmapi::nvml_ctrl::fan_cooler_get_info_with_pmu(
+                gpu.live_fan_pwm_fxp16,
+                gpu.live_fan_cooler_identity,
+                gpu.live_fan_pmu_status,
+                params,
+            ),
             // 0x2080852f `_nv057639rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS (776 B R580 / 844 B R620).
-            ctrl_ext2::CMD_THERM_852F => {
-                crate::rmapi::nvml_ctrl::fan_cooler_get_status(gpu.live_fan_pwm_fxp16, params)
-            }
+            ctrl_ext2::CMD_THERM_852F => crate::rmapi::nvml_ctrl::fan_cooler_get_status_with_pmu(
+                gpu.live_fan_pwm_fxp16,
+                gpu.live_fan_cooler_identity,
+                gpu.live_fan_pmu_status,
+                params,
+            ),
             ctrl_ext7::CMD_DEV_1104 | CMD_GR_INFO if gpu.is_gv100() => {
                 let Some(entries) = gr_info_list(params, self.nested) else {
                     return status::INVALID_ARGUMENT;
@@ -14781,6 +14829,30 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
             // `_nv058703rm` (`0x208001e4`, 1 byte): returns NOT_SUPPORTED unconditionally.
             CMD_GPU_UNSUPPORTED_01E4 => status::NOT_SUPPORTED,
+            // `_nv058661rm` (`0x20800403`, 8 bytes, u64 time_nsec @ +0):
+            // `subdeviceCtrlCmdTimerGetTime_IMPL` -> `tmrGetCurrentTime` -> `tmrGetTimeEx_GM107`
+            // (`_nv059597rm`): TIME_1, a stable TIME_0, TIME_1 again; PTIMER counts nanoseconds.
+            // Stock CPU-RM runs it on the host even on a GSP system (flags 0x10118 have no
+            // ROUTE_TO_PHYSICAL), so the live PTIMER is the answer, read per call.
+            // Any length but 8 is INVALID_ARGUMENT, as in `_rmapiRmControl`.
+            ctrl_ext7::CMD_SUBDEV_0403 => {
+                if params.len() != 8 {
+                    return status::INVALID_ARGUMENT;
+                }
+                match self.engine.read_ptimer_checked(entry.gpu_id) {
+                    Ok(time) => {
+                        put(params, 0, time as u32);
+                        put(params, 4, (time >> 32) as u32);
+                        status::OK
+                    }
+                    Err(st) => {
+                        // stock divergence SD-71: stock answers OK with ~0 or 0 here.
+                        put(params, 0, u32::MAX);
+                        put(params, 4, u32::MAX);
+                        st
+                    }
+                }
+            }
             // `_nv057440rm` (`0x20801817`, 12 bytes): `params[0] = *(bif+0x965)` (0), `params[1] = *(chipset+0x65)` (0).
             CMD_BUS_GET_BIF_CHIPSET_FLAGS => {
                 if params.len() < 2 {
