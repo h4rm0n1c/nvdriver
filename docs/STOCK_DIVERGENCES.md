@@ -236,17 +236,34 @@ a new entry starts at SD-26.
 
 ## Timer
 
-### SD-66: a GPU time that cannot be read is an error, not OK
+### SD-71: a GPU time that cannot be read is an error, not OK
 
 - **Stock:** `subdeviceCtrlCmdTimerGetTime_IMPL` (580.178.04 `subdevice_ctrl_timer_kernel.c`, `0x20800403`) ignores the
   status of `tmrGetCurrentTime` and returns OK. The time is then ~0 for a lost GPU or a GPU in reset. When TIME_0 has
   bad low bits three times, `tmrGetTimeEx_GM107` starts PTIMER again and the time is 0.
 - **nvdriver:** the control returns `GPU_IS_LOST` for a failed read, and `INVALID_STATE` for bad TIME_0 bits or a high
-  word that does not settle in eight tries. The time is ~0. PTIMER is not started again.
+  word that does not settle in eight tries. A pre-GSP GPU without an active engine has no PTIMER access and gets
+  `NOT_SUPPORTED`. The time is ~0 in each case. PTIMER is not started again.
 - **Why:** a caller cannot tell ~0 or 0 with OK from a time.
 - **Stock's likely reason:** guess: the wrapper has always returned OK, and its callers do not check the time.
-- **Suspect it when:** a program that asks for the GPU time gets RM status `0xf` or `0x40`.
+- **Suspect it when:** a program that asks for the GPU time gets RM status `0xf` or `0x40`, or `0x56` on a pre-GSP GPU
+  that is not active.
 - **Code:** `src/nvidia/src/rmapi/providers/tmr.rs`, `src/nvidia/src/rmapi/gpu.rs`, `src/nvidia/kernel/gsp_route.rs`.
+- **Status:** open.
+
+### SD-72: TIMER_SCHEDULE is refused
+
+- **Stock:** `subdeviceCtrlCmdTimerSchedule_IMPL` (580.178.04 `subdevice_ctrl_timer_kernel.c`, `0x20800401`) runs in
+  CPU-RM, also on a GSP GPU (flags `0x8`, no `ROUTE_TO_PHYSICAL`). It starts an OS timer that calls the client's
+  `NV2080_NOTIFIERS_TIMER` event one time. Without a kernel callback event on the subdevice, or when a timer is already
+  scheduled, it returns `INVALID_STATE`.
+- **nvdriver:** the control returns `NOT_SUPPORTED` and does not change the parameters. A GSP GPU does not send it to
+  GSP-RM.
+- **Why:** nvdriver has no timer that notifies this event. An OK would report a callback that never comes.
+- **Stock's likely reason:** none needed; stock implements the control.
+- **Suspect it when:** a kernel client that schedules a subdevice timer gets RM status `0x56`, or waits for a
+  `NV2080_NOTIFIERS_TIMER` event.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`0x2080_0401`), `src/nvidia/src/rmapi/ctrl_ext7.rs` (`CMD_SUBDEV_0401`).
 - **Status:** open.
 
 ## DisplayPort link training

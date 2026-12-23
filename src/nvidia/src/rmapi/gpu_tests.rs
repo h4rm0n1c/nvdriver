@@ -3823,6 +3823,31 @@ fn timer_get_time_returns_the_live_ptimer_time() {
     );
     assert_eq!(word(&offset, 0), 0x9000);
 
+    // Any length but 8 is INVALID_ARGUMENT before the copy and before the handler, as
+    // `_rmapiRmControl` answers: no PTIMER read (a read would give `ptimer_error`), no write.
+    engine.ptimer_error = Some(crate::gpu::stage::GPU_IS_LOST);
+    for len in [0usize, 1, 4, 7, 9, 12, 16, 24] {
+        let mut wrong = [0xa5u8; 24];
+        assert_eq!(
+            get_time(&mut node, &mut engine, &mut wrong[..len]),
+            status::INVALID_ARGUMENT.0,
+            "{len} bytes"
+        );
+        assert_eq!(wrong, [0xa5u8; 24], "{len} bytes");
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&owner.to_le_bytes());
+        top[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        top[8..12].copy_from_slice(&0x2080_0403u32.to_le_bytes());
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+        assert!(
+            matches!(node.prepare(&call, &mut top), Step::Finish(0)),
+            "{len} bytes"
+        );
+        assert_eq!(word(&top, 28), status::INVALID_ARGUMENT.0, "{len} bytes");
+    }
+    engine.ptimer_error = None;
+
     // A failed PTIMER read is not an OK: the status comes back and the time is ~0 (stock's
     // tmrGetCurrentTimeEx sets *pTime = ~0 before it fails).
     engine.ptimer_error = Some(crate::gpu::stage::GPU_IS_LOST);
