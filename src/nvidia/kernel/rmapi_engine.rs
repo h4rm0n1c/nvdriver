@@ -1055,7 +1055,7 @@ const RUNLIST_BASE_REG: u64 = 0x2270;
 const RUNLIST_SUBMIT_REG: u64 = 0x2274;
 const SCHED_DISABLE_REG: u64 = 0x2630;
 const TSG_PREEMPT_REG: u64 = 0x2634;
-/// Default GV100 group preempt limit (stock divergence SD-92). Not stock's 4 s (OBJGPU+0x1e0c):
+/// Default GV100 group preempt limit (stock divergence SD-96). Not stock's 4 s (OBJGPU+0x1e0c):
 /// stock services the pending interrupts in every iteration of its wait (`_nv028339rm` ->
 /// `_nv037739rm`). This wait only reads, and its RM node lock holds off the fault and RC workers, so
 /// a hung group must reach the caller's recovery soon. A teardown waits once or more per channel;

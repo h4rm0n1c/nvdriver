@@ -289,7 +289,7 @@ a new entry starts at SD-26.
 
 ## Channel preemption
 
-### SD-92: a GV100 group preempt waits 100 ms by default, not 4 s
+### SD-96: a GV100 group preempt waits 100 ms by default, not 4 s
 
 - **Stock**: `_nv028339rm` waits for the group to leave its engines for up to 4 s (`OBJGPU+0x1e0c`). In each iteration
   it services the pending interrupts (`_nv037739rm`).
