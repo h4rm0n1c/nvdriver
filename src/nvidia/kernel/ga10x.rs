@@ -5806,6 +5806,11 @@ impl Ga10xGpu {
             self.rusd_linked = false;
             rusd_session_end(self.gpu_id);
         }
+        // before anything below takes memory or services from them; the error first, so that it is there when a
+        // program can see its channel end (stock divergence SD-48: stock saves the state for a system sleep)
+        // SAFETY: a teardown runs under `nv_rs_rmapi_node_lock`, without a reference to the node
+        unsafe { crate::rmapi_node::fail_user_channels_locked(self) };
+        crate::gsp_route::free_firmware_clients(self);
         // GSP-RM teardown (`gsp.fini()`) tears down the entire internal client; reset only local
         // tracking state here to avoid adding a blocking synchronous `rm_free` wait on suspend.
         self.hwmon_i2c_handle = 0;

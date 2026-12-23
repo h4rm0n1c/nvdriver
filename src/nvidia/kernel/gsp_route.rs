@@ -1699,6 +1699,74 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
         None => unsafe { crate::rmapi_node::on_gsp_gpu_teardown(gpu) },
     }
 }
+/// Before a teardown that frees the programs' channels: each gets an error, or the program would wait for ever, or
+/// take what it reads for the result of work that was cut off. `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL`, the code
+/// GSP-RM 580.178.04 writes itself for a channel it removes with work on it. The display module's channels are left
+/// out, as stock's `bSkipKernelChannels`: it hears of the suspend on its own. Without `classes` (the RM API node is
+/// gone) only the listeners are not woken; the errors are written all the same.
+pub(crate) fn fail_user_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &mut Ga10xGpu,
+    classes: Option<&nv_rs_core::rmapi::gpu::GpuClasses<N, A>>,
+) {
+    let gpu = g.gpu_id;
+    let (told, failed, unwoken) = objs::rc_all_channels(
+        g,
+        nv_rs_core::gpu::gsp_xid::XID_PREEMPTIVE_REMOVAL,
+        |client| find_root(gpu, client).is_some_and(|r| r.owner == KERNEL_MODESET_OWNER),
+        |g, client, ctxdma, id| {
+            classes.map_or(0, |c| notify_error_notifier_listeners(g, gpu, c, client, ctxdma, id))
+        },
+        |g, client, channel| {
+            classes.map_or(0, |c| notify_object_events(g, gpu, c, client, channel, 0, (0, 0)))
+        },
+    );
+    if told != 0 {
+        crate::ga10x_gsp::note(
+            g.pci,
+            b"teardown: user channels ended with an error (count)\0",
+            u64::from(told),
+            0,
+            0,
+            0,
+        );
+    }
+    if failed != 0 || unwoken != 0 {
+        crate::ga10x_gsp::error(
+            g.pci,
+            b"teardown: programs may miss the loss of their channels (without an error in the notifier, not woken)\0",
+            u64::from(failed),
+            u64::from(unwoken),
+            0,
+            0,
+        );
+    }
+}
+
+/// Frees every client that GSP-RM still has on this GPU, for a teardown with open files (system sleep, AER, removal).
+/// `UNLOADING_GUEST_DRIVER` with `bInPMTransition` 0 is stock's unload after its last client went; with a client left
+/// GSP-RM 580.178.04 does not answer it, and its channels would run on in memory the teardown has released. The mirrors
+/// stay for [`forget_gpu`]. A refused free is passed over; an RPC error ends the walk, and so does a GPU that is gone.
+#[inline(never)]
+pub(crate) fn free_firmware_clients(g: &mut Ga10xGpu) {
+    let gpu = g.gpu_id;
+    for root in active_roots().iter().filter(|r| r.used && r.gpu == gpu) {
+        if g.mem.regs.rd(0) == u32::MAX {
+            return;
+        }
+        let r = g.rm_free(root.client, 0, root.client);
+        trace(
+            b"teardown: free client (client, gpu, status)\0",
+            root.client,
+            root.gpu,
+            err(r),
+            0,
+        );
+        if r.is_err() {
+            return;
+        }
+    }
+}
+
 #[inline(never)]
 fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
     if let Some(root) = find_root(g.gpu_id, client) {
@@ -14995,6 +15063,52 @@ mod tests {
         drop_client(gpu, client);
         drop_client(gpu, other_client);
         drop_client(other_gpu, client);
+    }
+
+    #[test]
+    fn teardown_frees_every_client_of_its_gpu_until_an_rpc_error() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
+        let gpu = 0xd1d0;
+        let clients = [0xc1d0_0031, 0xc1d0_0032, 0xc1d0_0033];
+        let refused = {
+            let mut b = [0u8; 16];
+            wr(&mut b, 12, nv_rs_core::rmapi::status::BUSY_RETRY.0);
+            b
+        };
+        // SAFETY: a fixture switch; the kernel-unit tests run on one thread
+        unsafe { fixture_gsp_regs(true) };
+        // the first free is refused, the second gets a reply too short to be one
+        let replies: [(u32, &[u8]); 2] = [(fw::function::FREE, &refused), (fw::function::FREE, &[])];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let other = (gpu + 1, 0xc1d0_0030);
+                for (gpu, client) in [other].into_iter().chain(clients.map(|c| (gpu, c))) {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner: 1,
+                        client,
+                        object: client,
+                        class: CLASS_ROOT,
+                        ..EMPTY
+                    }));
+                }
+                free_firmware_clients(ga10x::get(gpu).unwrap());
+                for client in clients {
+                    assert!(find_root(gpu, client).is_some(), "the mirrors are forget_gpu's");
+                    drop_client(gpu, client);
+                }
+                drop_client(other.0, other.1);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 2);
+            for (page, client) in [(0, clients[0]), (1, clients[1])] {
+                let sent = gsp.test_cmdq_payload(page, 12);
+                assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, 0, client]);
+            }
+        });
+        // SAFETY: as above
+        unsafe { fixture_gsp_regs(false) };
     }
 
     #[test]
