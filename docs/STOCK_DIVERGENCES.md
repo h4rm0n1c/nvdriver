@@ -583,3 +583,21 @@ a new entry starts at SD-26.
 - **Suspect it when**: Policy counts differ after reconfiguration or an extended envelope or GPIO route refuses replay.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy`, `pwr_policy_gpio`, `visit_pmgr_gpio`).
 - **Status**: Open. The full class 0x29 payload matches all three ROM-matched stock captures.
+
+## FIFO and PBDMA
+
+### SD-80: a PBDMA count readback that is a PRI error addresses no PBDMA
+
+- **Stock:** `KernelFifo+0x288` returns `0x2004 & 0xff` before the engine list exists (`_nv040335rm`, 580.178.04
+  `0x0668b860`), so a PRI-error readback such as `0xbadf_5040` gives a count of `0x40`. GM107 and GM108 bind
+  `_nv040334rm`, a constant 2. `_nv028346rm`/`_nv027909rm` access a PBDMA only below the count.
+- **nvdriver:** `fifo::init::clear_pending_pbdma_interrupts` uses the constant 2 on GM107 and GM108 too. On the other
+  chips it reads `0x2004`: a PRI-fault word addresses no PBDMA, and a count above 16 is capped at 16
+  (`mmu::engine_discovery` refuses above 16).
+- **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
+  read and write back error words at registers that may not exist.
+- **Stock's likely reason:** guess: stock never expects this register read to fail.
+- **Suspect it when:** a chip's `0x2004` readback is a PRI-fault word and the PBDMA interrupt clear touches no unit, or
+  a chip reports more than 16 PBDMAs and units above 15 are not cleared.
+- **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`).
+- **Status:** open.
