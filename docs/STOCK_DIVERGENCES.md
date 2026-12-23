@@ -593,7 +593,8 @@ a new entry starts at SD-26.
   `_nv040334rm`, a constant 2. `_nv028346rm`/`_nv027909rm` access a PBDMA only below the count.
 - **nvdriver:** `fifo::init::clear_pending_pbdma_interrupts` uses the constant 2 on GM107 and GM108 too. On the other
   chips it reads `0x2004`: a PRI-fault word addresses no PBDMA, and a count above 16 is capped at 16
-  (`mmu::engine_discovery` refuses above 16).
+  (`mmu::engine_discovery` refuses above 16). The walk also stops at a PBDMA whose interrupt word is a PRI fault;
+  stock's accessors do not test the word.
 - **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
   read and write back error words at registers that may not exist.
 - **Stock's likely reason:** guess: stock never expects this register read to fail.

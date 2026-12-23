@@ -16,7 +16,7 @@ analysis.
 |---|---|---|
 | `_nv028346rm(gpu, _, index, value)` | `0x066b79d0` | `kfifo = _nv030608rm()`; `count = kfifo->[+0x288](gpu, kfifo)`; `cmp r12d, eax; jnc` (`0x066b79f9`). Below the count: write `value` to `0x40108 + (index << 13)` (`lea ecx, [r12 + 0x40108]`, `0x066b7a0d`). Otherwise: `_nv047869rm(0xe48c8c4, 0xc7b1100, index, count)` and no register access. |
 | `_nv027909rm(gpu, _, index, *en, *intr)` | `0x066b7730` | Same compare. Below the count: read `0x4010c + (index << 13)` into `*en` and `0x40108 + (index << 13)` into `*intr`. Otherwise: log `0xbfe1100`, both outputs 0, no register access. |
-| KernelFifo binder `_nv005912rm` | `0x06d3fc70` | Stores KernelFifo+`0x288` = `_nv040335rm` (`0x0668b860`) or `_nv040333rm` (`0x0668f4b0`), chosen by a chip bit test (`cmovz` at `0x06d40cd6`). |
+| KernelFifo binder `_nv005912rm` | `0x06d3fc70` | Stores KernelFifo+`0x288`: `_nv040334rm` (`0x0668b5f0`) on GM107 and GM108; on other chips `_nv040335rm` (`0x0668b860`) or `_nv040333rm` (`0x0668f4b0`), chosen by a chip bit test (`cmovz` at `0x06d40cd6`). |
 | `_nv040334rm` | `0x0668b5f0` | Returns the constant 2 (bound for GM107, GM108). |
 | `_nv040335rm` | `0x0668b860` | Returns KernelFifo+`0x2f0` when KernelFifo+`0x348` (the engine list) is set. Before that: reads `0x2004` and returns bits 7:0 when GPU+`0x915` is set and GPU+`0x918` clear, else 0. |
 | `_nv040333rm` | `0x0668f4b0` | Returns KernelFifo+`0x2f0` (traps when the engine list is not set). |
@@ -56,7 +56,7 @@ accesses the register; every other case accesses nothing and leaves the read out
 
 1. The walk (`fifo::init::clear_pending_pbdma_interrupts`) has the bound of stock's `+0x288`: the
    constant 2 on GM107 and GM108, without a read of `0x2004`, and `0x2004` bits 7:0 on other chips. It is shared by the legacy clear and the GV100 CE scrub
-   clear. GV100's count is 14, so its walk is the previous 14-unit loop. On GM107 the walk visits
+   clear. A stock 580 load on a V100 reads a count of 14 [O], so the GV100 walk is the previous 14-unit loop. On GM107 the walk visits
    the two units the captures show.
 2. A count word that is a PRI error is not a count: its low byte is part of the error code. The
    walk visits no PBDMA then (for `0xbadf1100` stock's `& 0xff` is 0 too); a count of 0 also names
