@@ -3586,7 +3586,9 @@ pub(crate) fn prepare_runtime_start(
         && engines.by_gpu(gpu_id).is_none()
     {
         let classes = &mut node.classes;
-        classes.channels.forget_retired(&mut classes.memory, os, gpu_id);
+        classes
+            .channels
+            .forget_retired(engines, &mut classes.memory, os, gpu_id);
     }
     Ok(recovered)
 }

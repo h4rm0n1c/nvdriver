@@ -5634,10 +5634,12 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// Drops the retired channels of `gpu` without touching an engine: the runtime that held their
-    /// instance blocks and method buffers is retired. Their USERD backings go back to `memory`.
+    /// Drops the retired channels of `gpu` without touching the hardware: the runtime that held
+    /// their instance blocks and method buffers is retired. Their USERD backings go back to
+    /// `memory`, and `engine` hears that their page-directory references are gone.
     pub fn forget_retired(
         &mut self,
+        engine: &mut dyn Engine,
         memory: &mut memory::Table<A>,
         os: &mut dyn OsMemory,
         gpu: u32,
@@ -5655,6 +5657,7 @@ impl<A: RmAlloc> Table<A> {
                 self.roots.clear_slot(slot);
             }
             self.channels.clear_slot(idx);
+            engine.channel_retired(gpu);
             if aperture == Aperture::Video || pages != 0 {
                 release_userd_orphan(self, memory, os, gpu, aperture, base, pages);
             }
@@ -6557,6 +6560,7 @@ mod unit_tests {
         fail_enable_channel: Option<u32>,
         fail_disable_channel: Option<u32>,
         enables_owed: u32,
+        channels_retired: u32,
         fail_first_preempt: bool,
         gr_reset_busy: bool,
         fail_unbind_channel: Option<u32>,
@@ -6575,6 +6579,7 @@ mod unit_tests {
                 fail_enable_channel: None,
                 fail_disable_channel: None,
                 enables_owed: 0,
+                channels_retired: 0,
                 fail_first_preempt: false,
                 gr_reset_busy: false,
                 fail_unbind_channel: None,
@@ -6660,6 +6665,9 @@ mod unit_tests {
         }
         fn enable_owed(&mut self, _: u32) {
             self.enables_owed += 1;
+        }
+        fn channel_retired(&mut self, _: u32) {
+            self.channels_retired += 1;
         }
         fn disable(&mut self, _: u32, channel: u32) -> NvStatus {
             if self.fail_disable_channel == Some(channel) {
@@ -8011,9 +8019,11 @@ mod unit_tests {
 
         eng.pending_blocked = false;
         if runtime_gone {
-            table.forget_retired(&mut memory, &mut os, 1);
+            table.forget_retired(&mut eng.inner, &mut memory, &mut os, 1);
             assert_eq!(table.channels.iter().flatten().count(), 2);
-            table.forget_retired(&mut memory, &mut os, 0);
+            table.forget_retired(&mut eng.inner, &mut memory, &mut os, 0);
+            // The reclaimer of page-directory backings hears of it, as after every retirement.
+            assert_eq!(eng.inner.channels_retired, 2);
         } else {
             table.recover_retired_channels_with_memory(&mut eng, &mut memory, &mut os, 0);
         }
