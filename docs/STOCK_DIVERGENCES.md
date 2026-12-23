@@ -863,7 +863,7 @@ a new entry starts at SD-26.
   (`_nv018613rm`).
 - **nvdriver:** (1) each of the three registers (`0x70000`, `0x70010`, `0x70004`) gets its own limit of 10,000 reads
   instead of the time limit, so the limit is time under the RM API node lock, not a deadline; all three are
-  always attempted, so a release whose eviction fails spends three limits, 30,000 BAR0 reads. The pages are freed
+  always attempted, so a release whose eviction fails spends up to 30,000 BAR0 reads (when all three registers stay busy). The pages are freed
   after a timeout, as in stock, and the failure is logged. (2) With no live engine (GPU retired by
   `deactivate_runtime`) nothing is evicted and nothing is logged.
 - **Why:** (1) the existing bus-flush poll is reused. (2) there is no register lease.
