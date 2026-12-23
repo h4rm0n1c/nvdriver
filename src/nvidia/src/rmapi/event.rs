@@ -85,6 +85,9 @@ pub struct Event {
     pub nonstall: bool,
     /// GPU id of `source`, cached at event construction so IRQ dispatch never scans `GpuClasses`.
     pub gpu_id: u32,
+    /// A HOST engine trigger could not queue this event's kernel callback (`SEMSURF_KCB` full):
+    /// the deferred event pass queues it later. One mark per listener, so repeated triggers coalesce.
+    pub host_trigger_pending: bool,
 }
 
 pub struct Table<A: RmAlloc = DefaultAlloc> {
@@ -414,6 +417,7 @@ impl<A: RmAlloc> Table<A> {
             callback_arg,
             nonstall,
             gpu_id,
+            host_trigger_pending: false,
         });
         self.generation = self.generation.wrapping_add(1);
         status::OK
@@ -432,6 +436,16 @@ impl<A: RmAlloc> Table<A> {
         let removed = self.events.clear_slot(idx)?;
         self.generation = self.generation.wrapping_add(1);
         Some((idx, removed))
+    }
+
+    /// Clears the HOST engine trigger marks of `gpu_id`'s events: the GPU is gone
+    /// (`GpuClasses::remove_gpu_except`), so no deferred pass may call their callbacks.
+    pub fn clear_host_trigger_marks(&mut self, gpu_id: u32) {
+        for e in self.events.iter_mut().flatten() {
+            if e.gpu_id == gpu_id {
+                e.host_trigger_pending = false;
+            }
+        }
     }
 }
 
@@ -501,6 +515,7 @@ mod tests {
                 callback_arg: 0,
                 nonstall: false,
                 gpu_id: 0,
+                host_trigger_pending: false,
             });
         }
         let mut release = |from| {
@@ -573,6 +588,7 @@ mod tests {
             callback_arg: 0,
             nonstall,
             gpu_id,
+            host_trigger_pending: false,
         };
         let nonstall_fifo = FLAG_NONSTALL_INTR | FIFO_EVENT_MTHD;
         let a = listener(

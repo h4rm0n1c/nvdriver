@@ -322,29 +322,74 @@ fn deliver_matched_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
 /// Kernel callbacks go to the GPU-independent `SEMSURF_KCB` queue (there is no per-GPU
 /// KCB ring without a GA10x slot); it is dispatched outside the RM locks by
 /// `nv_rs_gpu_dispatch_pending_kcbs`. Semaphore waiters share that queue, and userspace can
-/// repeat this control in a loop, so a listener holds one slot at most.
+/// repeat this control in a loop, so a listener holds one slot at most. A callback the full
+/// queue refuses is marked on its event and queued by the next deferred pass
+/// ([`retry_host_engine_notifications`]).
 fn notify_host_engine_list(
-    events: &nv_rs_core::rmapi::event::Table<impl nv_rs_core::rmapi::slab::RmAlloc>,
+    events: &mut nv_rs_core::rmapi::event::Table<impl nv_rs_core::rmapi::slab::RmAlloc>,
     gpu: u32,
     h_event: u32,
 ) {
     let mut queued_kcb = false;
     let mut kcb_ring_full = false;
-    for e in events.events.iter().flatten() {
-        if !nv_rs_core::rmapi::event::host_engine_listener(e, gpu, h_event) {
+    let mut idx = 0;
+    while idx < events.events.len() {
+        let Some(e) = events.events.get(idx) else {
+            idx += 1;
             continue;
+        };
+        if nv_rs_core::rmapi::event::host_engine_listener(&e, gpu, h_event) {
+            if e.callback_fn == 0 {
+                let _ = post_os_event(events, &e, 0, 0);
+            } else {
+                let queued = crate::ga10x_events::SEMSURF_KCB
+                    .queue_once(event_kernel_cb(gpu, &e, &Delivery::list(0, 0)));
+                queued_kcb |= queued;
+                kcb_ring_full |= !queued;
+                // One mark per listener: the deferred pass retries it, a queued delivery clears it.
+                if let Some(Some(slot)) = events.events.get_mut(idx) {
+                    slot.host_trigger_pending = !queued;
+                }
+            }
         }
-        if e.callback_fn == 0 {
-            let _ = post_os_event(events, e, 0, 0);
-        } else if crate::ga10x_events::SEMSURF_KCB.queue_once(event_kernel_cb(gpu, e, &Delivery::list(0, 0))) {
-            queued_kcb = true;
-        } else {
-            kcb_ring_full = true;
-        }
+        idx += 1;
     }
     if queued_kcb || kcb_ring_full {
         schedule_events_later();
     }
+}
+
+/// Retries the HOST engine notifications a trigger could not queue because `SEMSURF_KCB` was
+/// full ([`notify_host_engine_list`]): one mark per listener, so repeated triggers coalesce into
+/// one delivered callback. Runs under the RM API node's lock in the deferred event pass
+/// (`rmapi_node.c` `nv_rs_rmapi_events_retry_fn` -> [`nv_rs_gpu_events_retry`]). The callback is
+/// rebuilt from the live event record, so a freed event or client leaves no stale pointer, and a
+/// removed GPU's marks are cleared by `GpuClasses::remove_gpu_except`.
+///
+/// Returns whether a mark still waits for a slot, so the caller schedules another pass: each
+/// pass is followed by the post-lock `SEMSURF_KCB` dispatch, which frees the slots a retry could
+/// not use.
+fn retry_host_engine_notifications<A: nv_rs_core::rmapi::slab::RmAlloc>(
+    events: &mut nv_rs_core::rmapi::event::Table<A>,
+) -> bool {
+    let stopped = crate::ga10x_events::SEMSURF_KCB.is_stopped();
+    let mut waiting = false;
+    for e in events.events.iter_mut().flatten() {
+        if !e.host_trigger_pending {
+            continue;
+        }
+        let gpu = e.gpu_id;
+        if stopped || e.callback_fn == 0 {
+            e.host_trigger_pending = false;
+        } else if crate::ga10x_events::SEMSURF_KCB
+            .queue_once(event_kernel_cb(gpu, e, &Delivery::list(0, 0)))
+        {
+            e.host_trigger_pending = false;
+        } else {
+            waiting = true;
+        }
+    }
+    waiting
 }
 
 /// The RM_CONTROL escape carrying `NV2080_CTRL_CMD_EVENT_SET_TRIGGER_FIFO`:
@@ -388,7 +433,7 @@ fn native_event_set_trigger_fifo(
     if crate::ga10x::is_ga10x(gpu) || crate::gsp_bringup::has_session_for(gpu) {
         return None;
     }
-    notify_host_engine_list(&node.classes.events, gpu, rd(params, 0));
+    notify_host_engine_list(&mut node.classes.events, gpu, rd(params, 0));
     wr(top, 28, 0);
     Some(0)
 }
@@ -12696,11 +12741,14 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
         &mut []
     };
     let mut remaining = MAX_MM_OPS_PER_DRAIN;
+    let mut kcb_waiting = false;
     let still_waiting = if !node.is_null() {
         let node = unsafe { &mut *(node as *mut Node) };
         node.classes
             .channels
             .retry_xid_notifications(&mut crate::rmapi_node::memory_os::KernelOs);
+        // Before the semaphore waiters: they may take every free slot of the shared queue in each pass.
+        kcb_waiting = retry_host_engine_notifications(&mut node.classes.events);
         let (_, waiting) = unsafe {
             crate::rmapi_node::with_live_engines_locked(|engine| {
                 poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining)
@@ -12732,11 +12780,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
             }
         });
     }
-    if still_waiting {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_engine_events_later();
-        }
-        unsafe { nv_rs_rmapi_engine_events_later() };
+    if still_waiting || kcb_waiting {
+        schedule_events_later();
     }
     count
 }
@@ -16641,6 +16686,7 @@ mod tests {
                 callback_arg: 0,
                 nonstall: false,
                 gpu_id,
+                host_trigger_pending: false,
             });
         }
         let _ = (take_posted_files(), take_posted_event_data());
@@ -16713,6 +16759,7 @@ mod tests {
             callback_arg: (&raw mut got) as usize as u64,
             nonstall: false,
             gpu_id: gpu,
+            host_trigger_pending: false,
         });
         let post = |index: u32, list: bool, data: &[u32]| {
             let mut p = std::vec![0u8; 0x1d];
@@ -17208,6 +17255,7 @@ mod tests {
                 callback_arg: 0,
                 nonstall: false,
                 gpu_id: gpu,
+                host_trigger_pending: false,
             });
         }
         // A and B are REPEAT, C is SINGLE; C's file queue refuses the first occurrence, B's the second
@@ -17304,6 +17352,7 @@ mod tests {
             callback_arg: 0,
             nonstall: true,
             gpu_id: gpu,
+            host_trigger_pending: false,
         });
         node.classes.events.events.insert(Event {
             client: 1,
@@ -17316,6 +17365,7 @@ mod tests {
             callback_arg: 0,
             nonstall: true,
             gpu_id: gpu,
+            host_trigger_pending: false,
         });
         node.classes.events.events.insert(Event {
             client: 2,
@@ -17328,6 +17378,7 @@ mod tests {
             callback_arg: 0,
             nonstall: true,
             gpu_id: gpu,
+            host_trigger_pending: false,
         });
 
         // Also register an active MemMapper so `has_async_waiters(&node) == true` (live desktop).
@@ -19453,6 +19504,56 @@ mod tests {
         assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 40, 0));
         assert!(has_async_waiters(&node)); // fast surface still published
         assert!(!FAST_SEMSURF_WAITERS_OVERFLOWED.load(Ordering::Acquire));
+
+        // E. The deferred pass shares SEMSURF_KCB between refused HOST engine callbacks and RM
+        //    semaphore waiters. With one free slot the older refusal goes first and the waiter
+        //    stays registered; with two free slots both run in the same pass, also when the HOST
+        //    callback is refused again before every pass.
+        extern "C" fn sem_waiter_cb(
+            _arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            _h: u32,
+            _d: u32,
+            _s: u32,
+        ) {
+            SEM_WAITER_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+        static SEM_WAITER_CALLS: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        let kcb = &crate::ga10x_events::SEMSURF_KCB;
+        let host_gpu = 0x325u32;
+        add_host_listener(&mut node.classes.events, host_gpu, 0x6000_0325);
+        let _sem = FakeSemMemory::set(1_000);
+        let _ = take_host_trigger_calls();
+        kcb.dispatch();
+        for (round, free) in [1usize, 2, 2, 2].into_iter().enumerate() {
+            let mut waiter = mk_rm_waiter(50 + round as u64, 0);
+            waiter.callback_fn = sem_waiter_cb as *const () as usize as u64;
+            assert_eq!(
+                node.classes.register_semsurf_waiter(&rec, waiter, &mut rm_os),
+                status::OK
+            );
+            fill_semsurf_kcb(0);
+            notify_host_engine_list(&mut node.classes.events, host_gpu, 0);
+            kcb.dispatch();
+            fill_semsurf_kcb(free);
+            let _ = take_events_later_calls();
+            later_pass(&mut node);
+            kcb.dispatch();
+            assert_eq!(take_host_trigger_calls(), 1, "round {round}");
+            let sem = SEM_WAITER_CALLS.swap(0, Ordering::AcqRel);
+            if free == 1 {
+                assert_eq!(sem, 0);
+                assert!(node.classes.has_semsurf_waiters());
+                assert!(take_events_later_calls() >= 1);
+                later_pass(&mut node);
+                kcb.dispatch();
+                assert_eq!(SEM_WAITER_CALLS.swap(0, Ordering::AcqRel), 1);
+            } else {
+                assert_eq!(sem, 1, "round {round}");
+            }
+            assert!(!node.classes.has_semsurf_waiters());
+        }
     }
 
     std::thread_local! {
@@ -22805,11 +22906,12 @@ mod tests {
                 callback_arg: 0,
                 nonstall,
                 gpu_id,
+                host_trigger_pending: false,
             });
         }
 
         // hEvent 0: every listener of this GPU's HOST list, in table order.
-        notify_host_engine_list(&events, gpu, 0);
+        notify_host_engine_list(&mut events, gpu, 0);
         assert_eq!(
             take_posted_event_data().as_slice(),
             &[
@@ -22821,7 +22923,7 @@ mod tests {
         assert_eq!(take_posted_files().as_slice(), &[file_d][..]);
 
         // one specific hEvent: both events with that handle, whichever client owns them
-        notify_host_engine_list(&events, gpu, 0x6000_0001);
+        notify_host_engine_list(&mut events, gpu, 0x6000_0001);
         assert_eq!(
             take_posted_event_data().as_slice(),
             &[(file_a, 0x6000_0001, 35, 0, 0), (file_c, 0x6000_0001, 35, 0, 0)][..]
@@ -22829,7 +22931,7 @@ mod tests {
         assert!(take_posted_files().is_empty());
 
         // an unknown hEvent posts nothing
-        notify_host_engine_list(&events, gpu, 0x6000_ffff);
+        notify_host_engine_list(&mut events, gpu, 0x6000_ffff);
         assert!(take_posted_event_data().is_empty());
         assert!(take_posted_files().is_empty());
     }
@@ -22878,12 +22980,13 @@ mod tests {
             callback_arg: 0,
             nonstall: true,
             gpu_id: gpu,
+            host_trigger_pending: false,
         });
 
         // More triggers than the queue has slots leave one pending callback.
         let free = crate::ga10x_events::SEMSURF_KCB.free_slots();
         for _ in 0..free + 8 {
-            notify_host_engine_list(&events, gpu, 0);
+            notify_host_engine_list(&mut events, gpu, 0);
         }
         assert_eq!(crate::ga10x_events::SEMSURF_KCB.free_slots(), free - 1);
         assert!(take_events_later_calls() >= 1);
@@ -22891,11 +22994,231 @@ mod tests {
         assert_eq!(CALLS.load(Ordering::Acquire), 1);
         assert_eq!(H_EVENT.load(Ordering::Acquire), 0x6000_0010);
         // A trigger after the callback ran queues it again.
-        notify_host_engine_list(&events, gpu, 0);
+        notify_host_engine_list(&mut events, gpu, 0);
         crate::ga10x_events::SEMSURF_KCB.dispatch();
         assert_eq!(CALLS.load(Ordering::Acquire), 2);
         assert_eq!(DATA.load(Ordering::Acquire), 0);
         assert_eq!(STATUS.load(Ordering::Acquire), 0);
+    }
+
+    /// Calls of the HOST engine listener below, across the tests that use it (they hold
+    /// `FastSemSurfTestGuard`).
+    static HOST_TRIGGER_CALLS: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+
+    extern "C" fn host_trigger_record_cb(
+        _arg: *mut core::ffi::c_void,
+        _ev: *mut core::ffi::c_void,
+        _h: u32,
+        _d: u32,
+        _s: u32,
+    ) {
+        HOST_TRIGGER_CALLS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn take_host_trigger_calls() -> u32 {
+        HOST_TRIGGER_CALLS.swap(0, core::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// A HOST engine `0x7e` listener for `gpu` in `events`, delivering
+    /// [`host_trigger_record_cb`].
+    fn add_host_listener(
+        events: &mut nv_rs_core::rmapi::event::Table<crate::rmapi_node::kernel_alloc::KernelAlloc>,
+        gpu: u32,
+        handle: u32,
+    ) {
+        *events.events.ensure_slot().unwrap() = Some(nv_rs_core::rmapi::event::Event {
+            client: 0xc1d0_0321,
+            handle,
+            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+            source: 0xceef_0321,
+            notify_index: nv_rs_core::rmapi::event::FLAG_NONSTALL_INTR
+                | nv_rs_core::rmapi::event::FIFO_EVENT_MTHD,
+            record: 0,
+            callback_fn: host_trigger_record_cb as *const () as usize as u64,
+            callback_arg: 0,
+            nonstall: true,
+            gpu_id: gpu,
+            host_trigger_pending: false,
+        });
+    }
+
+    /// Makes the kernel memory reads of `KernelOs` return one value on this thread and accepts its
+    /// writes, for the semaphore waiters of the deferred event pass.
+    struct FakeSemMemory;
+
+    impl FakeSemMemory {
+        fn set(value: u64) -> Self {
+            // SAFETY: tests/kernel-unit/ffi.c stores the value in a thread-local.
+            unsafe { nv_rs_test_fake_sem_memory(true, value) };
+            Self
+        }
+    }
+
+    impl Drop for FakeSemMemory {
+        fn drop(&mut self) {
+            // SAFETY: as in `set`.
+            unsafe { nv_rs_test_fake_sem_memory(false, 0) };
+        }
+    }
+
+    unsafe extern "C" {
+        fn nv_rs_test_fake_sem_memory(on: bool, value: u64);
+    }
+
+    /// Fills `SEMSURF_KCB` with inert entries (`callback_fn` 0: dispatch skips them) until `free`
+    /// unreserved slots are left.
+    fn fill_semsurf_kcb(free: usize) -> usize {
+        let mut n = 0usize;
+        while crate::ga10x_events::SEMSURF_KCB.free_slots() > free {
+            let cb = crate::ga10x_events::PendingKernelCb {
+                gpu: 0x3f0,
+                client: 0x3f0_0000,
+                class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+                h_event: 0x3f00_0000 | n as u32,
+                data: 0,
+                status: 0,
+                callback_fn: 0,
+                callback_arg: 0,
+                ev_data: [0, 0],
+                ev_data_words: 0,
+            };
+            assert!(crate::ga10x_events::SEMSURF_KCB.queue(cb));
+            n += 1;
+        }
+        n
+    }
+
+    /// The deferred event pass (`rmapi_node.c` `nv_rs_rmapi_events_retry_fn`, under the RM
+    /// lock) on `node`.
+    fn later_pass(node: &mut Node) {
+        // SAFETY: `node` is a live Node and the pass takes the pointer the C shim passes.
+        unsafe {
+            nv_rs_gpu_events_retry(
+                node as *mut Node as *mut core::ffi::c_void,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+    }
+
+    /// A HOST engine trigger whose kernel callback the full `SEMSURF_KCB` refuses is marked
+    /// on its event and queued by the deferred event pass once a slot is free: it runs
+    /// exactly once.
+    #[test]
+    fn host_engine_trigger_refused_by_full_semsurf_runs_once_after_later_pass() {
+        let _serial = FastSemSurfTestGuard::acquire();
+        let _ = take_events_later_calls();
+        let _ = take_host_trigger_calls();
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+
+        let gpu = 0x321u32;
+        let mut node = Node::new();
+        add_host_listener(&mut node.classes.events, gpu, 0x6000_0321);
+
+        assert!(fill_semsurf_kcb(0) > 0);
+        assert_eq!(crate::ga10x_events::SEMSURF_KCB.free_slots(), 0);
+        notify_host_engine_list(&mut node.classes.events, gpu, 0);
+        assert_eq!(take_host_trigger_calls(), 0);
+        assert!(take_events_later_calls() >= 1);
+
+        // the post-lock dispatch drains the ring; the next pass queues the marked callback
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        later_pass(&mut node);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(take_host_trigger_calls(), 1);
+
+        // no mark is left: one more pass delivers nothing
+        later_pass(&mut node);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(take_host_trigger_calls(), 0);
+    }
+
+    /// While the mark cannot be queued the pass schedules another one, and coalesces
+    /// repeated triggers: two triggers while full give one call.
+    #[test]
+    fn host_engine_marks_reschedule_and_two_triggers_coalesce() {
+        let _serial = FastSemSurfTestGuard::acquire();
+        let _ = take_events_later_calls();
+        let _ = take_host_trigger_calls();
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+
+        let gpu = 0x322u32;
+        let mut node = Node::new();
+        add_host_listener(&mut node.classes.events, gpu, 0x6000_0322);
+
+        assert!(fill_semsurf_kcb(0) > 0);
+        notify_host_engine_list(&mut node.classes.events, gpu, 0);
+        notify_host_engine_list(&mut node.classes.events, gpu, 0);
+        assert!(take_events_later_calls() >= 1);
+
+        // still full: the retry keeps the mark and asks for another pass
+        later_pass(&mut node);
+        assert_eq!(take_host_trigger_calls(), 0);
+        assert!(take_events_later_calls() >= 1);
+
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        later_pass(&mut node);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(take_host_trigger_calls(), 1);
+
+        later_pass(&mut node);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(take_host_trigger_calls(), 0);
+    }
+
+    /// The mark is in the event record: freeing the event before the retry leaves nothing
+    /// to call.
+    #[test]
+    fn host_engine_mark_goes_away_with_the_freed_event() {
+        let _serial = FastSemSurfTestGuard::acquire();
+        let _ = take_events_later_calls();
+        let _ = take_host_trigger_calls();
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+
+        let gpu = 0x323u32;
+        let (client, handle) = (0xc1d0_0321u32, 0x6000_0323u32);
+        let mut node = Node::new();
+        add_host_listener(&mut node.classes.events, gpu, handle);
+        assert!(fill_semsurf_kcb(0) > 0);
+        notify_host_engine_list(&mut node.classes.events, gpu, 0);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+
+        node.classes.events.release(client, handle, 0).unwrap();
+        later_pass(&mut node);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(take_host_trigger_calls(), 0);
+    }
+
+    /// A removed GPU clears its marks: the deferred pass never calls a callback of a GPU
+    /// that is gone.
+    #[test]
+    fn host_engine_mark_goes_away_with_the_gpu() {
+        let _serial = FastSemSurfTestGuard::acquire();
+        let _ = take_events_later_calls();
+        let _ = take_host_trigger_calls();
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+
+        let gpu = 0x324u32;
+        let mut node = Node::new();
+        add_host_listener(&mut node.classes.events, gpu, 0x6000_0324);
+        assert!(fill_semsurf_kcb(0) > 0);
+        notify_host_engine_list(&mut node.classes.events, gpu, 0);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+
+        node.classes.remove_gpu(gpu);
+        assert!(
+            !node
+                .classes
+                .events
+                .events
+                .iter()
+                .flatten()
+                .any(|e| e.host_trigger_pending)
+        );
+        later_pass(&mut node);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(take_host_trigger_calls(), 0);
     }
 
     /// `NV2080_CTRL_CMD_EVENT_SET_TRIGGER_FIFO` through `nv_rs_rmapi_execute` (the user
@@ -23028,6 +23351,7 @@ mod tests {
             callback_arg: 0,
             nonstall: true,
             gpu_id,
+            host_trigger_pending: false,
         });
         let _ = take_posted_event_data();
 
