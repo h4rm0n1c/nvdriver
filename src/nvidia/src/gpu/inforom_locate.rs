@@ -133,8 +133,8 @@ pub const fn boot1_admits_vbios_path(boot1: u32) -> bool {
 ///   read, but this module derives the `gpu+0x898` gate from `NV_PMC_BOOT_1`
 ///   ([`boot1_admits_vbios_path`]) and has no valid input then. This is stricter than stock.
 /// - The DCB-version branch into stock SPI setup is modelled. Later SPI flag/device
-///   construction failures are not; stock locates once in OBJINFOROM PreInitLocked
-///   (`_nv037356rm`) and caches the result until StateDestroy.
+///   construction failures are not (stock divergence SD-94); stock locates once in
+///   OBJINFOROM PreInitLocked (`_nv037356rm`) and caches the result until StateDestroy.
 pub const fn admits_mount(boot0_now: u32, boot0_attach: u32, boot1: u32, gates: &Gates) -> bool {
     !gpu_lost(boot0_now, boot0_attach)
         && !crate::gpu::bar0_poll::is_pri_fault_word(boot1)
