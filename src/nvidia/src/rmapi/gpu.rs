@@ -13337,6 +13337,26 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
             }
+            // These handlers return NV_ERR_NOT_SUPPORTED when the GPU has no Nvlink child
+            // (GPU+0x2328) or, for 0x20803087 and 0x20803088, no KernelNvlink child
+            // (GPU+0x2320) [D]. The original builds both children on the same pre-GSP chips.
+            CMD_NVLINK_GET_LINK_POWER
+            | CMD_NVLINK_GET_BYTE_1660
+            | ctrl_ext3::CMD_NVLINK_3010
+            | ctrl_ext3::CMD_NVLINK_3011
+            | ctrl_ext3::CMD_NVLINK_3015
+            | ctrl_ext3::CMD_NVLINK_303E
+            | ctrl_ext3::CMD_NVLINK_303F
+            | ctrl_ext6::CMD_NVLINK_3014
+            | ctrl_ext6::CMD_NVLINK_3044
+            | ctrl_ext6::CMD_NVLINK_3088
+            | ctrl_ext6::CMD_NVLINK_308B
+            | ctrl_ext6::CMD_CTRL_2080C6_C601
+            | ctrl_ext6::CMD_CTRL_2080C7_C701
+                if physical_pre_gsp_without_kernel_nvlink(gpu) =>
+            {
+                status::NOT_SUPPORTED
+            }
             // Tesla P100 PCIe 16 GB: no enabled link, as stock 580.178.04 answers on that
             // board [O]. 580 layout only.
             CMD_NVLINK_STATUS

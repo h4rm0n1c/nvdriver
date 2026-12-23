@@ -13190,6 +13190,72 @@ fn nvlink_caps_and_status_without_kernel_nvlink_on_pre_gsp_chips() {
     assert_eq!(word(&status, 0x00), 0x3f);
 }
 
+/// Per-link and bandwidth-mode NVLink queries on pre-GSP chips without NVLink. The 580.178.04
+/// handlers (`_nv058284rm`, `_nv058266rm`, `_nv058265rm`, `_nv058281rm`, `_nv058338rm`,
+/// `_nv058275rm`, `_nv058283rm`, `_nv058273rm`, `_nv058277rm`, `_nv058279rm`, `_nv057757rm`,
+/// `_nv058626rm`, `_nv058341rm`) return NV_ERR_NOT_SUPPORTED when the Nvlink (GPU+0x2328) or KernelNvlink
+/// (GPU+0x2320) child is NULL [D]; executed offline on GM107 and GP102 worlds they all do [E].
+#[test]
+fn nvlink_queries_without_nvlink_are_not_supported_on_pre_gsp_chips() {
+    let queries: [(u32, usize); 12] = [
+        (0x2080_300e, 8),
+        (0x2080_3010, 84),
+        (0x2080_3011, 16),
+        (0x2080_3014, 3608),
+        (0x2080_3015, 2080),
+        (0x2080_303f, 8),
+        (0x2080_3044, 1560),
+        (0x2080_3087, 1),
+        (0x2080_3088, 56),
+        (0x2080_308b, 1),
+        (0x2080_c601, 792),
+        (0x2080_c701, 792),
+    ];
+    let absent: [(u32, u16); 10] = [
+        (0x1170_00a2, 0x1380),
+        (0x1180_00a2, 0x1340),
+        (0x1200_00a1, 0x17c8),
+        (0x1240_00a1, 0x13c2),
+        (0x1260_00a1, 0x1401),
+        (0x1320_00a1, 0x1b06),
+        (0x1340_00a1, 0x1b80),
+        (0x1360_00a1, 0x1c03),
+        (0x1370_00a1, 0x1c82),
+        (0x1380_00a1, 0x1d01),
+    ];
+    for (cmd, size) in queries {
+        for (boot0, device_id) in absent {
+            let (st, _) = subdevice_control_on(boot0, device_id, cmd, std::vec![0; size]);
+            assert_eq!(st, status::NOT_SUPPORTED.0, "{cmd:#x}, boot0 {boot0:#x}");
+        }
+        // Chips with NVLink, and a virtual GPU, keep their replies.
+        for (boot0, device_id, is_virtual) in [
+            (0x1400_00a1, 0x1db5, false),
+            (0x1300_00a1, 0x15f9, false),
+            (0x1320_00a1, 0x1b06, true),
+        ] {
+            let (st, _) =
+                subdevice_control_on_gpu(boot0, device_id, is_virtual, cmd, std::vec![0; size]);
+            // `nvlink_3011_ms` answers 2 for a valid link on GV100.
+            let want = if cmd == 0x2080_3011 { 2 } else { 0 };
+            assert_eq!(st, want, "{cmd:#x}, boot0 {boot0:#x}");
+        }
+    }
+    // 0x2080303e checks its parameters only after the Nvlink child.
+    for (value, link, with_nvlink) in [
+        (0u32, u32::MAX, status::OK),
+        (0x2000, 0, status::INVALID_ARGUMENT),
+    ] {
+        let params = [value.to_le_bytes(), link.to_le_bytes()].concat();
+        for (boot0, device_id) in absent {
+            let (st, _) = subdevice_control_on(boot0, device_id, 0x2080_303e, params.clone());
+            assert_eq!(st, status::NOT_SUPPORTED.0, "0x2080303e, boot0 {boot0:#x}");
+        }
+        let (st, _) = subdevice_control_on(0x1400_00a1, 0x1db5, 0x2080_303e, params);
+        assert_eq!(st, with_nvlink.0, "0x2080303e on GV100");
+    }
+}
+
 /// The no-KernelNvlink replies are derived only for a physical GPU (GPU+0xe00 clear; a VF
 /// installs `_nv057430rm` for caps and `_nv057433rm` takes its virtual branch) and only for the
 /// 580 status layout (13,344 B). A virtual GPU and an R620-sized (27,704 B) status request keep
