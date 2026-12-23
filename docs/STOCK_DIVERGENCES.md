@@ -121,6 +121,26 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia/dma_adapter.c` (`dma_alloc_outside_pri_error`).
 - **Status:** open.
 
+## PCIe
+
+### SD-63 — a failed PEX lane-counter read returns its error instead of OK
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv057450rm` (`0x6272d10`) returns `0x56` without `OBJBIF`, and
+  otherwise `_nv017526rm` (`0x6278700`, bound at `OBJBIF+0x418` on all 12 tags GM107..GV100) reads `0x8d400`,
+  `0x8d40c`, `0x8d410`, `0x8d414` and `0x8d418` through `_nv053907rm` and returns 0 whatever those reads did.
+  `_nv053907rm` hands back a value, not a status: a missing register object gives the value `0xd0d0d0d0`
+  (`_nv015884rm`), and a failed access leaves the value word it returns.
+- **nvdriver**: `pex_lane_counters` stops at the first failed checked BAR0 read (`nv_rs_pci_read32` answers
+  `-ENODEV` for a removed GPU) and returns that status; the parameter block keeps the caller's bytes.
+- **Why**: the checked read tells "the GPU is gone" apart from a counter value, and the value stock's helper
+  stores for the same failure is not established. Returning OK would report a reading that was never taken.
+- **Stock's likely reason**: Guess: stock's register accessor reports a failure by logging and returning a
+  value, so the control has no error to pass on.
+- **Suspect it when**: `nvidia-smi pci --getErrorCounters` reports an error for the lane error field (RM
+  `0x40` INVALID_STATE) on a GPU being removed, where stock would print counters.
+- **Code**: `src/nvidia/src/rmapi/providers/bif.rs` (`pex_lane_counters`, comment `stock divergence SD-63`).
+- **Status**: Open.
+
 ## DisplayPort link training
 
 ### SD-19: SET_MANUAL_DISPLAYPORT is not sent when a DP connector is probed

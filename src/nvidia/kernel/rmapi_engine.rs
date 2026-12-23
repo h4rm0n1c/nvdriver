@@ -11383,6 +11383,13 @@ impl LiveEnginePool {
         self.engines[0] = LiveEngine::new();
     }
 
+    /// The first engine slot, for kernel-node tests that drive a control through
+    /// `nv_rs_rmapi_execute` and need a live engine (with a fixture PCI handle).
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    pub(crate) fn test_engine(&mut self) -> &mut LiveEngine {
+        &mut self.engines[0]
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn retry_abandoned_uvm_page_directories(&mut self) -> bool {
         let mut pending = false;
@@ -12782,6 +12789,16 @@ impl Engine for LiveEnginePool {
 
     fn dummy_page(&mut self, gpu: u32) -> Option<u64> {
         self.by_gpu_mut(gpu)?.dummy_page(gpu)
+    }
+
+    fn pex_lane_counters(&mut self, gpu: u32, params: &mut [u8]) -> NvStatus {
+        let Some(pci) = self.by_gpu_mut(gpu).map(|e| e.pci) else {
+            return status::NOT_SUPPORTED;
+        };
+        nv_rs_core::rmapi::providers::bif::pex_lane_counters(
+            |offset| pci_read32_checked(pci, u64::from(offset)),
+            params,
+        )
     }
 
     fn services_replayable_faults(&mut self, gpu: u32) -> bool {
