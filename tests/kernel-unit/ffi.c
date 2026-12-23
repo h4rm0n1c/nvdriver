@@ -41,12 +41,15 @@ void nv_rs_gpu_registry_unlock(size_t flags)
         abort();
 }
 
+/* The waits of the code under test do not sleep; the clock counts them as if they had. */
+static u64 fixture_waited_ns;
+void fixture_clock_advance(u64 ns) { fixture_waited_ns += ns; }
 u64 nv_rs_clock_monotonic_ns(void)
 {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now))
         abort();
-    return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
+    return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec + fixture_waited_ns;
 }
 u64 nv_rs_clock_tick_resolution_ns(void) { return 1; }
 

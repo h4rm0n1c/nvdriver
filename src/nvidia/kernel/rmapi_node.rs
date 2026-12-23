@@ -3225,24 +3225,33 @@ pub(crate) unsafe fn stop_channel_context(
             return ChannelStop::Stopped;
         }
         let node = &mut *ptr;
-        if let Some(info) = node.classes.channels.channel_info(client, handle) {
-            let _ = node.classes.channels.mark_stopped(client, handle);
-            if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                // Only a stop that could not be made is unconfirmed; a preempt timeout is a stop.
-                if eng.active
-                    && live_stop_unconfirmed(eng.evict_ctx_checked(
-                        info.gpu,
-                        info.group_id,
-                        info.id,
-                        info.instance,
-                    ))
-                {
-                    return ChannelStop::Unconfirmed;
-                }
-            }
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        let evict = stop_live_channel(&mut node.classes.channels, engines, client, handle);
+        // Only a stop that could not be made is unconfirmed; a preempt timeout is a stop.
+        if evict.is_some_and(live_stop_unconfirmed) {
+            return ChannelStop::Unconfirmed;
         }
         ChannelStop::Stopped
     }
+}
+
+/// Stops channel `(client, handle)` on its live engine and evicts its context: the status of
+/// `LiveEngine::evict_ctx_checked`, or `None` when RM knows no such channel or its GPU has no
+/// active engine.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn stop_live_channel(
+    channels: &mut nv_rs_core::rmapi::channel::Table<kernel_alloc::KernelAlloc>,
+    engines: &mut LiveEnginePool,
+    client: u32,
+    handle: u32,
+) -> Option<NvStatus> {
+    let info = channels.channel_info(client, handle)?;
+    let _ = channels.mark_stopped(client, handle);
+    let group = channels.channel(client, handle)?.group;
+    let eng = engines.by_gpu_mut(info.gpu).filter(|eng| eng.active)?;
+    Some(channels.with_group_disabled(eng, client, group, Some(info.id), |eng| {
+        eng.evict_ctx_checked(info.gpu, info.group_id, info.id, info.instance)
+    }))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5087,11 +5096,12 @@ pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
     lifetime: u64,
     hw_tsg_id: u32,
     hw_chid: u32,
+    live: &[(u16, u16, u64, u64)],
 ) -> nv_rs_abi::NvStatus {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine_with_lifetime(gpu_id, lifetime) {
-            Some(eng) => eng.uvm_disable_preempt_ce_channel(hw_tsg_id, hw_chid),
+            Some(eng) => eng.uvm_disable_preempt_ce_channel(hw_tsg_id, hw_chid, live),
             None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
     }
@@ -5103,6 +5113,7 @@ pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
     _lifetime: u64,
     _hw_tsg_id: u32,
     _hw_chid: u32,
+    _live: &[(u16, u16, u64, u64)],
 ) -> nv_rs_abi::NvStatus {
     nv_rs_core::rmapi::status::OK
 }

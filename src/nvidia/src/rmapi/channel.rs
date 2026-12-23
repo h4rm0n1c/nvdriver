@@ -532,7 +532,7 @@ pub trait Engine {
     /// W 0x2634 = `0x01000000 | group`; with `wait` the
     /// pending bit 20 is polled (`_nv028338rm`) with the engine and PBDMA status reads
     /// of fifo.md 3.8, for at most `timeout_us` microseconds when given. Level 6
-    /// (`fifo/preempt.rs` has the runlist variant; the TSG wait is not reproduced yet).
+    /// (`fifo/preempt.rs` has the runlist variant and the GV100 status rule).
     fn preempt_group(
         &mut self,
         gpu: u32,
@@ -540,6 +540,12 @@ pub trait Engine {
         wait: bool,
         timeout_us: Option<u32>,
     ) -> NvStatus;
+
+    /// Whether the GPU may still have `group` loaded or be saving it, so nothing it uses can be
+    /// released. `true` when that can't be read. Asked for groups whose preempt was not confirmed.
+    fn group_on_gpu(&mut self, _gpu: u32, _group: u32) -> bool {
+        false
+    }
 
     /// Waits for any earlier pending `runlist_submit` on `(gpu, runlist)` to finish parsing so
     /// channel teardown never unbinds a channel still referenced by an in-flight runlist image.
@@ -4684,17 +4690,29 @@ impl<A: RmAlloc> Table<A> {
         if !wait {
             return engine.preempt_group(group.gpu, group.id, false, manual.then_some(timeout));
         }
-        let count = self
-            .members(client, handle)
-            .take(MAX_GROUP_CHANNELS)
-            .count();
-        for member in self.members(client, handle).take(count) {
-            let _ = engine.disable(group.gpu, member.id);
+        self.with_group_disabled(engine, client, handle, None, |engine| {
+            engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout))
+        })
+    }
+
+    /// Runs `op` with every channel of the group disabled, as stock's preempt does (OBJFIFO+0x650,
+    /// then +0x658): the host would load a group with an enabled channel again, and the wait for it
+    /// to leave could not end. Enables them again afterwards, but not channel id `stopped`.
+    pub fn with_group_disabled<E: Engine + ?Sized, R>(
+        &self,
+        engine: &mut E,
+        client: u32,
+        group: u32,
+        stopped: Option<u32>,
+        op: impl FnOnce(&mut E) -> R,
+    ) -> R {
+        for member in self.members(client, group).take(MAX_GROUP_CHANNELS) {
+            let _ = engine.disable(member.gpu, member.id);
         }
-        let result = engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout));
-        for member in self.members(client, handle).take(count) {
-            if member.enabled {
-                let _ = engine.enable(group.gpu, member.id);
+        let result = op(engine);
+        for member in self.members(client, group).take(MAX_GROUP_CHANNELS) {
+            if member.enabled && stopped != Some(member.id) {
+                let _ = engine.enable(member.gpu, member.id);
             }
         }
         result
@@ -5307,7 +5325,10 @@ impl<A: RmAlloc> Table<A> {
             (ch.gpu, ch.group, ch.id, ch.instance)
         };
         let group_id = self.group(target_client, group_handle).map_or(0, |g| g.id);
-        let result = engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst);
+        let result =
+            self.with_group_disabled(engine, target_client, group_handle, Some(ch_id), |engine| {
+                engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst)
+            });
         if result == status::OK {
             for slot in self.channels.iter_mut().flatten() {
                 if slot.client == target_client && slot.gpu == gpu_id && slot.group == group_handle
@@ -5381,6 +5402,11 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             };
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
+                // The stop may have timed out: the group can still save into the instance and
+                // the context until its own status says it left.
+                if engine.group_on_gpu(gpu, ch.group_id) {
+                    continue;
+                }
                 if ch.bound {
                     if engine.unbind(ch.gpu, ch.id) != status::OK {
                         // Keep the channel, its group_id, and its BAR2 method buffers
