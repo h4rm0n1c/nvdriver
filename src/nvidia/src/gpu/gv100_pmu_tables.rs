@@ -18,6 +18,8 @@
 //! Every VBIOS read is bounds-checked: a table this code does not understand yields
 //! `None`, never a panic.
 
+use super::pmu_volt::{self, ThermChannelCalibration, THERM_CHANNEL_ENTRY_BYTES};
+use super::rom_bit::{BitDirHeader, BitTokenId};
 use super::rom_dcb::{self, DcbGpioEntry, DcbI2cEntry};
 use crate::le;
 
@@ -173,9 +175,7 @@ pub(super) fn pmu_rom_offset(len: usize, pointer: u32, base: u32, expansion: u32
 #[derive(Clone, Copy)]
 pub struct Vbios<'a> {
     rom: &'a [u8],
-    p: usize,
-    /// The 'P' token's declared data size: slots at or past it are absent.
-    p_len: usize,
+    directory: BitDirHeader,
     /// Pointers above `base` (the legacy image length) live in the extended image: add
     /// `expansion` (`gr_level::vbios_expansion`; strict `>` as in `gr_level::vbios_overrides`).
     base: u32,
@@ -185,31 +185,26 @@ pub struct Vbios<'a> {
 impl<'a> Vbios<'a> {
     /// `bit`: offset of the BIT header (`rom_bit::locate`).
     pub fn new(rom: &'a [u8], bit: u32, base: u32, expansion: u32) -> Option<Self> {
-        let bit = bit as usize;
-        let header_size = usize::from(*rom.get(bit + 8)?);
-        let token_size = usize::from(*rom.get(bit + 9)?);
-        let tokens = usize::from(*rom.get(bit + 10)?);
-        if !(6..8).contains(&token_size) {
-            return None;
-        }
-        let mut i = 0;
-        while i < tokens {
-            let t = bit + header_size + token_size * i;
-            if *rom.get(t)? == 0x50 && *rom.get(t + 1)? == 2 {
-                // BIT token: id, version, data size (u16), data pointer (u16).
-                let size = usize::from(u16::from_le_bytes([*rom.get(t + 2)?, *rom.get(t + 3)?]));
-                let data = usize::from(u16::from_le_bytes([*rom.get(t + 4)?, *rom.get(t + 5)?]));
-                return Some(Self {
-                    rom,
-                    p: data,
-                    p_len: size,
-                    base,
-                    expansion,
-                });
-            }
-            i += 1;
-        }
-        None
+        let directory =
+            BitDirHeader::read_dimensions(&mut |at| rom.get(at).copied(), bit as usize)?;
+        let vbios = Self {
+            rom,
+            directory,
+            base,
+            expansion,
+        };
+        vbios.perf_token(0)?;
+        Some(vbios)
+    }
+
+    fn perf_token(&self, min_size: usize) -> Option<usize> {
+        let (ptr, _) = self.directory.find_token(
+            &mut |at| self.rom.get(at).copied(),
+            self.rom.len(),
+            (BitTokenId::Perf, 2),
+            min_size,
+        )?;
+        Some(ptr)
     }
 
     fn b(&self, at: usize) -> Option<u8> {
@@ -232,11 +227,70 @@ impl<'a> Vbios<'a> {
     /// BIT 'P' table pointer at `slot` (byte offset into the 'P' data). A slot outside
     /// the token's declared data size is absent, not read from whatever follows it.
     fn table(&self, slot: usize) -> Option<usize> {
-        if slot.checked_add(4)? > self.p_len {
+        self.table_with_min_size(slot, 0)
+    }
+
+    fn table_with_min_size(&self, slot: usize, min_size: usize) -> Option<usize> {
+        let p = self.perf_token(min_size.max(slot.checked_add(4)?))?;
+        self.remap(self.u32(p + slot)?)
+    }
+
+    /// Opens the GV100 thermal channels backed by internal GPU device 0.
+    /// Requires the checked BIT directory and the 1.x device and extended
+    /// channel tables. The adjustment table is optional.
+    pub fn gv100_gpu_thermal_channels(&self) -> Option<Gv100GpuThermalChannels<'a>> {
+        let (token, devices) = self.thermal_device_table()?;
+        if devices.at(0)?[0] != 1 {
             return None;
         }
-        self.remap(self.u32(self.p + slot)?)
+        Some(Gv100GpuThermalChannels {
+            channels: self.thermal_rows(token, 0x48, 9, 5)??,
+            adjustments: self.thermal_rows(token, 0x4c, 4, 5)?,
+        })
     }
+
+    /// Opens a host view of the four supported non-GPU THERM_DEVICE classes.
+    /// Uses the full thermal BIT P v2 layout shared with the channel view.
+    /// Only the device table is needed to inspect these ROM candidates.
+    #[cfg(not(target_os = "none"))]
+    pub fn gv100_thermal_device_candidates(&self) -> Option<Gv100ThermalDeviceCandidates<'a>> {
+        let (_, devices) = self.thermal_device_table()?;
+        Some(Gv100ThermalDeviceCandidates { devices })
+    }
+
+    fn thermal_device_table(&self) -> Option<(usize, RomRows<'a>)> {
+        let mut read = |at| self.rom.get(at).copied();
+        let directory = self.directory.validate(&mut read, self.rom.len())?;
+        // _nv037435rm only stores thermal pointers after a successful unpack.
+        // Refuse an inadmissible final entry here (SD-86/87). The 18-dword
+        // layout omits both channel and adjustment pointers.
+        let (token, size) =
+            directory.find_last_token(&mut read, self.rom.len(), (BitTokenId::Perf, 2))?;
+        if size < 0x50 {
+            return None;
+        }
+        Some((token, self.thermal_rows(token, 0x14, 4, 3)??))
+    }
+
+    fn thermal_rows(
+        &self,
+        token: usize,
+        slot: usize,
+        min_header: usize,
+        min_stride: usize,
+    ) -> Option<Option<RomRows<'a>>> {
+        let pointer = self.u32(token + slot)?;
+        if pointer == 0 {
+            return Some(None);
+        }
+        let table = self.rom.get(self.remap(pointer)?..)?;
+        if table[0] & 0xf0 != 0x10 {
+            return None;
+        }
+        // Stock divergence SD-91: require complete, non-overlapping declared rows.
+        RomRows::new(table, 3, 2, min_header, min_stride).map(Some)
+    }
+
     fn pmgr_dcb(&self) -> Option<&'a [u8]> {
         let dcb = usize::from(self.u16(0x36)?);
         let header = self.rom.get(dcb..)?;
@@ -271,6 +325,159 @@ impl<'a> Vbios<'a> {
             return None;
         }
         self.rom.get(offset..)
+    }
+}
+
+/// A ROM candidate's RM device class and optional selector.
+#[cfg(not(target_os = "none"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100ThermalDeviceCandidate {
+    pub class: u8,
+    pub selector: Option<u8>,
+}
+
+/// Checked host view of supported thermal device candidates by original ROM slot.
+#[cfg(not(target_os = "none"))]
+pub struct Gv100ThermalDeviceCandidates<'a> {
+    devices: RomRows<'a>,
+}
+
+#[cfg(not(target_os = "none"))]
+impl Gv100ThermalDeviceCandidates<'_> {
+    /// Reads an E32 slot. Holes, GPU rows and unsupported classes are absent.
+    /// A candidate describes the ROM and conveys no physical availability.
+    pub fn candidate_at(&self, slot: u8) -> Option<Gv100ThermalDeviceCandidate> {
+        if u32::from(slot) >= u32::BITS {
+            return None;
+        }
+        let &[kind, selector] = self.devices.at(usize::from(slot))?.first_chunk()?;
+        // _nv013051rm maps the ROM class, preserves the ordinal and passes
+        // byte 1 to selector-bearing constructors 0x02 and 0x10.
+        let (class, selector) = match kind {
+            0x02 => (0x02, Some(selector)),
+            0x03 => (0x03, None),
+            0x70 => (0x10, Some(selector)),
+            0x71 => (0x11, None),
+            _ => return None,
+        };
+        Some(Gv100ThermalDeviceCandidate { class, selector })
+    }
+
+    /// Encodes a single default descriptor after the caller admits its slot
+    /// and candidate using independent evidence. An absent or declined slot
+    /// returns `None` and leaves `out` untouched.
+    pub fn write_admitted_slot(
+        &self,
+        slot: u8,
+        admit: impl FnOnce(u8, Gv100ThermalDeviceCandidate) -> bool,
+        out: &mut [u8; pmu_volt::THERM_DEVICE_ENTRY_BYTES],
+    ) -> Option<()> {
+        let candidate = self.candidate_at(slot)?;
+        if !admit(slot, candidate) {
+            return None;
+        }
+        pmu_volt::write_gv100_therm_device_default_entry(out, candidate.class, candidate.selector)
+    }
+}
+
+/// Checked THERM_CHANNEL slot view for channels backed by GV100 GPU device 0.
+pub struct Gv100GpuThermalChannels<'a> {
+    channels: RomRows<'a>,
+    adjustments: Option<RomRows<'a>>,
+}
+
+impl Gv100GpuThermalChannels<'_> {
+    /// Writes one SET row for its original ROM ordinal, which is also the PMU
+    /// group slot. `Some(false)` denotes a hole or a channel outside this
+    /// device-0 view. `None` denotes invalid channel metadata. Both leave
+    /// the destination untouched.
+    pub fn write_group_slot(
+        &self,
+        slot: u8,
+        out: &mut [u8; THERM_CHANNEL_ENTRY_BYTES],
+    ) -> Option<bool> {
+        let Some(row) = self.channels.at(usize::from(slot)) else {
+            return Some(false);
+        };
+        let &[class, device, provider, flags] = row.first_chunk()?;
+        if class != 1 || device != 0 {
+            return Some(false);
+        }
+        let channel_type = flags & 0xf;
+        // _nv000263rm inserts at the ROM ordinal and rejects type > 4 or target bit 7.
+        if channel_type > 4 || flags & 0x80 != 0 {
+            return None;
+        }
+        // _nv000261rm walks the rows in ROM order, overwriting each matched object's
+        // adjustment. The last record for this slot supplies the final values.
+        let calibration = self
+            .adjustments
+            .as_ref()
+            .and_then(|rows| rows.iter().rfind(|row| row[0] == slot))
+            .map(|row| ThermChannelCalibration {
+                scaling: le::idx::u16(row, 1) as i16,
+                offset_sw: le::idx::u16(row, 3) as i16,
+            });
+        pmu_volt::write_therm_channel_device_entry_calibrated(
+            out,
+            channel_type,
+            provider,
+            calibration,
+        )?;
+        Some(true)
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+const GV100_THERM_CHANNEL_PROJECTION_SLOTS: usize = 32;
+
+/// Scratch bytes for the host device-0 projection header and its 32 sparse slots.
+#[cfg(not(target_os = "none"))]
+pub const GV100_THERM_CHANNEL_PROJECTION_BYTES: usize = pmu_volt::THERM_CHANNEL_HDR_BYTES
+    + GV100_THERM_CHANNEL_PROJECTION_SLOTS * THERM_CHANNEL_ENTRY_BYTES;
+
+#[cfg(not(target_os = "none"))]
+impl Gv100GpuThermalChannels<'_> {
+    /// Projects the checked device-0 rows in their original slots for offline
+    /// inspection. Returns the initialized mask and leaves holes zeroed.
+    ///
+    /// The header describes only these rows. Its class-specific group metadata
+    /// is zero. Firmware upload requires a full group with independently
+    /// sourced metadata and validated slot references.
+    ///
+    /// Empty selections, malformed device-0 rows, and selected slots above 31
+    /// return `None`. On failure the header remains zero and rows may be partial.
+    pub fn write_device0_projection(
+        &self,
+        out: &mut [u8; GV100_THERM_CHANNEL_PROJECTION_BYTES],
+    ) -> Option<u32> {
+        le::idx::zero(out);
+        let (header, rows) =
+            out.split_first_chunk_mut::<{ pmu_volt::THERM_CHANNEL_HDR_BYTES }>()?;
+
+        // The checked ROM count is a byte. Falcon 0x8e9d..0x8eb0 and
+        // 0x17a42..0x17a62 establish the 32-slot window for this layout.
+        let mut overflow_row = [0; THERM_CHANNEL_ENTRY_BYTES];
+        for slot in GV100_THERM_CHANNEL_PROJECTION_SLOTS..self.channels.iter().len() {
+            if self.write_group_slot(slot as u8, &mut overflow_row)? {
+                return None;
+            }
+        }
+
+        let mut mask = 0;
+        let (rows, _) = rows.as_chunks_mut::<THERM_CHANNEL_ENTRY_BYTES>();
+        for (slot, row) in rows.iter_mut().enumerate() {
+            if self.write_group_slot(slot as u8, row)? {
+                mask |= 1 << slot;
+            }
+        }
+        if mask == 0 {
+            return None;
+        }
+
+        pmu_volt::write_therm_channel_grp_hdr(header, mask);
+        header[1] = 1; // Captured GV100 class-0x23 group tag.
+        Some(mask)
     }
 }
 
@@ -2254,10 +2461,9 @@ fn volt_table<'a>(
     vb: &Vbios<'a>,
     slot: usize,
 ) -> Option<(u8, u8, core::slice::ChunksExact<'a, u8>)> {
-    if vb.p_len < VOLT_BIT_P_MIN_BYTES || vb.p.checked_add(vb.p_len)? > vb.rom.len() {
-        return None;
-    }
-    let at = vb.table(slot).filter(|&at| at != 0)?;
+    let at = vb
+        .table_with_min_size(slot, VOLT_BIT_P_MIN_BYTES)
+        .filter(|&at| at != 0)?;
     let &[ver, hs, es, n] = vb.rom.get(at..)?.first_chunk::<4>()?;
     let ver_hi = ver >> 4;
     let (min_hs, min_es) = match (slot, ver_hi) {

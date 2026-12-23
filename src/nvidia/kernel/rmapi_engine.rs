@@ -1386,6 +1386,13 @@ pub enum EngineArchMode {
 }
 
 impl EngineArchMode {
+    const fn fixed_pbdma_count(self) -> Option<u32> {
+        match self {
+            Self::Maxwell(chip) => nv_rs_core::fifo::init::fixed_pbdma_count(chip),
+            _ => None,
+        }
+    }
+
     pub const fn is_legacy_8b_runlist(self) -> bool {
         matches!(self, Self::Maxwell(_) | Self::Pascal(_))
     }
@@ -1557,10 +1564,12 @@ fn pramin_write_pair_checked_pci(
     restore.map_err(|st| (st, true))
 }
 
-fn flush_bus_mask_checked_pci(pci: *mut c_void, mask: u32) -> Result<(), NvStatus> {
-    pci_write32_checked(pci, BUS_FLUSH_REG, 1)?;
+/// One legacy `NV_UFLUSH_*` operation: write 1 to `reg` and poll until the `mask` bits clear.
+/// An all-ones or `0xbad` read is not a completed flush.
+fn uflush_checked_pci(pci: *mut c_void, reg: u64, mask: u32) -> Result<(), NvStatus> {
+    pci_write32_checked(pci, reg, 1)?;
     for _ in 0..10_000 {
-        let v = pci_read32_checked(pci, BUS_FLUSH_REG)?;
+        let v = pci_read32_checked(pci, reg)?;
         if v == u32::MAX || v >> 20 == 0xbad {
             return Err(status::INVALID_STATE);
         }
@@ -1589,14 +1598,14 @@ fn invalidate_gv100_bar1_pci(pci: *mut c_void, pdb: u64) -> Result<(), NvStatus>
     if pci.is_null() || pdb == 0 {
         return Err(status::INVALID_STATE);
     }
-    flush_bus_mask_checked_pci(pci, 3)?;
+    uflush_checked_pci(pci, BUS_FLUSH_REG, 3)?;
     wait_gv100_mmu_pci(pci, 0x00ff_0000)?;
     pci_write32_checked(pci, MMU_INVALIDATE_PDB_REG, ((pdb >> 12) as u32) << 4)?;
     pci_write32_checked(pci, MMU_INVALIDATE_UPPER_REG, ((pdb >> 40) & 0xf_ffff) as u32)?;
     pci_write32_checked(pci, MMU_INVALIDATE_REG, 0x8000_00c5)?;
     wait_gv100_mmu_pci(pci, 0x8000)?;
-    flush_bus_mask_checked_pci(pci, 3)?;
-    flush_bus_mask_checked_pci(pci, 3)
+    uflush_checked_pci(pci, BUS_FLUSH_REG, 3)?;
+    uflush_checked_pci(pci, BUS_FLUSH_REG, 3)
 }
 
 /// Live hardware state of one initialized GPU behind the RM API node.
@@ -1815,6 +1824,9 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
     }
     fn wr32_checked(&mut self, offset: u64, value: u32) -> bool {
         self.engine.pci_write32_checked(offset, value).is_ok()
+    }
+    fn fixed_pbdma_count(&self) -> Option<u32> {
+        self.engine.arch_mode.fixed_pbdma_count()
     }
     fn pending_sched_restore_masks_mut(&mut self) -> Option<(&mut u32, &mut u32)> {
         Some((
@@ -2546,6 +2558,44 @@ impl LiveEngine {
 
     fn pci_write32_checked(&self, offset: u64, value: u32) -> Result<(), NvStatus> {
         pci_write32_checked(self.pci, offset, value)
+    }
+
+    /// Evicts system-memory lines of this GPU's L2 before the pages behind them go away. In
+    /// stock (OGKM 580.178.04 [D]) `_memdescFreeInternal` (`mem_desc.c`, reached from
+    /// `memdescFree`) runs `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE)` for a
+    /// GPU-cached system-memory descriptor, and `kmemsysCacheOp_GM200` promotes it to an evict:
+    /// the sysmembar `NV_UFLUSH_FB_FLUSH` (`0x70000`), then `NV_UFLUSH_L2_FLUSH_DIRTY`
+    /// (`0x70010`), then `NV_UFLUSH_L2_SYSMEM_INVALIDATE` (`0x70004`), each written 1 and polled
+    /// until `PENDING` and `OUTSTANDING` (bits 1:0) clear. [E] GM107 and GV100: control
+    /// `0x2080130e` with flags `0x1d` reaches the three registers in that order.
+    ///
+    /// Stock goes on to the next register after one times out; so does this, and it returns the
+    /// first failure. Stock waits up to `GPU_TIMEOUT_DEFAULT` and frees the pages whatever the
+    /// status; here each register gets 10,000 reads (stock divergence SD-70). A failure is
+    /// logged here, on the engine that owns `pci`, and the caller frees the pages anyway.
+    ///
+    /// Ok when this engine does not own `gpu` (a GSP GPU has no live engine, a retired one has
+    /// no register lease): there is nothing to evict through.
+    pub(crate) fn evict_sysmem_from_l2(&self, gpu: u32) -> Result<(), NvStatus> {
+        if !self.active || self.gpu_id != gpu {
+            return Ok(());
+        }
+        let mut first = Ok(());
+        for reg in [BUS_FLUSH_REG, 0x7_0010, 0x7_0004] {
+            // `and` evaluates the flush before looking at `first`: every register is flushed.
+            first = first.and(uflush_checked_pci(self.pci, reg, 3));
+        }
+        if let Err(st) = first {
+            crate::ga10x_gsp::error(
+                self.pci,
+                b"sysmem release: GPU L2 eviction failed\0",
+                u64::from(st.0),
+                0,
+                0,
+                0,
+            );
+        }
+        first
     }
 
     fn pramin_read64_checked(&self, phys: u64) -> Result<u64, NvStatus> {
@@ -6054,7 +6104,7 @@ impl LiveEngine {
     }
 
     fn flush_bus_mask_checked(&self, mask: u32) -> Result<(), NvStatus> {
-        flush_bus_mask_checked_pci(self.pci, mask)
+        uflush_checked_pci(self.pci, BUS_FLUSH_REG, mask)
     }
 
     fn flush_bus_checked(&self) -> Result<(), NvStatus> {
@@ -6257,6 +6307,16 @@ impl LiveEngine {
         self.clear_pfifo_pbdma_intrs_inner(self.arch_mode.is_pascal());
     }
 
+    /// `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60`), or `None` when a Maxwell chip reads a
+    /// PRI-fault word there.
+    ///
+    /// GM107 has no `0x100e60`: it reads `0xbadf1100`, whose bit 31 belongs to the PRI error
+    /// code and not to a latched `VALID` fault [O]. Pascal and Volta keep the word as read.
+    fn hub_mmu_fault_status(&self) -> Option<u32> {
+        let status = self.rd32(0x10_0e60);
+        (!(self.arch_mode.is_maxwell() && is_pri_fault_word(status))).then_some(status)
+    }
+
     /// [`Self::clear_pfifo_pbdma_intrs`] that drops pending MMU faults unreported: for teardown,
     /// where no channel is left to notify.
     #[inline(never)]
@@ -6269,21 +6329,17 @@ impl LiveEngine {
         if self.pci.is_null() {
             return;
         }
-        for p in 0..14u64 {
-            let i0 = self.rd32(0x4_0108 + p * 0x2000);
-            if i0 == u32::MAX {
-                return;
-            }
-            if i0 != 0 {
-                self.wr32(0x4_0108 + p * 0x2000, i0);
-            }
-            let i1 = self.rd32(0x4_0148 + p * 0x2000);
-            if i1 == u32::MAX {
-                return;
-            }
-            if i1 != 0 {
-                self.wr32(0x4_0148 + p * 0x2000, i1);
-            }
+        if nv_rs_core::fifo::init::clear_pending_pbdma_interrupts(
+            &mut &*self,
+            self.arch_mode.fixed_pbdma_count(),
+            // `rd32` gives 0 for a failed read, which here would be a count of no PBDMAs. All ones
+            // ends the walk, and the summary bits in 0x2100 then stay unacknowledged.
+            |eng, offset| eng.pci_read32_checked(u64::from(offset)).unwrap_or(u32::MAX),
+            |eng, offset, value| eng.wr32(u64::from(offset), value),
+        )
+        .is_err()
+        {
+            return;
         }
         let intr = self.rd32(0x2100);
         if intr == u32::MAX {
@@ -6296,8 +6352,10 @@ impl LiveEngine {
         if intr_ack != 0 {
             self.wr32(0x2100, intr_ack);
         }
-        let fstat = self.rd32(0x10_0e60);
-        if fstat != 0 && fstat != u32::MAX {
+        if self
+            .hub_mmu_fault_status()
+            .is_some_and(|fstat| fstat != 0 && fstat != u32::MAX)
+        {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
         if !capture_mmu_faults {
@@ -7797,9 +7855,9 @@ impl LiveEngine {
             // preempt (`0x2634` PENDING bit 20) is latched, reset CE0..CE8 via `NV_PMC_ENABLE`
             // and clear PFIFO/PBDMA/MMU fault status so PMU unbind (`_nv052303rm`) and ACR
             // WPR unlock never time out and leave BAR0 leaked across module reloads.
-            let fstat = self.rd32(0x10_0e60);
+            let fstat = self.hub_mmu_fault_status();
             let tsg_preempt = self.rd32(TSG_PREEMPT_REG);
-            if (fstat != u32::MAX && (fstat & 0x8000_0000) != 0)
+            if fstat.is_some_and(|fstat| fstat != u32::MAX && (fstat & 0x8000_0000) != 0)
                 || (tsg_preempt != u32::MAX && (tsg_preempt & (1 << 20)) != 0)
             {
                 recovery_ran = true;
@@ -8680,6 +8738,11 @@ impl LiveEngine {
         vram_bytes: u64,
         vram_probed: bool,
     ) -> Result<(), i32> {
+        if profile.id.is_kepler() {
+            // The 470 Kepler FIFO/MMU/GR HAL is not ported; never enter the
+            // Maxwell/Pascal runtime mode with a Kepler chip profile.
+            return Err(-95);
+        }
         if self.pt_quiescence_unconfirmed {
             self.active = false;
             self.pci = core::ptr::null_mut();
@@ -9165,8 +9228,10 @@ impl LiveEngine {
                     }
                 }
             }
-            let fstat = self.rd32(0x10_0e60);
-            if fstat != 0 && fstat != u32::MAX {
+            if self
+                .hub_mmu_fault_status()
+                .is_some_and(|fstat| fstat != 0 && fstat != u32::MAX)
+            {
                 self.wr32(0x10_0e60, 0x8000_0000);
             }
         }
@@ -9267,7 +9332,7 @@ impl LiveEngine {
         self.wr32(MMU_INVALIDATE_PDB_REG, 0);
         self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
         if cancel_mmu_faults {
-            if self.rd32(0x10_0e60) != 0 {
+            if self.hub_mmu_fault_status().is_some_and(|fstat| fstat != 0) {
                 self.wr32(0x10_0e60, 0x8000_0000);
             }
             // Global HUB + GPC TLB invalidate + REPLAY_START_ACK_ALL so replayable faults
@@ -10032,6 +10097,10 @@ impl Engine for LiveEngine {
         nv_rs_core::rmapi::providers::tmr::time_ns(|reg| {
             self.pci_read32_checked(u64::from(reg)).ok()
         })
+    }
+
+    fn evict_sysmem_from_l2(&mut self, gpu: u32) -> Result<(), NvStatus> {
+        LiveEngine::evict_sysmem_from_l2(self, gpu)
     }
 
     fn dummy_page(&mut self, _gpu: u32) -> Option<u64> {
@@ -13045,6 +13114,13 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn evict_sysmem_from_l2(&mut self, gpu: u32) -> Result<(), NvStatus> {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.evict_sysmem_from_l2(gpu),
+            None => Ok(()),
+        }
+    }
+
     fn dummy_page(&mut self, gpu: u32) -> Option<u64> {
         self.by_gpu_mut(gpu)?.dummy_page(gpu)
     }
@@ -14815,6 +14891,215 @@ mod tests {
         assert_eq!(mock.with(|m| (m.bar1_block, m.read64(root), m.win, m.sysmem_flush_addr)), (0x100, 0, 7, 0x1234));
         assert!(mock.with(|m| m.tlb_commands.contains(&(((root >> 12) as u32) << 4, 0, 0x8000_00c5))));
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    /// A mock PCI lease whose `NV_UFLUSH_*` registers (0x70000, 0x70010, 0x70004) read
+    /// clear, for the legacy L2 eviction tests.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn with_uflush_pci(check: impl FnOnce(&MockPraminGuard, *mut c_void)) {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+        }
+        // SAFETY: the fixture returns a new lease of its own; it is closed below.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        let mock = MockPraminGuard::install_for(pci);
+        mock.with(|m| {
+            m.plain_regs.insert(BUS_FLUSH_REG, 0);
+            m.plain_regs.insert(0x7_0010, 0);
+            m.plain_regs.insert(0x7_0004, 0);
+        });
+        check(&mock, pci);
+        // SAFETY: `pci` is the live lease from `fixture_pci_create`, closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    /// The three writes of one eviction, in stock's order.
+    #[cfg(not(nv_rs_edu_guest))]
+    const UFLUSH_WRITES: [(u64, u32); 3] = [(BUS_FLUSH_REG, 1), (0x7_0010, 1), (0x7_0004, 1)];
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pre_gsp_sysmem_evict_runs_stock_legacy_uflush_sequence() {
+        with_uflush_pci(|mock, pci| {
+            let mut engine = LiveEngine::new();
+            engine.active = true;
+            engine.gpu_id = 0x33;
+            engine.pci = pci;
+            // A release of another GPU's memory is not evicted through this engine: the pool
+            // hands out only the engine that owns the GPU.
+            assert_eq!(engine.evict_sysmem_from_l2(0x34), Ok(()));
+            mock.with(|m| assert_eq!(m.reg_writes, []));
+            // Stock order [E] on GM107 and GV100 (control 0x2080130e, flags 0x1d): sysmembar,
+            // L2 dirty writeback, L2 sysmem invalidate, each written 1 and polled.
+            assert_eq!(engine.evict_sysmem_from_l2(0x33), Ok(()));
+            mock.with(|m| assert_eq!(m.reg_writes, UFLUSH_WRITES));
+            // A register that never clears is a timeout, whichever of the three it is, and the
+            // others are still flushed (stock goes on).
+            for reg in [BUS_FLUSH_REG, 0x7_0010, 0x7_0004] {
+                for busy in [1, 2] {
+                    mock.with(|m| {
+                        m.plain_regs.insert(reg, busy);
+                        m.reg_writes.clear();
+                    });
+                    assert_eq!(engine.evict_sysmem_from_l2(0x33), Err(status::TIMEOUT));
+                    mock.with(|m| {
+                        assert_eq!(m.reg_writes, UFLUSH_WRITES);
+                        m.plain_regs.insert(reg, 0);
+                    });
+                }
+                // Neither is a GPU off the bus, nor a PRI error, a completed flush.
+                for dead in [u32::MAX, 0xbad0_0100] {
+                    mock.with(|m| m.plain_regs.insert(reg, dead));
+                    assert_eq!(engine.evict_sysmem_from_l2(0x33), Err(status::INVALID_STATE));
+                    mock.with(|m| m.plain_regs.insert(reg, 0));
+                }
+            }
+            // No BAR0 lease: refuse, never report success.
+            engine.pci = core::ptr::null_mut();
+            assert_eq!(engine.evict_sysmem_from_l2(0x33), Err(status::INVALID_STATE));
+        });
+    }
+
+    /// Runs `check` with `engine 0` of the node's pool live for GPU 0x33 over `pci`, handing
+    /// it the pool as the engine of a release.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn with_live_uflush_engine(pci: *mut c_void, check: impl FnOnce(&mut dyn Engine)) {
+        let pool = crate::rmapi_node::test_engine_pool();
+        // SAFETY: the kernel unit tests run on one thread, so nothing else holds the pool.
+        let saved = unsafe { core::mem::replace(&mut (*pool).engines[0], LiveEngine::new()) };
+        // SAFETY: as above; no reference into the pool is held across `check`.
+        unsafe {
+            (*pool).engines[0].active = true;
+            (*pool).engines[0].gpu_id = 0x33;
+            (*pool).engines[0].pci = pci;
+        }
+        // SAFETY: as above; this is the only borrow of the pool in `check`.
+        check(unsafe { &mut *pool });
+        // SAFETY: as above.
+        unsafe { (*pool).engines[0] = saved };
+    }
+
+    /// Each register stays busy for two reads: the release must not come back before all six
+    /// busy reads and the clear ones are taken.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn release_of_gpu_cacheable_sysmem_waits_for_the_evict_to_complete() {
+        use crate::rmapi_node::memory_os::KernelOs;
+        use nv_rs_core::rmapi::memory::release;
+        with_uflush_pci(|mock, pci| {
+            mock.with(|m| {
+                for reg in [BUS_FLUSH_REG, 0x7_0010, 0x7_0004] {
+                    m.read_seq.insert(reg, [3, 2, 0].into());
+                }
+            });
+            with_live_uflush_engine(pci, |engine| {
+                release(&cacheable_system_object(), &mut KernelOs, engine)
+            });
+            mock.with(|m| {
+                assert_eq!(m.reg_writes, UFLUSH_WRITES);
+                assert!(m.read_seq.values().all(|reads| reads.is_empty()));
+            });
+        });
+    }
+
+    /// How many errors `nv_rs_ga10x_error` was called with, and the last code.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn ga10x_errors() -> (core::ffi::c_ulong, u64) {
+        unsafe extern "C" {
+            fn fixture_ga10x_errors() -> core::ffi::c_ulong;
+            fn fixture_ga10x_error_code() -> u64;
+        }
+        // SAFETY: the fixtures only read their own counters.
+        unsafe { (fixture_ga10x_errors(), fixture_ga10x_error_code()) }
+    }
+
+    /// How many page releases `nv_rs_rmapi_os_free_pages` was called for.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn freed_pages() -> core::ffi::c_ulong {
+        unsafe extern "C" {
+            fn fixture_freed_pages() -> core::ffi::c_ulong;
+        }
+        // SAFETY: the fixture only reads its own counter.
+        unsafe { fixture_freed_pages() }
+    }
+
+    /// A GPU-cacheable system-memory object of GPU 0x33 with two pages.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn cacheable_system_object() -> nv_rs_core::rmapi::memory::Object {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        Object {
+            client: 1,
+            handle: 2,
+            gpu: 0x33,
+            size: 0x2000,
+            backing: Backing::System {
+                pages: 0x4000,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: true,
+                kernel_mapped: false,
+                shared: false,
+                pte_kind: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        }
+    }
+
+    /// A release whose eviction times out still returns and frees: the timeout is logged,
+    /// every register is flushed, and the pages are given back (`rmapi::memory::release`
+    /// does not see the eviction status, as stock's `memdescFree` does not).
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn release_of_cacheable_system_memory_logs_a_timed_out_evict_and_frees() {
+        use crate::rmapi_node::memory_os::KernelOs;
+        use nv_rs_core::rmapi::memory::release;
+        with_uflush_pci(|mock, pci| {
+            // 0x70010 stays busy: 10,000 reads, then a timeout.
+            mock.with(|m| m.plain_regs.insert(0x7_0010, 3));
+            let before = ga10x_errors().0;
+            let freed = freed_pages();
+            with_live_uflush_engine(pci, |engine| {
+                release(&cacheable_system_object(), &mut KernelOs, engine)
+            });
+            let (count, code) = ga10x_errors();
+            assert_eq!(count, before + 1);
+            assert_eq!(code, u64::from(status::TIMEOUT.0));
+            assert_eq!(freed_pages(), freed + 1);
+            // A first failure does not end the eviction: all three registers were written.
+            mock.with(|m| assert_eq!(m.reg_writes, UFLUSH_WRITES));
+        });
+    }
+
+    /// A register read as all ones is a GPU off the bus, not a completed flush: it is not
+    /// polled again, the error is logged, and the release still frees.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn release_of_cacheable_system_memory_stops_on_an_all_ones_read_and_frees() {
+        use crate::rmapi_node::memory_os::KernelOs;
+        use nv_rs_core::rmapi::memory::release;
+        with_uflush_pci(|mock, pci| {
+            // All ones once, then a clear value: a second read would take it for a completed
+            // flush.
+            mock.with(|m| m.read_seq.insert(BUS_FLUSH_REG, [u32::MAX, 0].into()));
+            let before = ga10x_errors().0;
+            let freed = freed_pages();
+            with_live_uflush_engine(pci, |engine| {
+                release(&cacheable_system_object(), &mut KernelOs, engine)
+            });
+            let (count, code) = ga10x_errors();
+            assert_eq!(count, before + 1);
+            assert_eq!(code, u64::from(status::INVALID_STATE.0));
+            assert_eq!(freed_pages(), freed + 1);
+            mock.with(|m| {
+                assert_eq!(m.reg_writes, UFLUSH_WRITES);
+                // The all-ones read ended the poll: the clear value is still queued.
+                assert_eq!(m.read_seq[&BUS_FLUSH_REG].len(), 1);
+            });
+        });
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -24339,6 +24624,135 @@ mod tests {
         assert_eq!(eng3.gpu_id, 49);
         eng3.clear_and_free();
         mock.with(|m| m.gr_busy_forever = false);
+    }
+
+    /// PBDMA interrupt register of unit `index`, `INTR_0` (`+0x108`) or `INTR_1` (`+0x148`).
+    fn pbdma_reg(index: u64, intr: u64) -> u64 {
+        0x4_0000 + index * 0x2000 + intr
+    }
+
+    /// The PCI layer fails the read of the count only (the pramin mock gives all ones for a failed
+    /// read, so this test uses the C fixture). The walk must end there and leave the summary bits
+    /// in `0x2100`; a count of no PBDMAs would go on and acknowledge them.
+    #[test]
+    fn a_failed_pbdma_count_read_acknowledges_nothing() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_mmio_enable();
+            fn fixture_mmio_disable();
+            fn fixture_mmio_set(offset: u64, value: u32);
+            fn fixture_mmio_fail_read(offset: u64);
+            fn fixture_mmio_writes() -> u32;
+        }
+        let writes = |fails: bool| {
+            // SAFETY: the unit tests run one at a time; this closure owns the fixture device and
+            // disables the register map before it returns.
+            unsafe {
+                fixture_mmio_enable();
+                fixture_mmio_set(0x2004, 14);
+                fixture_mmio_set(0x2100, 0x100);
+                if fails {
+                    fixture_mmio_fail_read(0x2004);
+                }
+                let mut eng = LiveEngine::new();
+                eng.pci = fixture_pci_create();
+                eng.arch_mode = EngineArchMode::VoltaGv100;
+                eng.clear_pfifo_pbdma_intrs();
+                let writes = fixture_mmio_writes();
+                let pci = core::mem::replace(&mut eng.pci, core::ptr::null_mut());
+                fixture_mmio_disable();
+                assert_eq!(fixture_pci_close(pci), 0);
+                writes
+            }
+        };
+        assert_ne!(writes(false), 0);
+        assert_eq!(writes(true), 0);
+    }
+
+    #[test]
+    fn pbdma_interrupt_clear_addresses_only_the_pbdmas_the_count_names() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        mock.with(|m| {
+            // GM107 has two PBDMAs; PBDMA 2 is absent and reads a PRI error.
+            // Stock never reads the count register on this chip, so it must not matter here.
+            m.plain_regs.insert(0x2004, 0xbad0_0100);
+            m.plain_regs.insert(pbdma_reg(0, 0x108), 0x0100_0000);
+            m.plain_regs.insert(pbdma_reg(1, 0x148), 0x0000_0010);
+            m.plain_regs.insert(pbdma_reg(2, 0x108), 0xbad0_0100);
+            m.plain_regs.insert(pbdma_reg(2, 0x148), 0xbad0_0100);
+            m.reg_writes.clear();
+        });
+        eng.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
+        let writes = mock.with(|m| m.reg_writes.clone());
+        assert!(
+            writes
+                .iter()
+                .any(|&(reg, value)| reg == pbdma_reg(0, 0x108) && value == 0x0100_0000),
+            "PBDMA 0's pending word must still be cleared: {writes:x?}"
+        );
+        assert!(
+            writes.contains(&(pbdma_reg(1, 0x148), 0x10)),
+            "PBDMA 1's pending word must still be cleared: {writes:x?}"
+        );
+        assert!(
+            !writes.iter().any(|&(reg, _)| {
+                (0x4_0000..0x6_0000).contains(&reg) && (reg - 0x4_0000) / 0x2000 >= 2
+            }),
+            "wrote to a PBDMA above the chip's count: {writes:x?}"
+        );
+    }
+
+    #[test]
+    fn deactivate_does_not_take_a_maxwell_pri_error_hub_fault_word_for_a_latched_fault() {
+        // GM107 has no 0x100e60: it reads 0xbadf1100, whose bit 31 is set. That word must not
+        // start the CE reset recovery, so a stuck CE runlist preempt still fails deactivate.
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 50;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.used_runlists = 1 << 3;
+        mock.with(|m| {
+            m.runlist_preempt_val = 1 << 3;
+            m.clear_runlist_preempt_on_ce_reset = true;
+            m.hub_fault_status = 0xbadf_1100;
+            m.gr_busy_forever = false;
+        });
+        assert!(!eng.deactivate());
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.used_runlists, 1 << 3);
+        eng.clear_and_free();
+
+        // The same word on Volta keeps its old meaning: it triggers the CE reset recovery,
+        // which clears the stuck preempt, so deactivate reports a clean stop.
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 52;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        eng2.used_runlists = 1 << 3;
+        mock.with(|m| {
+            m.runlist_preempt_val = 1 << 3;
+            m.clear_runlist_preempt_on_ce_reset = true;
+            m.hub_fault_status = 0xbadf_1100;
+            m.gr_busy_forever = false;
+        });
+        assert!(
+            eng2.deactivate(),
+            "Volta must keep taking a bit-31 word as a latched HUB MMU fault"
+        );
+        assert!(!eng2.pt_quiescence_unconfirmed());
+        assert_eq!(eng2.used_runlists, 0);
     }
 
     #[test]
