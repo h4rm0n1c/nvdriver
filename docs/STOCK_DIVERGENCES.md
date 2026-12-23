@@ -287,6 +287,23 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`pex_counters`).
 - **Status:** open.
 
+## Channel preemption
+
+### SD-92: a GV100 group preempt waits 100 ms by default, not 4 s
+
+- **Stock**: `_nv028339rm` waits for the group to leave its engines for up to 4 s (`OBJGPU+0x1e0c`). In each iteration
+  it services the pending interrupts (`_nv037739rm`).
+- **nvdriver**: waits 100 ms (`PREEMPT_LIMIT_US`) when the client gives no timeout, and only reads status registers.
+- **Why**: the wait holds the RM node lock. That lock also holds off the fault and recovery workers, so a hung group
+  must reach the caller's recovery soon. A teardown waits one or more times for each channel, and the total has to stay
+  under the hardware context-switch timeout (register `0x2a0c`, 4.19 s).
+- **Stock's likely reason**: Guess: 4 s is the general GPU timeout, and stock can wait that long because it services
+  interrupts in the wait.
+- **Suspect it when**: a preempt, an `EVICT_CTX` or a channel free returns `TIMEOUT` (0x65) while a shader or compute
+  kernel that runs longer than 100 ms is on the GPU.
+- **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
+- **Status**: Open.
+
 ## Timer
 
 ### SD-71: a GPU time that cannot be read is an error, not OK
@@ -362,23 +379,6 @@ a new entry starts at SD-26.
 - **Stock's likely reason**: every program should hear of the loss as soon as anything notices it.
 - **Suspect it when**: a program hangs, or reports Xid 45, after its GPU fell off the bus.
 - **Code**: `gsp_route::fail_channels`, `ga10x_objects::write_notifier_slot`, `Ga10xGpu::quarantine_skipped_teardown`.
-- **Status**: Open.
-
-## Channel preemption
-
-### SD-90: a GV100 group preempt waits 100 ms by default, not 4 s
-
-- **Stock**: `_nv028339rm` waits for the group to leave its engines for up to 4 s (`OBJGPU+0x1e0c`). In each iteration
-  it services the pending interrupts (`_nv037739rm`).
-- **nvdriver**: waits 100 ms (`PREEMPT_LIMIT_US`) when the client gives no timeout, and only reads status registers.
-- **Why**: the wait holds the RM node lock. That lock also holds off the fault and recovery workers, so a hung group
-  must reach the caller's recovery soon. A teardown waits one or more times for each channel, and the total has to stay
-  under the hardware context-switch timeout (register `0x2a0c`, 4.19 s).
-- **Stock's likely reason**: Guess: 4 s is the general GPU timeout, and stock can wait that long because it services
-  interrupts in the wait.
-- **Suspect it when**: a preempt, an `EVICT_CTX` or a channel free returns `TIMEOUT` (0x65) while a shader or compute
-  kernel that runs longer than 100 ms is on the GPU.
-- **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
 - **Status**: Open.
 
 ## DisplayPort link training
