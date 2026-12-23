@@ -95,6 +95,12 @@ upstream master behavior and ordering. The PBL retired-page step follows the Inf
 operation and may fail; BIOS publication occurs only after PBL apply succeeds. The mount
 remains cached after a later PBL failure, as it did in the base activation path.
 
+The Tesla P40 clock tables (`TESLA_CLOCKS`) share that slot and owner pair: the clock read
+claims the same index as the card's InfoROM, whichever of the two is read first, and a second
+activation keeps both records. A clock read that fails publishes no reference and releases a
+slot it just claimed unless the slot already holds this card's InfoROM; removal releases both
+records after the worker is joined.
+
 ## Reach and validation limits
 
 The Rust branch is the shared `arch == 0x130` path, covering GP10x and the existing P100

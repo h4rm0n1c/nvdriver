@@ -54,6 +54,16 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/fan_cooler/ownership.rs` (`PmuFanOwnership::transition`, `PmuFanOwnership::on_topology_change`, comment `stock divergence SD-30`).
 - **Status**: Open.
 
+### SD-36 — MSGQ checksum accounting and late rail-status partial retirement
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` (SHA256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`). After checking number and checksum, `_nv013403rm` stores the wire number plus one at `0x5736e7`–`0x5736f5` before the length gate at `0x5736fc`. For a late reply, `_nv052433rm` calls `_nv028653rm` at `0xa076fa` then calls `_nv028656rm` at `0xa07709` without checking the retirement result. Unless its PMU-mode guard rejects, `_nv028656rm` clears sequence state at `0x571dfd`.
+- **nvdriver**: A checksum-bad MSGQ frame advances the previous expected number only after the tail moves. Checksum-valid frames retain wire-number resynchronization. Late replies consume the generic cancellation entry before resource retirement. `VoltRailStatus` ownership and its sequence ID release only after successful retirement or on session shutdown. Fan cooler and THERM ownership release when the cancellation entry is taken.
+- **Why**: A bad checksum makes the incoming number untrustworthy, and a retained frame cannot account for another slot. If late retirement fails, keeping the rail-status owner prevents fixed-surface restaging and reserving its sequence prevents a later command from releasing the old owner by alias.
+- **Stock's likely reason**: Guess: stock treats framing mismatches and queue-tail retirement errors as diagnostics and relies on higher-level serialization.
+- **Suspect it when**: A checksum-bad retained slot leaves the number expectation intact, or a failed late retirement leaves `VoltRailStatus` busy even though the late reply has been consumed.
+- **Code**: `src/nvidia/src/gpu/pmu_fbq.rs` (`Transport::receive`, `Transport::take_cancelled`, `Transport::sequence_in_use`, comments `stock divergence SD-36`).
+- **Status**: Open.
+
 ### SD-54 — GV100 PMGR encoder admission and host routing state
 
 - **Stock**: The 580.178.04 `nv-kernel.o_binary` builds the I²C host group in `_nv060134rm` and `_nv015177rm` selects eligible slots for PMU upload. The SET callbacks `_nv015175rm` and `_nv015176rm` use configured OBJI2C routing, speed flags and registry overrides. `_nv000252rm` dispatches PWR_DEVICE table layouts v1, v2 and v3. The v2 parser `_nv013043rm` accepts additional row descriptors and sensor classes, including translated I²C types `0x30` and `0x4c`. `_nv051512rm` checks the effective PMU subclass capability. `_nv059375rm` resolves the INA3221 selector through the configured GPIO domains, including event `0x800` and dynamically installed routes.
@@ -572,6 +582,18 @@ a new entry starts at SD-26.
   (`release_retained_store`, comment `stock divergence SD-49`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`gsp_after_reset`).
 - **Status:** open.
 
+## VBIOS Fan 2.x admission
+
+### SD-85 — Fan Cooler Table extent is checked before classification
+
+- **Stock**: 580.178.04 `_nv000199rm` dispatches to `_nv013029rm`, which reads entries individually, skips non-cooler types and attempts insertion at each active entry's slot (loop at `0x2b4402`, insertion at `0x2b43f0`).
+- **nvdriver**: Rejects an extent outside the PROM window before inspecting entries. A fully bounded table is confirmed passive at any count when every entry type was read successfully and none is active. A failed PROM read or a table above 32 rows with an active type returns unknown.
+- **Why**: An active prefix cannot establish a valid cooler group from an oversized or truncated declaration. Confirmed passivity suppresses the legacy PWM fallback.
+- **Stock's likely reason**: The stock loop constructs objects as it reads them and can report failures during the walk.
+- **Suspect it when**: A truncated table or an oversized table with an active entry falls back to unclassified fan capability.
+- **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`).
+- **Status**: Open.
+
 ## PMGR power policy
 
 ### SD-75 — GV100 class 0x29 SET uses initial host policy state
@@ -583,3 +605,22 @@ a new entry starts at SD-26.
 - **Suspect it when**: Policy counts differ after reconfiguration or an extended envelope or GPIO route refuses replay.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy`, `pwr_policy_gpio`, `visit_pmgr_gpio`).
 - **Status**: Open. The full class 0x29 payload matches all three ROM-matched stock captures.
+
+## FIFO and PBDMA
+
+### SD-80: a PBDMA count readback that is a PRI error addresses no PBDMA
+
+- **Stock:** `KernelFifo+0x288` returns `0x2004 & 0xff` before the engine list exists (`_nv040335rm`, 580.178.04
+  `0x0668b860`), so a PRI-error readback such as `0xbadf_5040` gives a count of `0x40`. GM107 and GM108 bind
+  `_nv040334rm`, a constant 2. `_nv028346rm`/`_nv027909rm` access a PBDMA only below the count.
+- **nvdriver:** `fifo::init::clear_pending_pbdma_interrupts` uses the constant 2 on GM107 and GM108 too. On the other
+  chips it reads `0x2004`: a PRI-fault word addresses no PBDMA, and a count above 16 is capped at 16
+  (`mmu::engine_discovery` refuses above 16). The walk also stops at a PBDMA whose `INTR_0` word is a PRI fault.
+  If only `INTR_1` is a PRI fault, it is not written back and the walk goes on. Stock's accessors do not test the words.
+- **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
+  read and write back error words at registers that may not exist.
+- **Stock's likely reason:** guess: stock never expects this register read to fail.
+- **Suspect it when:** a chip's `0x2004` readback is a PRI-fault word and the PBDMA interrupt clear touches no unit, or
+  a chip reports more than 16 PBDMAs and units above 15 are not cleared.
+- **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`).
+- **Status:** open.

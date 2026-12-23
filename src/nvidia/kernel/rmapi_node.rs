@@ -3325,6 +3325,10 @@ static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_I
     [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY; GP100_INFOROM_SLOTS];
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
+/// Tesla P40 VBIOS clock tables (`GpuFacts::vbios_tesla_clocks`), indexed like `GP100_INFOROM`.
+#[cfg(not(nv_rs_edu_guest))]
+static mut TESLA_CLOCKS: [nv_rs_core::rmapi::nvml_ctrl::VbiosTeslaClocks; GP100_INFOROM_SLOTS] =
+    [nv_rs_core::rmapi::nvml_ctrl::VbiosTeslaClocks::EMPTY; GP100_INFOROM_SLOTS];
 
 /// Per-GPU decoded VBIOS Thermal Device Table slots, guarded by `nv_rs_rmapi_node_lock`
 /// across activation publication (`publish_vbios_thermal_device`), RM control reads, and GPU
@@ -3554,7 +3558,8 @@ fn copy_gp100_inforom(
 
 /// Releases a Pascal InfoROM slot whose publication is no longer reachable from GPU facts.
 /// Removal calls this only after the worker has stopped and GPU facts were removed under the
-/// node lock. Runs under the node lock.
+/// node lock. An activation whose Tesla P40 clock read failed calls it for this registration's
+/// slot when that slot holds no InfoROM record. Runs under the node lock.
 ///
 /// # Safety
 /// The caller holds the node lock and has unpublished facts and joined the worker if retiring.
@@ -3563,7 +3568,7 @@ unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
     // SAFETY: callers hold the node lock, which serializes activation and removal updates to
     // the owner table and ensures no control reader can borrow this slot during clearing.
     let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
-    // The keyed lookup in the sole caller already verified the PCI function for this slot.
+    // Both callers found the slot by GPU ID and PCI function, so the function matches.
     if owners.get(slot) == Some(&gpu_id) {
         owners[slot] = 0;
         // SAFETY: the same node lock protects the function identity paired with each owner.
@@ -3571,6 +3576,53 @@ unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
         // SAFETY: same node lock; the slot was owned by this GPU id and its publication is no
         // longer reachable, so no control reader can refer to it during clearing.
         unsafe { (&mut *ptr::addr_of_mut!(GP100_INFOROM))[slot].clear() };
+        // SAFETY: the same node lock protects the clock record that shares this slot; its
+        // publication is unreachable for the same reason.
+        unsafe { (&mut *ptr::addr_of_mut!(TESLA_CLOCKS))[slot].clear() };
+    }
+}
+
+/// Reads the Tesla P40 VBIOS clock tables into the slot shared with this registration's
+/// InfoROM, and publishes them. After a failed read nothing is published, also when an earlier
+/// activation had published the clocks, and the slot is released unless it holds this card's
+/// InfoROM record.
+///
+/// # Safety
+/// The caller holds the RM API lock and the RMAPI node lock, and `facts` is the live row of
+/// `gpu_id`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn activate_tesla_clocks(
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    gpu_id: u32,
+    function: Option<u8>,
+    try_rd: impl FnMut(u64) -> Option<u32>,
+) {
+    facts.vbios_tesla_clocks = None;
+    if !facts.is_tesla_p40() {
+        return;
+    }
+    let Some(function) = function else {
+        return;
+    };
+    // SAFETY: the caller holds the node lock, which protects the shared owner table.
+    let Some(slot) = (unsafe { gp100_inforom_slot(gpu_id, function) }) else {
+        return;
+    };
+    // SAFETY: `slot` is owned by this registration and the node lock excludes readers while
+    // the record is filled.
+    let tables = unsafe { &mut (*ptr::addr_of_mut!(TESLA_CLOCKS))[slot] };
+    facts.refresh_tesla_clocks(try_rd, tables);
+    // SAFETY: the node lock still excludes every reader; the borrow above ended with the call.
+    if unsafe { (&*ptr::addr_of!(TESLA_CLOCKS))[slot].read } {
+        return;
+    }
+    facts.vbios_tesla_clocks = None;
+    // SAFETY: the node lock protects the slot and its InfoROM record. `found` is only set
+    // before a record is published, so a slot without it is referenced by no facts row.
+    if !unsafe { (&*ptr::addr_of!(GP100_INFOROM))[slot].found } {
+        // SAFETY: the slot belongs to this registration, its only reference was cleared above
+        // and it holds no InfoROM record; the node lock keeps other readers out.
+        unsafe { gp100_inforom_release_slot(gpu_id, slot) };
     }
 }
 
@@ -3886,7 +3938,7 @@ unsafe fn apply_live_inforom_retired_pages(
     try_gp100_block_fs: bool,
 ) -> Result<(), i32> {
     let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
-    if scratch.pbl_entry_count == 0 && try_gp100_block_fs {
+    if scratch.pbl.count == 0 && try_gp100_block_fs {
         let mut regs = PciPromRegs { pci };
         let rd32 = |addr: u64| {
             use nv_rs_core::gpu::registers::RegisterIo;
@@ -3895,34 +3947,77 @@ unsafe fn apply_live_inforom_retired_pages(
         if let Some(len) =
             nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, &mut scratch.obj_buf)
         {
-            if let Ok((_, n)) =
-                nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
-                    &scratch.obj_buf[..len],
-                    false,
-                    &mut scratch.pbl_ecc_on_pages,
-                    &mut scratch.pbl_ecc_off_pages,
-                    &mut scratch.pbl_sources,
-                )
-            {
-                scratch.pbl_entry_count = n;
-            }
+            let _ = nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
+                &scratch.obj_buf[..len],
+                false,
+                &mut scratch.pbl,
+            );
         }
     }
     let count = scratch
-        .pbl_entry_count
+        .pbl
+        .count
         .min(nv_rs_core::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES);
-    if count == 0 {
-        return Ok(());
-    }
-    let pfns = if ecc_enabled {
-        &scratch.pbl_ecc_on_pages[..count]
+    let excluded = if count == 0 {
+        Ok(())
     } else {
-        &scratch.pbl_ecc_off_pages[..count]
+        let pfns = if ecc_enabled {
+            &scratch.pbl.ecc_on[..count]
+        } else {
+            &scratch.pbl.ecc_off[..count]
+        };
+        node.classes
+            .memory
+            .set_retired_pfns(gpu_id, pfns)
+            .map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
     };
-    node.classes
-        .memory
-        .set_retired_pfns(gpu_id, pfns)
-        .map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
+    // The same entries answer FB_GET_OFFLINED_PAGES (0x20801322) for this GPU, but only pages
+    // that the allocator now excludes. Without entries the control keeps its zero reply.
+    if excluded.is_err() {
+        scratch.pbl.count = 0;
+    }
+    node.gpus.set_pbl_entries(gpu_id, &scratch.pbl);
+    excluded
+}
+
+/// The pages that `FB_GET_OFFLINED_PAGES` lists are the pages that the allocator excludes: a list
+/// that the allocator refuses fails the activation and is not published.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn retired_pages_that_the_allocator_refuses_are_not_published() {
+    unsafe extern "C" {
+        fn nv_rs_test_rmapi_alloc_fails(fails: bool);
+    }
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let gpu_id = add_test_gpu(test_node.node, 0x5d, 0x1b38, 0x1320_00a1);
+    let apply = |count: usize, fails: bool| {
+        // SAFETY: the test owns the node and, with the engine pool lock, the scan scratch. No
+        // PCI handle is used without the GP100 fallback.
+        unsafe {
+            let scratch = &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH);
+            scratch.pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;
+            scratch.pbl.count = count;
+            for index in 0..count {
+                scratch.pbl.ecc_on[index] = 0x1000 + index as u32;
+                scratch.pbl.ecc_off[index] = 0x2000 + index as u32;
+            }
+            let node = &mut *test_node.node;
+            nv_rs_test_rmapi_alloc_fails(fails);
+            let result = apply_live_inforom_retired_pages(node, gpu_id, true, ptr::null_mut(), false);
+            nv_rs_test_rmapi_alloc_fails(false);
+            let listed = node.gpus.pbl_entries(gpu_id).map(|entries| entries.count);
+            (result, listed)
+        }
+    };
+    const MAX: usize = nv_rs_core::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES;
+
+    assert_eq!(apply(2, true), (Err(nv_rs_core::rmapi::system::ENOMEM), None));
+    assert_eq!(apply(2, false), (Ok(()), Some(2)));
+    // A longer list that does not fit also removes the list of the activation before it.
+    assert_eq!(apply(MAX, true), (Err(nv_rs_core::rmapi::system::ENOMEM), None));
+    assert_eq!(apply(MAX, false), (Ok(()), Some(MAX)));
+    assert_eq!(apply(0, false), (Ok(()), None));
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4283,7 +4378,7 @@ unsafe fn finish_runtime_activation(
             f.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
             f.vbios_volt3x_built = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
             f.vbios_fan_cooler_built =
-                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
+                nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
@@ -4835,7 +4930,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.vbios_volt3x_built =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
                 facts.vbios_fan_cooler_built =
-                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
+                    nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
                 vbios_pwr_limits = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
                 facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
             } else {
@@ -4977,18 +5072,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
                             acpi_cache.try_read32(addr, acpi_fetch)
                         })
                         .or_else(|| decode_vbios_thermal_device(try_rd));
-                        let acpi_fan_coolers =
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(
-                                |addr| acpi_cache.read32(addr, acpi_fetch),
-                            );
-                        let acpi_fan_coolers = if acpi_cache.take_read_failure() {
-                            None
-                        } else {
-                            acpi_fan_coolers
-                        };
-                        facts.vbios_fan_cooler_built = acpi_fan_coolers.or_else(|| {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd)
-                        });
+                        facts.vbios_fan_cooler_built =
+                            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(
+                                |addr| acpi_cache.try_read32(addr, acpi_fetch),
+                            )
+                            .or_else(|| {
+                                nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(
+                                    try_rd,
+                                )
+                            });
                         if facts.vbios_volt3x_built == Some(false) {
                             facts.volt_legacy_block =
                                 nv_rs_core::rmapi::nvml_ctrl::read_prom_volt_legacy_block(
@@ -5011,7 +5103,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.vbios_volt3x_built =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
                     facts.vbios_fan_cooler_built =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
+                        nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
                     vbios_pwr_limits =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
                     facts.vbios_ina3221 =
@@ -5047,6 +5139,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     function,
                 ))
             });
+            // The P40 clock tables share this registration's InfoROM slot: both are claimed
+            // under the same (gpu id, PCI function) owner. A failed read claims no slot.
+            activate_tesla_clocks(facts, gpu_id, function, try_rd);
             if let Some(function) = function {
                 inforom_seed = Some((architecture, implementation, pci_device_id, probe_boot0, is_p100, function));
             }
@@ -9778,7 +9873,9 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         };
         #[cfg(not(nv_rs_edu_guest))]
         {
-            if crate::ga10x::any_active() {
+            if crate::ga10x::any_active()
+                || crate::gsp_route::host_event_trigger_control(escape, top)
+            {
                 if crate::gsp_route::pre(
                     &mut *node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -10044,8 +10141,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         #[cfg(not(nv_rs_edu_guest))]
         {
             let params_slice = block(params, params_length);
-            // GA10x GPUs run by GSP-RM are routed per GPU (gsp_route.rs)
-            if crate::ga10x::any_active() {
+            // GA10x GPUs run by GSP-RM are routed per GPU (gsp_route.rs); the HOST engine
+            // event trigger of a pre-GSP GPU is handled there too.
+            if crate::ga10x::any_active()
+                || crate::gsp_route::host_event_trigger_control(escape, top)
+            {
                 if let Some(v) = crate::gsp_route::pre(
                     &mut *node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -12397,11 +12497,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 mod gp100_inforom_lifetime_tests {
     use super::{
-        activate_gp100_inforom, add_test_gpu, add_test_gpu_with_function, lock_test_engine_pool,
+        activate_gp100_inforom, activate_tesla_clocks, add_test_gpu, add_test_gpu_with_function,
+        gp100_inforom_owned_slot, gp100_inforom_slot, lock_test_engine_pool,
         nv_rs_rmapi_gpu_inforom_remove, nv_rs_rmapi_gpu_remove, run_without_node_lock,
         test_node_lock_held, test_after_next_node_lock, test_rmapi_node, RmapiNodeLockGuard,
-        GP100_INFOROM,
-        GP100_INFOROM_FUNCTION, GP100_INFOROM_OWNER,
+        GP100_INFOROM, GP100_INFOROM_FUNCTION, GP100_INFOROM_OWNER, TESLA_CLOCKS,
     };
     use core::{cell::Cell, ptr};
     use nv_rs_core::gpu::gp100_inforom::Gp100InfoRom;
@@ -12907,6 +13007,284 @@ mod gp100_inforom_lifetime_tests {
             let published = &*facts_ptr(test_node.node, gpu_id).unwrap();
             assert!(published.found);
             assert_eq!((published.area, published.area_size), (0, 0x100));
+        }
+    }
+
+    /// A PROM holding one board's Clock Domains, P-state 5.0 and Virtual P-state 2.0 tables,
+    /// with the bytes those tables have in the Tesla P40 (VBIOS `86.02.23.00.01`). This is
+    /// `TeslaRom` from `nv_rs_core`'s own tests: they are compiled only for that crate, which
+    /// the kernel unit test links as a plain rlib, so the fixture cannot be shared.
+    struct TeslaRom {
+        clock_programming: [[u8; 2]; 9],
+        /// P-state Table 5.0 clock entries of P8 and P0.
+        pstates: [[[u8; 6]; 9]; 2],
+        vpstate_header: &'static [u8],
+        /// Level byte and the GPC2CLK and MCLK words of the four valid entries.
+        vpstates: [(u8, u32, u32); 4],
+    }
+
+    const P40_ROM: TeslaRom = TeslaRom {
+        #[rustfmt::skip]
+        clock_programming: [[0x0c, 0x0c], [0x19, 0x19], [0x07, 0x0b], [0x1a, 0x1a], [0x0d, 0x13],
+            [0xff, 0xff], [0xff, 0xff], [0x00, 0x06], [0x14, 0x18]],
+        #[rustfmt::skip]
+        pstates: [
+            [[0x40, 0x04, 0x40, 0x04, 0x10, 0x01], [0x40, 0x04, 0x40, 0x04, 0x10, 0x01],
+             [0x95, 0x01, 0x95, 0x41, 0x65, 0x00], [0x40, 0x04, 0x40, 0x04, 0x10, 0x01],
+             [0x2a, 0x03, 0x2a, 0x83, 0xca, 0x00], [0x58, 0x02, 0x58, 0x02, 0x96, 0x00],
+             [0x1c, 0x02, 0x1c, 0x02, 0x87, 0x00], [0x95, 0x01, 0x95, 0x41, 0x65, 0x00],
+             [0x01, 0x00, 0x01, 0x40, 0x00, 0x00]],
+            [[0x73, 0x04, 0x40, 0x84, 0xfd, 0x02], [0x89, 0x05, 0x89, 0x85, 0xea, 0x02],
+             [0x1f, 0x0e, 0x1f, 0xce, 0x87, 0x03], [0x24, 0x05, 0x24, 0xc5, 0xb1, 0x02],
+             [0x2a, 0x03, 0x2a, 0x83, 0xca, 0x00], [0x58, 0x02, 0x58, 0x02, 0x96, 0x00],
+             [0x1c, 0x02, 0x1c, 0x02, 0x87, 0x00], [0x95, 0x01, 0x95, 0x41, 0x65, 0x00],
+             [0x03, 0x00, 0x03, 0xc0, 0x00, 0x00]],
+        ],
+        #[rustfmt::skip]
+        vpstate_header: &[0x20, 0x10, 0x01, 0x0f, 0x04, 0x0a, 0x00, 0x03, 0x02, 0xff, 0xff, 0x01,
+            0xff, 0xff, 0xff, 0xff],
+        vpstates: [
+            (0x0f, 0x028b_ca2f, 0x0387_ce1f),
+            (0x0f, 0x02fd_8bf6, 0),
+            (0x0f, 0x028b_ca2f, 0),
+            (0x0f, 0x02fd_8bf6, 0),
+        ],
+    };
+
+    impl TeslaRom {
+        const CLOCKS: usize = 0x400;
+        const PSTATES: usize = 0x500;
+        const VPSTATES: usize = 0x600;
+        const PERF_TOKEN: usize = 0x300;
+
+        fn prom(&self) -> std::vec::Vec<u8> {
+            let mut rom = std::vec![0u8; 0x1000];
+            let le32 = |rom: &mut std::vec::Vec<u8>, at: usize, v: usize| {
+                rom[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes())
+            };
+            rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x02");
+            let sum = rom[0x100..0x10b]
+                .iter()
+                .fold(0u8, |acc, &b| acc.wrapping_add(b));
+            rom[0x10b] = 0u8.wrapping_sub(sum);
+            // Tokens 'C' v2 (data 0x200) and 'P' v2 (data 0x300, long enough for +0x98).
+            rom[0x10c..0x118].copy_from_slice(b"C\x02\x0c\0\0\x02P\x02\xa0\0\0\x03");
+            le32(&mut rom, 0x208, Self::CLOCKS);
+            le32(&mut rom, Self::PERF_TOKEN, Self::PSTATES);
+            le32(&mut rom, Self::PERF_TOKEN + 0x38, Self::VPSTATES);
+
+            rom[Self::CLOCKS..Self::CLOCKS + 7].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xe8, 3]);
+            for (i, usage) in [1u8, 2, 1, 2, 2, 0, 0, 1, 2].into_iter().enumerate() {
+                let at = Self::CLOCKS + 7 + 9 * i;
+                rom[at] = usage;
+                rom[at + 1..at + 3].copy_from_slice(&self.clock_programming[i]);
+            }
+            // The fixed NVDCLK and PWRCLK, 600 and 540 MHz.
+            for (i, mhz) in [(5usize, 600u16), (6, 540)] {
+                let at = Self::CLOCKS + 7 + 9 * i + 3;
+                rom[at..at + 2].copy_from_slice(&mhz.to_le_bytes());
+            }
+
+            rom[Self::PSTATES..Self::PSTATES + 6].copy_from_slice(&[0x50, 10, 3, 4, 6, 9]);
+            for (slot, level) in [0x07u8, 0xff, 0xff, 0x0f].into_iter().enumerate() {
+                let entry = Self::PSTATES + 10 + 57 * slot;
+                rom[entry] = level;
+                if level != 0xff {
+                    let clocks = &self.pstates[usize::from(slot != 0)];
+                    rom[entry + 3..entry + 57].copy_from_slice(clocks.as_flattened());
+                }
+            }
+
+            let header = self.vpstate_header.len();
+            rom[Self::VPSTATES..Self::VPSTATES + header].copy_from_slice(self.vpstate_header);
+            for index in 0..15 {
+                let entry = Self::VPSTATES + header + 41 * index;
+                match self.vpstates.get(index) {
+                    Some(&(level, gpc, mclk)) => {
+                        rom[entry] = level;
+                        le32(&mut rom, entry + 1, gpc as usize);
+                        le32(&mut rom, entry + 9, mclk as usize);
+                    }
+                    None => rom[entry] = 0xff,
+                }
+            }
+            rom
+        }
+    }
+
+    /// The PROM reader `read_prom_vbios_tesla_clocks` takes, for the fixture image.
+    fn p40_reading(rom: &[u8]) -> impl FnMut(u64) -> Option<u32> + '_ {
+        move |address| {
+            let at = (address - 0x30_0000) as usize;
+            rom.get(at..at + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        }
+    }
+
+    #[test]
+    fn failed_tesla_clock_read_leaves_no_owner() {
+        let _pool = lock_test_engine_pool();
+        let test_node = test_rmapi_node();
+        let gpu_id = add_test_gpu_with_function(test_node.node, 0x70, 0x1b38, 0x1320_00a1, 0);
+        // SAFETY: the test owns the node and serializes the test-global slot pool.
+        unsafe {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
+            assert!(facts.is_tesla_p40());
+            activate_tesla_clocks(facts, gpu_id, Some(0), |_| None);
+            assert!(facts.vbios_tesla_clocks.is_none());
+            assert!(!(&*ptr::addr_of!(GP100_INFOROM_OWNER)).contains(&gpu_id));
+        }
+    }
+
+    #[test]
+    fn tesla_clocks_and_inforom_share_one_slot_in_both_orders() {
+        let _pool = lock_test_engine_pool();
+        let rom = P40_ROM.prom();
+
+        // The clock tables claim the slot first; the InfoROM activation uses it.
+        let test_node = test_rmapi_node();
+        let gpu_id = add_test_gpu_with_function(test_node.node, 0x71, 0x1b38, 0x1320_00a1, 0);
+        // SAFETY: the test owns the node and serializes the test-global slot pool.
+        unsafe {
+            let clock_slot = {
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
+                activate_tesla_clocks(facts, gpu_id, Some(0), p40_reading(&rom));
+                assert!(facts.vbios_tesla_clocks.unwrap().read);
+                gp100_inforom_owned_slot(gpu_id, 0).unwrap()
+            };
+            assert!(activate_gp100_inforom(
+                test_node.node,
+                gpu_id,
+                0,
+                false,
+                || true,
+                |_| false,
+                |private| {
+                    private.found = true;
+                    true
+                },
+            ));
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            assert_eq!(gp100_inforom_owned_slot(gpu_id, 0), Some(clock_slot));
+            let facts = (*test_node.node).gpus.facts(gpu_id).unwrap();
+            assert!(facts.gp100_inforom.is_some());
+            assert!(facts.vbios_tesla_clocks.is_some());
+            nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
+        }
+
+        // The InfoROM claims the slot first; the clock tables use it.
+        let test_node = test_rmapi_node();
+        let gpu_id = add_test_gpu_with_function(test_node.node, 0x72, 0x1b38, 0x1320_00a1, 0);
+        // SAFETY: the test owns the node and serializes the test-global slot pool.
+        unsafe {
+            assert!(activate_gp100_inforom(
+                test_node.node,
+                gpu_id,
+                0,
+                false,
+                || true,
+                |_| false,
+                |private| {
+                    private.found = true;
+                    true
+                },
+            ));
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            let inforom_slot = gp100_inforom_owned_slot(gpu_id, 0).unwrap();
+            let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
+            activate_tesla_clocks(facts, gpu_id, Some(0), p40_reading(&rom));
+            assert_eq!(gp100_inforom_owned_slot(gpu_id, 0), Some(inforom_slot));
+            assert!(facts.vbios_tesla_clocks.unwrap().read);
+            assert!((&*ptr::addr_of!(GP100_INFOROM))[inforom_slot].found);
+            nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
+        }
+    }
+
+    #[test]
+    fn removal_releases_the_shared_tesla_clock_slot() {
+        let _pool = lock_test_engine_pool();
+        let rom = P40_ROM.prom();
+        let test_node = test_rmapi_node();
+        let gpu_id = add_test_gpu_with_function(test_node.node, 0x73, 0x1b38, 0x1320_00a1, 0);
+        // SAFETY: the test owns the node and serializes the test-global slot pool.
+        unsafe {
+            let slot = {
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
+                activate_tesla_clocks(facts, gpu_id, Some(0), p40_reading(&rom));
+                gp100_inforom_owned_slot(gpu_id, 0).unwrap()
+            };
+            {
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x73, 0), 0);
+                nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
+                assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[slot], 0);
+                assert_eq!((&*ptr::addr_of!(GP100_INFOROM_FUNCTION))[slot], 0);
+                assert!(!(&*ptr::addr_of!(TESLA_CLOCKS))[slot].read);
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_activation_keeps_both_records() {
+        let _pool = lock_test_engine_pool();
+        let rom = P40_ROM.prom();
+        let test_node = test_rmapi_node();
+        let gpu_id = add_test_gpu_with_function(test_node.node, 0x74, 0x1b38, 0x1320_00a1, 0);
+        // SAFETY: the test owns the node and serializes the test-global slot pool.
+        unsafe {
+            let first_slot = {
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
+                activate_tesla_clocks(facts, gpu_id, Some(0), p40_reading(&rom));
+                gp100_inforom_owned_slot(gpu_id, 0).unwrap()
+            };
+            assert!(activate_gp100_inforom(
+                test_node.node,
+                gpu_id,
+                0,
+                false,
+                || true,
+                |_| false,
+                |private| {
+                    private.found = true;
+                    true
+                },
+            ));
+            let first_inforom = {
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                (*test_node.node)
+                    .gpus
+                    .facts(gpu_id)
+                    .unwrap()
+                    .gp100_inforom
+                    .unwrap() as *const _
+            };
+            // A second activation re-reads the clock tables and keeps the cached InfoROM.
+            {
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
+                activate_tesla_clocks(facts, gpu_id, Some(0), p40_reading(&rom));
+                assert!(facts.vbios_tesla_clocks.unwrap().read);
+                assert_eq!(facts.gp100_inforom.unwrap() as *const _, first_inforom);
+            }
+            assert!(activate_gp100_inforom(
+                test_node.node,
+                gpu_id,
+                0,
+                false,
+                || true,
+                |_| panic!("cached InfoROM must not be re-read"),
+                |_| panic!("cached InfoROM must not be re-read"),
+            ));
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            let facts = (*test_node.node).gpus.facts(gpu_id).unwrap();
+            assert_eq!(facts.gp100_inforom.unwrap() as *const _, first_inforom);
+            assert!(facts.vbios_tesla_clocks.unwrap().read);
+            assert_eq!(gp100_inforom_owned_slot(gpu_id, 0), Some(first_slot));
+            nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
         }
     }
 }
