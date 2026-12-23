@@ -203,3 +203,16 @@ a new entry starts at SD-26.
   shows foreign memory after it.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nvdisp_win_wait_off`, `kms_commit_head`).
 - **Status:** open.
+
+### SD-62: a GPU with displays but no display channels is registered without connectors
+- **Stock:** when the Core or a Window channel cannot be allocated, `nvAllocDevEvo` fails with
+  `NVKMS_ALLOC_DEVICE_STATUS_CORE_CHANNEL_ALLOC_FAILED` (580.178.04 `nvkms-evo.c:9237`), and `nv_drm_dev_load`
+  returns `-ENODEV` (`nvidia-drm-drv.c:711`). There is no DRM device.
+- **nvdriver:** without the Core channel the DRM device is still registered, with its render node and without
+  connectors. The firmware framebuffer keeps the console.
+- **Why:** display bring-up of GPUs that run without GSP-RM is not complete, and rendering and compute work without it.
+- **Stock's likely reason:** guess: stock has no GPU on which the channels are expected to fail.
+- **Suspect it when:** a GPU with monitors shows no connector. dmesg: `no display channels, so displays 0x.. are not offered`.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_query_connectors`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_register_gpu`).
+- **Status:** open.
