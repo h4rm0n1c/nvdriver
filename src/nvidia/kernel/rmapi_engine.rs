@@ -5436,15 +5436,18 @@ impl LiveEngine {
                 .filter(move |e| u32::from(e.0) == tsg)
                 .map(|e| u32::from(e.1))
         }
+        use nv_rs_core::rmapi::channel::group_status;
         let gpu = self.gpu_id;
+        // Checked on every chip, as its bind is.
+        let own = self.ccsr_set_checked(hw_chid, false);
         let (stopped, enabled) = nv_rs_core::rmapi::channel::with_channels_disabled(
             self,
             gpu,
-            core::iter::once(hw_chid).chain(of_tsg(live, hw_tsg_id)),
+            of_tsg(live, hw_tsg_id),
             of_tsg(live.get(..staying).unwrap_or(live), hw_tsg_id),
             |engine| engine.preempt_group_checked(gpu, hw_tsg_id),
         );
-        nv_rs_core::rmapi::channel::group_status(stopped, enabled)
+        group_status(group_status(stopped, own), enabled)
     }
 
     /// Phase 2 of `_nv028267rm` UVM CE channel teardown (after runlist removal): flush runlist,
@@ -6087,25 +6090,16 @@ impl LiveEngine {
         .then_some(rl_u8)
     }
 
-    /// [`Engine::enable`] or [`Engine::disable`] of `channel` in CCSR: a word that cannot be read
-    /// (or reads as a PRI error) or a write that fails is reported instead of OK. A failed access is
-    /// INVALID_STATE, whatever status the transport gave (a flush can time out too).
+    /// Enables (GV100 command bit) or disables `channel` in CCSR. A word that cannot be read (or
+    /// reads as a PRI error) or a write that fails is INVALID_STATE instead of OK, whatever status
+    /// the transport gave.
     fn ccsr_set_checked(&self, channel: u32, enable: bool) -> NvStatus {
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let Some(cur) = self.read_pri_register(reg as u32) else {
             return status::INVALID_STATE;
         };
-        let written = if self.arch_mode.is_legacy_8b_runlist() && (!enable || !self.arch_mode.is_pascal()) {
-            let mmio = if enable {
-                legacy_fifo::ccsr_enable_mmio(channel, cur)
-            } else {
-                legacy_fifo::ccsr_disable_mmio(channel, cur)
-            };
-            self.exec_legacy_mmio_checked(mmio).map(|_| ())
-        } else {
-            self.pci_write32_checked(reg, cur | if enable { 0x400 } else { 0x800 })
-        };
-        written.map_or(status::INVALID_STATE, |()| status::OK)
+        self.pci_write32_checked(reg, cur | if enable { 0x400 } else { 0x800 })
+            .map_or(status::INVALID_STATE, |()| status::OK)
     }
 
     /// The scheduling cycle [`Engine::preempt_group`] uses on a runlist that skips
@@ -6235,7 +6229,7 @@ impl LiveEngine {
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
-        let disabled = self.disable(gpu, channel);
+        let disabled = self.ccsr_set_checked(channel, false);
         let mut preempted = self.preempt_group_checked(gpu, group);
         if disabled == status::OK && preempted == status::OK {
             // Every access checked: a WFI pointer write or flush that failed is no stop.
@@ -10514,8 +10508,21 @@ impl Engine for LiveEngine {
 
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         self.record_channel(channel);
-        let enabled = self.ccsr_set_checked(channel, true);
-        let _ = self.rd32(CCSR_BASE + 4 + 8 * u64::from(channel));
+        let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        // Only GV100 reports a failed access. The other chips go on, as before: a schedule that
+        // failed here would be new on boards whose CCSR reads were never recorded.
+        let enabled = if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+            self.ccsr_set_checked(channel, true)
+        } else {
+            let cur = self.rd32(reg);
+            if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
+                self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
+            } else {
+                self.wr32(reg, cur | 0x400);
+            }
+            status::OK
+        };
+        let _ = self.rd32(reg);
         enabled
     }
 
@@ -10525,7 +10532,17 @@ impl Engine for LiveEngine {
     }
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        self.ccsr_set_checked(channel, false)
+        if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+            return self.ccsr_set_checked(channel, false);
+        }
+        let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        let cur = self.rd32(reg);
+        if self.arch_mode.is_legacy_8b_runlist() {
+            self.exec_legacy_mmio(legacy_fifo::ccsr_disable_mmio(channel, cur));
+        } else {
+            self.wr32(reg, cur | 0x800);
+        }
+        status::OK
     }
 
     fn channel_idle(&mut self, _gpu: u32, _channel: u32) {}
@@ -15947,6 +15964,44 @@ mod tests {
             // SAFETY: as above.
             unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
         }
+    }
+
+    /// Only GV100 reports a CCSR word that cannot be read. The other chips write the command and
+    /// answer OK, as they did before, so no schedule fails there that worked.
+    #[test]
+    fn only_gv100_reports_a_failed_channel_enable_or_disable() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        let reg = CCSR_BASE + 4 + 8 * 3;
+        let modes = [ChipId::Gm107, ChipId::Gm200].map(EngineArchMode::Maxwell).into_iter().chain(
+            [ChipId::Gp100, ChipId::Gp102, ChipId::Gp104, ChipId::Gp107].map(EngineArchMode::Pascal),
+        );
+        for mode in modes.chain([EngineArchMode::VoltaGv100]) {
+            pool.engines[0].arch_mode = mode;
+            let gv100 = mode == EngineArchMode::VoltaGv100;
+            for unreadable in [u32::MAX, 0xbad0_0200] {
+                // The Maxwell enable command of this driver is bit 8, not bit 10.
+                let enable = if mode.is_maxwell() { 0x100u32 } else { 0x400 };
+                for bit in [enable, 0x800] {
+                    mock.with(|m| {
+                        m.reg_writes.clear();
+                        m.read_seq.insert(reg, [unreadable].into());
+                    });
+                    let st = if bit == enable {
+                        pool.enable(TSG_GPU, 3)
+                    } else {
+                        pool.disable(TSG_GPU, 3)
+                    };
+                    let expected = if gv100 { status::INVALID_STATE } else { status::OK };
+                    assert_eq!(st, expected, "{mode:?} {unreadable:x} {bit:x}");
+                    let written = mock.with(|m| m.reg_writes.contains(&(reg, unreadable | bit)));
+                    assert_eq!(written, !gv100, "{mode:?} {unreadable:x} {bit:x}");
+                }
+            }
+        }
+        pool.clear_and_free();
     }
 
     /// The sibling enable after the preempt is checked: a CCSR word that cannot be read fails the

@@ -470,7 +470,7 @@ pub trait Engine {
     /// W the value `| 0x400` (`fifo::ccsr_enable_command(raw, true)`), then the status
     /// read of OBJFIFO+0x390 `_nv027717rm` (R the same register). The disable count of the
     /// physical channel is kept by the caller: this is only called when it is zero.
-    /// An access that failed is reported. Level 6.
+    /// An access that failed is reported on GV100, not on the older chips. Level 6.
     fn enable(&mut self, gpu: u32, channel: u32) -> NvStatus;
 
     /// A channel that should run could not be enabled again after a stop of its group:
@@ -479,7 +479,7 @@ pub trait Engine {
 
     /// `_nv027688rm` -> KernelFifo+0x2c8 `_nv040204rm`: R `0x800004 + 8 * channel`,
     /// W the value `| 0x800`. Every call writes, also for a channel that is already
-    /// disabled. An access that failed is reported. Level 6.
+    /// disabled. A failed access is reported as for `enable`. Level 6.
     fn disable(&mut self, gpu: u32, channel: u32) -> NvStatus;
 
     /// `chandesIsolateOnDestruct` `_nv019330rm` of a 0xc3b5 object that is being freed:
