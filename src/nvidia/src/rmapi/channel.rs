@@ -5538,6 +5538,33 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// Drops the retired channels of `gpu` without touching an engine: the runtime that held their
+    /// instance blocks and method buffers is retired. Their USERD backings go back to `memory`.
+    pub fn forget_retired(
+        &mut self,
+        memory: &mut memory::Table<A>,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+    ) {
+        for idx in 0..self.channels.len() {
+            // Only scalars are taken out, as in `stop_channel`.
+            let Some((roots, aperture, base, pages)) = self.channels[idx]
+                .as_ref()
+                .filter(|ch| ch.retire_pending && ch.gpu == gpu)
+                .map(|ch| (ch.roots, ch.userd_aperture, ch.userd_base, ch.userd_pages))
+            else {
+                continue;
+            };
+            if let Some(slot) = roots {
+                self.roots.clear_slot(slot);
+            }
+            self.channels.clear_slot(idx);
+            if aperture == Aperture::Video || pages != 0 {
+                release_userd_orphan(self, memory, os, gpu, aperture, base, pages);
+            }
+        }
+    }
+
     fn has_other_active_group_on_runlist(
         &self,
         gpu: u32,
@@ -7458,6 +7485,16 @@ mod unit_tests {
 
     #[test]
     fn recovery_releases_orphaned_video_and_sysmem_userd_backing() {
+        retired_channels_release_userd_backing(false);
+    }
+
+    /// Without an engine, after the GPU's runtime went; only that GPU's channels.
+    #[test]
+    fn forgotten_channels_release_orphaned_video_and_sysmem_userd_backing() {
+        retired_channels_release_userd_backing(true);
+    }
+
+    fn retired_channels_release_userd_backing(runtime_gone: bool) {
         use crate::rmapi::memory::{MappingContext, NoOs, Object as MemObject, Table as MemTable};
         extern crate std;
         use std::vec::Vec;
@@ -7851,7 +7888,13 @@ mod unit_tests {
         assert!(os.freed.is_empty());
 
         eng.pending_blocked = false;
-        table.recover_retired_channels_with_memory(&mut eng, &mut memory, &mut os, 0);
+        if runtime_gone {
+            table.forget_retired(&mut memory, &mut os, 1);
+            assert_eq!(table.channels.iter().flatten().count(), 2);
+            table.forget_retired(&mut memory, &mut os, 0);
+        } else {
+            table.recover_retired_channels_with_memory(&mut eng, &mut memory, &mut os, 0);
+        }
         assert!(table.channels.iter().flatten().count() == 0);
         assert!(!memory.has_system_orphan(0x77));
         assert_eq!(os.freed, [0x77]);

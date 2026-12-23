@@ -15919,6 +15919,47 @@ mod tests {
         pool.clear_and_free();
     }
 
+    /// A channel whose stop was not confirmed when its GPU went must not be released into the VRAM
+    /// pool of the GPU's next runtime, where the same address belongs to someone else.
+    #[test]
+    fn retired_channel_does_not_outlive_its_gpu_runtime() {
+        use nv_rs_core::rmapi::memory::NoOs;
+        for freed_after_deactivate in [false, true] {
+            let mock = MockPraminGuard::install();
+            let mut pool = LiveEnginePool::new();
+            let mut node = Box::new(crate::rmapi_node::Node::new());
+            activate_gv100(&mut pool, &mock, &node.classes.channels);
+            let hung = open_tsg(&mut node.classes.channels, &mut pool, 0x100, 1);
+            let old = node.classes.channels.channel(1, 0x101).unwrap().instance.address;
+            set_reg(GR_ENGINE_STATUS, SAVING | hung);
+            if !freed_after_deactivate {
+                node.classes.channels.channel_free(&mut pool, 1, 0x101);
+                node.classes.channels.group_free(&mut pool, 1, 0x100);
+            }
+            assert!(pool.deactivate_gpu(TSG_GPU));
+            if freed_after_deactivate {
+                node.classes.channels.channel_free(&mut pool, 1, 0x101);
+                node.classes.channels.group_free(&mut pool, 1, 0x100);
+            }
+
+            // The GPU comes back at the same address.
+            set_reg(GR_ENGINE_STATUS, 0);
+            assert_eq!(
+                crate::rmapi_node::prepare_runtime_start(Some(&mut node), &mut NoOs, &mut pool, TSG_GPU, mock.pci(), 1),
+                Ok(false)
+            );
+            activate_gv100(&mut pool, &mock, &node.classes.channels);
+            let _ = open_tsg(&mut node.classes.channels, &mut pool, 0x200, 1);
+            assert_eq!(node.classes.channels.channel(1, 0x201).unwrap().instance.address, old);
+            node.classes.channels.recover_retired_channels(&mut pool, TSG_GPU);
+            assert!(
+                !pool.engines[0].free_blocks.as_slice().contains(&old),
+                "the new runtime's channel lost its instance block"
+            );
+            pool.clear_and_free();
+        }
+    }
+
     /// UVM's channel stop and EVICT_CTX take the whole group off the GPU: with a sibling left enabled
     /// the host loads the group again and the wait cannot end. Siblings run again afterwards.
     #[test]
