@@ -5329,6 +5329,11 @@ impl<A: RmAlloc> Table<A> {
             self.with_group_disabled(engine, target_client, group_handle, Some(ch_id), |engine| {
                 engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst)
             });
+        // The hardware channel is off now, whatever the preempt did: no later enable of the group's
+        // members may turn it on again.
+        if let Some(ch) = self.channels[ch_index].as_mut() {
+            ch.enabled = false;
+        }
         if result == status::OK {
             for slot in self.channels.iter_mut().flatten() {
                 if slot.client == target_client && slot.gpu == gpu_id && slot.group == group_handle
@@ -8011,6 +8016,20 @@ mod unit_tests {
         assert_eq!(eng.enables, 0);
         assert!(table.channel(client, first).is_some_and(|c| !c.enabled));
         assert!(!table.mark_stopped(client, second));
+
+        // EVICT_CTX leaves its channel off as well: neither a preempt of the group nor the free of
+        // the sibling turns it on again.
+        let (mut table, client, first, second) = group_of_two();
+        let group = table.channel(client, first).unwrap().group;
+        let mut eng = ScheduleRetryEngine::new(None);
+        let mut params = [0u8; 20];
+        params[16..20].copy_from_slice(&first.to_le_bytes());
+        assert_eq!(table.evict_ctx(&mut eng, client, &params), status::OK);
+        table.with_group_disabled(&mut eng, client, group, None, |_| ());
+        assert_eq!(eng.enables, 2, "the sibling, once each");
+        table.channel_free(&mut eng, client, second);
+        assert_eq!(eng.enables, 2);
+        assert!(table.channel(client, first).is_some_and(|c| !c.enabled));
     }
 
     #[test]
