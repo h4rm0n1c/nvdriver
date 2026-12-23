@@ -8165,6 +8165,33 @@ fn fb_get_offlined_pages_keeps_the_zero_reply_without_a_pbl_or_on_gsp() {
     assert!(reply.iter().all(|&b| b == 0));
 }
 
+/// A page number of zero is a page. Stock `_nv057676rm` lists every entry that the PBL counts, and
+/// an entry has one page number for each ECC mode, so one of them can be zero.
+#[test]
+fn fb_get_offlined_pages_lists_page_zero() {
+    use crate::gpu::vbios_devinit::PblEntries;
+
+    let mut entries = PblEntries::new();
+    entries.count = 2;
+    entries.ecc_off[0] = 0x2a4971;
+    entries.sources[0] = 4;
+    entries.ecc_on[1] = 0x27a4dd;
+    entries.sources[1] = 2;
+    let (st, reply) = subdevice_control_after(
+        0x1320_00a1,
+        0x1b38,
+        |node, gpu_id| node.gpus.set_pbl_entries(gpu_id, &entries),
+        0x2080_1322,
+        std::vec![0xcc; 0x808],
+    );
+    assert_eq!(st, status::OK.0);
+    let u32_at = |off: usize| u32::from_le_bytes(reply[off..off + 4].try_into().unwrap());
+    // (page with ECC on, page with ECC off, source) of each entry, then the count.
+    assert_eq!((u32_at(0), u32_at(8), u32_at(20)), (0, 0x2a4971, 4));
+    assert_eq!((u32_at(32), u32_at(40), u32_at(52)), (0x27a4dd, 0, 2));
+    assert_eq!(u32_at(0x800), 2);
+}
+
 /// The PBL entries belong to one GPU lifetime: removing the GPU drops them, and a GPU
 /// added again at the same id starts with none.
 #[test]
