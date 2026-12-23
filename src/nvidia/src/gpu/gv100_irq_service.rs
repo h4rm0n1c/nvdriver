@@ -742,6 +742,10 @@ const fn switching_context(status: u32) -> Option<u32> {
 /// for a whole `window_ns`, from the first pass over the engine status words to a pass taken after
 /// the window, and no other engine stays in a switch that waits for another context.
 ///
+/// A word of another engine that cannot be read says nothing. One readable word that is not in the
+/// same switch is enough to know that the engine is not stuck, also when other reads fail; an engine
+/// whose word is never readable can be the stuck one, so the answer is `false`.
+///
 /// `NV_PFIFO_INTR_SCHED_ERROR` does not say which engine timed out. A healthy engine is often in a
 /// switch too, but its status word moves on. The graphics engine is word 0.
 ///
@@ -755,31 +759,39 @@ pub fn gr_switch_is_stuck_on(
     window_ns: u64,
     mut sleep: impl FnMut(),
 ) -> bool {
-    // The word of each engine that has been in the same switch since the first pass, else 0.
-    let mut held = [u32::MAX; GV100_ENGINE_STATUS_COUNT];
+    // The word of each engine that has been in the same switch in every pass that could read it,
+    // else 0. `UNREAD` until it is read; status words are kept without bits 31:29.
+    const UNREAD: u32 = u32::MAX;
+    let mut held = [UNREAD; GV100_ENGINE_STATUS_COUNT];
+    let on_group = |status| status != UNREAD && switching_context(status) == Some(0x1000 | tsg);
+    // `false` as soon as graphics is in no switch or waits for another group: the words of the
+    // other engines can't change that answer, and are not read.
     let mut pass = |held: &mut [u32; GV100_ENGINE_STATUS_COUNT]| -> bool {
-        for (reg, held) in (crate::fifo::load::ENGINE_STATUS..)
-            .step_by(8)
-            .zip(held.iter_mut())
-        {
+        for (engine, held) in held.iter_mut().enumerate() {
             // Bits 31:29 (engine busy, faulted, reload) can change in one and the same switch.
-            let Some(status) = read(reg).map(|word| word & 0x1fff_ffff) else {
+            match read(crate::fifo::load::ENGINE_STATUS + 8 * engine as u32) {
+                Some(word) => {
+                    let status = word & 0x1fff_ffff;
+                    let same = *held == UNREAD || *held == status;
+                    *held = if same && switching_context(status).is_some() {
+                        status
+                    } else {
+                        0
+                    };
+                }
+                None if engine == 0 => return false,
+                None => {}
+            }
+            if engine == 0 && !on_group(*held) {
                 return false;
-            };
-            if switching_context(status).is_none() || (*held != u32::MAX && *held != status) {
-                *held = 0;
-            } else if *held == u32::MAX {
-                *held = status;
             }
         }
         true
     };
-    let on_group = |status| switching_context(status) == Some(0x1000 | tsg);
     // Set after the first pass: the window starts there, not when the check was entered.
     let mut deadline = None;
     loop {
-        // Graphics that is in no switch, or waits for another group, gives the answer at once.
-        if !pass(&mut held) || !on_group(held[0]) {
+        if !pass(&mut held) {
             return false;
         }
         let time = now();
@@ -787,7 +799,6 @@ pub fn gr_switch_is_stuck_on(
         if time >= deadline {
             // One more pass, after the window, confirms the words of the passes before it.
             return pass(&mut held)
-                && on_group(held[0])
                 && held
                     .iter()
                     .all(|&status| switching_context(status).is_none() || on_group(status));
@@ -2683,9 +2694,19 @@ mod tests {
                 assert!(stuck_on_6(&[two, held, two]), "{word:x}");
                 let same: &[(u32, u32)] = &[(0, word), (engine, SAVE_6)];
                 assert!(stuck_on_6(&[same, same]), "{word:x}");
+                // An unreadable word takes nothing from what the other passes show of the engine:
+                // idle or passing through, or stuck. Never readable, it can be the stuck one.
                 let lost: &[(u32, u32)] = &[(0, word), (engine, u32::MAX)];
-                assert!(!stuck_on_6(&[held, lost]), "{word:x}");
+                for passes in [[held, lost, lost], [lost, held, lost], [lost, lost, held]] {
+                    assert!(stuck_on_6(&passes), "{word:x}");
+                }
+                assert!(!stuck_on_6(&[lost, lost, lost]), "{word:x}");
+                for passes in [[two, lost, lost], [lost, two, lost], [two, lost, two]] {
+                    assert!(!stuck_on_6(&passes), "{word:x}");
+                }
             }
+            // Graphics itself has to be readable in every pass.
+            assert!(!stuck_on_6(&[held, &[(0, u32::MAX)], held]), "{word:x}");
         }
         // The switch waits for another group, or for a channel with the number of the group.
         for word in [
@@ -2703,19 +2724,58 @@ mod tests {
         assert!(!stuck_on_6(&[copy, copy]));
     }
 
-    /// The caller holds a lock: when graphics waits for another group, the check must not use up
-    /// the window first.
+    /// The caller holds a lock: when graphics is idle or waits for another group, the check must not
+    /// use up the window first, nor read the words of the other engines.
     #[test]
     fn ctxsw_timeout_check_does_not_wait_when_graphics_switches_another_group() {
-        for word in [0x1002_1002, 0x9009_b006, 0x9006_d009] {
+        const SAVE_6: u32 = 0x9009_d006;
+        // (words of the graphics engine, reads of any engine, waits)
+        for (graphics, reads, waits) in [
+            (&[0x1002_1002u32][..], 1, 0),
+            (&[0x9009_b006], 1, 0),
+            (&[0x9006_d009], 1, 0),
+            (&[0xffff_ffff], 1, 0),
+            // One full pass, then the switch has moved on.
+            (&[SAVE_6, 0x9009_3006], 15 + 1, 1),
+            (&[SAVE_6, 0x9009_b006], 15 + 1, 1),
+        ] {
+            let (mut seen, mut pass, mut waited) = (0, 0, 0);
             let stuck = gr_switch_is_stuck_on(
                 6,
-                |reg| Some(if reg == 0x2640 { word } else { 0x1002_1002 }),
+                |reg| {
+                    seen += 1;
+                    if reg != 0x2640 {
+                        return Some(0x1002_1002);
+                    }
+                    pass += 1;
+                    Some(graphics[pass - 1]).filter(|&word| word != u32::MAX)
+                },
                 || 0,
                 100,
-                || panic!("waited for {word:x}"),
+                || waited += 1,
             );
-            assert!(!stuck, "{word:x}");
+            assert!(!stuck, "{graphics:x?}");
+            assert_eq!((seen, waited), (reads, waits), "{graphics:x?}");
+        }
+    }
+
+    /// The highest group id: nothing about a word that was never read may pass for this group.
+    #[test]
+    fn ctxsw_timeout_is_not_proven_for_the_last_group_with_an_unreadable_engine() {
+        for (lost, expected) in [(false, true), (true, false)] {
+            let time = std::cell::Cell::new(0);
+            let stuck = gr_switch_is_stuck_on(
+                0xfff,
+                |reg| match reg {
+                    0x2640 => Some(0x9009_dfff),
+                    0x2668 if lost => None,
+                    _ => Some(0x1002_1002),
+                },
+                || time.replace(time.get() + 50),
+                100,
+                || {},
+            );
+            assert_eq!(stuck, expected);
         }
     }
 
