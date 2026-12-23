@@ -6199,7 +6199,9 @@ impl Drop for TestRmapiNode {
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 pub(crate) fn lock_test_engine_pool() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap()
+    // A failed test poisons the lock; the tests after it must still run their own checks.
+    LOCK.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -7082,6 +7084,9 @@ fn pex_lane_counters_are_answered_behind_the_server() {
     const CLIENT_GSP: u32 = 0xc100_0002;
     const DEV_GSP: u32 = 0x0080_0002;
     const SUB_GSP: u32 = 0x2080_0002;
+    const CLIENT_KEPLER: u32 = 0xc100_0003;
+    const DEV_KEPLER: u32 = 0x0080_0003;
+    const SUB_KEPLER: u32 = 0x2080_0003;
     const CMD: u32 = 0x2080_1816;
     const UNTOUCHED: u32 = 0xeeee_eeee;
 
@@ -7101,19 +7106,40 @@ fn pex_lane_counters_are_answered_behind_the_server() {
         fn fixture_mmio_set(offset: u64, value: u32);
     }
 
+    /// Resets the engine slot, the MMIO table and the PCI handle, also when an assertion
+    /// fails. Declared after the pool lock, so it runs while the lock is still held.
+    struct Fixture(*mut c_void);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // SAFETY: the test holds `lock_test_engine_pool`; this drops the engine's test
+            // state, then the fixture MMIO table, then the only reference to the handle.
+            unsafe {
+                (*test_engine_pool()).clear_test_engine();
+                fixture_mmio_disable();
+                let _ = fixture_pci_close(self.0);
+            }
+        }
+    }
+
     let _lock = lock_test_engine_pool();
     // SAFETY: the test thread becomes the current task for the current-task stubs.
     unsafe { nv_rs_test_set_current_task(true, 4243, 1, 1000, 0, false) };
-    // SAFETY: the fixture PCI device and its MMIO table are test-only; no hardware is
-    // reached, and the tables are reset below.
+    // A fixture PCI handle whose BAR0 words the DMA-mock MMIO table answers.
+    // SAFETY: fixture allocation; `Fixture` closes the handle.
+    let pci = unsafe { fixture_pci_create() };
+    assert!(!pci.is_null());
+    let _fixture = Fixture(pci);
+    // SAFETY: the MMIO table is test-only and no hardware is reached; `Fixture` resets it.
     unsafe { fixture_mmio_enable() };
     let test_node = test_rmapi_node();
-    // GV100 (native pre-GSP) and TU104 (GSP-RM).
+    // GV100 (native pre-GSP), TU104 (GSP-RM) and GK104 (pre-GSP, not established).
     let gpu = add_test_gpu(test_node.node, 7, 0x1db4, 0x1400_00a1);
     let gsp_gpu = add_test_gpu(test_node.node, 8, 0x1eb1, 0x1640_00a1);
+    let kepler_gpu = add_test_gpu(test_node.node, 9, 0x1184, 0x0e40_00a2);
     let node = unsafe { &mut *test_node.node };
     node.gpu_open(0).unwrap();
     node.gpu_open(1).unwrap();
+    node.gpu_open(2).unwrap();
     {
         let mut writes = UserWrites::default();
         let call = Call {
@@ -7150,10 +7176,11 @@ fn pex_lane_counters_are_answered_behind_the_server() {
             );
             assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
         };
-        // Device instance 0 is the first attached GPU (GV100), instance 1 the second (TU104).
+        // The device instances follow the order in which the GPUs were attached.
         for (client, dev, sub, instance) in [
             (CLIENT, DEV, SUB, 0u32),
             (CLIENT_GSP, DEV_GSP, SUB_GSP, 1u32),
+            (CLIENT_KEPLER, DEV_KEPLER, SUB_KEPLER, 2u32),
         ] {
             alloc(client, 0, client, 0x41, &mut []);
             let mut dp = [0u8; 56];
@@ -7165,10 +7192,6 @@ fn pex_lane_counters_are_answered_behind_the_server() {
         }
     }
 
-    // A fixture PCI handle whose BAR0 words the DMA-mock MMIO table answers.
-    // SAFETY: fixture allocation; the handle is closed at the end of the test.
-    let pci = unsafe { fixture_pci_create() };
-    assert!(!pci.is_null());
     // SAFETY: fixture-only MMIO table; no hardware is touched.
     unsafe {
         fixture_mmio_set(0x8d400, 0xabcd_1234);
@@ -7271,20 +7294,19 @@ fn pex_lane_counters_are_answered_behind_the_server() {
     // The GSP-RM GPU of the same engine keeps NOT_SUPPORTED.
     set_engine(gsp_gpu);
     assert_eq!(answer(CLIENT_GSP, true, SUB_GSP, 0, 18, 18, OWNER), (0, 0x56));
+
+    // A Kepler GPU has no established reader: it keeps NOT_SUPPORTED with a live engine.
+    set_engine(kepler_gpu);
+    assert_eq!(
+        answer(CLIENT_KEPLER, true, SUB_KEPLER, 0, 18, 18, OWNER),
+        (0, 0x56)
+    );
     set_engine(gpu);
 
     // No engine for the GPU: the dispatcher keeps NOT_SUPPORTED.
     // SAFETY: the test holds `lock_test_engine_pool`, and slot 0 is not used elsewhere.
     unsafe { (*test_engine_pool()).test_engine().active = false };
     assert_eq!(answer(CLIENT, true, SUB, 0, 18, 18, OWNER), (0, 0x56));
-
-    // SAFETY: drops the engine's test state, then the fixture MMIO table, then the
-    // fixture PCI handle (its only reference).
-    unsafe {
-        (*test_engine_pool()).clear_test_engine();
-        fixture_mmio_disable();
-        assert_eq!(fixture_pci_close(pci), 0);
-    }
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]

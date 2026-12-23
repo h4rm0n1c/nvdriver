@@ -12930,10 +12930,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             // `_nv057450rm` (`0x20801816`, 18 B, subdevice): the PEX lane error status and
-            // the four lane error counters. With a GSP session, `gsp_route` sends the control to
-            // GSP-RM before it gets here; a GSP GPU that does get here, and a GPU without a live
-            // engine (no BAR0 to read), keep NOT_SUPPORTED.
-            ctrl_ext6::CMD_BUS_1816 if entry.kind == Kind::Subdevice && !gpu.uses_gsp_rm() => {
+            // the four lane error counters. The register reader is established for the
+            // GM107..GV100 bindings only, so Kepler and unknown chips keep NOT_SUPPORTED.
+            // With a GSP session, `gsp_route` sends the control to GSP-RM before it gets
+            // here; a GSP GPU that does get here, and a GPU without a live engine (no BAR0
+            // to read), keep NOT_SUPPORTED too.
+            ctrl_ext6::CMD_BUS_1816
+                if entry.kind == Kind::Subdevice
+                    && !gpu.uses_gsp_rm()
+                    && matches!(
+                        ArchFamily::from_boot42_arch(gpu.arch()[0] >> 4),
+                        Some(
+                            ArchFamily::Maxwell1
+                                | ArchFamily::Maxwell2
+                                | ArchFamily::Pascal
+                                | ArchFamily::Volta
+                        )
+                    ) =>
+            {
                 self.engine.pex_lane_counters(entry.gpu_id, params)
             }
             CMD_BUS_INFO | CMD_BUS_INFO_V2 => {
