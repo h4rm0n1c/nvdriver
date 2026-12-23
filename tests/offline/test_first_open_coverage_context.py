@@ -101,6 +101,9 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
         raw = rbe.ORIGINAL_BYTES
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "coverage.json"
+            previous = '{"functions": ["last good coverage"]}\n'
+            output.write_text(previous)
+            absent = Path(directory) / "new" / "coverage.json"
             observed = {}
 
             class FakeEmulator:
@@ -137,6 +140,8 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
                 with redirect_stdout(stdout):
                     rc = oracle_coverage.main(["unused.py", "-o", str(output)])
                 report = json.loads(stdout.getvalue())
+                with redirect_stdout(io.StringIO()):
+                    absent_rc = oracle_coverage.main(["unused.py", "-o", str(absent)])
             finally:
                 oracle_coverage.runpy.run_path = old_runpy
                 oracle_coverage.disassemble_binary = old_disassemble
@@ -146,7 +151,10 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertTrue(report["error"].startswith("objdump input unavailable: "))
             self.assertNotIn("disassembled", observed)
-            self.assertEqual(json.loads(output.read_text()), report)
+            # The diagnostic goes to standard output only: an earlier report stays as it was.
+            self.assertEqual(output.read_text(), previous)
+            self.assertEqual(absent_rc, 1)
+            self.assertFalse(absent.exists())
 
     def test_automatic_candidates_report_digest_rejections_and_fall_through(self) -> None:
         from _file_digest import pinned_object_snapshot
