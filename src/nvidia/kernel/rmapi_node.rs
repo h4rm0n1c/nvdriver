@@ -3235,9 +3235,9 @@ pub(crate) unsafe fn stop_channel_context(
     }
 }
 
-/// Stops channel `(client, handle)` on its live engine and evicts its context: the status of
-/// `LiveEngine::evict_ctx_checked`, or `None` when RM knows no such channel or its GPU has no
-/// active engine.
+/// Stops channel `(client, handle)` on its live engine and evicts its context: the first failed
+/// disable in its group, else the status of `LiveEngine::evict_ctx_checked`, or `None` when RM
+/// knows no such channel or its GPU has no active engine.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn stop_live_channel(
     channels: &mut nv_rs_core::rmapi::channel::Table<kernel_alloc::KernelAlloc>,
@@ -3249,12 +3249,12 @@ pub(crate) fn stop_live_channel(
     let _ = channels.mark_stopped(client, handle);
     let group = channels.channel(client, handle)?.group;
     let eng = engines.by_gpu_mut(info.gpu).filter(|eng| eng.active)?;
-    let (stopped, restore) = channels.with_group_disabled(eng, client, group, Some(info.id), |eng| {
+    // `mark_stopped` keeps the channel itself off. A sibling that could not be enabled again does
+    // not change that this channel is stopped: the table owes that enable and tries it again.
+    let (stopped, _) = channels.with_group_disabled(eng, client, group, |eng| {
         eng.evict_ctx_checked(info.gpu, info.group_id, info.id, info.instance)
     });
-    // A sibling that could not be enabled again is unconfirmed, whatever the target's stop did:
-    // the caller holds the channel and its VA space for the retry.
-    Some(nv_rs_core::rmapi::channel::group_status(stopped, restore))
+    Some(stopped)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -6571,15 +6571,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
     }
 }
 
-/// Retries any pending RC `SCHED_DISABLE` restore holds across active engines under the
-/// RMAPI lock (invoked by the UVM deferred reclaim worker so occupied runlists do not wait
-/// for fresh workload submissions).
+/// Retries any pending RC `SCHED_DISABLE` restore holds across active engines, and the channel
+/// enables that a stop of their group left owed, under the RMAPI lock (invoked by the UVM
+/// deferred reclaim worker so occupied runlists do not wait for fresh workload submissions).
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn retry_pending_rc_sched_restores() -> bool {
-    unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).retry_pending_rc_sched_restores() }
+pub(crate) unsafe fn retry_pending_restores() -> bool {
+    // SAFETY: the caller's lock serialises every use of the live engines and of the RMAPI node.
+    let (engines, node) =
+        unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES), RMAPI_NODE_PTR.as_mut()) };
+    let sched = engines.retry_pending_rc_sched_restores();
+    let enables = node.is_some_and(|node| node.classes.channels.retry_owed_enables(engines));
+    sched || enables
 }
 
 /// PCI facts of a GPU this driver has bound, as the PCI probe saw them.

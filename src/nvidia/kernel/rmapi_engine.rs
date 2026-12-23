@@ -5414,8 +5414,8 @@ impl LiveEngine {
     /// nvidia-uvm gives a CE pool two channels in one TSG, so every other hardware-bound channel of
     /// the runlist in that TSG is off for the preempt as well. `live[..staying]` are the ones that
     /// stay on the runlist and are enabled again afterwards; `live[staying..]` are retiring and
-    /// stay off (their teardown owns them). The first failed enable is returned instead of the
-    /// preempt's own status: the group would not be whole.
+    /// stay off (their teardown owns them). A failed disable or enable is returned instead of the
+    /// preempt's own status, and the teardown, which is tried again, repeats both.
     #[inline(never)]
     pub fn uvm_disable_preempt_ce_channel(
         &mut self,
@@ -5436,29 +5436,15 @@ impl LiveEngine {
                 .filter(move |e| u32::from(e.0) == tsg)
                 .map(|e| u32::from(e.1))
         }
-        let retire = (|| {
-            let reg = CCSR_BASE + 4 + 8 * u64::from(hw_chid);
-            let cur = self.read_uvm_ccsr_status(reg)?;
-            if self.arch_mode.is_legacy_8b_runlist() {
-                self.exec_legacy_mmio_checked(legacy_fifo::ccsr_disable_mmio(hw_chid, cur))?;
-            } else {
-                self.pci_write32_checked(reg, cur | 0x800)?;
-            }
-            let gpu = self.gpu_id;
-            for channel in of_tsg(live, hw_tsg_id) {
-                let _ = self.disable(gpu, channel);
-            }
-            let preempt = self.preempt_group_checked(gpu, hw_tsg_id);
-            let mut restore = status::OK;
-            for channel in of_tsg(live.get(..staying).unwrap_or(live), hw_tsg_id) {
-                let st = self.enable_checked(channel);
-                if restore == status::OK {
-                    restore = st;
-                }
-            }
-            Ok(nv_rs_core::rmapi::channel::group_status(preempt, restore))
-        })();
-        retire.unwrap_or_else(|st| st)
+        let gpu = self.gpu_id;
+        let (stopped, enabled) = nv_rs_core::rmapi::channel::with_channels_disabled(
+            self,
+            gpu,
+            core::iter::once(hw_chid).chain(of_tsg(live, hw_tsg_id)),
+            of_tsg(live.get(..staying).unwrap_or(live), hw_tsg_id),
+            |engine| engine.preempt_group_checked(gpu, hw_tsg_id),
+        );
+        nv_rs_core::rmapi::channel::group_status(stopped, enabled)
     }
 
     /// Phase 2 of `_nv028267rm` UVM CE channel teardown (after runlist removal): flush runlist,
@@ -6101,9 +6087,9 @@ impl LiveEngine {
         .then_some(rl_u8)
     }
 
-    /// The CCSR enable or disable of `channel` with checked register access: a word that cannot
-    /// be read (or reads as a PRI error) or a write that fails is reported instead of OK. A failed
-    /// access is INVALID_STATE, whatever status the transport gave (a flush can time out too).
+    /// [`Engine::enable`] or [`Engine::disable`] of `channel` in CCSR: a word that cannot be read
+    /// (or reads as a PRI error) or a write that fails is reported instead of OK. A failed access is
+    /// INVALID_STATE, whatever status the transport gave (a flush can time out too).
     fn ccsr_set_checked(&self, channel: u32, enable: bool) -> NvStatus {
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let Some(cur) = self.read_pri_register(reg as u32) else {
@@ -6120,16 +6106,6 @@ impl LiveEngine {
             self.pci_write32_checked(reg, cur | if enable { 0x400 } else { 0x800 })
         };
         written.map_or(status::INVALID_STATE, |()| status::OK)
-    }
-
-    /// [`Engine::enable`] with checked register access.
-    fn enable_checked(&self, channel: u32) -> NvStatus {
-        self.ccsr_set_checked(channel, true)
-    }
-
-    /// [`Engine::disable`] with checked register access.
-    fn disable_checked(&self, channel: u32) -> NvStatus {
-        self.ccsr_set_checked(channel, false)
     }
 
     /// The scheduling cycle [`Engine::preempt_group`] uses on a runlist that skips
@@ -6259,7 +6235,7 @@ impl LiveEngine {
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
-        let disabled = self.disable_checked(channel);
+        let disabled = self.disable(gpu, channel);
         let mut preempted = self.preempt_group_checked(gpu, group);
         if disabled == status::OK && preempted == status::OK {
             // Every access checked: a WFI pointer write or flush that failed is no stop.
@@ -10538,26 +10514,18 @@ impl Engine for LiveEngine {
 
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         self.record_channel(channel);
-        let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
-        let cur = self.rd32(reg);
-        if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
-            self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
-        } else {
-            self.wr32(reg, cur | 0x400);
-        }
-        let _ = self.rd32(reg);
-        status::OK
+        let enabled = self.ccsr_set_checked(channel, true);
+        let _ = self.rd32(CCSR_BASE + 4 + 8 * u64::from(channel));
+        enabled
+    }
+
+    fn enable_owed(&mut self, _gpu: u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::uvm_node::queue_rc_sched_restore_reclaim();
     }
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
-        let cur = self.rd32(reg);
-        if self.arch_mode.is_legacy_8b_runlist() {
-            self.exec_legacy_mmio(legacy_fifo::ccsr_disable_mmio(channel, cur));
-        } else {
-            self.wr32(reg, cur | 0x800);
-        }
-        status::OK
+        self.ccsr_set_checked(channel, false)
     }
 
     fn channel_idle(&mut self, _gpu: u32, _channel: u32) {}
@@ -13227,6 +13195,12 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn enable_owed(&mut self, gpu: u32) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.enable_owed(gpu);
+        }
+    }
+
     fn disable(&mut self, gpu: u32, channel: u32) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.disable(gpu, channel),
@@ -14252,6 +14226,8 @@ mod tests {
         reg_writes: Vec<(u64, u32)>,
         /// Register offsets whose writes fail.
         fail_reg_writes: Vec<u64>,
+        /// CCSR status word and command bit (0x400 enable, 0x800 disable) whose writes fail.
+        fail_ccsr_command: Option<(u64, u32)>,
         /// Plain registers that keep what is written to them (a write updates `plain_regs`).
         latching_regs: Vec<u64>,
         bar1_bytes: Option<u64>,
@@ -14330,6 +14306,7 @@ mod tests {
                 busy_until: BTreeMap::new(),
                 reg_writes: Vec::new(),
                 fail_reg_writes: Vec::new(),
+                fail_ccsr_command: None,
                 latching_regs: Vec::new(),
                 bar1_bytes: None,
                 bar1_bytes_queries: 0,
@@ -14550,7 +14527,9 @@ mod tests {
         fn pci_write32(&mut self, offset: u64, val: u32) -> Result<(), NvStatus> {
             use nv_rs_core::gpu::gr_golden as gg;
             self.reg_writes.push((offset, val));
-            if self.fail_reg_writes.contains(&offset) {
+            if self.fail_reg_writes.contains(&offset)
+                || self.fail_ccsr_command.is_some_and(|(reg, bit)| reg == offset && val & bit != 0)
+            {
                 return Err(status::INVALID_STATE);
             }
             if self.latching_regs.contains(&offset) {
@@ -15908,8 +15887,71 @@ mod tests {
         pool.clear_and_free();
     }
 
+    /// UVM's channel stop and EVICT_CTX with a sibling whose CCSR write fails. A disable that did not
+    /// happen makes the stop unconfirmed, also when the preempt times out, which UVM takes for a
+    /// stop. An enable that did not happen leaves this channel's stop as it is, and the reclaim
+    /// worker enables the sibling once the register can be written.
+    #[test]
+    fn channel_stop_accounts_for_a_failed_sibling_write() {
+        use crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        for control in [false, true] {
+            let mock = MockPraminGuard::install();
+            let node = crate::rmapi_node::test_rmapi_node();
+            // SAFETY: the test holds the pool lock and owns the node. The borrows are not used
+            // while `retry_pending_restores` runs.
+            let (pool, table) = unsafe {
+                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
+            };
+            activate_gv100(pool, &mock, table);
+            let stop = |pool: &mut LiveEnginePool, table: &mut RmTable, handle: u32| {
+                if control {
+                    let mut params = [0u8; 20];
+                    params[12] = 1;
+                    params[16..20].copy_from_slice(&handle.to_le_bytes());
+                    table.evict_ctx(pool, 1, &params)
+                } else {
+                    crate::rmapi_node::stop_live_channel(table, pool, 1, handle).unwrap()
+                }
+            };
+            let hung = open_tsg(table, pool, 0x100, 2);
+            let _ = open_tsg(table, pool, 0x200, 2);
+            let ccsr = |table: &RmTable, handle| {
+                CCSR_BASE + 4 + 8 * u64::from(table.channel(1, handle).unwrap().id)
+            };
+
+            mock.with(|m| m.fail_ccsr_command = Some((ccsr(table, 0x102), 0x800)));
+            assert_eq!(stop(pool, table, 0x101), status::INVALID_STATE, "{control}");
+            set_reg(GR_ENGINE_STATUS, LOADED | hung);
+            assert_eq!(stop(pool, table, 0x101), status::INVALID_STATE, "{control}");
+            set_reg(GR_ENGINE_STATUS, 0);
+
+            let (stopped, sibling) = (ccsr(table, 0x201), ccsr(table, 0x202));
+            mock.with(|m| m.fail_ccsr_command = Some((sibling, 0x400)));
+            let queued = TEST_BACKING_RECLAIM_QUEUE_COUNT.get();
+            let expected = if control { status::INVALID_STATE } else { status::OK };
+            assert_eq!(stop(pool, table, 0x201), expected);
+            assert_eq!(TEST_BACKING_RECLAIM_QUEUE_COUNT.get(), queued + 1);
+            // SAFETY: as above; the test is the only user of the node and the pool.
+            let retry = || unsafe { crate::rmapi_node::retry_pending_restores() };
+            assert!(retry(), "still owed");
+            mock.with(|m| {
+                m.fail_ccsr_command = None;
+                m.reg_writes.clear();
+            });
+            assert!(!retry());
+            mock.with(|m| {
+                assert!(m.reg_writes.contains(&(sibling, 0x400)), "{:x?}", m.reg_writes);
+                assert!(!m.reg_writes.iter().any(|w| w.0 == stopped), "{:x?}", m.reg_writes);
+            });
+            // SAFETY: as above.
+            unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
+        }
+    }
+
     /// The sibling enable after the preempt is checked: a CCSR word that cannot be read fails the
-    /// stop instead of leaving the sibling off while reporting the preempt's own status.
+    /// stop instead of leaving the sibling off while reporting the preempt's own status. So does a
+    /// sibling disable that failed.
     #[test]
     fn uvm_ce_teardown_reports_a_failed_sibling_restore() {
         let mock = MockPraminGuard::install();
@@ -15931,6 +15973,14 @@ mod tests {
             assert!(m.reg_writes.iter().any(|w| w.0 == reg && w.1 & 0x800 != 0), "sibling not disabled");
             assert!(m.reg_writes.iter().any(|w| w.0 == TSG_PREEMPT_REG), "no preempt");
         });
+        for command in [0x800, 0x400] {
+            mock.with(|m| m.fail_ccsr_command = Some((reg, command)));
+            assert_eq!(
+                pool.engines[0].uvm_disable_preempt_ce_channel(6, 9, &live, 1),
+                status::INVALID_STATE,
+                "{command:x}"
+            );
+        }
         pool.clear_and_free();
     }
 
