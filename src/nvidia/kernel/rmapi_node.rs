@@ -3494,7 +3494,7 @@ unsafe fn apply_live_inforom_retired_pages(
     try_gp100_block_fs: bool,
 ) -> Result<(), i32> {
     let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
-    if scratch.pbl_entry_count == 0 && try_gp100_block_fs {
+    if scratch.pbl.count == 0 && try_gp100_block_fs {
         let mut regs = PciPromRegs { pci };
         let rd32 = |addr: u64| {
             use nv_rs_core::gpu::registers::RegisterIo;
@@ -3503,34 +3503,77 @@ unsafe fn apply_live_inforom_retired_pages(
         if let Some(len) =
             nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, &mut scratch.obj_buf)
         {
-            if let Ok((_, n)) =
-                nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
-                    &scratch.obj_buf[..len],
-                    false,
-                    &mut scratch.pbl_ecc_on_pages,
-                    &mut scratch.pbl_ecc_off_pages,
-                    &mut scratch.pbl_sources,
-                )
-            {
-                scratch.pbl_entry_count = n;
-            }
+            let _ = nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
+                &scratch.obj_buf[..len],
+                false,
+                &mut scratch.pbl,
+            );
         }
     }
     let count = scratch
-        .pbl_entry_count
+        .pbl
+        .count
         .min(nv_rs_core::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES);
-    if count == 0 {
-        return Ok(());
-    }
-    let pfns = if ecc_enabled {
-        &scratch.pbl_ecc_on_pages[..count]
+    let excluded = if count == 0 {
+        Ok(())
     } else {
-        &scratch.pbl_ecc_off_pages[..count]
+        let pfns = if ecc_enabled {
+            &scratch.pbl.ecc_on[..count]
+        } else {
+            &scratch.pbl.ecc_off[..count]
+        };
+        node.classes
+            .memory
+            .set_retired_pfns(gpu_id, pfns)
+            .map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
     };
-    node.classes
-        .memory
-        .set_retired_pfns(gpu_id, pfns)
-        .map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
+    // The same entries answer FB_GET_OFFLINED_PAGES (0x20801322) for this GPU, but only pages
+    // that the allocator now excludes. Without entries the control keeps its zero reply.
+    if excluded.is_err() {
+        scratch.pbl.count = 0;
+    }
+    node.gpus.set_pbl_entries(gpu_id, &scratch.pbl);
+    excluded
+}
+
+/// The pages that `FB_GET_OFFLINED_PAGES` lists are the pages that the allocator excludes: a list
+/// that the allocator refuses fails the activation and is not published.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn retired_pages_that_the_allocator_refuses_are_not_published() {
+    unsafe extern "C" {
+        fn nv_rs_test_rmapi_alloc_fails(fails: bool);
+    }
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let gpu_id = add_test_gpu(test_node.node, 0x5d, 0x1b38, 0x1320_00a1);
+    let apply = |count: usize, fails: bool| {
+        // SAFETY: the test owns the node and, with the engine pool lock, the scan scratch. No
+        // PCI handle is used without the GP100 fallback.
+        unsafe {
+            let scratch = &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH);
+            scratch.pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;
+            scratch.pbl.count = count;
+            for index in 0..count {
+                scratch.pbl.ecc_on[index] = 0x1000 + index as u32;
+                scratch.pbl.ecc_off[index] = 0x2000 + index as u32;
+            }
+            let node = &mut *test_node.node;
+            nv_rs_test_rmapi_alloc_fails(fails);
+            let result = apply_live_inforom_retired_pages(node, gpu_id, true, ptr::null_mut(), false);
+            nv_rs_test_rmapi_alloc_fails(false);
+            let listed = node.gpus.pbl_entries(gpu_id).map(|entries| entries.count);
+            (result, listed)
+        }
+    };
+    const MAX: usize = nv_rs_core::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES;
+
+    assert_eq!(apply(2, true), (Err(nv_rs_core::rmapi::system::ENOMEM), None));
+    assert_eq!(apply(2, false), (Ok(()), Some(2)));
+    // A longer list that does not fit also removes the list of the activation before it.
+    assert_eq!(apply(MAX, true), (Err(nv_rs_core::rmapi::system::ENOMEM), None));
+    assert_eq!(apply(MAX, false), (Ok(()), Some(MAX)));
+    assert_eq!(apply(0, false), (Ok(()), None));
 }
 
 #[cfg(not(nv_rs_edu_guest))]

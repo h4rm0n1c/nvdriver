@@ -40,6 +40,30 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
+/// The BAR0 PROM window (`NV_PROM_DATA` at 0x300000) over an image held in memory.
+struct PromIo<'a>(&'a [u8]);
+
+impl crate::gpu::registers::RegisterIo for PromIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        let off = offset as usize;
+        let base = crate::gpu::inforom_spi::NV_PROM_DATA_BASE;
+        if off >= base && off + 4 <= base + self.0.len() {
+            let rel = off - base;
+            Ok(u32::from_le_bytes([
+                self.0[rel],
+                self.0[rel + 1],
+                self.0[rel + 2],
+                self.0[rel + 3],
+            ]))
+        } else {
+            Ok(0xffff_ffff)
+        }
+    }
+    fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        Err(nv_rs_abi::NvStatus(0x56))
+    }
+}
+
 fn caller(file: u64, admin: bool, gpu_access: u32) -> Caller {
     Caller {
         owner: 0x1000 + file,
@@ -7913,10 +7937,8 @@ fn populate_inforom_from_prom_feeds_oem_board_info_control() {
     // Production PROM-scan path: build a checksummed PCI ROM + InfoROM ROM/IMG/OBD image,
     // run `GpuProps::populate_inforom_from_prom` on a fresh GPU before any control dispatches,
     // and verify `0x2080_013f` returns the newly scanned live OBD fields.
-    use crate::gpu::inforom_spi::{InfoRomScanScratch, NV_PROM_DATA_BASE};
-    use crate::gpu::registers::RegisterIo;
+    use crate::gpu::inforom_spi::InfoRomScanScratch;
     use crate::gpu::vbios_devinit::inforom_calculate_checksum;
-    use nv_rs_abi::NvStatus;
 
     let mut rom = [0u8; 2048];
     rom[0] = 0x55;
@@ -7955,27 +7977,6 @@ fn populate_inforom_from_prom_feeds_oem_board_info_control() {
     rom[obd_off + 36..obd_off + 46].copy_from_slice(b"0421019001");
     rom[obd_off + 52..obd_off + 65].copy_from_slice(b"699-2G503-020");
     finalize(&mut rom[obd_off..obd_off + 128], b"OBD", 1, 1);
-
-    struct PromIo<'a>(&'a [u8]);
-    impl RegisterIo for PromIo<'_> {
-        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            let off = offset as usize;
-            if off >= NV_PROM_DATA_BASE && off + 4 <= NV_PROM_DATA_BASE + self.0.len() {
-                let rel = off - NV_PROM_DATA_BASE;
-                Ok(u32::from_le_bytes([
-                    self.0[rel],
-                    self.0[rel + 1],
-                    self.0[rel + 2],
-                    self.0[rel + 3],
-                ]))
-            } else {
-                Ok(0xffff_ffff)
-            }
-        }
-        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
-            Err(NvStatus(0x56))
-        }
-    }
 
     let mut node = Node::new();
     node.gpus.add(v100(0)).unwrap();
@@ -8056,6 +8057,135 @@ fn populate_inforom_from_prom_feeds_oem_board_info_control() {
     assert_eq!(&oem_prom[0x04..0x12], b"V100-SXM2-16GB");
     assert_eq!(&oem_prom[0x1c..0x26], b"0421019001");
     assert_eq!(&oem_prom[0x44..0x51], b"699-2G503-020");
+}
+
+/// `0x2080_1322` (`FB_GET_OFFLINED_PAGES`) answers with the PBL entries the activation
+/// parsed, in stock `_nv057676rm`'s layout. The expected bytes are the stock Tesla P40
+/// capture of 580.196.11 (spamferkel, PR #1771 comment 7834856768), rendered there as the
+/// qwords 0x27a4dd, 0x2a4971, 0x4d0e186a7 and 0x64c925a900000000 with count 1 at +2048:
+/// one retired page with ECC-on 0x27a4dd, ECC-off 0x2a4971, RBC 0xd0e186a7, source 4
+/// (DBE; `nvidia-smi -q` reported one double-bit retired page), status 0 and timestamp
+/// 0x64c925a9. The PBL object below is built to hold those values (v3.00, one entry,
+/// ECC-off low word 0x802a4971 = PFN | source << 29), is found by the production PROM
+/// scan, and the control reply is compared with the capture.
+#[test]
+fn fb_get_offlined_pages_answers_the_p40_pbl_capture() {
+    use crate::gpu::inforom_spi::InfoRomScanScratch;
+    use crate::gpu::vbios_devinit::inforom_calculate_checksum;
+
+    let mut rom = [0u8; 4096];
+    rom[0] = 0x55;
+    rom[1] = 0xaa;
+    rom[0x18] = 0x1c;
+    rom[0x1c..0x20].copy_from_slice(b"PCIR");
+    rom[0x2c..0x2e].copy_from_slice(&1u16.to_le_bytes()); // 1 * 512B PCI image
+    rom[0x31] = 0x80; // last PCI ROM image
+    let finalize = |buf: &mut [u8], tag: &[u8; 3], ver: u8, sub: u8| {
+        buf[0..3].copy_from_slice(tag);
+        buf[3] = ver;
+        buf[4] = sub;
+        let sz = buf.len() as u16;
+        buf[5..7].copy_from_slice(&sz.to_le_bytes());
+        buf[7] = 0;
+        buf[7] = inforom_calculate_checksum(buf);
+    };
+    let dir_off = 0x200usize;
+    let pbl_off = 0x400usize;
+    rom[dir_off + 0x0e..dir_off + 0x11].copy_from_slice(b"PBL");
+    rom[dir_off + 0x11..dir_off + 0x13]
+        .copy_from_slice(&((pbl_off - dir_off) as u16).to_le_bytes());
+    finalize(&mut rom[dir_off..dir_off + 0x40], b"ROM", 1, 0);
+    {
+        let pbl = &mut rom[pbl_off..pbl_off + 1292];
+        pbl[8] = 12; // 4 KiB pages
+        pbl[9] = 1;
+        pbl[10] = 64;
+        pbl[11..15].copy_from_slice(&0x0027_a4ddu32.to_le_bytes());
+        pbl[523..527].copy_from_slice(&0x802a_4971u32.to_le_bytes());
+        pbl[527..531].copy_from_slice(&0xd0e1_86a7u32.to_le_bytes());
+        pbl[1035..1039].copy_from_slice(&0x64c9_25a9u32.to_le_bytes());
+        finalize(pbl, b"PBL", 3, 0);
+    }
+
+    let (st, reply) = subdevice_control_after(
+        0x1320_00a1,
+        0x1b38,
+        |node, gpu_id| {
+            let mut prom = PromIo(&rom);
+            let mut scratch = InfoRomScanScratch::new();
+            node.gpus
+                .facts_mut(gpu_id)
+                .unwrap()
+                .props
+                .populate_inforom_from_prom(&mut prom, &mut scratch);
+            assert_eq!(scratch.pbl.count, 1);
+            node.gpus.set_pbl_entries(gpu_id, &scratch.pbl);
+        },
+        0x2080_1322,
+        std::vec![0xcc; 0x808],
+    );
+    assert_eq!(st, status::OK.0);
+    assert_eq!(word(&reply, 0x00), 0x0027_a4dd);
+    assert_eq!(word(&reply, 0x04), 0);
+    assert_eq!(word(&reply, 0x08), 0x002a_4971);
+    assert_eq!(word(&reply, 0x0c), 0);
+    assert_eq!(word(&reply, 0x10), 0xd0e1_86a7);
+    assert_eq!(word(&reply, 0x14), 4);
+    assert_eq!(word(&reply, 0x18), 0); // stock never writes `status`
+    assert_eq!(word(&reply, 0x1c), 0x64c9_25a9);
+    assert!(reply[0x20..0x800].iter().all(|&b| b == 0));
+    assert_eq!(word(&reply, 0x800), 1);
+    // Stock writes `bRetirementPending` (+0x804) and `retirementPending` (+0x805) from its
+    // live retirement state; a freshly parsed PBL has none, and +0x806/+0x807 stay cleared.
+    assert_eq!(&reply[0x804..0x808], &[0u8; 4]);
+}
+
+/// Without PBL entries the control keeps the zero reply master gave, and a GSP-RM GPU
+/// keeps its route even if the local store holds entries.
+#[test]
+fn fb_get_offlined_pages_keeps_the_zero_reply_without_a_pbl_or_on_gsp() {
+    use crate::gpu::vbios_devinit::PblEntries;
+
+    let (st, reply) =
+        subdevice_control_on(0x1400_00a1, 0x1db5, 0x2080_1322, std::vec![0xcc; 0x808]);
+    assert_eq!(st, status::OK.0);
+    assert!(reply.iter().all(|&b| b == 0));
+
+    let mut entries = PblEntries::new();
+    entries.count = 1;
+    entries.ecc_on[0] = 0x0027_a4dd;
+    let (st, reply) = subdevice_control_after(
+        0x1620_00a1, // TU102, driven by GSP-RM
+        0x1e04,
+        |node, gpu_id| node.gpus.set_pbl_entries(gpu_id, &entries),
+        0x2080_1322,
+        std::vec![0xcc; 0x808],
+    );
+    assert_eq!(st, status::OK.0);
+    assert!(reply.iter().all(|&b| b == 0));
+}
+
+/// The PBL entries belong to one GPU lifetime: removing the GPU drops them, and a GPU
+/// added again at the same id starts with none.
+#[test]
+fn fb_get_offlined_pages_entries_are_dropped_with_the_gpu() {
+    use crate::gpu::vbios_devinit::PblEntries;
+
+    let mut node = Node::new();
+    node.gpus.add(v100(0)).unwrap();
+    let mut entries = PblEntries::new();
+    entries.count = 1;
+    entries.ecc_on[0] = 0x0027_a4dd;
+    node.gpus.set_pbl_entries(0xb300, &entries);
+    assert!(node.gpus.pbl_entries(0xb300).is_some());
+    node.gpus.remove(0xb300).unwrap();
+    assert!(node.gpus.pbl_entries(0xb300).is_none());
+    node.gpus.add(v100(0)).unwrap();
+    assert!(node.gpus.pbl_entries(0xb300).is_none());
+    // An empty parse clears entries an earlier activation stored.
+    node.gpus.set_pbl_entries(0xb300, &entries);
+    node.gpus.set_pbl_entries(0xb300, &PblEntries::new());
+    assert!(node.gpus.pbl_entries(0xb300).is_none());
 }
 
 /// A GTX 1660 SUPER (TU116, PMC_BOOT_0 0x168000a1), run by GSP-RM on the split-RM path.
@@ -13256,6 +13386,28 @@ fn subdevice_control_with(
     device_id: u16,
     prepare: impl FnOnce(&mut GpuFacts),
     cmd: u32,
+    params: Vec<u8>,
+) -> (u32, Vec<u8>) {
+    subdevice_control_after(
+        boot0,
+        device_id,
+        |node, gpu_id| {
+            if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                prepare(facts);
+            }
+        },
+        cmd,
+        params,
+    )
+}
+
+/// As `subdevice_control_on`, after `prepare` has adjusted the node and its GPU id
+/// (for per-GPU state that does not live in `GpuFacts`).
+fn subdevice_control_after(
+    boot0: u32,
+    device_id: u16,
+    prepare: impl FnOnce(&mut Node, u32),
+    cmd: u32,
     mut params: Vec<u8>,
 ) -> (u32, Vec<u8>) {
     let mut node = Box::new(Node::new());
@@ -13267,11 +13419,9 @@ fn subdevice_control_with(
         0,
         boot0 as u8,
     ));
-    if let Some(f) = g.facts.as_mut() {
-        prepare(f);
-    }
     node.gpus.add(g).unwrap();
     node.gpu_open(0).unwrap();
+    prepare(&mut node, 0xb300);
     let who = caller(0, true, 1);
     let client = root(&mut node, &who);
     let block = device_block(client);
