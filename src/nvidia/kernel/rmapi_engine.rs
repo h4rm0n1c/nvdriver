@@ -15919,6 +15919,35 @@ mod tests {
         pool.clear_and_free();
     }
 
+    /// EVICT_CTX answers OK and marks the group's channels unbound even when its preempt timed out. A
+    /// later free that can't confirm the stop either must still keep the memory, and unbind the
+    /// channel before it goes.
+    #[test]
+    fn gv100_evicted_channel_is_kept_until_its_group_is_off_the_gpu() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let mut table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        let hung = open_tsg(&mut table, &mut pool, 0x100, 1);
+        let ch = table.channel(1, 0x101).unwrap();
+        let released = |pool: &LiveEnginePool| {
+            pool.engines[0].free_blocks.as_slice().contains(&ch.instance.address)
+        };
+        set_reg(GR_ENGINE_STATUS, SAVING | hung);
+        let mut params = [0u8; 20];
+        params[12] = 1;
+        params[16..20].copy_from_slice(&0x101u32.to_le_bytes());
+        assert_eq!(table.evict_ctx(&mut pool, 1, &params), status::OK);
+        table.channel_free(&mut pool, 1, 0x101);
+        assert!(!released(&pool));
+        mock.with(|m| m.ccsr_unbinds.clear());
+        set_reg(GR_ENGINE_STATUS, 0);
+        table.recover_retired_channels(&mut pool, TSG_GPU);
+        assert!(released(&pool));
+        assert_eq!(mock.with(|m| m.ccsr_unbinds.clone()), [CCSR_BASE + 8 * u64::from(ch.id)]);
+        pool.clear_and_free();
+    }
+
     /// A channel whose stop was not confirmed when its GPU went must not be released into the VRAM
     /// pool of the GPU's next runtime, where the same address belongs to someone else.
     #[test]

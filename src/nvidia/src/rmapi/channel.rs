@@ -5899,12 +5899,15 @@ impl<A: RmAlloc> Table<A> {
         }
         let channel = self.channels[index].expect("slot is live");
         let group_handle = channel.group;
-        if channel.bound {
+        // `physical` goes with a confirmed stop. `bound` alone does not tell: EVICT_CTX clears it
+        // for a whole group, whatever its preempt did.
+        if channel.bound || (channel.physical != 0 && engine.present(channel.gpu)) {
             // Removal from an in-flight runlist could not be confirmed yet; defer unbind and
             // instance release until recovery waits for the pending runlist and submits an
             // updated image without this channel.
             if let Some(ch) = self.channels[index].as_mut() {
                 ch.retire_pending = true;
+                ch.bound = true;
                 ch.on_runlist = false;
                 ch.client = 0;
                 ch.handle = 0;
