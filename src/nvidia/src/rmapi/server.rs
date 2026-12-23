@@ -385,6 +385,8 @@ pub const fn r610_resized_control(cmd: u32) -> Option<u32> {
         0x2080_a613 => Some(79_936),
         0x2080_a618 => Some(20_000),
         0x2080_a61a => Some(13_840),
+        0x2080_8536 => Some(25_552),
+        0x2080_853a => Some(15_352),
         _ => None,
     }
 }
@@ -2661,6 +2663,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_BOOST_GROUP_INFO => client::boost_group_info(params),
             client::CMD_GET_ACCOUNTING_STATE => client::get_accounting_state(system, params),
             client::CMD_GET_ACCOUNTING_PIDS => client::get_accounting_pids(system, params),
+            client::CMD_GET_PROC_ACCOUNTING_INFO => {
+                client::get_proc_accounting_info(system, params)
+            }
             client::CMD_MEMOP_ENABLE => client::memop_enable(system, params),
             client::CMD_FABRIC_STATUS => client::fabric_status(system, params),
             client::CMD_P2P_GET_CAPS_V2 | client::CMD_P2P_GET_CAPS_V2_EXT => {

@@ -1865,7 +1865,7 @@ impl ThermalEventRegs {
             0x0a => self.evt_ext_overt_2070c,
             0x0c => self.evt_thermal0_20714,
             0x0d => self.evt_thermal1_20718,
-            0x16 => self.shutdown_20054,
+            0x15 | 0x16 => self.shutdown_20054,
             _ => return None,
         };
         if !Self::is_programmed_word(reg) {
@@ -1877,7 +1877,7 @@ impl ThermalEventRegs {
         }
         let raw_flags = ((reg >> 20) & 0xf) as u8;
         let max_flag = if pre_gp106 { 3 } else { 8 };
-        let (factor_a, factor_b, mut flags) = if event_id == 0x16 {
+        let (factor_a, factor_b, mut flags) = if event_id == 0x15 || event_id == 0x16 {
             let flags = if pre_gp106 {
                 0
             } else if raw_flags <= max_flag {
@@ -1965,7 +1965,13 @@ fn thermal_event_temp_for_board(p106_090: bool, params: &mut [u8]) -> NvStatus {
         0x0c => (if p106_090 { 0x6200 } else { 0x5900 }, 0x20, 0x100, 0x7),
         0x0d => (if p106_090 { 0x6200 } else { 0x5700 }, 0x80, 0x100, 0x7),
         0x12 | 0x13 => (0xfff8, 0x100, 0x100, 0x0),
-        // GPU Shutdown Temp: P106-090 stock 101 C, GV100 table 90 C.
+        // GPU Shutdown Temp: P106-090 stock 101 C, GV100 table 90 C. R610 NVML asks
+        // event 0x15 for the same threshold (stock 610 reply `0x5e00` = 94 C, factor 1/1,
+        // flags 7); R580 NVML asked 0x16. Event 0x15 has no GV100 table value, so on every
+        // other board it stays NOT_SUPPORTED instead of fabricating 90 C; GSP-RM boards
+        // answer 0x15 from the `0x2080_852a`/`0x2080_852c` policy before this arm runs.
+        0x15 if p106_090 => (0x6500, 0x1, 0x1, 0x7),
+        0x15 => return status::NOT_SUPPORTED,
         0x16 => (if p106_090 { 0x6500 } else { 0x5a00 }, 0x1, 0x1, 0x7),
         _ => return status::NOT_SUPPORTED,
     };
@@ -1974,6 +1980,24 @@ fn thermal_event_temp_for_board(p106_090: bool, params: &mut [u8]) -> NvStatus {
     put(params, 0x10, factor_b);
     params[0x14] = flags;
     status::OK
+}
+
+/// Fills a `0x2080_8546` (`THERMAL_EVENT_TEMP`) reply for `event_id` with `temp_c` degrees
+/// Celsius in the layout stock answers (`temp << 8` at `+0x04`, factor 1/1, flags 7).
+/// Used when GSP-RM returns `NOT_SUPPORTED` for a threshold whose value is already known
+/// from the thermal policy reply (`0x2080_852a`/`0x2080_852c`), e.g. event `0x15` on R580
+/// GSP-RM for R610 userspace.
+pub fn fill_thermal_event_temp_reply(params: &mut [u8], event_id: u8, temp_c: u32) -> bool {
+    if params.len() < 24 || temp_c == 0 || temp_c > 150 {
+        return false;
+    }
+    zero_slice(&mut params[..24]);
+    params[0] = event_id;
+    put(params, 0x04, temp_c << 8);
+    put(params, 0x0c, 0x1);
+    put(params, 0x10, 0x1);
+    params[0x14] = 0x7;
+    true
 }
 
 /// 0x2080852a `_nv058653rm` (`NV2080_CTRL_CMD_THERMAL_POLICY_GET_INFO`, 1784 bytes):
@@ -4472,7 +4496,9 @@ impl PerfGroupTable {
 /// Reads the Total GPU Power (TGP) policy envelope `(min_mw, default_mw, max_mw)` from
 /// PROM VBIOS Power Policy Table 3.x (`BIT 'P'` slot `0x2c`, header `+0x0a` = `tgpPolicyIdx`,
 /// entry `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW — matching
-/// `gpu::gv100_pmu_tables::pwr_policy_tgp_limits`).
+/// `gpu::gv100_pmu_tables::pwr_policy_tgp_limits`) or 2.x (`_nv000255rm` 0x20 arm:
+/// header `+0x09` = `tgpPolicyIdx`, same entry fields; a class 0 or 7 entry builds no
+/// policy and a class above 9 rejects the table).
 #[inline(never)]
 pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
     const TOKEN_PERF: u8 = 0x50;
@@ -4508,21 +4534,26 @@ pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<Pw
         return None;
     }
     let ver = prom_u8(&mut rd32, ptr);
-    if !(0x30..0x40).contains(&ver) {
-        return None;
-    }
+    // 3.x is `_nv013040rm`; 2.x is `_nv000255rm`'s 0x20 arm. 0x1x builds no policy and 0x4x
+    // has its own parser (`_nv013041rm`), which is not modelled here.
+    let family = ver & 0xf0;
+    let (idx_off, min_ent_sz) = match family {
+        0x30 => (0x0a, 14),
+        0x20 => (0x09, 22),
+        _ => return None,
+    };
     let hdr_sz = u32::from(prom_u8(&mut rd32, ptr + 1));
     let ent_sz = u32::from(prom_u8(&mut rd32, ptr + 2));
     let ent_cnt = u32::from(prom_u8(&mut rd32, ptr + 3));
     if hdr_sz <= 0x0a
-        || ent_sz < 14
+        || ent_sz < min_ent_sz
         || ent_cnt == 0
         || ent_cnt > 32
         || ptr.checked_add(hdr_sz)? > PROM_BYTES
     {
         return None;
     }
-    let tgp_idx = u32::from(prom_u8(&mut rd32, ptr + 0x0a));
+    let tgp_idx = u32::from(prom_u8(&mut rd32, ptr + idx_off));
     if tgp_idx >= ent_cnt {
         return None;
     }
@@ -4531,6 +4562,14 @@ pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<Pw
         .checked_add(tgp_idx.checked_mul(ent_sz)?)?;
     if entry.checked_add(14)? > PROM_BYTES {
         return None;
+    }
+    if family == 0x20 {
+        // `_nv000255rm` builds no policy for a class 0 or 7 entry and rejects the table for
+        // any other class above 9, so the TGP index must name a built policy.
+        let class = prom_u8(&mut rd32, entry) & 0x0f;
+        if class == 0 || class == 7 || class > 9 {
+            return None;
+        }
     }
     let limits = PwrLimits {
         min_mw: prom_u32(&mut rd32, entry + 2),
@@ -5117,6 +5156,37 @@ mod tests {
             })
         );
 
+        // Power Policy 2.x (`_nv000255rm` 0x20 arm): TGP index at header +0x09 and the same
+        // entry fields. EVGA GTX 750 Ti 82.07.55.00.50 [E]: stock 0x2080a618 entry 2 is
+        // 30000/52000/52000 mW and 0x2080a61f answers 52000.
+        let mut prom2 = prom;
+        prom2[0x300..0x304].copy_from_slice(&[0x20, 0x1f, 0x29, 0x03]);
+        prom2[0x309] = 2;
+        let e2 = 0x300 + 0x1f + 2 * 0x29;
+        prom2[e2] = 0x11; // class 1
+        put_u32(&mut prom2, e2 + 2, 30_000);
+        put_u32(&mut prom2, e2 + 6, 52_000);
+        put_u32(&mut prom2, e2 + 10, 60_000);
+        assert_eq!(
+            read_prom_vbios_pwr_limits(prom_reader(&prom2)),
+            Some(PwrLimits {
+                min_mw: 30_000,
+                default_mw: 52_000,
+                max_mw: 60_000,
+            })
+        );
+        // 0xff names no entry; class 0 and 7 build no policy; class 10 rejects the table.
+        for (idx, class) in [(0xff, 0x11), (2, 0x00), (2, 0x07), (2, 0x1a)] {
+            let mut b = prom2;
+            b[0x309] = idx;
+            b[e2] = class;
+            assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&b)), None);
+        }
+        // A 2.x entry shorter than 22 bytes is not a policy entry.
+        let mut short2 = prom2;
+        short2[0x302] = 0x15;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&short2)), None);
+
         // Out-of-range tgpPolicyIdx, malformed bounds and absent slot fall back to None.
         let mut bad_idx = prom;
         bad_idx[0x30a] = 0x14;
@@ -5219,6 +5289,17 @@ mod tests {
         ev[0] = 0x16;
         put(&mut ev, 4, 100u32 << 8);
         assert_eq!(parse_thermal_event_temp_c(&ev), Some((0x16, 100)));
+        // R610 NVML asks event 0x15 for the shutdown threshold.
+        ev[0] = 0x15;
+        put(&mut ev, 4, 94u32 << 8);
+        assert_eq!(parse_thermal_event_temp_c(&ev), Some((0x15, 94)));
+        let mut filled = [0xffu8; 24];
+        assert!(fill_thermal_event_temp_reply(&mut filled, 0x15, 94));
+        assert_eq!(parse_thermal_event_temp_c(&filled), Some((0x15, 94)));
+        assert_eq!(get(&filled, 0x0c), 1);
+        assert_eq!(get(&filled, 0x10), 1);
+        assert_eq!(filled[0x14], 0x7);
+        assert!(!fill_thermal_event_temp_reply(&mut filled, 0x15, 0));
 
         // 0x2080_a613 power monitor (10.05 W = 10050 mW)
         let mut pwr = [0u8; 64];
@@ -7028,9 +7109,9 @@ mod tests {
         prom[0x38a] = 0xff;
         assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
 
-        // Non-3.x version yields None.
+        // 0x4x has a separate stock parser that is not handled here.
         prom[0x38a] = 5;
-        prom[0x380] = 0x20;
+        prom[0x380] = 0x40;
         assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
     }
 
