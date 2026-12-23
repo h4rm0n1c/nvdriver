@@ -886,7 +886,7 @@ a new entry starts at SD-26.
 
 ## InfoROM
 
-### SD-94: the Pascal `RI` InfoROM mount has no SPI object, and refuses some states that stock may accept
+### SD-97: the Pascal `RI` InfoROM mount has no SPI object, and refuses some states that stock may accept
 
 - **Stock:** 580.178.04 `_nv037083rm` answers `NOT_SUPPORTED` (0x56) and mounts nothing when `inforom+0x670` is clear or
   the Spi object (`+0x200`) gives no device. `_nv037150rm` sets the flag and `_nv051519rm` constructs the device at

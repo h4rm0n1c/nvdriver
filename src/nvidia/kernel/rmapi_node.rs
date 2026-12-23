@@ -3858,7 +3858,7 @@ unsafe fn mount_ri_block_fs(
     };
     // Pmgr and Spi are children of every chip admitted here. The SPI flag and device are
     // stock runtime state with no nvdriver counterpart; those later allocation/object
-    // failures are not modelled (stock divergence SD-94, and inforom_locate's module doc).
+    // failures are not modelled (stock divergence SD-97, and inforom_locate's module doc).
     let gates = Gates {
         pmgr: true,
         vbios_path: true,
