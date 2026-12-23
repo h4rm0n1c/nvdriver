@@ -128,7 +128,7 @@ const _: () = assert!(core::mem::size_of::<PendingModeset>() == 48);
 /// Deferred `NV01_EVENT_KERNEL_CALLBACK` (`0x78`) / `EX` (`0x7e`) invocation decoded from
 /// GSP `EVENT_POST_EVENT` (`0x1003`) or GA10x display `AWAKEN`/`WIN_SEM`/`RG_SEM` interrupts
 /// under `nv_rs_rmapi_lock` and invoked after lock release.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct PendingKernelCb {
     pub gpu: u32,
     pub client: u32,
@@ -1020,6 +1020,25 @@ impl<const N: usize> KcbQueue<N> {
     /// Queues a `0x78`/`0x7e` kernel callback for post-lock delivery into unreserved capacity.
     pub(crate) fn queue(&self, cb: PendingKernelCb) -> bool {
         self.queue_with_reserve(cb, 0)
+    }
+
+    /// Like [`Self::queue`], but an identical callback that still waits in the ring is enough:
+    /// it runs after this call, so its listener sees the new event too. A caller that userspace
+    /// can repeat without limit thus holds one slot per listener.
+    pub(crate) fn queue_once(&self, cb: PendingKernelCb) -> bool {
+        {
+            let _guard = self.lock_kcb();
+            let tail = self.tail.load(Ordering::Relaxed);
+            let mut idx = self.head.load(Ordering::Relaxed);
+            while idx != tail {
+                // SAFETY: every access to a slot between `head` and `tail` holds `lock_kcb`.
+                if unsafe { *self.ring[(idx as usize) % N].get() } == cb {
+                    return true;
+                }
+                idx = idx.wrapping_add(1);
+            }
+        }
+        self.queue(cb)
     }
 
     /// Queues `cb` into unreserved capacity while leaving at least `reserve` unreserved slots.
