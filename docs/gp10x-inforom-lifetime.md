@@ -59,8 +59,15 @@ PROM aperture behavior remains unobserved here.
 ## nvdriver lifetime and synchronization [D/I]
 
 `activate_legacy_runtime` in `src/nvidia/kernel/rmapi_node.rs` is called by the legacy worker
-in `adapter_start.rs`. The worker holds `nv_rs_rm_api_lock`. Firmware acquisition runs without
-the RMAPI node lock; this matches upstream's existing facts/PROM/BAR/ACPI/PBL phase. The slot
+in `adapter_start.rs`. The worker holds `nv_rs_rm_api_lock`. It also holds the RMAPI node lock
+for the facts, the PROM and ACPI reads, and the PBL step (#2388). Only the private InfoROM read
+runs without the node lock: the worker releases the lock before it and takes it again after it.
+PCI removal can delete the facts row in that interval. `run_without_node_lock` therefore compares
+the registration generation (`GpuTable::instance_gen`) before and after it. If the row is gone, or
+is another registration with the same GPU ID, the worker ends the activation with `-ENODEV`. It
+then publishes no reading of this device, records no PBL pages from the shared scan scratch and
+does not register the GPU with UVM. `deactivate_runtime` stops the engine that this activation made.
+The steps after the second locked section find the row by GPU ID, as before #1771. The slot
 helper takes the node lock to check for a cached entry, drops it while reading into private
 storage, then takes it once to validate the row and PCI function, copy a complete record into a
 stable slot, and publish `facts.gp100_inforom`. The node-lock order is API lock then node lock.
@@ -95,7 +102,9 @@ magic scan. It does not widen support to GV100, Maxwell, NVGI nonzero-base image
 family. Host tests exercise the slot decision with injected readers, including a synthetic P100
 PROM image; they do not execute `activate_legacy_runtime`, real PCI BAR reads, PROM/ACPI reads,
 the RI mount on hardware, PBL hardware access, or a concurrent kernel control reader. Thus the
-claim that firmware reads are outside the node lock is structural from the call placement and
-the reached helper lock-state test; no host test executes the production reads. The GP106
+claim that the private InfoROM read is outside the node lock is structural from the call placement
+and the reached helper lock-state test; no host test executes the production reads. A host test
+runs `run_without_node_lock` with a removal, a same-function replacement and an other-function
+replacement during the unlocked section. The GP106
 hardware comparison posted on the pull request (#1771) is from commit `2f8aaaaca`; no hardware
 run of this lifetime change exists.

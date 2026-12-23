@@ -4692,6 +4692,35 @@ unsafe fn read_p4_ce_topology(
     unsafe { crate::gpu::with_pci_registers(pci, |io| Gp104Topology::read(io, table).ok()) }
 }
 
+/// Runs `run` without the node lock, then takes the lock again. Returns `-ENODEV` (`-19`) if
+/// `gpu_id` no longer names the registration it named before: PCI removal deletes the row before
+/// it joins the activation worker, and the ID omits the PCI function, so a row found after `run`
+/// can be another device. A GPU that never had a row (its registration failed) passes.
+///
+/// # Safety
+/// `guard` holds the node lock, `node` is the live RM API node and stays live during `run`, and
+/// no reference into it is used across this call.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn run_without_node_lock(
+    guard: RmapiNodeLockGuard,
+    node: *mut Node,
+    gpu_id: u32,
+    run: impl FnOnce(),
+) -> Result<RmapiNodeLockGuard, i32> {
+    // SAFETY: the caller's guard holds the node lock and `node` is live.
+    let before = unsafe { (*node).gpus.instance_gen(gpu_id) };
+    drop(guard);
+    run();
+    // SAFETY: the lock was released above, and the caller may sleep in RM lock order.
+    let guard = unsafe { RmapiNodeLockGuard::acquire() };
+    // SAFETY: the node lock is held again and `node` is still live.
+    let after = unsafe { (*node).gpus.instance_gen(gpu_id) };
+    if after != before {
+        return Err(-19);
+    }
+    Ok(guard)
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
 /// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
 ///
@@ -5025,10 +5054,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
         // The private read below is long and must not hold the node lock: it runs under the RM
         // API lock only, and `activate_gp100_inforom` takes the node lock itself around the
         // cached-slot lookup and the publication. Holding the guard here would take it twice.
-        drop(node_guard);
-        if let Some((architecture, implementation, pci_device_id, probe_boot0, is_p100, function)) =
-            inforom_seed
-        {
+        let relocked = run_without_node_lock(node_guard, node, gpu_id, || {
+            let Some((architecture, implementation, pci_device_id, probe_boot0, is_p100, function)) =
+                inforom_seed
+            else {
+                return;
+            };
             // Only the private InfoROM read is outside the node lock. The production slot
             // helper rechecks the facts row and PCI function before publishing its copy.
             activate_gp100_inforom(
@@ -5059,11 +5090,20 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         )
                 },
             );
-        }
-        // Reacquire for the second facts section and the engine reads; it is dropped again
+        });
+        // The second facts section must not give another registration the register reads of this
+        // device, or the PBL pages of an earlier scan. The engine in the pool is still the one
+        // made above: another activation needs the RM API lock, so end this one the usual way.
+        let node_guard = match relocked {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = deactivate_runtime(pci);
+                return Err(err);
+            }
+        };
+        // The guard covers the second facts section and the engine reads; it is dropped again
         // before the publications that take it themselves (`publish_bios_version`,
         // `publish_vbios_thermal_device`, `flush_gpu_cache`).
-        let node_guard = RmapiNodeLockGuard::acquire();
         if let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id) {
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // for both Maxwell and Pascal so UVM receives the live ECC state at registration.
@@ -12358,8 +12398,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
 mod gp100_inforom_lifetime_tests {
     use super::{
         activate_gp100_inforom, add_test_gpu, add_test_gpu_with_function, lock_test_engine_pool,
-        nv_rs_rmapi_gpu_inforom_remove, nv_rs_rmapi_gpu_remove, test_node_lock_held,
-        test_after_next_node_lock, test_rmapi_node, RmapiNodeLockGuard, GP100_INFOROM,
+        nv_rs_rmapi_gpu_inforom_remove, nv_rs_rmapi_gpu_remove, run_without_node_lock,
+        test_node_lock_held, test_after_next_node_lock, test_rmapi_node, RmapiNodeLockGuard,
+        GP100_INFOROM,
         GP100_INFOROM_FUNCTION, GP100_INFOROM_OWNER,
     };
     use core::{cell::Cell, ptr};
@@ -12637,6 +12678,64 @@ mod gp100_inforom_lifetime_tests {
             assert!(facts_ptr(test_node.node, gpu_id).is_none());
             assert!(!(&*ptr::addr_of!(GP100_INFOROM_OWNER)).contains(&gpu_id));
         }
+    }
+
+    /// The unlocked part of `activate_legacy_runtime`: only the registration that was there
+    /// before it may continue, not a row that has the same GPU ID.
+    #[test]
+    fn unlocked_section_continues_only_with_the_same_registration() {
+        let _pool = lock_test_engine_pool();
+        let test_node = test_rmapi_node();
+        let node = test_node.node;
+        let gpu_id = add_test_gpu(node, 0x5b, 0x1b06, 0x1300_00a2);
+        let remove = |bus: u8| {
+            // SAFETY: the test owns the node; the section under test released the node lock.
+            unsafe {
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                assert_eq!(nv_rs_rmapi_gpu_remove(node, 0, bus, 0), 0);
+            }
+        };
+        let section = |run: &dyn Fn()| {
+            // SAFETY: the test owns the node and keeps no reference into it across the call.
+            let relocked = unsafe {
+                run_without_node_lock(RmapiNodeLockGuard::acquire(), node, gpu_id, || {
+                    assert!(!test_node_lock_held());
+                    run();
+                })
+            };
+            assert_eq!(test_node_lock_held(), relocked.is_ok());
+            relocked.map(drop)
+        };
+
+        assert_eq!(section(&|| ()), Ok(()));
+        // Another GPU that comes and goes does not end this activation.
+        assert_eq!(
+            section(&|| {
+                add_test_gpu(node, 0x5c, 0x1b06, 0x1300_00a2);
+                remove(0x5c);
+            }),
+            Ok(())
+        );
+        // Replaced by the same function and by another one: a row exists, but it is not ours.
+        for function in [0, 1] {
+            let replaced = section(&|| {
+                remove(0x5b);
+                let new = add_test_gpu_with_function(node, 0x5b, 0x1b06, 0x1300_00a2, function);
+                assert_eq!(new, gpu_id);
+            });
+            assert_eq!(replaced, Err(-19));
+            // SAFETY: the test owns the node.
+            assert!(unsafe { (*node).gpus.facts(gpu_id).is_some() });
+        }
+        assert_eq!(section(&|| remove(0x5b)), Err(-19));
+        // No row before and none after: a GPU whose registration failed still starts.
+        assert_eq!(section(&|| ()), Ok(()));
+        // No row before, and another device registers during the section.
+        let appeared = section(&|| {
+            add_test_gpu(node, 0x5b, 0x1b06, 0x1300_00a2);
+        });
+        assert_eq!(appeared, Err(-19));
+        remove(0x5b);
     }
 
     #[test]
