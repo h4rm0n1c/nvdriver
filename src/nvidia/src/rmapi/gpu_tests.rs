@@ -3670,13 +3670,16 @@ fn nvml_client_escapes_and_rm_controls() {
     assert_eq!(ctrl(&mut node, CMD_GPU_GET_FBC_STATS, &mut fbc), 0);
     assert_eq!(fbc, [0u8; 12]);
 
-    // 0x20801813 & 0x20801819 PCIe error counters & throughput
+    // 0x20801813 PEX counters: this node has no engine (no bus-interface object), so no
+    // BAR0 read is possible and the dispatch answers NOT_SUPPORTED instead of a zero
+    // reading; the reply keeps the caller's bytes.
     let mut perr = [0xa5u8; 76];
     assert_eq!(
         ctrl(&mut node, CMD_BUS_GET_PCIE_ERROR_COUNTERS, &mut perr),
-        0
+        0x56
     );
-    assert_eq!(&perr[4..76], &[0u8; 72]);
+    assert_eq!(perr, [0xa5u8; 76]);
+    // 0x20801819 throughput
     let mut ptp = [0xa5u8; 32];
     assert_eq!(ctrl(&mut node, CMD_BUS_GET_PCIE_THROUGHPUT, &mut ptp), 0);
     assert_eq!(&ptp[4..32], &[0u8; 28]);

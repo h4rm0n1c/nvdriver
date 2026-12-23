@@ -1066,6 +1066,14 @@ pub trait Engine {
         status::NOT_SUPPORTED
     }
 
+    /// `0x20801813` `NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS` on `gpu`: the PEX error
+    /// counters selected by the mask in `params`, read from BAR0 into `params`.
+    /// Defaults to `NOT_SUPPORTED`, the answer the control dispatch keeps when no engine
+    /// is active for `gpu` (stock answers `0x56` without a bus-interface object).
+    fn pex_counters(&mut self, _gpu: u32, _params: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
     /// Returns `true` if `gpu` may still have an active hardware/GSP address space whose PTEs are
     /// live. Conservative by default (`true`) so failed unmaps keep backing pinned unless an engine
     /// explicitly confirms page tables are torn down.

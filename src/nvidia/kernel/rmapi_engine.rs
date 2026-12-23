@@ -12836,6 +12836,16 @@ impl Engine for LiveEnginePool {
         )
     }
 
+    fn pex_counters(&mut self, gpu: u32, params: &mut [u8]) -> NvStatus {
+        let Some(pci) = self.by_gpu_mut(gpu).map(|e| e.pci) else {
+            return status::NOT_SUPPORTED;
+        };
+        nv_rs_core::rmapi::providers::bif::pex_counters(
+            |offset| pci_read32_checked(pci, u64::from(offset)),
+            params,
+        )
+    }
+
     fn services_replayable_faults(&mut self, gpu: u32) -> bool {
         self.by_gpu_mut(gpu)
             .is_none_or(|e| e.services_replayable_faults(gpu))

@@ -7067,13 +7067,15 @@ fn add_test_gpu(node: *mut Node, bus: u8, device: u16, boot0: u32) -> u32 {
     u32::from(bus) << 8
 }
 
-/// `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` (`0x20801816`) through the real control
-/// path (`nv_rs_rmapi_execute`): a subdevice of a native pre-GSP GPU with a live engine
-/// answers from BAR0, while a GSP GPU, a GPU without an engine, and every request the
-/// server refuses first keep the answer they had before the engine could answer at all.
+/// `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` (`0x20801816`) and
+/// `NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS` (`0x20801813`) through the real control path
+/// (`nv_rs_rmapi_execute`): a subdevice of a native pre-GSP GPU with a live engine
+/// answers from BAR0, while a GSP GPU, a Kepler GPU, a GPU without an engine, and every
+/// request the server refuses first keep the answer they had before the engine could
+/// answer at all.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
-fn pex_lane_counters_are_answered_behind_the_server() {
+fn pex_controls_are_answered_behind_the_server() {
     use core::ffi::c_void;
     use nv_rs_core::rmapi::escape;
 
@@ -7199,6 +7201,8 @@ fn pex_lane_counters_are_answered_behind_the_server() {
         fixture_mmio_set(0x8d410, 0x22);
         fixture_mmio_set(0x8d414, 0x33);
         fixture_mmio_set(0x8d418, 0x44);
+        // PEX counter id 2 (the replay counter NVML asks for).
+        fixture_mmio_set(0x8d580, 0x1234_5678);
     }
     let set_engine = |gpu_id: u32| {
         // SAFETY: the test holds `lock_test_engine_pool`, and slot 0 is not used elsewhere.
@@ -7294,6 +7298,75 @@ fn pex_lane_counters_are_answered_behind_the_server() {
     // The GSP-RM GPU of the same engine keeps NOT_SUPPORTED.
     set_engine(gsp_gpu);
     assert_eq!(answer(CLIENT_GSP, true, SUB_GSP, 0, 18, 18, OWNER), (0, 0x56));
+
+    // 0x20801813 PEX counters on the same objects. Mask 0x2 is the replay counter
+    // NVML's nvmlDeviceGetPcieReplayCounter asks for: one read of 0x8d580, kept as its
+    // low 16 bits, at pexCounters[1] (+0x10). The mask is left as sent and no other
+    // field is written.
+    set_engine(gpu);
+    let pex_run = |client: u32, object: u32, mask: u32| -> (i32, u32, [u8; 76]) {
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&object.to_le_bytes());
+        top[8..12].copy_from_slice(&0x2080_1813u32.to_le_bytes());
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&76u32.to_le_bytes());
+        top[28..32].copy_from_slice(&UNTOUCHED.to_le_bytes());
+        let mut params = [0xa5u8; 76];
+        params[0..4].copy_from_slice(&mask.to_le_bytes());
+        // SAFETY: RmapiWrite is plain old data; all-zero is a valid value.
+        let mut w: [RmapiWrite; 3] = unsafe { core::mem::zeroed() };
+        let mut wc = 0u32;
+        let mut bm = 0u32;
+        // SAFETY: every pointer is a live local of the stated length.
+        let rc = unsafe {
+            nv_rs_rmapi_execute(
+                test_node.node,
+                OWNER,
+                OWNER,
+                false,
+                true,
+                u32::MAX,
+                escape::RM_CONTROL,
+                top.as_mut_ptr(),
+                top.len(),
+                params.as_mut_ptr(),
+                params.len(),
+                core::ptr::null_mut(),
+                0,
+                w.as_mut_ptr(),
+                &mut wc,
+                core::ptr::null_mut(),
+                &mut bm,
+            )
+        };
+        (
+            rc,
+            u32::from_le_bytes(top[28..32].try_into().unwrap()),
+            params,
+        )
+    };
+    let (rc, st, pex) = pex_run(CLIENT, SUB, 2);
+    assert_eq!((rc, st), (0, 0));
+    assert_eq!(nv_rs_core::le::idx::u32(&pex, 0), 2);
+    assert_eq!(nv_rs_core::le::idx::u16(&pex, 0x10), 0x5678);
+    // The sum bit was not requested: +4 keeps the caller's bytes, as does +0x12 on.
+    assert_eq!(nv_rs_core::le::idx::u32(&pex, 4), 0xa5a5_a5a5);
+    assert_eq!(&pex[0x12..], &[0xa5u8; 76 - 0x12]);
+    // Kepler: the reader is not established, so the zero reply stays (a value here
+    // would mean the chip limit is gone).
+    set_engine(kepler_gpu);
+    let (rc, st, pex) = pex_run(CLIENT_KEPLER, SUB_KEPLER, 2);
+    assert_eq!((rc, st), (0, 0));
+    assert_eq!(nv_rs_core::le::idx::u32(&pex, 0), 2);
+    assert_eq!(&pex[4..], &[0u8; 72]);
+    set_engine(gpu);
+    // The GSP-RM GPU keeps the zero reply too.
+    set_engine(gsp_gpu);
+    let (rc, st, pex) = pex_run(CLIENT_GSP, SUB_GSP, 2);
+    assert_eq!((rc, st), (0, 0));
+    assert_eq!(&pex[4..], &[0u8; 72]);
+    set_engine(gpu);
 
     // A Kepler GPU has no established reader: it keeps NOT_SUPPORTED with a live engine.
     set_engine(kepler_gpu);

@@ -176,6 +176,21 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/rmapi/providers/bif.rs` (`pex_lane_counters`, comment `stock divergence SD-63`).
 - **Status**: Open.
 
+### SD-69: a PCIe error counter that cannot be read is an error, not OK
+
+- **Stock:** `_nv057449rm` (580.178.04, `0x20801813`) reads each requested counter through `_nv017519rm` and
+  `_nv017518rm`. Their read helper returns a value and no status, so the control returns 0 for each defined counter.
+- **nvdriver:** `pex_counters` stops at the first read that fails and returns its status. A PRI fault word (`0xbadXXXXX`
+  or all ones) gives `NOT_SUPPORTED`, but not for the four lane counters, where all ones can be a count. The fields
+  of the earlier mask bits keep their values.
+- **Why:** the low bits of a PRI fault word look like a count. No recorded reading shows which of these registers exist
+  on each GM107 to GV100 chip.
+- **Stock's likely reason:** guess: the register access of stock reports a fault in the log only.
+- **Suspect it when:** `nvidia-smi -q` or an NVML client shows N/A for a PCIe error counter where stock shows a
+  number.
+- **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`pex_counters`).
+- **Status:** open.
+
 ## DisplayPort link training
 
 ### SD-19: SET_MANUAL_DISPLAYPORT is not sent when a DP connector is probed
