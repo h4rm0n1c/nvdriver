@@ -28503,6 +28503,10 @@ fn tesla_clock_controls_switch_together_or_not_at_all() {
             boost_gpc_khz: 1_303_500,
             ..clocks
         }),
+        Some(super::nvml_ctrl::VbiosP0Clocks {
+            p0_mclk_khz: 3_500_000,
+            ..clocks
+        }),
     ] {
         let mut sub = tesla_subdevice(P40_IDS.0, P40_IDS.1, &rom);
         sub.facts().vbios_clocks = stale;
@@ -28513,6 +28517,19 @@ fn tesla_clock_controls_switch_together_or_not_at_all() {
             tesla_clock_replies(&mut sub),
             tesla_clock_replies(&mut without)
         );
+    }
+
+    // A VBIOS whose rated, boost or CUDA maximum virtual P-state names another memory clock. The
+    // P40's own names one (3615 MHz) in the rated entry only.
+    for selector in [0, 1, 5] {
+        let mut other = rom.clone();
+        let index = usize::from(other[TeslaRom::VPSTATES + 6 + selector]);
+        let mclk = TeslaRom::VPSTATES + P40_ROM.vpstate_header.len() + index * 41 + 9;
+        other[mclk..mclk + 2].copy_from_slice(&3500u16.to_le_bytes());
+        assert!(read(&other));
+        let mut sub = tesla_subdevice(P40_IDS.0, P40_IDS.1, &other);
+        assert!(sub.facts().tesla_clocks().is_none(), "selector {selector}");
+        assert_eq!(tesla_clock_replies(&mut sub), master, "selector {selector}");
     }
 
     // A later activation that cannot read the tables: the fields of the first are still in the

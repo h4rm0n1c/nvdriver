@@ -3422,7 +3422,13 @@ impl GpuFacts {
         };
         (clocks.base_gpc_khz == gpc_khz(0)
             && clocks.boost_gpc_khz == gpc_khz(1)
-            && clocks.cuda_max_gpc_khz == gpc_khz(5))
+            && clocks.cuda_max_gpc_khz == gpc_khz(5)
+            // 0x2080a026 gives the P0 memory clock with each of the three; an entry with 0 names none.
+            && [0, 1, 5].into_iter().all(|selector| {
+                let index = usize::from(tables.vpstate_selectors[selector]);
+                let mclk = tables.vpstates.get(index).map_or(0, |v| u32::from(v[2]) * 1000);
+                mclk == 0 || mclk == clocks.p0_mclk_khz
+            }))
         .then_some(tables)
     }
 
