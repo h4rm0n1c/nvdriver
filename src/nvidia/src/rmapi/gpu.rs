@@ -3588,6 +3588,16 @@ fn physical_pre_gsp_without_kernel_nvlink(gpu: &GpuFacts) -> bool {
             == Some(false)
 }
 
+/// A physical (not virtual) GPU whose stock chip HAL index is between `first` and `last`
+/// inclusive, as `maxwell_pascal_chip_index` derives it (GM107 0x18 .. GP108 0x22). A
+/// virtual GPU takes stock's VF path and keeps its reply.
+fn physical_chip_index_between(gpu: &GpuFacts, first: u32, last: u32) -> bool {
+    !gpu.props.is_virtual
+        && gpu
+            .maxwell_pascal_chip_index()
+            .is_some_and(|index| (first..=last).contains(&index))
+}
+
 /// The Tesla P100 PCIe 16 GB board (GP100, 10de:15f8), where stock 580.178.04 enables no
 /// NVLink link [O] (the SXM2 module, 10de:15f9, has four links); the 12 GB PCIe board
 /// (10de:15f7) was not observed and keeps its prior answers.
@@ -14410,6 +14420,28 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 0, u32::from(gpu.props.rc_clean_err_hist[0] != 0));
                 put(params, 4, u32::from(gpu.props.rc_clean_err_hist[1] != 0));
                 status::OK
+            }
+            // `0x208001ab` `_nv057840rm` -> GPU+0x1b0 `_nv030900rm` -> GPU+0x188: GM107..GM206
+            // bind `_nv030689rm`, which returns NV_ERR_NOT_SUPPORTED (0x56), while GP100 and
+            // later bind `_nv030690rm`, which returns OK with the low bit of the
+            // GPU+0x170[0x1e] read as the status [D].
+            ctrl_ext2::CMD_GPU_01AB if physical_chip_index_between(gpu, 0x18, 0x1c) => {
+                status::NOT_SUPPORTED
+            }
+            // `0x20800160` `_nv057849rm` -> MemorySystem+0xc90: GM107..GM204 bind
+            // `_nv045153rm`, which returns NV_ERR_NOT_SUPPORTED (0x56), while GM206 and later
+            // bind `_nv045155rm`, which copies MemorySystem+0x8be8/+0x8bf0 (the VPR base and
+            // limit) [D].
+            ctrl_ext2::CMD_GPU_0160 if physical_chip_index_between(gpu, 0x18, 0x1b) => {
+                status::NOT_SUPPORTED
+            }
+            // `0x2080016b` `_nv057850rm`: query type 0 goes to MemorySystem+0xc90, type 1 to
+            // +0xca0, and any other type returns 0x56. On GM107..GM204 both slots bind a
+            // refusing function (`_nv045153rm`, `_nv044832rm`), so every type answers
+            // 0x56 [D]. GM206 and later bind real functions at both slots and keep the
+            // replies below.
+            ctrl_ext5::CMD_GPU_016B if physical_chip_index_between(gpu, 0x18, 0x1b) => {
+                status::NOT_SUPPORTED
             }
             // `_nv057774rm` (`0x20808163`, 4 bytes): resource lock acquire (`0=>8` or unlimited
             // when `unlock_nvenc_sessions` is enabled, `1=>2`, `2=>1`, else 0x69).

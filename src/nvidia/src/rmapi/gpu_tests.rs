@@ -13245,6 +13245,135 @@ fn nvlink_no_kernel_nvlink_reply_is_limited_to_physical_gpu_and_580_layout() {
     }
 }
 
+/// `0x208001ab` `_nv057840rm` -> GPU+0x1b0 `_nv030900rm` -> GPU+0x188: `_nv030689rm`
+/// (returns 0x56) on GM107..GM206, `_nv030690rm` (OK, status from GPU+0x170[0x1e]) on GP100
+/// and later. A virtual GPU keeps the OK reply.
+#[test]
+fn reset_status_refused_by_stock_hal_on_maxwell() {
+    const SENTINEL: u8 = 0xa5;
+    // GM107, GM108, GM200, GM204, GM206.
+    for (boot0, device_id) in [
+        (0x1170_00a2u32, 0x1380u16),
+        (0x1180_00a2, 0x1340),
+        (0x1200_00a1, 0x17c8),
+        (0x1240_00a1, 0x13c2),
+        (0x1260_00a1, 0x1401),
+    ] {
+        let (st, params) = subdevice_control_on(
+            boot0,
+            device_id,
+            super::ctrl_ext2::CMD_GPU_01AB,
+            std::vec![SENTINEL; 1],
+        );
+        assert_eq!(st, status::NOT_SUPPORTED.0, "boot0 {boot0:#x}");
+        assert_eq!(params, [SENTINEL], "params, boot0 {boot0:#x}");
+    }
+    // GP100, GP102, GP104, GP106, GP107, GP108, GV100: `_nv030690rm` answers OK. The
+    // status byte is nvdriver's existing reply (0); stock gives 0 on GP102 and GV100, offline [E].
+    for (boot0, device_id) in [
+        (0x1300_00a1u32, 0x15f0u16),
+        (0x1320_00a1, 0x1b06),
+        (0x1340_00a1, 0x1b80),
+        (0x1360_00a1, 0x1c03),
+        (0x1370_00a1, 0x1c82),
+        (0x1380_00a1, 0x1d01),
+        (0x1400_00a1, 0x1db5),
+    ] {
+        let (st, params) = subdevice_control_on(
+            boot0,
+            device_id,
+            super::ctrl_ext2::CMD_GPU_01AB,
+            std::vec![SENTINEL; 1],
+        );
+        assert_eq!(st, status::OK.0, "boot0 {boot0:#x}");
+        assert_eq!(params, [0], "boot0 {boot0:#x}");
+    }
+    // A virtual GPU takes stock's VF path, not this HAL, and keeps the reply.
+    let (st, params) = subdevice_control_on_gpu(
+        0x1170_00a2,
+        0x1380,
+        true,
+        super::ctrl_ext2::CMD_GPU_01AB,
+        std::vec![SENTINEL; 1],
+    );
+    assert_eq!(st, status::OK.0);
+    assert_eq!(params, [0]);
+}
+
+/// `0x20800160` `_nv057849rm` and `0x2080016b` `_nv057850rm` -> MemorySystem+0xc90/+0xca0:
+/// `_nv045153rm`/`_nv044832rm` (both return 0x56) on GM107..GM204; GM206 and later bind
+/// `_nv045155rm` (cached VPR base/limit) and `_nv044833rm` (live VPR registers). A virtual
+/// GPU keeps the OK reply.
+#[test]
+fn vpr_queries_refused_by_stock_hal_on_gm107_to_gm204() {
+    const SENTINEL: u8 = 0xa5;
+    // GM107, GM108, GM200, GM204.
+    for (boot0, device_id) in [
+        (0x1170_00a2u32, 0x1380u16),
+        (0x1180_00a2, 0x1340),
+        (0x1200_00a1, 0x17c8),
+        (0x1240_00a1, 0x13c2),
+    ] {
+        let (st, params) = subdevice_control_on(
+            boot0,
+            device_id,
+            super::ctrl_ext2::CMD_GPU_0160,
+            std::vec![SENTINEL; 16],
+        );
+        assert_eq!(st, status::NOT_SUPPORTED.0, "vpr caps, boot0 {boot0:#x}");
+        assert_eq!(params, [SENTINEL; 16], "vpr caps params, boot0 {boot0:#x}");
+        // Query type 0 (slot 0xc90), type 1 (slot 0xca0) and any other type all answer
+        // 0x56 on these chips.
+        for query in [0u32, 1, 2] {
+            let mut block = std::vec![SENTINEL; 24];
+            block[0..4].copy_from_slice(&query.to_le_bytes());
+            let (st, params) =
+                subdevice_control_on(boot0, device_id, super::ctrl_ext5::CMD_GPU_016B, block);
+            assert_eq!(
+                st,
+                status::NOT_SUPPORTED.0,
+                "vpr info type {query}, boot0 {boot0:#x}"
+            );
+            assert_eq!(
+                params[4..],
+                [SENTINEL; 20],
+                "vpr info type {query} params, boot0 {boot0:#x}"
+            );
+        }
+    }
+    // GM206, GP102, GV100 keep their replies: 0x160 answers all-zero OK and 0x16b type 0
+    // answers OK. Type 1 keeps nvdriver's 0x56: the original's `_nv044833rm` reads the live
+    // VPR register there, which is not modelled.
+    for (boot0, device_id) in [
+        (0x1260_00a1u32, 0x1401u16),
+        (0x1320_00a1, 0x1b06),
+        (0x1400_00a1, 0x1db5),
+    ] {
+        let (st, params) = subdevice_control_on(
+            boot0,
+            device_id,
+            super::ctrl_ext2::CMD_GPU_0160,
+            std::vec![SENTINEL; 16],
+        );
+        assert_eq!(st, status::OK.0, "boot0 {boot0:#x}");
+        assert_eq!(params, [0; 16], "boot0 {boot0:#x}");
+        let mut block = std::vec![SENTINEL; 24];
+        block[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let (st, _) = subdevice_control_on(boot0, device_id, super::ctrl_ext5::CMD_GPU_016B, block);
+        assert_eq!(st, status::OK.0, "boot0 {boot0:#x}");
+    }
+    // A virtual GPU keeps the OK reply.
+    let (st, params) = subdevice_control_on_gpu(
+        0x1170_00a2,
+        0x1380,
+        true,
+        super::ctrl_ext2::CMD_GPU_0160,
+        std::vec![SENTINEL; 16],
+    );
+    assert_eq!(st, status::OK.0);
+    assert_eq!(params, [0; 16]);
+}
+
 /// `0x20803002` on a Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers with no
 /// enabled link; the only non-zero word of the 13,344-byte reply is `enabledLinks.lenMasks`
 /// (+0x08) = 1 [O]. The 12 GB PCIe board (10de:15f7, not observed), the P100 SXM2
