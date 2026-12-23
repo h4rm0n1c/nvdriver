@@ -1865,6 +1865,9 @@ pub struct Group {
     /// True when a prior `schedule` submitted a runlist command whose hardware wait failed or
     /// timed out, so channel bindings remain live until a retry runlist submission succeeds.
     pub schedule_pending: bool,
+    /// Fault recovery could not confirm that the group left the hardware. `in_use` then stays
+    /// set although the group does not run, and no delayed channel starts in it.
+    pub recovery_unconfirmed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1995,17 +1998,17 @@ pub struct Channel {
     /// `2` = temporarily cleared from `on_runlist` for the current `submit_runlist_internal`
     ///       call so pre-submission failures restore only channels that were previously on-list.
     pub runlist_removal_state: u8,
+    /// The stop of the physical channel began. The channel does not start again, also when
+    /// the stop could not be confirmed and `physical` stays set for the retry at the free.
+    pub stop_began: bool,
     /// True once `schedule` (or `schedule_joined`) has executed the enable/disable-ref step for
     /// this channel in the current scheduled lifetime (cleared on RC recovery or channel stop).
     pub enable_staged: bool,
-    /// Physical channel +0x3b0 (allocation flags bit 6): skips schedule-at-allocation,
-    /// is left out of the group schedule, and skips the `_nv028267rm` teardown ops on
-    /// channel stop. The channel's own 0xa06f0103 clears it.
+    /// Physical channel +0x3b0 (allocation flags bit 6): the channel waits for its own
+    /// 0xa06f0103. While it is set, no engine work was tried for the channel, so the schedule at
+    /// allocation, the group schedule, fault recovery and the `_nv028267rm` teardown ops on
+    /// channel stop all leave the channel out. Never set again after the first bind.
     pub flag_3b0: bool,
-    /// `flag_3b0` was cleared while the group ran, and the channel has not been started since:
-    /// its next plain 0xa06f0103 starts it. Fault recovery clears this, so that control never
-    /// restarts a stopped channel.
-    pub start_pending: bool,
     /// Handle of the RM-allocated 0xa06c group when the channel's parent was a Device
     /// (`bAllocatedByRm`); 0 when the caller supplied a group.
     pub rm_group: u32,
@@ -2629,6 +2632,7 @@ impl<A: RmAlloc> Table<A> {
             legacy_shares: [0; 2],
             in_use: false,
             schedule_pending: false,
+            recovery_unconfirmed: false,
         });
         status::OK
     }
@@ -3308,9 +3312,9 @@ impl<A: RmAlloc> Table<A> {
             enabled: false,
             on_runlist: false,
             runlist_removal_state: 0,
+            stop_began: false,
             enable_staged: false,
             flag_3b0,
-            start_pending: false,
             rm_group,
             group_id: group.id,
             retire_pending: false,
@@ -3337,26 +3341,18 @@ impl<A: RmAlloc> Table<A> {
         status::OK
     }
 
-    /// The allocation-time join: a channel allocated into a group that is already
-    /// scheduled (`_nv019338rm` step 5).
+    /// Bind, enable, runlist membership and flush for one channel that joined a
+    /// scheduled group.
     fn schedule_joined(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) -> NvStatus {
         let Some(channel) = self.channel(client, handle) else {
             return status::INVALID_STATE;
         };
         if Self::is_graphics(engine, &channel) != Some(false) {
-            // The allocation-time join keeps its refusal of graphics channels; the
-            // channel's own 0xa06f0103 (`channel_schedule`) is the path that runs one.
+            // The runlist add `_nv028159rm` refuses a channel for which `_nv040004rm` is
+            // false (0x40); that predicate was not read. A graphics channel cannot be
+            // context-bound at this point, so its outcome here is not established.
             return status::NOT_SUPPORTED;
         }
-        self.schedule_channel(engine, client, handle)
-    }
-
-    /// The per-channel enable path of `_nv028267rm` for a one-channel list: the runlist
-    /// add (`_nv028159rm`), bind, enable, runlist bit and one flush.
-    fn schedule_channel(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) -> NvStatus {
-        let Some(channel) = self.channel(client, handle) else {
-            return status::INVALID_STATE;
-        };
         if channel.runlist == 0 && engine.gr_reset_in_flight(channel.gpu) {
             return status::BUSY_RETRY;
         }
@@ -3368,31 +3364,17 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return result;
         }
+        let result = engine.enable(channel.gpu, channel.id);
+        if result != status::OK {
+            return result;
+        }
         if let Some(channel) = self.channel_mut(client, handle) {
-            if let Err(result) = Self::enable_step(engine, channel) {
-                return result;
-            }
             channel.bound = true;
+            channel.enabled = true;
             channel.on_runlist = true;
+            channel.enable_staged = true;
         }
         self.submit_runlist(engine, channel.gpu, channel.runlist)
-    }
-
-    /// `_nv027689rm`: a pending disable loses one count; the enable runs only when the
-    /// count reaches 0. Returns whether a count was consumed (the group schedule's
-    /// rollback restores it).
-    fn enable_step(engine: &mut dyn Engine, channel: &mut Channel) -> Result<bool, NvStatus> {
-        let decremented = channel.disables > 0;
-        channel.disables = channel.disables.saturating_sub(1);
-        if channel.disables == 0 {
-            let result = engine.enable(channel.gpu, channel.id);
-            if result != status::OK {
-                return Err(result);
-            }
-            channel.enabled = true;
-        }
-        channel.enable_staged = true;
-        Ok(decremented)
     }
 
     /// The memory image of a new channel, in the order of `_nv019368rm` (each step
@@ -3557,20 +3539,18 @@ impl<A: RmAlloc> Table<A> {
             .map(|runlist| runlist == channel.runlist)
     }
 
-    /// `kchannelIsSchedulable` for one channel: a graphics channel in an externally
-    /// owned space must be context-bound (INVALID_STATE otherwise), and the channel's
-    /// engine must resolve.
+    /// `kchannelIsSchedulable` for one channel: its engine must resolve, and a graphics
+    /// channel in an externally owned space must be context-bound.
     fn schedulable(
         engine: &mut dyn Engine,
         resolver: &dyn Resolver,
-        client: u32,
         channel: &Channel,
     ) -> NvStatus {
         let Some(graphics) = Self::is_graphics(engine, channel) else {
             return status::INVALID_STATE;
         };
         let external = resolver
-            .space(client, channel.space)
+            .space(channel.client, channel.space)
             .is_ok_and(|space| space.space.externally_owned);
         if external && graphics && !channel.context_bound {
             return status::INVALID_STATE;
@@ -4331,7 +4311,7 @@ impl<A: RmAlloc> Table<A> {
         // kchannelIsSchedulable for every member, before anything else is done: a
         // graphics channel in an externally owned space must be context-bound.
         for channel in self.members(client, handle) {
-            let result = Self::schedulable(engine, resolver, client, channel);
+            let result = Self::schedulable(engine, resolver, channel);
             if result != status::OK {
                 return result;
             }
@@ -4378,13 +4358,31 @@ impl<A: RmAlloc> Table<A> {
             // flush were not read.
             return status::NOT_SUPPORTED;
         }
+        self.schedule_members(engine, client, handle, runlist, skip_enable, None)
+    }
+
+    /// `_nv028267rm` in the enable direction, with its undo: `target` alone for the schedule of
+    /// one channel (`_nv019339rm` passes a one-channel list), else every member of the group that
+    /// does not wait for its own schedule.
+    fn schedule_members(
+        &mut self,
+        engine: &mut dyn Engine,
+        client: u32,
+        handle: u32,
+        runlist: u32,
+        skip_enable: bool,
+        target: Option<u32>,
+    ) -> NvStatus {
+        let Some(group) = self.group(client, handle) else {
+            return status::INVALID_OBJECT;
+        };
         let (was_in_use, was_schedule_pending) = (group.in_use, group.schedule_pending);
         let group_was_pending = was_in_use && was_schedule_pending;
         // Internal control 0xa06c0201 (`_nv039891rm` -> `_nv028266rm` -> `_nv028267rm`):
         // per channel in list order bind, enable and runlist membership; one flush for
         // the whole group. On a retry after `schedule_pending`, already-staged members keep
         // their prior bind/enable/disable-ref state while newly joined or unenabled members
-        // (e.g. `flag_3b0` or prior `bSkipEnable`) are staged before submitting the runlist.
+        // (e.g. prior `bSkipEnable`) are staged before submitting the runlist.
         let mut was_bound = [0u64; 2];
         let mut was_enabled = [0u64; 2];
         let mut was_on_runlist = [0u64; 2];
@@ -4415,10 +4413,10 @@ impl<A: RmAlloc> Table<A> {
             if channel.enable_staged {
                 set_bit(&mut was_enable_staged, touched);
             }
-            // `_nv028267rm` leaves a channel allocated with delayed scheduling
-            // (physical +0x3b0) out of the group schedule: its own 0xa06f0103
-            // schedules it. The index still advances so rollback stays aligned.
-            if channel.flag_3b0 {
+            // The index still advances, so the undo stays aligned.
+            if channel.stop_began
+                || target.map_or(channel.flag_3b0, |target| channel.handle != target)
+            {
                 touched += 1;
                 continue;
             }
@@ -4431,6 +4429,7 @@ impl<A: RmAlloc> Table<A> {
                     bind_err = Some(status::INVALID_STATE);
                     break;
                 };
+                channel.flag_3b0 = false;
                 let result = engine.bind(channel.gpu, channel.id, word);
                 if result != status::OK {
                     bind_err = Some(result);
@@ -4440,18 +4439,21 @@ impl<A: RmAlloc> Table<A> {
                 channel.on_runlist = true;
             }
             if need_enable {
-                match Self::enable_step(engine, channel) {
-                    Ok(decremented) => {
-                        if decremented {
-                            set_bit(&mut did_dec_disable, touched);
-                        }
-                    }
-                    Err(result) => {
+                // `_nv027689rm`: a pending disable only loses one count.
+                if channel.disables > 0 {
+                    set_bit(&mut did_dec_disable, touched);
+                }
+                channel.disables = channel.disables.saturating_sub(1);
+                if channel.disables == 0 {
+                    let result = engine.enable(channel.gpu, channel.id);
+                    if result != status::OK {
                         touched += 1;
                         bind_err = Some(result);
                         break;
                     }
+                    channel.enabled = true;
                 }
+                channel.enable_staged = true;
             }
             touched += 1;
         }
@@ -4762,50 +4764,55 @@ impl<A: RmAlloc> Table<A> {
         handle: u32,
         params: &[u8],
     ) -> NvStatus {
-        let Some((enable, skip_submit, skip_enable)) = schedule_param_values(params) else {
-            return status::INVALID_PARAM_STRUCT;
-        };
         let Some(channel) = self.channel(client, handle) else {
             return status::OBJECT_NOT_FOUND;
         };
-        let group_handle = channel.group;
-        let Some(group) = self.group(client, group_handle) else {
+        let Some((enable, skip_submit, skip_enable)) = schedule_param_values(params) else {
+            return status::INVALID_PARAM_STRUCT;
+        };
+        let Some(group) = self.group(client, channel.group) else {
             return status::INVALID_OBJECT;
         };
-        // kchannelCtrlCmdGpFifoSchedule: `kchannelIsSchedulable` runs before the
-        // internal control, and `_nv019339rm` clears physical +0x3b0 (kept cleared on
-        // later errors) for every parameter set it accepts; it rejects [1, 1, 1] first.
-        let result = Self::schedulable(engine, resolver, client, &channel);
+        if group.runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
+            return status::BUSY_RETRY;
+        }
+        let result = Self::schedulable(engine, resolver, &channel);
         if result != status::OK {
             return result;
         }
-        let running = group.in_use && !group.schedule_pending;
-        let mut start = channel.start_pending;
-        if channel.flag_3b0 && !(enable && skip_submit && skip_enable) {
-            start = running;
-            if let Some(channel) = self.channel_mut(client, handle) {
-                channel.flag_3b0 = false;
-                channel.start_pending = running;
-            }
-        }
-        if enable && !skip_submit && !skip_enable && running && start {
-            // The group schedule left this channel out, so `_nv028267rm` does its work here.
-            // The runlist id comes first, as in the group schedule.
-            if !channel.runlist_set {
-                let result = self.set_runlist(client, handle, group.runlist);
-                if result != status::OK {
-                    return result;
-                }
-            }
-            let result = self.schedule_channel(engine, client, handle);
-            if result == status::OK
+        if !group.in_use {
+            // `_nv019339rm` clears physical +0x3b0 for each parameter set that it accepts, so
+            // the group schedule below takes the channel with the others.
+            if !(enable && skip_submit && skip_enable)
                 && let Some(channel) = self.channel_mut(client, handle)
             {
-                channel.start_pending = false;
+                channel.flag_3b0 = false;
             }
-            return result;
+        } else if enable
+            && !skip_submit
+            && !skip_enable
+            && !channel.on_runlist
+            && !channel.stop_began
+            && !group.recovery_unconfirmed
+        {
+            // Every other member of a group in use is on the runlist, or its stop began. So this one was allocated
+            // with delayed scheduling and has not started: schedule it alone, as stock does. The
+            // other forms do nothing here and keep the delay (stock divergence SD-89). `bound`
+            // cannot decide this: EVICT_CTX clears it and PROMOTE_CTX sets it for each member.
+            let result = self.set_runlist(client, handle, group.runlist);
+            if result != status::OK {
+                return result;
+            }
+            return self.schedule_members(
+                engine,
+                client,
+                channel.group,
+                group.runlist,
+                false,
+                Some(handle),
+            );
         }
-        self.schedule(engine, resolver, client, group_handle, params)
+        self.schedule(engine, resolver, client, channel.group, params)
     }
 
     /// 0xa06f0104 `NVA06F_CTRL_CMD_BIND` (`_nv039927rm`, 4 bytes) on a channel:
@@ -5035,11 +5042,14 @@ impl<A: RmAlloc> Table<A> {
         let mut had_bound = false;
         for idx in 0..self.channels.len() {
             if let Some(ch) = self.channels[idx].as_mut() {
-                if !ch.retire_pending && ch.client == client && ch.group == group_handle {
+                if !ch.retire_pending
+                    && ch.client == client
+                    && ch.group == group_handle
+                    && !ch.flag_3b0
+                {
                     let chid = ch.id;
                     ch.enabled = false;
                     ch.enable_staged = false;
-                    ch.start_pending = false;
                     ch.disables = ch.disables.saturating_add(1);
                     if ch.on_runlist || ch.runlist_removal_state != 0 {
                         needs_runlist_removal = true;
@@ -5147,6 +5157,7 @@ impl<A: RmAlloc> Table<A> {
                 group.in_use = false;
             }
             group.schedule_pending = false;
+            group.recovery_unconfirmed = !all_unbound;
         }
 
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
@@ -5654,6 +5665,9 @@ impl<A: RmAlloc> Table<A> {
         else {
             return;
         };
+        if let Some(channel) = self.channels[index].as_mut() {
+            channel.stop_began = true;
+        }
         let group_id = self.group(client, group_handle).map(|group| group.id);
         // The members are read from the table at each visit: a local copy of the list
         // needs a zeroed buffer, which the kernel build cannot have on the stack. Nothing
@@ -6385,6 +6399,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: false,
                 schedule_pending: false,
+                recovery_unconfirmed: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -6403,7 +6418,6 @@ mod unit_tests {
                 runlist_set: true,
                 runqueue: 0,
                 flag_3b0: false,
-                start_pending: false,
                 instance: Instance {
                     address: 0x4000 + (idx as u64) * 0x1000,
                     aperture: Aperture::Video,
@@ -6426,6 +6440,7 @@ mod unit_tests {
                 enabled: false,
                 on_runlist: false,
                 runlist_removal_state: 0,
+                stop_began: false,
                 enable_staged: false,
                 context_bound: false,
                 rm_group: 0,
@@ -6692,6 +6707,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: false,
             schedule_pending: false,
+            recovery_unconfirmed: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -6710,7 +6726,6 @@ mod unit_tests {
             runlist_set: true,
             runqueue: 0,
             flag_3b0: false,
-            start_pending: false,
             instance: Instance {
                 address: 0x4000,
                 aperture: Aperture::Video,
@@ -6733,6 +6748,7 @@ mod unit_tests {
             enabled: false,
             on_runlist: false,
             runlist_removal_state: 0,
+            stop_began: false,
             enable_staged: false,
             context_bound: false,
             rm_group: 0,
@@ -6901,9 +6917,9 @@ mod unit_tests {
         assert!(t1.channel(client, ch_a).unwrap().enable_staged);
         assert!(!t1.group(client, group).unwrap().schedule_pending);
 
-        // 2. Channel A with 2 disable references loses only 1 on initial schedule timeout;
-        // flag_3b0 channel B joins, and the retry leaves B out (`_nv028267rm`) while A keeps
-        // its remaining disable reference.
+        // 2. Channel A with 2 disable references loses only 1 on initial schedule timeout; when
+        // flag_3b0 channel B joins, the retry leaves B out (`_nv028267rm`) and does not consume
+        // A's remaining disable ref.
         let mut t2 = Table::new();
         seed_group_and_channel(&mut t2, client, group, ch_a);
         t2.channel_mut(client, ch_a).unwrap().disables = 2;
@@ -6936,7 +6952,6 @@ mod unit_tests {
             runlist_set: true,
             runqueue: 0,
             flag_3b0: true,
-            start_pending: false,
             instance: Instance {
                 address: 0x5000,
                 aperture: Aperture::Video,
@@ -6959,6 +6974,7 @@ mod unit_tests {
             enabled: false,
             on_runlist: false,
             runlist_removal_state: 0,
+            stop_began: false,
             enable_staged: false,
             context_bound: false,
             rm_group: 0,
@@ -6970,14 +6986,12 @@ mod unit_tests {
             t2.schedule(&mut eng2, &resolver, client, group, &[1, 0, 0]),
             status::OK
         );
-        // B was not staged by the retry; A kept its remaining disable reference and
-        // stayed disabled.
+        // B was left out; A kept its remaining disable reference and stayed disabled.
         assert_eq!(eng2.binds, 1);
         assert_eq!(eng2.enables, 0);
         assert_eq!(eng2.emitted_channels, 1);
         assert_eq!(t2.channel(client, ch_a).unwrap().disables, 1);
         assert!(!t2.channel(client, ch_a).unwrap().enabled);
-        assert!(t2.channel(client, ch_a).unwrap().enable_staged);
         assert!(!t2.channel(client, ch_b).unwrap().bound);
         assert!(!t2.channel(client, ch_b).unwrap().enabled);
         assert!(!t2.channel(client, ch_b).unwrap().on_runlist);
@@ -6992,7 +7006,7 @@ mod unit_tests {
         assert!(!t2.channel(client, ch_a).unwrap().enable_staged);
         assert!(!t2.channel(client, ch_b).unwrap().enable_staged);
         assert_eq!(t2.channel(client, ch_a).unwrap().disables, 2);
-        assert_eq!(t2.channel(client, ch_b).unwrap().disables, 1);
+        assert_eq!(t2.channel(client, ch_b).unwrap().disables, 0);
     }
 
     #[test]
@@ -7152,6 +7166,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: true,
                 schedule_pending: false,
+                recovery_unconfirmed: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -7170,7 +7185,6 @@ mod unit_tests {
                 runlist_set: true,
                 runqueue: 0,
                 flag_3b0: false,
-                start_pending: false,
                 instance: Instance {
                     address: 0x4000 + u64::from(idx) * 0x1000,
                     aperture: Aperture::Video,
@@ -7193,6 +7207,7 @@ mod unit_tests {
                 enabled: true,
                 on_runlist: true,
                 runlist_removal_state: 0,
+                stop_began: false,
                 enable_staged: true,
                 context_bound: false,
                 rm_group: 0,
@@ -7399,6 +7414,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: true,
             schedule_pending: false,
+            recovery_unconfirmed: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -7417,7 +7433,6 @@ mod unit_tests {
             runlist_set: true,
             runqueue: 0,
             flag_3b0: false,
-            start_pending: false,
             instance: Instance {
                 address: 0x4000,
                 aperture: Aperture::Video,
@@ -7440,6 +7455,7 @@ mod unit_tests {
             enabled: true,
             on_runlist: true,
             runlist_removal_state: 0,
+            stop_began: false,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -7497,7 +7513,6 @@ mod unit_tests {
             runlist_set: true,
             runqueue: 0,
             flag_3b0: false,
-            start_pending: false,
             instance: Instance {
                 address: 0x5000,
                 aperture: Aperture::Video,
@@ -7520,6 +7535,7 @@ mod unit_tests {
             enabled: true,
             on_runlist: true,
             runlist_removal_state: 0,
+            stop_began: false,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -7774,6 +7790,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: true,
             schedule_pending: false,
+            recovery_unconfirmed: false,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).
@@ -7835,7 +7852,6 @@ mod unit_tests {
             runlist_set: true,
             runqueue: 0,
             flag_3b0: false,
-            start_pending: false,
             instance: Instance {
                 address: 0x4000,
                 aperture: Aperture::Video,
@@ -7858,6 +7874,7 @@ mod unit_tests {
             enabled: true,
             on_runlist: true,
             runlist_removal_state: 0,
+            stop_began: false,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -7880,7 +7897,6 @@ mod unit_tests {
             runlist_set: true,
             runqueue: 0,
             flag_3b0: false,
-            start_pending: false,
             instance: Instance {
                 address: 0x5000,
                 aperture: Aperture::Video,
@@ -7903,6 +7919,7 @@ mod unit_tests {
             enabled: true,
             on_runlist: true,
             runlist_removal_state: 0,
+            stop_began: false,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -7977,6 +7994,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: true,
                 schedule_pending: false,
+                recovery_unconfirmed: false,
             });
             for (handle, id) in [(0xc56f_0001u32, 7u32), (0xc56f_0002, 8)] {
                 let slot = table.channels.alloc_slot().unwrap();
@@ -7996,7 +8014,6 @@ mod unit_tests {
                     runlist_set: true,
                     runqueue: 0,
                     flag_3b0: false,
-                    start_pending: false,
                     instance: Instance {
                         address: 0x1000 * u64::from(id),
                         aperture: Aperture::Video,
@@ -8018,6 +8035,7 @@ mod unit_tests {
                     enabled: true,
                     on_runlist: true,
                     runlist_removal_state: 0,
+                    stop_began: false,
                     enable_staged: true,
                     context_bound: true,
                     rm_group: 0,

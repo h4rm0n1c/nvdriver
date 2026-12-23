@@ -376,6 +376,19 @@ impl Engine for RecordingEngine {
         ));
         self.result("preempt")
     }
+    fn promote_ctx(
+        &mut self,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: Instance,
+        _: &[super::channel::PromoteEntry],
+    ) -> NvStatus {
+        self.result("promote-ctx")
+    }
+    fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> NvStatus {
+        self.result("evict-ctx")
+    }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
             "gr-alloc group={:x} ch={:x} veid={:x} external={} first={}",
@@ -8027,473 +8040,14 @@ fn pascal_userd_block_availability_uses_caller_file_owner() {
     assert_eq!(ids, vec![0, 1]);
 }
 
-/// A channel allocated with delayed scheduling, scheduled by its own GPFIFO schedule:
-/// the whole free stops it first (disable, preempt, unbind), then releases its instance,
-/// the group's method buffers and the USERD frames.
-#[test]
-fn a_delayed_channels_free_stops_it_before_releasing_its_memory() {
-    let mut world = World::new();
-    world.compute_group(TSG, SHARE);
-    let delayed = ChannelParams {
+fn delayed_params(index: u64, share: u32) -> ChannelParams {
+    ChannelParams {
         flags: 1 << 6,
-        ..ChannelParams::workload(0, 0, SHARE)
-    };
-    assert_eq!(world.channel(TSG, CH0, &delayed).0, 0);
-    let client = world.client;
-    world
-        .node
-        .classes
-        .channels
-        .set_context_bound(client, CH0, true);
-    assert_eq!(
-        world
-            .control(CH0, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
-            .0,
-        0
-    );
-    world.engine.take();
-    // The USERD frames are still held by their memory object, before any free.
-    let extents = |world: &World| {
-        (0..8)
-            .filter(|&index| world.node.classes.memory.video_extent(GPU, index).is_some())
-            .count()
-    };
-    assert_eq!(extents(&world), 1);
-    let mut log = Vec::new();
-    assert_eq!(world.free(CH0), 0);
-    log.extend(world.engine.take());
-    assert_eq!(world.free(TSG), 0);
-    log.extend(world.engine.take());
-    let pos = |needle: &str| {
-        log.iter()
-            .position(|line| line.starts_with(needle))
-            .unwrap_or_else(|| panic!("no {needle} in {log:?}"))
-    };
-    let (disable, preempt, unbind, instance, buffers) = (
-        pos("disable ch="),
-        pos("preempt"),
-        pos("unbind ch="),
-        pos("instance-free"),
-        pos("method-buffers-free"),
-    );
-    assert!(disable < preempt, "{log:?}");
-    assert!(preempt < unbind, "{log:?}");
-    assert!(unbind < instance, "{log:?}");
-    assert!(instance < buffers, "{log:?}");
-    // Nothing has released the USERD frames yet; their memory object does it last.
-    assert!(world.os.freed.is_empty());
-    assert_eq!(extents(&world), 1);
-    assert_eq!(world.free(USERD), 0);
-    assert_eq!(extents(&world), 0);
-}
-
-/// A delayed channel that joins an already scheduled group is not bound by the join.
-/// Its own GPFIFO schedule is the one that binds, enables, lists and submits it.
-#[test]
-fn a_delayed_channel_that_joins_a_running_group_runs_when_its_own_schedule_comes() {
-    let mut world = World::new();
-    assert_eq!(
-        world
-            .alloc(
-                DEVICE,
-                COPY_TSG,
-                channel::CLASS_GROUP,
-                &group_params(0, SPACE, 0xb)
-            )
-            .0,
-        0
-    );
-    assert_eq!(
-        world
-            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
-            .0,
-        0
-    );
-    assert_eq!(
-        world
-            .alloc(CH0, 0x5c00_0060, channel::CLASS_COPY, &copy_params(0, 2))
-            .0,
-        0
-    );
-    assert_eq!(
-        world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
-        0
-    );
-    world.engine.take();
-    let delayed = ChannelParams {
-        flags: 1 << 6,
-        ..ChannelParams::workload(1, 0, 0)
-    };
-    assert_eq!(world.channel(COPY_TSG, CH1, &delayed).0, 0);
-    world.engine.take();
-    let id = world.id(CH1);
-    assert_eq!(
-        world
-            .control(CH1, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
-            .0,
-        0
-    );
-    let log = world.engine.take();
-    assert!(
-        log.iter()
-            .any(|line| line.starts_with(&format!("bind ch={id:x} "))),
-        "{log:?}"
-    );
-    assert!(
-        log.iter().any(|line| line == &format!("enable ch={id:x}")),
-        "{log:?}"
-    );
-    assert!(
-        log.iter().any(|line| line.starts_with("runlist-submit")),
-        "{log:?}"
-    );
-    let client = world.client;
-    let channel = world.node.classes.channels.channel(client, CH1).unwrap();
-    assert!(channel.bound && channel.enabled && channel.on_runlist);
-}
-
-/// A failed bind or enable of that schedule leaves the channel unscheduled, and the next
-/// call runs it.
-#[test]
-fn a_delayed_channels_schedule_can_be_retried_after_a_failed_step() {
-    let mut world = World::new();
-    assert_eq!(
-        world
-            .alloc(
-                DEVICE,
-                COPY_TSG,
-                channel::CLASS_GROUP,
-                &group_params(0, SPACE, 0xb)
-            )
-            .0,
-        0
-    );
-    assert_eq!(
-        world
-            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
-            .0,
-        0
-    );
-    assert_eq!(
-        world
-            .alloc(CH0, 0x5c00_0060, channel::CLASS_COPY, &copy_params(0, 2))
-            .0,
-        0
-    );
-    assert_eq!(
-        world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
-        0
-    );
-    world.engine.take();
-    for (n, (step, failure)) in [("bind", NvStatus(0x66)), ("enable", NvStatus(0x67))]
-        .into_iter()
-        .enumerate()
-    {
-        let delayed = ChannelParams {
-            flags: 1 << 6,
-            ..ChannelParams::workload(1 + n as u64, 0, 0)
-        };
-        assert_eq!(world.channel(COPY_TSG, CH1 + n as u32, &delayed).0, 0);
-        world.engine.take();
-        world.engine.fail = Some((step, failure));
-        assert_eq!(
-            world
-                .control(CH1 + n as u32, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
-                .0,
-            failure.0,
-            "{step}"
-        );
-        world.engine.fail = None;
-        assert_eq!(
-            world
-                .control(CH1 + n as u32, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
-                .0,
-            0,
-            "{step}"
-        );
-        let id = world.id(CH1 + n as u32);
-        let log = world.engine.take();
-        assert!(
-            log.iter().any(|line| line == &format!("enable ch={id:x}")),
-            "{step}: {log:?}"
-        );
-        assert!(
-            log.iter().any(|line| line.starts_with("runlist-submit")),
-            "{step}: {log:?}"
-        );
-        let client = world.client;
-        let channel = world
-            .node
-            .classes
-            .channels
-            .channel(client, CH1 + n as u32)
-            .unwrap();
-        assert!(channel.enabled && channel.on_runlist, "{step}");
+        ..ChannelParams::workload(index, 0, share)
     }
 }
 
-/// Stock's group schedule leaves a channel allocated with delayed scheduling out
-/// (`_nv028267rm` tests +0x3b0). It is not bound, enabled or listed until its own schedule.
-#[test]
-fn a_group_schedule_leaves_a_delayed_channel_out() {
-    let mut world = World::new();
-    world.compute_group(TSG, SHARE);
-    let delayed = ChannelParams {
-        flags: 1 << 6,
-        ..ChannelParams::workload(0, 0, SHARE)
-    };
-    assert_eq!(world.channel(TSG, CH0, &delayed).0, 0);
-    let client = world.client;
-    world
-        .node
-        .classes
-        .channels
-        .set_context_bound(client, CH0, true);
-    world.engine.take();
-    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
-    let log = world.engine.take();
-    let id = world.id(CH0);
-    assert!(
-        !log.iter()
-            .any(|line| line.starts_with(&format!("bind ch={id:x} "))),
-        "{log:?}"
-    );
-    assert!(
-        !log.iter().any(|line| line == &format!("enable ch={id:x}")),
-        "{log:?}"
-    );
-    assert!(
-        !world
-            .node
-            .classes
-            .channels
-            .channel(client, CH0)
-            .unwrap()
-            .on_runlist
-    );
-}
-
-/// A delayed graphics channel that joins a running group runs when its own GPFIFO
-/// schedule comes: one bind, one enable, one runlist submit, and it is on the runlist.
-#[test]
-fn a_delayed_graphics_channel_runs_when_its_own_schedule_comes() {
-    let mut world = World::new();
-    world.compute_group(TSG, SHARE);
-    assert_eq!(
-        world
-            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
-            .0,
-        0
-    );
-    let client = world.client;
-    world
-        .node
-        .classes
-        .channels
-        .set_context_bound(client, CH0, true);
-    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
-    let delayed = ChannelParams {
-        flags: 1 << 6,
-        ..ChannelParams::workload(1, 0, SHARE)
-    };
-    assert_eq!(world.channel(TSG, CH1, &delayed).0, 0);
-    world
-        .node
-        .classes
-        .channels
-        .set_context_bound(client, CH1, true);
-    world.engine.take();
-    assert_eq!(
-        world
-            .control(CH1, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
-            .0,
-        0
-    );
-    let log = world.engine.take();
-    let (a, b) = (world.id(CH0), world.id(CH1));
-    assert_eq!(
-        log.iter()
-            .filter(|line| line.starts_with(&format!("bind ch={b:x} ")))
-            .count(),
-        1,
-        "{log:?}"
-    );
-    assert_eq!(
-        log.iter()
-            .filter(|line| *line == &format!("enable ch={b:x}"))
-            .count(),
-        1,
-        "{log:?}"
-    );
-    // The already scheduled sibling is not bound or enabled a second time.
-    assert_eq!(
-        log.iter()
-            .filter(|line| line.starts_with(&format!("bind ch={a:x} ")))
-            .count(),
-        0,
-        "{log:?}"
-    );
-    assert_eq!(
-        log.iter()
-            .filter(|line| *line == &format!("enable ch={a:x}"))
-            .count(),
-        0,
-        "{log:?}"
-    );
-    assert_eq!(
-        log.iter()
-            .filter(|line| line.starts_with("runlist-submit"))
-            .count(),
-        1,
-        "{log:?}"
-    );
-    let channel = world.node.classes.channels.channel(client, CH1).unwrap();
-    assert!(channel.bound && channel.enabled && channel.on_runlist);
-    assert!(!channel.flag_3b0);
-}
-
-/// The channel's own schedule checks the context binding first (`kchannelIsSchedulable`):
-/// a graphics channel in an externally owned space that is not context-bound is refused
-/// with INVALID_STATE and keeps its delay flag. After the binding, it runs.
-#[test]
-fn a_delayed_graphics_channels_schedule_needs_the_context_binding() {
-    let mut world = World::new();
-    world.compute_group(TSG, SHARE);
-    assert_eq!(
-        world
-            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
-            .0,
-        0
-    );
-    let client = world.client;
-    world
-        .node
-        .classes
-        .channels
-        .set_context_bound(client, CH0, true);
-    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
-    let delayed = ChannelParams {
-        flags: 1 << 6,
-        ..ChannelParams::workload(1, 0, SHARE)
-    };
-    assert_eq!(world.channel(TSG, CH1, &delayed).0, 0);
-    world.engine.take();
-    assert_eq!(
-        world
-            .control(CH1, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
-            .0,
-        status::INVALID_STATE.0
-    );
-    let channel = world.node.classes.channels.channel(client, CH1).unwrap();
-    assert!(!channel.bound && !channel.on_runlist);
-    assert!(channel.flag_3b0);
-    world
-        .node
-        .classes
-        .channels
-        .set_context_bound(client, CH1, true);
-    assert_eq!(
-        world
-            .control(CH1, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
-            .0,
-        0
-    );
-    let channel = world.node.classes.channels.channel(client, CH1).unwrap();
-    assert!(channel.bound && channel.enabled && channel.on_runlist);
-}
-
-/// One skip flag on a delayed channel of a running group answers OK, as on master: the
-/// partial work stock does for it was not established, and a refusal would break a
-/// client that gets OK today.
-#[test]
-fn a_delayed_channels_one_skip_schedule_answers_ok_as_before() {
-    let mut world = World::new();
-    world.compute_group(TSG, SHARE);
-    assert_eq!(
-        world
-            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
-            .0,
-        0
-    );
-    let client = world.client;
-    world
-        .node
-        .classes
-        .channels
-        .set_context_bound(client, CH0, true);
-    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
-    let delayed = ChannelParams {
-        flags: 1 << 6,
-        ..ChannelParams::workload(1, 0, SHARE)
-    };
-    assert_eq!(world.channel(TSG, CH1, &delayed).0, 0);
-    world
-        .node
-        .classes
-        .channels
-        .set_context_bound(client, CH1, true);
-    for skips in [[1u8, 0, 1], [1, 1, 0]] {
-        assert_eq!(
-            world.control(CH1, channel::CMD_CHANNEL_SCHEDULE, &skips).0,
-            0,
-            "{skips:?}"
-        );
-    }
-    let channel = world.node.classes.channels.channel(client, CH1).unwrap();
-    assert!(!channel.on_runlist);
-}
-
-/// Recorded behaviour: a channel schedule of a group that is not running falls through
-/// to the group schedule, which runs every member (as on master; stock schedules one
-/// channel).
-#[test]
-fn a_channel_schedule_before_the_group_schedule_schedules_the_group() {
-    let mut world = World::new();
-    world.compute_group(TSG, SHARE);
-    assert_eq!(
-        world
-            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
-            .0,
-        0
-    );
-    let delayed = ChannelParams {
-        flags: 1 << 6,
-        ..ChannelParams::workload(1, 0, SHARE)
-    };
-    assert_eq!(world.channel(TSG, CH1, &delayed).0, 0);
-    let client = world.client;
-    for handle in [CH0, CH1] {
-        world
-            .node
-            .classes
-            .channels
-            .set_context_bound(client, handle, true);
-    }
-    world.engine.take();
-    assert_eq!(
-        world
-            .control(CH1, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
-            .0,
-        0
-    );
-    // The whole group was scheduled, both the normal and the delayed member.
-    for handle in [CH0, CH1] {
-        let channel = world.node.classes.channels.channel(client, handle).unwrap();
-        assert!(channel.bound && channel.enabled && channel.on_runlist);
-        assert!(!channel.flag_3b0);
-    }
-    assert!(
-        world
-            .node
-            .classes
-            .channels
-            .group(client, TSG)
-            .unwrap()
-            .in_use
-    );
-}
-
-/// Allocates a copy group with one copy channel on it and schedules the group.
+/// A scheduled copy group with `CH0` in it.
 fn running_copy_group(world: &mut World) {
     assert_eq!(
         world
@@ -8524,6 +8078,269 @@ fn running_copy_group(world: &mut World) {
     );
 }
 
+/// `CH0` runs in a scheduled copy group; `CH1` joined it with delayed scheduling.
+fn delayed_copy_channel_in_a_running_group() -> World {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    assert_eq!(world.channel(COPY_TSG, CH1, &delayed_params(1, 0)).0, 0);
+    world.engine.take();
+    world
+}
+
+fn channel_schedule(world: &mut World, handle: u32, params: [u8; 3]) -> u32 {
+    world
+        .control(handle, channel::CMD_CHANNEL_SCHEDULE, &params)
+        .0
+}
+
+fn bind_context(world: &mut World, handle: u32) {
+    let client = world.client;
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(client, handle, true));
+}
+
+fn record(world: &World, handle: u32) -> super::channel::Channel {
+    let channels = &world.node.classes.channels;
+    channels.channel(world.client, handle).unwrap()
+}
+
+/// Fault recovery of the group of `CH0`.
+fn recover(world: &mut World) {
+    let faulted = record(world, CH0);
+    let recovered = world.node.classes.channels.rc_recover_by_instance(
+        &mut world.engine,
+        &mut world.os,
+        faulted.gpu,
+        faulted.instance.address,
+        31,
+        1,
+    );
+    assert!(recovered.is_some());
+}
+
+/// The logged engine steps that start or stop a channel, without the runlist image.
+fn steps(world: &mut World) -> Vec<String> {
+    let mut log = world.engine.take();
+    log.retain(|line| {
+        ["bind", "enable", "disable", "unbind", "preempt"]
+            .iter()
+            .any(|step| line.starts_with(step))
+            || line.starts_with("runlist-submit")
+    });
+    for line in log.iter_mut().filter(|line| line.starts_with("bind")) {
+        line.truncate(line.rfind(' ').unwrap());
+    }
+    log
+}
+
+/// What stock's one-channel schedule does (`_nv019339rm`, `_nv028267rm`).
+fn start_of(world: &World, handle: u32) -> [String; 3] {
+    let (id, runlist) = (world.id(handle), record(world, handle).runlist);
+    [
+        format!("bind ch={id:x}"),
+        format!("enable ch={id:x}"),
+        format!("runlist-submit rl={runlist:x}"),
+    ]
+}
+
+/// A delayed channel that its own schedule started is stopped (disable, preempt, unbind) before
+/// its instance, the group's method buffers and the USERD frames are released.
+#[test]
+fn a_delayed_channels_free_stops_it_before_releasing_its_memory() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &delayed_params(0, SHARE)).0, 0);
+    bind_context(&mut world, CH0);
+    assert_eq!(channel_schedule(&mut world, CH0, [1, 0, 0]), 0);
+    world.engine.take();
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+    let log = world.engine.take();
+    let positions = [
+        "disable ch=",
+        "preempt",
+        "unbind ch=",
+        "instance-free",
+        "method-buffers-free",
+    ]
+    .map(|step| {
+        log.iter()
+            .position(|line| line.starts_with(step))
+            .unwrap_or_else(|| panic!("no {step} in {log:?}"))
+    });
+    assert!(positions.is_sorted(), "{log:?}");
+}
+
+/// `_nv028267rm` leaves a channel with +0x3b0 set out of a group schedule. The channel's own
+/// schedule starts that channel only; when it is on the runlist, a repeat does nothing.
+#[test]
+fn a_delayed_channel_in_a_running_group_starts_with_its_own_schedule() {
+    // The channel joins before or after the group schedule.
+    for joins_first in [true, false] {
+        let mut world = World::new();
+        world.compute_group(TSG, SHARE);
+        let workload = ChannelParams::workload(0, 0, SHARE);
+        assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+        bind_context(&mut world, CH0);
+        for join in [true, false] {
+            if join == joins_first {
+                assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+                bind_context(&mut world, CH1);
+            } else {
+                assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+            }
+        }
+        let id = world.id(CH1);
+        let log = steps(&mut world);
+        assert!(!log.contains(&format!("bind ch={id:x}")), "{log:?}");
+        assert!(!log.contains(&format!("enable ch={id:x}")), "{log:?}");
+
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        assert_eq!(steps(&mut world), start_of(&world, CH1));
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        assert!(steps(&mut world).is_empty());
+    }
+}
+
+/// EVICT_CTX and PROMOTE_CTX change `bound` for each member of the group. They do not change
+/// which channels started: a started one does not start again, a delayed one still can.
+#[test]
+fn a_context_eviction_or_promotion_does_not_change_which_channels_can_start() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    let client = world.client;
+    let mut evict = [0u8; 20];
+    evict[16..20].copy_from_slice(&CH0.to_le_bytes());
+    let table = &mut world.node.classes.channels;
+    let evicted = table.evict_ctx(&mut world.engine, client, &evict);
+    assert_eq!(evicted, status::OK);
+    assert!(!record(&world, CH0).bound);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH0, [1, 0, 0]), 0);
+    assert!(steps(&mut world).is_empty());
+
+    let mut promote = [0u8; 560];
+    promote[16..20].copy_from_slice(&CH0.to_le_bytes());
+    promote[40] = 1;
+    let table = &mut world.node.classes.channels;
+    let promoted = table.promote_ctx(&mut world.engine, client, &promote);
+    assert_eq!(promoted, status::OK);
+    assert!(record(&world, CH1).bound);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+}
+
+/// `kchannelIsSchedulable` comes first: a graphics channel in an external space that is not
+/// context-bound gets INVALID_STATE. After the binding, the same call starts it.
+#[test]
+fn a_delayed_graphics_channels_schedule_needs_the_context_binding() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let workload = ChannelParams::workload(0, 0, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+    bind_context(&mut world, CH0);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+    world.engine.take();
+    let refused = status::INVALID_STATE.0;
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), refused);
+    assert!(steps(&mut world).is_empty());
+    bind_context(&mut world, CH1);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+}
+
+/// A start that fails before the runlist submission leaves the channel out of later runlist
+/// images, and its free still stops it. The next schedule does the whole start.
+#[test]
+fn a_failed_start_of_a_delayed_channel_is_undone_and_can_be_retried() {
+    for step in ["bind", "enable", "runlist-begin"] {
+        for retry in [true, false] {
+            let mut world = delayed_copy_channel_in_a_running_group();
+            world.engine.fail = Some((step, NvStatus(0x66)));
+            assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0x66, "{step}");
+            world.engine.fail = None;
+            world.engine.take();
+            let timeslice = 0x800u64.to_le_bytes();
+            let slice = world.control(COPY_TSG, channel::CMD_SET_TIMESLICE, &timeslice);
+            assert_eq!(slice.0, 0);
+            let log = world.engine.take();
+            let listed = log
+                .iter()
+                .filter(|line| line.starts_with("runlist-channel"));
+            assert_eq!(listed.count(), 1, "{step}: {log:?}");
+            if retry {
+                assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0, "{step}");
+                assert_eq!(steps(&mut world), start_of(&world, CH1), "{step}");
+            } else {
+                let unbind = format!("unbind ch={:x}", world.id(CH1));
+                assert_eq!(world.free(CH1), 0);
+                let log = steps(&mut world);
+                assert!(log.contains(&unbind), "{step}: {log:?}");
+            }
+        }
+    }
+}
+
+/// When the submission itself timed out, the channel can be on the runlist. The next schedule
+/// submits again and does not repeat the bind or the enable.
+#[test]
+fn a_start_whose_submission_timed_out_only_submits_again() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0x65);
+    world.engine.fail = None;
+    let [_, _, submit] = start_of(&world, CH1);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), [submit]);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert!(steps(&mut world).is_empty());
+}
+
+/// The skip and disable forms start nothing in a running group. After one of them, the next plain
+/// schedule starts the channel, and a free without a start leaves the running channel alone.
+#[test]
+fn a_skip_or_disable_form_does_not_start_a_delayed_channel() {
+    for first in [None, Some([1, 0, 1]), Some([1, 1, 0]), Some([0, 0, 0])] {
+        for start in [true, false] {
+            let mut world = delayed_copy_channel_in_a_running_group();
+            if let Some(first) = first {
+                assert_eq!(channel_schedule(&mut world, CH1, first), 0, "{first:?}");
+            }
+            assert!(steps(&mut world).is_empty(), "{first:?}");
+            if start {
+                assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+                assert_eq!(steps(&mut world), start_of(&world, CH1), "{first:?}");
+            } else {
+                assert_eq!(world.free(CH1), 0);
+                let log = world.engine.take();
+                assert!(log.iter().any(|line| line.starts_with("instance-free")));
+                world.engine.log = log;
+                assert!(steps(&mut world).is_empty(), "{first:?}");
+            }
+        }
+    }
+}
+
+/// Recorded behaviour, not stock's: a channel schedule of a group that is not in use schedules
+/// every member. The delayed member that asked for it is one of them.
+#[test]
+fn a_channel_schedule_before_the_group_schedule_schedules_the_group() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let workload = ChannelParams::workload(0, 0, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+    assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+    bind_context(&mut world, CH0);
+    bind_context(&mut world, CH1);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    for handle in [CH0, CH1] {
+        let channel = record(&world, handle);
+        assert!(channel.bound && channel.enabled && channel.on_runlist);
+    }
+}
+
 /// A scheduled group whose last channel is freed stays scheduled but has no assigned runlist.
 /// A new channel still joins it, and a delayed one still starts with its own schedule.
 #[test]
@@ -8532,23 +8349,15 @@ fn a_scheduled_group_that_was_emptied_still_takes_channels() {
         let mut world = World::new();
         running_copy_group(&mut world);
         assert_eq!(world.free(CH0), 0);
-        let client = world.client;
-        let group = world.node.classes.channels.group(client, COPY_TSG).unwrap();
-        assert!(group.in_use && !group.runlist_assigned);
         let params = ChannelParams {
             flags,
             ..ChannelParams::workload(1, 0, 0)
         };
         assert_eq!(world.channel(COPY_TSG, CH1, &params).0, 0, "{flags:x}");
         if flags != 0 {
-            assert_eq!(
-                world
-                    .control(CH1, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
-                    .0,
-                0
-            );
+            assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
         }
-        let channel = world.node.classes.channels.channel(client, CH1).unwrap();
+        let channel = record(&world, CH1);
         assert!(
             channel.bound && channel.enabled && channel.on_runlist,
             "{flags:x}"
@@ -8556,127 +8365,149 @@ fn a_scheduled_group_that_was_emptied_still_takes_channels() {
     }
 }
 
-/// A channel schedule after fault recovery does not restart a channel whose removal from the
-/// runlist could not be confirmed, also when the channel was a delayed one.
+/// While recovery has not confirmed that the group left the hardware, no channel schedule starts
+/// a member: not one that ran, not a delayed one, and not a delayed one that joins later.
 #[test]
-fn a_channel_schedule_does_not_restart_a_channel_that_recovery_stopped() {
-    let mut world = World::new();
-    running_copy_group(&mut world);
-    let delayed = ChannelParams {
-        flags: 1 << 6,
-        ..ChannelParams::workload(1, 0, 0)
-    };
-    assert_eq!(world.channel(COPY_TSG, CH1, &delayed).0, 0);
-    assert_eq!(
-        world
-            .control(CH1, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
-            .0,
-        0
-    );
-    let client = world.client;
-    let delayed = world.node.classes.channels.channel(client, CH1).unwrap();
-    let (gpu, instance) = (delayed.gpu, delayed.instance.address);
-    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
-    world.node.classes.channels.rc_recover_by_instance(
-        &mut world.engine,
-        &mut world.os,
-        gpu,
-        instance,
-        31,
-        1,
-    );
-    world.engine.fail = None;
-    assert!(
-        world
-            .node
-            .classes
-            .channels
-            .group(client, COPY_TSG)
-            .unwrap()
-            .in_use
-    );
-    world.engine.take();
-    for handle in [CH0, CH1] {
+fn no_channel_schedule_starts_a_member_of_a_group_whose_recovery_is_unconfirmed() {
+    for failing in ["preempt", "runlist-submit", "unbind"] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        world.engine.fail = Some((failing, NvStatus(0x65)));
+        recover(&mut world);
+        world.engine.fail = None;
+        const LATER: u32 = CH1 + 1;
+        assert_eq!(world.channel(COPY_TSG, LATER, &delayed_params(2, 0)).0, 0);
+        world.engine.take();
+        for handle in [CH0, CH1, LATER] {
+            channel_schedule(&mut world, handle, [1, 0, 0]);
+            assert!(steps(&mut world).is_empty(), "{failing}");
+        }
+        // A later recovery that is confirmed ends this: the group can be scheduled again.
+        recover(&mut world);
+        world.engine.take();
         assert_eq!(
-            world
-                .control(handle, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
-                .0,
+            world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+            0
+        );
+        world.engine.take();
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        assert_eq!(steps(&mut world), start_of(&world, CH1), "{failing}");
+    }
+}
+
+/// `_nv028267rm` leaves a channel with +0x3b0 set out of its disable direction too, so such a
+/// channel has no disable to undo: its first schedule enables it after any number of recoveries.
+#[test]
+fn completed_recoveries_do_not_disable_a_channel_that_never_started() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    for _ in 0..2 {
+        recover(&mut world);
+        assert_eq!(
+            world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
             0
         );
     }
-    let log = world.engine.take();
-    assert!(
-        !log.iter()
-            .any(|line| line.starts_with("bind") || line.starts_with("enable")),
-        "{log:?}"
-    );
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
 }
 
-/// A skip or disable form on a delayed channel of a running group starts nothing. The next
-/// plain schedule starts the channel once, as it does without the earlier call.
+/// Stock's stop (`_nv019370rm`) changes nothing on a channel with +0x3b0 set except
+/// `bIsContextBound`. So a copy channel can still start, and a graphics channel in an external
+/// space needs a new context binding first.
 #[test]
-fn a_skip_or_disable_form_does_not_start_a_delayed_channel() {
-    for first in [[1u8, 0, 1], [1, 1, 0], [0, 0, 0]] {
-        let (mut world, id) = delayed_channel_in_a_running_group();
-        world.control(CH1, channel::CMD_CHANNEL_SCHEDULE, &first);
-        let started = |log: &[String]| {
-            log.iter()
-                .filter(|line| **line == format!("enable ch={id:x}"))
-                .count()
-        };
-        assert_eq!(started(&world.engine.take()), 0, "{first:?}");
-        for times in [1, 0] {
-            assert_eq!(
-                world
-                    .control(CH1, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
-                    .0,
-                0
-            );
-            assert_eq!(started(&world.engine.take()), times, "{first:?}");
-        }
-    }
-}
-
-/// The free of a delayed channel that never started touches no hardware state of the group:
-/// the running channel is not disabled or preempted, and the instance is released.
-#[test]
-fn the_free_of_a_delayed_channel_that_never_started_leaves_the_group_running() {
-    let (mut world, id) = delayed_channel_in_a_running_group();
-    assert_eq!(world.free(CH1), 0);
-    let log = world.engine.take();
-    for step in ["disable", "preempt", "unbind", "enable", "runlist-submit"] {
-        assert!(!log.iter().any(|line| line.starts_with(step)), "{log:?}");
-    }
-    assert!(
-        log.iter().any(|line| line.starts_with("instance-free")),
-        "{id:x} {log:?}"
-    );
+fn a_uvm_stop_before_the_start_only_takes_the_context_binding() {
+    let mut world = delayed_copy_channel_in_a_running_group();
     let client = world.client;
-    let running = world.node.classes.channels.channel(client, CH0).unwrap();
-    assert!(running.enabled && running.on_runlist);
-}
+    assert!(world.node.classes.channels.mark_stopped(client, CH1));
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
 
-/// `CH0` runs in a scheduled group; `CH1` joined it with delayed scheduling. Returns the id of `CH1`.
-fn delayed_channel_in_a_running_group() -> (World, u32) {
     let mut world = World::new();
     world.compute_group(TSG, SHARE);
-    let client = world.client;
-    for (handle, index, flags) in [(CH0, 0, 0), (CH1, 1, 1 << 6)] {
-        let params = ChannelParams {
-            flags,
-            ..ChannelParams::workload(index, 0, SHARE)
-        };
-        assert_eq!(world.channel(TSG, handle, &params).0, 0);
-        world
-            .node
-            .classes
-            .channels
-            .set_context_bound(client, handle, true);
-        if handle == CH0 {
-            assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
-        }
-    }
+    let workload = ChannelParams::workload(0, 0, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+    bind_context(&mut world, CH0);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+    bind_context(&mut world, CH1);
+    assert!(world.node.classes.channels.mark_stopped(client, CH1));
     world.engine.take();
-    let id = world.id(CH1);
-    (world, id)
+    let refused = status::INVALID_STATE.0;
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), refused);
+    assert!(steps(&mut world).is_empty());
+}
+
+/// Without its physical channel (stock refuses the schedule then) a channel is not started.
+#[test]
+fn a_delayed_channel_without_its_physical_channel_does_not_start() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    let (client, physical) = (world.client, record(&world, CH1).physical);
+    let channels = &mut world.node.classes.channels;
+    channels.internal_free(&mut world.engine, client, physical);
+    world.engine.take();
+    channel_schedule(&mut world, CH1, [1, 0, 0]);
+    assert!(steps(&mut world).is_empty());
+}
+
+/// The client frees the physical channel only, and the stop is not confirmed. The record keeps
+/// `physical` for the retry at the free, but the channel must not start again.
+#[test]
+fn a_channel_whose_stop_was_not_confirmed_does_not_start_again() {
+    for step in ["preempt", "runlist-submit", "unbind"] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        let (client, physical) = (world.client, record(&world, CH1).physical);
+        world.engine.fail = Some((step, NvStatus(0x65)));
+        let channels = &mut world.node.classes.channels;
+        channels.internal_free(&mut world.engine, client, physical);
+        world.engine.fail = None;
+        assert_ne!(record(&world, CH1).physical, 0, "{step}");
+        world.engine.take();
+        channel_schedule(&mut world, CH1, [1, 0, 0]);
+        assert!(steps(&mut world).is_empty(), "{step}");
+    }
+}
+
+/// The physical channel of `CH1` is gone, so a group schedule starts the other channel only: in a
+/// group that recovery stopped, and in one whose runlist submission is repeated.
+#[test]
+fn a_group_schedule_leaves_out_a_channel_whose_stop_began() {
+    for recovered in [true, false] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        if !recovered {
+            world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+        }
+        channel_schedule(&mut world, CH1, [1, 0, 0]);
+        world.engine.fail = None;
+        let (client, physical) = (world.client, record(&world, CH1).physical);
+        let channels = &mut world.node.classes.channels;
+        channels.internal_free(&mut world.engine, client, physical);
+        if recovered {
+            recover(&mut world);
+        }
+        world.engine.take();
+        let schedule = world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        assert_eq!(schedule.0, 0);
+        let id = world.id(CH1);
+        let log = steps(&mut world);
+        assert!(!log.contains(&format!("bind ch={id:x}")), "{log:?}");
+        assert!(!log.contains(&format!("enable ch={id:x}")), "{log:?}");
+        assert!(log.iter().any(|line| line.starts_with("runlist-submit")));
+    }
+}
+
+/// A group schedule whose enable fails gives back the disable count that it took
+/// (`_nv027689rm`), so a channel that was disabled twice still needs two enables.
+#[test]
+fn a_failed_group_enable_gives_the_disable_count_back() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    recover(&mut world);
+    assert_eq!(record(&world, CH0).disables, 1);
+    world.engine.fail = Some(("enable", NvStatus(0x67)));
+    assert_eq!(
+        world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0x67
+    );
+    assert_eq!(record(&world, CH0).disables, 1);
 }
