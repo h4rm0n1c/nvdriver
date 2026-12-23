@@ -176,6 +176,21 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/rmapi/providers/bif.rs` (`pex_lane_counters`, comment `stock divergence SD-63`).
 - **Status**: Open.
 
+## Timer
+
+### SD-66: a GPU time that cannot be read is an error, not OK
+
+- **Stock:** `subdeviceCtrlCmdTimerGetTime_IMPL` (580.178.04 `subdevice_ctrl_timer_kernel.c`, `0x20800403`) ignores the
+  status of `tmrGetCurrentTime` and returns OK. The time is then ~0 for a lost GPU or a GPU in reset. When TIME_0 has
+  bad low bits three times, `tmrGetTimeEx_GM107` starts PTIMER again and the time is 0.
+- **nvdriver:** the control returns `GPU_IS_LOST` for a failed read, and `INVALID_STATE` for bad TIME_0 bits or a high
+  word that does not settle in eight tries. The time is ~0. PTIMER is not started again.
+- **Why:** a caller cannot tell ~0 or 0 with OK from a time.
+- **Stock's likely reason:** guess: the wrapper has always returned OK, and its callers do not check the time.
+- **Suspect it when:** a program that asks for the GPU time gets RM status `0xf` or `0x40`.
+- **Code:** `src/nvidia/src/rmapi/providers/tmr.rs`, `src/nvidia/src/rmapi/gpu.rs`, `src/nvidia/kernel/gsp_route.rs`.
+- **Status:** open.
+
 ## DisplayPort link training
 
 ### SD-19: SET_MANUAL_DISPLAYPORT is not sent when a DP connector is probed

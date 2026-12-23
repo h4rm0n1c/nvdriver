@@ -1477,7 +1477,6 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_SUBDEV_01E6 => subdev_01e6(params),
         CMD_SUBDEV_01E8 => subdev_01e8(params),
         CMD_SUBDEV_0303 => subdev_0303(params),
-        CMD_SUBDEV_0403 => zero_and_return(params, 8, status::OK),
         CMD_SUBDEV_0404 => subdev_0404(params),
         CMD_SUBDEV_0407 => subdev_0407(params),
         CMD_SUBDEV_0803 | CMD_SUBDEV_080E => subdev_0803_080e(params),

@@ -3300,12 +3300,28 @@ pub(crate) fn pre(
                 return Some(0);
             }
         }
-        // NV2080_CTRL_CMD_TIMER_GET_TIME (16 B: u64 time_nsec @ +0): host-side BAR0 PTIMER read
-        // (`subdeviceCtrlCmdTimerGetTime_IMPL` -> `tmrGetCurrentTime_IMPL`), avoiding GSP-RM RPCs.
-        0x2080_0401 if params.len() >= 8 => {
-            let t = objs::ptimer(g);
+        // NV2080_CTRL_CMD_TIMER_GET_TIME (0x2080_0403, 8 B: u64 time_nsec @ +0): host-side BAR0
+        // PTIMER read (`subdeviceCtrlCmdTimerGetTime_IMPL` -> `tmrGetCurrentTime` ->
+        // `tmrGetTimeEx_GM107`), avoiding GSP-RM RPCs. Stock CPU-RM runs it on the host even on a
+        // GSP system: its flags (0x10118) carry no ROUTE_TO_PHYSICAL.
+        0x2080_0403 if m.class == 0x2080 && params.len() == 8 => {
+            // stock divergence SD-66: a time that could not be read is an error here; stock
+            // answers OK with ~0 or 0.
+            let r = g.mem.regs;
+            let (t, st) = match nv_rs_core::rmapi::providers::tmr::time_ns(|reg| r.try_rd(reg).ok())
+            {
+                Ok(t) => (t, 0),
+                Err(st) => (u64::MAX, st.0),
+            };
             let _ = fw::wr64(params, 0, t);
-            wr(top, 28, 0);
+            wr(top, 28, st);
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_TIMER_SCHEDULE (0x2080_0401, 16 B): stock CPU-RM runs it too (flags
+        // 0x8), with an OS timer that notifies the client's TIMER event. Neither exists here, so
+        // refuse it, as the pre-GSP path does.
+        0x2080_0401 if m.class == 0x2080 => {
+            wr(top, 28, nv_rs_core::rmapi::status::NOT_SUPPORTED.0);
             return Some(0);
         }
         // NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO: GSP-RM cannot read the CPU's clocks
@@ -14283,6 +14299,117 @@ mod tests {
             Ok(ST_NOT_SUPPORTED)
         );
         assert_eq!(require_copyback(Err(ETIMEDOUT)), Err(ETIMEDOUT));
+    }
+
+    /// `0x20800403` (TIMER_GET_TIME, 8 B) is answered on the host from PTIMER like stock
+    /// CPU-RM does on a GSP system (its flags 0x10118 carry no ROUTE_TO_PHYSICAL); a failed
+    /// PTIMER read is not an OK, and `0x20800401` (TIMER_SCHEDULE) is refused.
+    #[test]
+    fn timer_get_time_stays_host_side_and_timer_schedule_is_refused() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
+        struct RegsFixture;
+        impl Drop for RegsFixture {
+            fn drop(&mut self) {
+                // SAFETY: test-only register fixture state, read only inside this test.
+                unsafe { fixture_gsp_regs(false) };
+            }
+        }
+
+        let gpu = 0x0007_0e03u32;
+        let client = 0xc1e0_0e03u32;
+        let subdev = 0x2080_0e03u32;
+        let owner = 0x1736_0003u64;
+        let mut node = Node::new();
+        // No GSP-RM reply: a control that reaches the RPC fails with ENODEV, so `pre` returns
+        // `None` for it and the transport's cmdq-write check stays at zero.
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    object: client,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                // SAFETY: test-only register fixture, reset by `_fixture`.
+                unsafe { fixture_gsp_regs(true) };
+                let _fixture = RegsFixture;
+                let g = ga10x::get(gpu).expect("test gpu");
+                let mut get_time = |node: &mut Node, params: &mut [u8; 8]| {
+                    let mut top = [0u8; 32];
+                    wr(&mut top, 0, client);
+                    wr(&mut top, 4, subdev);
+                    wr(&mut top, 8, 0x2080_0403);
+                    wr(&mut top, 24, 8);
+                    assert_eq!(
+                        pre(
+                            node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            params,
+                            &mut []
+                        ),
+                        Some(0),
+                        "0x20800403 is answered on the host"
+                    );
+                    rd(&top, 28)
+                };
+                g.mem.regs.wr(0x9410, 0);
+                g.mem.regs.wr(0x9400, 0x1000);
+                let mut first = [0u8; 8];
+                assert_eq!(get_time(&mut node, &mut first), 0);
+                assert_eq!(u64::from_le_bytes(first), 0x1000);
+                g.mem.regs.wr(0x9400, 0x2000);
+                let mut second = [0u8; 8];
+                assert_eq!(get_time(&mut node, &mut second), 0);
+                assert!(u64::from_le_bytes(second) > u64::from_le_bytes(first));
+                // A PRI error sentinel is a failure, not a time.
+                g.mem.regs.wr(0x9410, u32::MAX);
+                let mut bad = [0u8; 8];
+                assert_eq!(get_time(&mut node, &mut bad), 0xf);
+                assert_eq!(bad, [0xffu8; 8]);
+                // 0x20800401: refused, with the parameters untouched.
+                let mut params = [0xa5u8; 16];
+                let mut top = [0u8; 32];
+                wr(&mut top, 0, client);
+                wr(&mut top, 4, subdev);
+                wr(&mut top, 8, 0x2080_0401);
+                wr(&mut top, 24, 16);
+                wr(&mut top, 28, ST_BUSY_RETRY);
+                assert_eq!(
+                    pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut []
+                    ),
+                    Some(0)
+                );
+                assert_eq!(rd(&mut top, 28), 0x56);
+                assert_eq!(params, [0xa5u8; 16]);
+                drop_client(gpu, client);
+            });
+        });
     }
 
     #[test]

@@ -14585,6 +14585,29 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
             // `_nv058703rm` (`0x208001e4`, 1 byte): returns NOT_SUPPORTED unconditionally.
             CMD_GPU_UNSUPPORTED_01E4 => status::NOT_SUPPORTED,
+            // `_nv058661rm` (`0x20800403`, 8 bytes, u64 time_nsec @ +0):
+            // `subdeviceCtrlCmdTimerGetTime_IMPL` -> `tmrGetCurrentTime` -> `tmrGetTimeEx_GM107`
+            // (`_nv059597rm`): TIME_1, a stable TIME_0, TIME_1 again; PTIMER counts nanoseconds.
+            // Stock CPU-RM runs it on the host even on a GSP system (flags 0x10118 have no
+            // ROUTE_TO_PHYSICAL), so the live PTIMER is the answer, read per call.
+            ctrl_ext7::CMD_SUBDEV_0403 => {
+                if params.len() < 8 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                match self.engine.read_ptimer_checked(entry.gpu_id) {
+                    Ok(time) => {
+                        put(params, 0, time as u32);
+                        put(params, 4, (time >> 32) as u32);
+                        status::OK
+                    }
+                    Err(st) => {
+                        // stock divergence SD-66: stock answers OK with ~0 or 0 here.
+                        put(params, 0, u32::MAX);
+                        put(params, 4, u32::MAX);
+                        st
+                    }
+                }
+            }
             // `_nv057440rm` (`0x20801817`, 12 bytes): `params[0] = *(bif+0x965)` (0), `params[1] = *(chipset+0x65)` (0).
             CMD_BUS_GET_BIF_CHIPSET_FLAGS => {
                 if params.len() < 2 {
