@@ -508,7 +508,7 @@ a new entry starts at SD-26.
   (`dup_object`, `import_slot`, the import batch).
 - **Status:** open.
 
-### SD-89: a channel's own GPFIFO schedule does part of what stock does
+### SD-91: a channel's own GPFIFO schedule does part of what stock does
 - **Stock:** `_nv019339rm` (internal control of 0xa06f0103) clears physical +0x3b0 (the delayed scheduling flag) for
   each parameter set except [1, 1, 1], and passes a list of one channel to `_nv028267rm`, with the skip and disable
   forms included.
@@ -520,7 +520,7 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: bSkipSubmit and bSkipEnable let a client split one start into steps.
 - **Suspect it when:** a client that sets NVOS04 flags bit 6 uses a skip form and its channel does not run, or a sibling
   runs before its own schedule.
-- **Code:** `src/nvidia/src/rmapi/channel.rs` (`Table::channel_schedule`, comment `stock divergence SD-89`).
+- **Code:** `src/nvidia/src/rmapi/channel.rs` (`Table::channel_schedule`, comment `stock divergence SD-91`).
 - **Status:** open.
 
 ## Failed teardown

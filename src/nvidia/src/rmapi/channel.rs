@@ -4797,7 +4797,7 @@ impl<A: RmAlloc> Table<A> {
         {
             // Every other member of a group in use is on the runlist, or its stop began. So this one was allocated
             // with delayed scheduling and has not started: schedule it alone, as stock does. The
-            // other forms do nothing here and keep the delay (stock divergence SD-89). `bound`
+            // other forms do nothing here and keep the delay (stock divergence SD-91). `bound`
             // cannot decide this: EVICT_CTX clears it and PROMOTE_CTX sets it for each member.
             let result = self.set_runlist(client, handle, group.runlist);
             if result != status::OK {
