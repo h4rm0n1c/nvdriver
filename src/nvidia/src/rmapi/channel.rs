@@ -165,6 +165,16 @@ pub fn select_veid(occupied: u64, limit: u32, flags: u32, requested: u32) -> Res
 }
 /// `kfifoGetMaxChannelGroupSize_GV100` = `NV_RAMRL_ENTRY_TSG_LENGTH_MAX`.
 pub const MAX_GROUP_CHANNELS: usize = 128;
+
+/// The status to report after a group operation whose members were enabled again: the first
+/// failed enable (a member is left off), else the operation's own status.
+pub fn group_status(result: NvStatus, restore: NvStatus) -> NvStatus {
+    if restore != status::OK {
+        restore
+    } else {
+        result
+    }
+}
 /// `kfifoGetNumRunqueues` of a GV100: one fault method buffer each per group.
 pub const RUNQUEUES: usize = 2;
 /// `kfifoChannelGroupGetDefaultTimeslice_GV100`: timeout 128 << scale 3, in microseconds.
@@ -4690,14 +4700,20 @@ impl<A: RmAlloc> Table<A> {
         if !wait {
             return engine.preempt_group(group.gpu, group.id, false, manual.then_some(timeout));
         }
-        self.with_group_disabled(engine, client, handle, None, |engine| {
+        let (result, restore) = self.with_group_disabled(engine, client, handle, None, |engine| {
             engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout))
-        })
+        });
+        // A member that could not be enabled again is the failure to report: the preempt may have
+        // succeeded, but the group is not whole.
+        group_status(result, restore)
     }
 
     /// Runs `op` with every channel of the group disabled, as stock's preempt does (OBJFIFO+0x650,
     /// then +0x658): the host would load a group with an enabled channel again, and the wait for it
-    /// to leave could not end. Enables them again afterwards, but not channel id `stopped`.
+    /// to leave could not end. Enables them again afterwards, but not channel id `stopped`, and
+    /// returns `op`'s result with the first failed enable (`OK` when all of them succeeded). Every
+    /// member is tried, also after a failure: a channel left off must be known to the caller, which
+    /// keeps its channel for the retry.
     pub fn with_group_disabled<E: Engine + ?Sized, R>(
         &self,
         engine: &mut E,
@@ -4705,17 +4721,21 @@ impl<A: RmAlloc> Table<A> {
         group: u32,
         stopped: Option<u32>,
         op: impl FnOnce(&mut E) -> R,
-    ) -> R {
+    ) -> (R, NvStatus) {
         for member in self.members(client, group).take(MAX_GROUP_CHANNELS) {
             let _ = engine.disable(member.gpu, member.id);
         }
         let result = op(engine);
+        let mut restore = status::OK;
         for member in self.members(client, group).take(MAX_GROUP_CHANNELS) {
             if member.enabled && stopped != Some(member.id) {
-                let _ = engine.enable(member.gpu, member.id);
+                let st = engine.enable(member.gpu, member.id);
+                if restore == status::OK {
+                    restore = st;
+                }
             }
         }
-        result
+        (result, restore)
     }
 
     /// 0xa06f0103 `NVA06F_CTRL_CMD_GPFIFO_SCHEDULE` (`_nv039940rm`, 3 bytes) on a channel.
@@ -5325,10 +5345,13 @@ impl<A: RmAlloc> Table<A> {
             (ch.gpu, ch.group, ch.id, ch.instance)
         };
         let group_id = self.group(target_client, group_handle).map_or(0, |g| g.id);
-        let result =
+        let (result, restore) =
             self.with_group_disabled(engine, target_client, group_handle, Some(ch_id), |engine| {
                 engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst)
             });
+        // A member that could not be enabled again keeps the eviction from being reported as done:
+        // the caller retries it instead of losing that member.
+        let result = group_status(result, restore);
         // The hardware channel is off now, whatever the preempt did: no later enable of the group's
         // members may turn it on again.
         if let Some(ch) = self.channels[ch_index].as_mut() {
@@ -6457,6 +6480,7 @@ mod unit_tests {
 
     struct ScheduleRetryEngine {
         fail_submit: Option<NvStatus>,
+        fail_enable_channel: Option<u32>,
         fail_first_preempt: bool,
         gr_reset_busy: bool,
         fail_unbind_channel: Option<u32>,
@@ -6472,6 +6496,7 @@ mod unit_tests {
         fn new(fail_submit: Option<NvStatus>) -> Self {
             Self {
                 fail_submit,
+                fail_enable_channel: None,
                 fail_first_preempt: false,
                 gr_reset_busy: false,
                 fail_unbind_channel: None,
@@ -6547,9 +6572,13 @@ mod unit_tests {
             self.binds += 1;
             status::OK
         }
-        fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+        fn enable(&mut self, _: u32, channel: u32) -> NvStatus {
             self.enables += 1;
-            status::OK
+            if self.fail_enable_channel == Some(channel) {
+                status::INVALID_STATE
+            } else {
+                status::OK
+            }
         }
         fn disable(&mut self, _: u32, _: u32) -> NvStatus {
             status::OK
@@ -8025,11 +8054,29 @@ mod unit_tests {
         let mut params = [0u8; 20];
         params[16..20].copy_from_slice(&first.to_le_bytes());
         assert_eq!(table.evict_ctx(&mut eng, client, &params), status::OK);
-        table.with_group_disabled(&mut eng, client, group, None, |_| ());
+        let ((), restore) = table.with_group_disabled(&mut eng, client, group, None, |_| ());
+        assert_eq!(restore, status::OK);
         assert_eq!(eng.enables, 2, "the sibling, once each");
         table.channel_free(&mut eng, client, second);
         assert_eq!(eng.enables, 2);
         assert!(table.channel(client, first).is_some_and(|c| !c.enabled));
+
+        // A restore that fails is reported, and the members after it are still tried, so the
+        // caller keeps the target for the retry that enables them again. The failed member keeps
+        // `enabled` (the intent) so that retry restores it; marking it off would leave it off.
+        let (mut table, client, _first, second) = group_of_two();
+        let mut third = table.channel(client, second).unwrap();
+        third.handle = 0xc56f_0003;
+        third.id = 9;
+        third.cid = 9;
+        let slot = table.channels.alloc_slot().unwrap();
+        table.channels[slot] = Some(third);
+        let mut eng = ScheduleRetryEngine::new(None);
+        eng.fail_enable_channel = Some(table.channel(client, second).unwrap().id);
+        let st = table.evict_ctx(&mut eng, client, &params);
+        assert_eq!(eng.enables, 2, "the failing member and the one after it");
+        assert_eq!(st, status::INVALID_STATE);
+        assert!(table.channel(client, second).is_some_and(|c| c.enabled));
     }
 
     #[test]

@@ -1055,11 +1055,11 @@ const RUNLIST_BASE_REG: u64 = 0x2270;
 const RUNLIST_SUBMIT_REG: u64 = 0x2274;
 const SCHED_DISABLE_REG: u64 = 0x2630;
 const TSG_PREEMPT_REG: u64 = 0x2634;
-/// Default GV100 group preempt limit. Not stock's 4 s (OBJGPU+0x1e0c): stock services the pending
-/// interrupts in every iteration of its wait (`_nv028339rm` -> `_nv037739rm`). This wait only reads,
-/// and its RM node lock holds off the fault and RC workers, so a hung group must reach the caller's
-/// recovery soon. A teardown waits once or more per channel; the total has to stay under the
-/// hardware's context-switch timeout (0x2a0c, 4.19 s).
+/// Default GV100 group preempt limit (stock divergence SD-90). Not stock's 4 s (OBJGPU+0x1e0c):
+/// stock services the pending interrupts in every iteration of its wait (`_nv028339rm` ->
+/// `_nv037739rm`). This wait only reads, and its RM node lock holds off the fault and RC workers, so
+/// a hung group must reach the caller's recovery soon. A teardown waits once or more per channel;
+/// the total has to stay under the hardware's context-switch timeout (0x2a0c, 4.19 s).
 const PREEMPT_LIMIT_US: u32 = 100_000;
 const RUNLIST_PREEMPT_REG: u64 = 0x2638;
 const MAX_RUNLISTS: usize = 16;
@@ -5411,17 +5411,30 @@ impl LiveEngine {
     }
 
     /// Phase 1 of `_nv028267rm` UVM CE channel teardown: disable channel, preempt TSG, bus flush.
-    /// nvidia-uvm gives a CE pool two channels in one TSG, so the `live` runlist entries of the same
-    /// TSG are off for the preempt as well, and on again afterwards.
+    /// nvidia-uvm gives a CE pool two channels in one TSG, so every other hardware-bound channel of
+    /// the runlist in that TSG is off for the preempt as well. `live[..staying]` are the ones that
+    /// stay on the runlist and are enabled again afterwards; `live[staying..]` are retiring and
+    /// stay off (their teardown owns them). The first failed enable is returned instead of the
+    /// preempt's own status: the group would not be whole.
     #[inline(never)]
     pub fn uvm_disable_preempt_ce_channel(
         &mut self,
         hw_tsg_id: u32,
         hw_chid: u32,
         live: &[(u16, u16, u64, u64)],
+        staying: usize,
     ) -> NvStatus {
         if !self.active || self.pci.is_null() {
             return status::INVALID_STATE;
+        }
+        fn of_tsg<'a>(
+            entries: &'a [(u16, u16, u64, u64)],
+            tsg: u32,
+        ) -> impl Iterator<Item = u32> + 'a {
+            entries
+                .iter()
+                .filter(move |e| u32::from(e.0) == tsg)
+                .map(|e| u32::from(e.1))
         }
         let retire = (|| {
             let reg = CCSR_BASE + 4 + 8 * u64::from(hw_chid);
@@ -5432,15 +5445,18 @@ impl LiveEngine {
                 self.pci_write32_checked(reg, cur | 0x800)?;
             }
             let gpu = self.gpu_id;
-            let siblings = || live.iter().filter(|e| u32::from(e.0) == hw_tsg_id).map(|e| u32::from(e.1));
-            for channel in siblings() {
+            for channel in of_tsg(live, hw_tsg_id) {
                 let _ = self.disable(gpu, channel);
             }
-            let st = self.preempt_group_checked(gpu, hw_tsg_id);
-            for channel in siblings() {
-                let _ = self.enable(gpu, channel);
+            let preempt = self.preempt_group_checked(gpu, hw_tsg_id);
+            let mut restore = status::OK;
+            for channel in of_tsg(live.get(..staying).unwrap_or(live), hw_tsg_id) {
+                let st = self.enable_checked(channel);
+                if restore == status::OK {
+                    restore = st;
+                }
             }
-            Ok(st)
+            Ok(nv_rs_core::rmapi::channel::group_status(preempt, restore))
         })();
         retire.unwrap_or_else(|st| st)
     }
@@ -6085,21 +6101,35 @@ impl LiveEngine {
         .then_some(rl_u8)
     }
 
-    /// [`Engine::disable`] with checked register access: a CCSR word that cannot be read (or
-    /// reads as a PRI error) or a write that fails is reported instead of OK.
-    fn disable_checked(&self, channel: u32) -> NvStatus {
+    /// The CCSR enable or disable of `channel` with checked register access: a word that cannot
+    /// be read (or reads as a PRI error) or a write that fails is reported instead of OK. A failed
+    /// access is INVALID_STATE, whatever status the transport gave (a flush can time out too).
+    fn ccsr_set_checked(&self, channel: u32, enable: bool) -> NvStatus {
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let Some(cur) = self.read_pri_register(reg as u32) else {
             return status::INVALID_STATE;
         };
-        let written = if self.arch_mode.is_legacy_8b_runlist() {
-            self.exec_legacy_mmio_checked(legacy_fifo::ccsr_disable_mmio(channel, cur))
-                .map(|_| ())
+        let written = if self.arch_mode.is_legacy_8b_runlist() && (!enable || !self.arch_mode.is_pascal()) {
+            let mmio = if enable {
+                legacy_fifo::ccsr_enable_mmio(channel, cur)
+            } else {
+                legacy_fifo::ccsr_disable_mmio(channel, cur)
+            };
+            self.exec_legacy_mmio_checked(mmio).map(|_| ())
         } else {
-            self.pci_write32_checked(reg, cur | 0x800)
+            self.pci_write32_checked(reg, cur | if enable { 0x400 } else { 0x800 })
         };
-        // A failed access, whatever status the transport gave (a flush can time out too).
         written.map_or(status::INVALID_STATE, |()| status::OK)
+    }
+
+    /// [`Engine::enable`] with checked register access.
+    fn enable_checked(&self, channel: u32) -> NvStatus {
+        self.ccsr_set_checked(channel, true)
+    }
+
+    /// [`Engine::disable`] with checked register access.
+    fn disable_checked(&self, channel: u32) -> NvStatus {
+        self.ccsr_set_checked(channel, false)
     }
 
     /// The scheduling cycle [`Engine::preempt_group`] uses on a runlist that skips
@@ -15820,11 +15850,11 @@ mod tests {
                     set_reg(TSG_PREEMPT_REG, 0);
                     assert_eq!(pool.preempt_group(TSG_GPU, group, true, None), NvStatus(0x65), "{reg:x} {group}");
                     assert_eq!(pool.engines[0].preempt_group_checked(TSG_GPU, group), NvStatus(0x65));
-                    assert_eq!(pool.engines[0].uvm_disable_preempt_ce_channel(group, 3, &[]), NvStatus(0x65));
+                    assert_eq!(pool.engines[0].uvm_disable_preempt_ce_channel(group, 3, &[], 0), NvStatus(0x65));
                     // Another group's preempt still pending says nothing about group 7.
                     set_reg(TSG_PREEMPT_REG, 1 << 20);
                     assert_eq!(pool.preempt_group(TSG_GPU, 7, true, None), status::OK);
-                    assert_eq!(pool.engines[0].uvm_disable_preempt_ce_channel(7, 3, &[]), status::OK);
+                    assert_eq!(pool.engines[0].uvm_disable_preempt_ce_channel(7, 3, &[], 0), status::OK);
                 }
             }
             // A loading context is named by NEXT_ID (27:16), a word with a bare channel id by no
@@ -15875,6 +15905,32 @@ mod tests {
             let limit = u64::from(limit);
             assert!((limit..limit + 50_000).contains(&us), "{us}");
         }
+        pool.clear_and_free();
+    }
+
+    /// The sibling enable after the preempt is checked: a CCSR word that cannot be read fails the
+    /// stop instead of leaving the sibling off while reporting the preempt's own status.
+    #[test]
+    fn uvm_ce_teardown_reports_a_failed_sibling_restore() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        let sibling = 3u32;
+        let reg = CCSR_BASE + 4 + 8 * u64::from(sibling);
+        mock.with(|m| {
+            // The disable's read, then a PRI error for the enable's.
+            m.read_seq.entry(reg).or_default().extend([0x400, u32::MAX]);
+        });
+        let live = [(6u16, sibling as u16, 0u64, 0u64)];
+        assert_eq!(
+            pool.engines[0].uvm_disable_preempt_ce_channel(6, 9, &live, 1),
+            status::INVALID_STATE
+        );
+        mock.with(|m| {
+            assert!(m.reg_writes.iter().any(|w| w.0 == reg && w.1 & 0x800 != 0), "sibling not disabled");
+            assert!(m.reg_writes.iter().any(|w| w.0 == TSG_PREEMPT_REG), "no preempt");
+        });
         pool.clear_and_free();
     }
 
@@ -22122,6 +22178,64 @@ mod tests {
         assert!(!before.iter().chain(&after).any(|w| w.0 == stopped), "{before:x?} {after:x?}");
     }
 
+    /// A TSG teardown marks every channel of the TSG retiring before the first hardware stop.
+    /// The first stop must still disable its sibling for the preempt (it can run until its own
+    /// teardown unbinds it), and must not enable it again afterwards.
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn uvm_channel_scope_destroy_disables_retiring_siblings_without_restoring_them() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_channel_destroy, test_iface_registry,
+        };
+        use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+        use nv_rs_core::uvm::interface_dispatch::UvmChannelScope;
+
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let vas = fixture.create_volta_channel_vas(&mock);
+        let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
+        // SAFETY: host test, one thread; the fixture owns the registry.
+        let tsg = unsafe { test_iface_registry() }
+            .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
+            .unwrap();
+        let channels: [(u64, u64); 2] = core::array::from_fn(|i| {
+            let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
+            let phys = 0x8000 + i as u64 * 0x3000;
+            // SAFETY: as above; every pointer is to a live local.
+            let st = unsafe {
+                nv_rs_uvm_iface_channel_allocate(
+                    tsg, &params, phys, phys + 0x1000, 0x2000,
+                    &mut channel, &mut runlist, &mut chid, &mut bar0,
+                )
+            };
+            assert_eq!(st, status::OK.0);
+            (channel, CCSR_BASE + 4 + 8 * u64::from(chid))
+        });
+        // The TSG goes: both channels are retiring before the first hardware stop.
+        // SAFETY: as above.
+        assert!(unsafe { test_iface_registry() }
+            .begin_channel_scope_destroy(UvmChannelScope::Tsg(tsg))
+            .is_ok());
+        mock.with(|m| m.reg_writes.clear());
+        // SAFETY: as above.
+        assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channels[0].0) }, status::OK.0);
+        let (before, after) = mock.with(|m| {
+            let preempt = m.reg_writes.iter().position(|w| w.0 == TSG_PREEMPT_REG).unwrap();
+            let (before, after) = m.reg_writes.split_at(preempt);
+            (before.to_vec(), after.to_vec())
+        });
+        for (_, reg) in channels {
+            assert!(before.iter().any(|w| w.0 == reg && w.1 & 0x800 != 0), "{before:x?}");
+        }
+        let sibling = channels[1].1;
+        assert!(!after.iter().any(|w| w.0 == sibling && w.1 & 0x400 != 0), "{after:x?}");
+        // Both channels are going, so the runlist that this stop submitted lists neither.
+        let submitted = mock.with(|m| m.runlist_writes.last().copied()).unwrap();
+        assert_eq!((submitted.0, submitted.1 & 0xfffff), (RUNLIST_SUBMIT_REG, 0), "{submitted:x?}");
+        // SAFETY: as above.
+        assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channels[1].0) }, status::OK.0);
+    }
+
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
     fn uvm_channel_ffi_rejects_unavailable_map_and_failed_runlist_submission() {
@@ -22316,13 +22430,35 @@ mod tests {
                 }, status::OK.0);
                 (channel, CCSR_BASE + 4 + 8 * u64::from(chid))
             });
+            // The first channel disabled after each preempt is the one the batch attempted; the
+            // ones after it are that target's TSG siblings, disabled for its preempt.
+            let attempted = |writes: &[(u64, u32)]| -> Vec<u64> {
+                let mut out = Vec::new();
+                let mut start = true;
+                for &(reg, val) in writes {
+                    if reg == TSG_PREEMPT_REG {
+                        start = true;
+                    } else if start
+                        && (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&reg)
+                        && reg % 8 == 4
+                        && val & 0x800 != 0
+                    {
+                        out.push(reg);
+                        start = false;
+                    }
+                }
+                out
+            };
             let assert_attempted = |indices: &[usize]| {
                 let expected: Vec<_> = indices.iter().map(|&i| channels[i].1).collect();
-                assert_eq!(mock.with(|m| core::mem::take(&mut m.ccsr_disables)), expected);
+                assert_eq!(
+                    mock.with(|m| attempted(&core::mem::take(&mut m.reg_writes))),
+                    expected
+                );
             };
 
             mock.with(|m| {
-                m.ccsr_disables.clear();
+                let _ = core::mem::take(&mut m.reg_writes);
                 m.engine_status_read = Err(status::INVALID_STATE);
             });
             unsafe {
@@ -22360,13 +22496,18 @@ mod tests {
                     }, status::OK.0);
                     extra_ccsr[i] = CCSR_BASE + 4 + 8 * u64::from(chid);
                 }
-                mock.with(|m| m.ccsr_disables.clear());
+                mock.with(|m| {
+                    let _ = core::mem::take(&mut m.reg_writes);
+                });
                 assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(extra_tsg) }, status::INVALID_STATE.0);
-                assert_eq!(mock.with(|m| core::mem::take(&mut m.ccsr_disables)), extra_ccsr[..2]);
+                assert_eq!(
+                    mock.with(|m| attempted(&core::mem::take(&mut m.reg_writes))),
+                    extra_ccsr[..2]
+                );
                 mock.with(|m| m.engine_status_read = Ok(0));
                 unsafe { nv_rs_uvm_reclaim_backings() };
                 assert_eq!(
-                    mock.with(|m| core::mem::take(&mut m.ccsr_disables)),
+                    mock.with(|m| attempted(&core::mem::take(&mut m.reg_writes))),
                     vec![channels[4].1, extra_ccsr[0]]
                 );
                 for _ in 0..5 {

@@ -3249,9 +3249,12 @@ pub(crate) fn stop_live_channel(
     let _ = channels.mark_stopped(client, handle);
     let group = channels.channel(client, handle)?.group;
     let eng = engines.by_gpu_mut(info.gpu).filter(|eng| eng.active)?;
-    Some(channels.with_group_disabled(eng, client, group, Some(info.id), |eng| {
+    let (stopped, restore) = channels.with_group_disabled(eng, client, group, Some(info.id), |eng| {
         eng.evict_ctx_checked(info.gpu, info.group_id, info.id, info.instance)
-    }))
+    });
+    // A sibling that could not be enabled again is unconfirmed, whatever the target's stop did:
+    // the caller holds the channel and its VA space for the retry.
+    Some(nv_rs_core::rmapi::channel::group_status(stopped, restore))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5129,11 +5132,12 @@ pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
     hw_tsg_id: u32,
     hw_chid: u32,
     live: &[(u16, u16, u64, u64)],
+    staying: usize,
 ) -> nv_rs_abi::NvStatus {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine_with_lifetime(gpu_id, lifetime) {
-            Some(eng) => eng.uvm_disable_preempt_ce_channel(hw_tsg_id, hw_chid, live),
+            Some(eng) => eng.uvm_disable_preempt_ce_channel(hw_tsg_id, hw_chid, live, staying),
             None => nv_rs_core::rmapi::status::INVALID_STATE,
         }
     }
@@ -5146,6 +5150,7 @@ pub(crate) unsafe fn uvm_hw_disable_preempt_ce_channel(
     _hw_tsg_id: u32,
     _hw_chid: u32,
     _live: &[(u16, u16, u64, u64)],
+    _staying: usize,
 ) -> nv_rs_abi::NvStatus {
     nv_rs_core::rmapi::status::OK
 }
