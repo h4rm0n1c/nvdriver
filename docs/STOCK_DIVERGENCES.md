@@ -299,8 +299,10 @@ a new entry starts at SD-26.
   under the hardware context-switch timeout (register `0x2a0c`, 4.19 s).
 - **Stock's likely reason**: Guess: 4 s is the general GPU timeout, and stock can wait that long because it services
   interrupts in the wait.
-- **Suspect it when**: a preempt, an `EVICT_CTX` or a channel free returns `TIMEOUT` (0x65) while a shader or compute
-  kernel that runs longer than 100 ms is on the GPU.
+- **Suspect it when**: a shader or compute kernel that runs longer than 100 ms is on the GPU, and `0xa06c0105`
+  (`NVA06C_CTRL_CMD_PREEMPT`) or the destroy of a UVM copy-engine channel returns `TIMEOUT` (0x65). `EVICT_CTX` returns OK
+  and a channel free returns nothing: after a free, the sign is an engine recovery that stops the work of another channel
+  of the group, or GPU memory of the freed channel that stays in use until the next schedule on its runlist.
 - **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
 - **Status**: Open.
 
