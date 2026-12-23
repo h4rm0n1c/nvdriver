@@ -88,6 +88,7 @@ unsafe extern "C" {
     fn fixture_mmio_set(offset: u64, value: u32);
     #[cfg(test)]
     fn fixture_mmio_fail_read_nth(offset: u64, nth: u32);
+    #[cfg(test)]
     fn fixture_mmio_after_reads(offset: u64, reads: u32, value: u32);
     #[cfg(test)]
     fn fixture_mmio_after_reads_seen_count() -> u32;
