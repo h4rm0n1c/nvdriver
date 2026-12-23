@@ -6251,7 +6251,9 @@ impl LiveEngine {
         if nv_rs_core::fifo::init::clear_pending_pbdma_interrupts(
             &mut &*self,
             self.arch_mode.fixed_pbdma_count(),
-            |eng, offset| eng.rd32(u64::from(offset)),
+            // `rd32` gives 0 for a failed read, which here would be a count of no PBDMAs. All ones
+            // ends the walk, and the summary bits in 0x2100 then stay unacknowledged.
+            |eng, offset| eng.pci_read32_checked(u64::from(offset)).unwrap_or(u32::MAX),
             |eng, offset, value| eng.wr32(u64::from(offset), value),
         )
         .is_err()
@@ -23631,6 +23633,45 @@ mod tests {
     /// PBDMA interrupt register of unit `index`, `INTR_0` (`+0x108`) or `INTR_1` (`+0x148`).
     fn pbdma_reg(index: u64, intr: u64) -> u64 {
         0x4_0000 + index * 0x2000 + intr
+    }
+
+    /// The PCI layer fails the read of the count only (the pramin mock gives all ones for a failed
+    /// read, so this test uses the C fixture). The walk must end there and leave the summary bits
+    /// in `0x2100`; a count of no PBDMAs would go on and acknowledge them.
+    #[test]
+    fn a_failed_pbdma_count_read_acknowledges_nothing() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_mmio_enable();
+            fn fixture_mmio_disable();
+            fn fixture_mmio_set(offset: u64, value: u32);
+            fn fixture_mmio_fail_read(offset: u64);
+            fn fixture_mmio_writes() -> u32;
+        }
+        let writes = |fails: bool| {
+            // SAFETY: the unit tests run one at a time; this closure owns the fixture device and
+            // disables the register map before it returns.
+            unsafe {
+                fixture_mmio_enable();
+                fixture_mmio_set(0x2004, 14);
+                fixture_mmio_set(0x2100, 0x100);
+                if fails {
+                    fixture_mmio_fail_read(0x2004);
+                }
+                let mut eng = LiveEngine::new();
+                eng.pci = fixture_pci_create();
+                eng.arch_mode = EngineArchMode::VoltaGv100;
+                eng.clear_pfifo_pbdma_intrs();
+                let writes = fixture_mmio_writes();
+                let pci = core::mem::replace(&mut eng.pci, core::ptr::null_mut());
+                fixture_mmio_disable();
+                assert_eq!(fixture_pci_close(pci), 0);
+                writes
+            }
+        };
+        assert_ne!(writes(false), 0);
+        assert_eq!(writes(true), 0);
     }
 
     #[test]
