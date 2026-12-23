@@ -7116,19 +7116,14 @@ impl LiveEngine {
         // nvgpu's context-switch check period (`GRFIFO_TIMEOUT_CHECK_PERIOD_US`).
         const CONFIRM_NS: u64 = 100_000_000;
         let mut clock = crate::clock::LinuxClock;
-        let start = clock.monotonic_ns();
         nv_rs_core::gpu::gv100_irq_service::gr_switch_is_stuck_on(
             tsg,
             |reg| self.read_pri_register(reg),
-            || {
-                if clock.monotonic_ns().saturating_sub(start) >= CONFIRM_NS {
-                    return false;
-                }
-                // SAFETY: it only delays the calling thread, which may sleep: the live engines are
-                // used under the RM node lock, a mutex, never in atomic context.
-                unsafe { nv_rs_os_schedule_tick() };
-                true
-            },
+            || clock.monotonic_ns(),
+            CONFIRM_NS,
+            // SAFETY: it only delays the calling thread, which may sleep: the live engines are
+            // used under the RM node lock, a mutex, never in atomic context.
+            || unsafe { nv_rs_os_schedule_tick() },
         )
     }
 

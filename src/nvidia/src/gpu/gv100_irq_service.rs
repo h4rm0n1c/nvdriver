@@ -738,20 +738,26 @@ const fn switching_context(status: u32) -> Option<u32> {
     }
 }
 
-/// Returns `true` when the graphics engine stays in one context switch that waits for group `tsg`,
-/// from the first pass over the engine status words until `wait` returns `false`, and no other
-/// engine stays in a switch that waits for another context.
+/// Returns `true` when the graphics engine stays in one context switch that waits for group `tsg`
+/// for a whole `window_ns`, from the first pass over the engine status words to a pass taken after
+/// the window, and no other engine stays in a switch that waits for another context.
 ///
 /// `NV_PFIFO_INTR_SCHED_ERROR` does not say which engine timed out. A healthy engine is often in a
 /// switch too, but its status word moves on. The graphics engine is word 0.
+///
+/// The window starts after the first pass, so a delay before it (a descheduled worker) cannot
+/// shorten it: the first and the confirming pass are always a full window apart. `now` returns
+/// nanoseconds, `sleep` delays one tick.
 pub fn gr_switch_is_stuck_on(
     tsg: u32,
     mut read: impl FnMut(u32) -> Option<u32>,
-    mut wait: impl FnMut() -> bool,
+    mut now: impl FnMut() -> u64,
+    window_ns: u64,
+    mut sleep: impl FnMut(),
 ) -> bool {
     // The word of each engine that has been in the same switch since the first pass, else 0.
     let mut held = [u32::MAX; GV100_ENGINE_STATUS_COUNT];
-    loop {
+    let mut pass = |held: &mut [u32; GV100_ENGINE_STATUS_COUNT]| -> bool {
         for (reg, held) in (crate::fifo::load::ENGINE_STATUS..)
             .step_by(8)
             .zip(held.iter_mut())
@@ -766,14 +772,27 @@ pub fn gr_switch_is_stuck_on(
                 *held = status;
             }
         }
-        if held[0] == 0 {
+        true
+    };
+    let on_group = |status| switching_context(status) == Some(0x1000 | tsg);
+    // Set after the first pass: the window starts there, not when the check was entered.
+    let mut deadline = None;
+    loop {
+        // Graphics that is in no switch, or waits for another group, gives the answer at once.
+        if !pass(&mut held) || !on_group(held[0]) {
             return false;
         }
-        if !wait() {
-            return held
-                .iter()
-                .all(|&status| switching_context(status).is_none_or(|id| id == (0x1000 | tsg)));
+        let time = now();
+        let deadline = *deadline.get_or_insert_with(|| time.saturating_add(window_ns));
+        if time >= deadline {
+            // One more pass, after the window, confirms the words of the passes before it.
+            return pass(&mut held)
+                && on_group(held[0])
+                && held
+                    .iter()
+                    .all(|&status| switching_context(status).is_none() || on_group(status));
         }
+        sleep();
     }
 }
 /// NVIDIA Xid 32 (`ROBUST_CHANNEL_PBDMA_ERROR`).
@@ -2594,23 +2613,45 @@ mod tests {
         assert_eq!(gpu3.writes, 0);
     }
 
-    /// Drives [`gr_switch_is_stuck_on`] for group 6 with `passes` over the status words; an engine
-    /// that a pass does not list reads as the stale-id idle word a V100 returns.
-    fn stuck_on_6(passes: &[&[(u32, u32)]]) -> bool {
+    /// Drives [`gr_switch_is_stuck_on`] for group 6: `passes` lists the words of each pass (an
+    /// engine that a pass does not list reads as the stale-id idle word a V100 returns), `clock`
+    /// the time of each `now` call in the same unit as `window`. Past the end of a list its last
+    /// value repeats, and sleeping costs no time.
+    fn stuck_on_6_windowed(passes: &[&[(u32, u32)]], clock: &[u64], window: u64) -> bool {
         let pass = std::cell::Cell::new(0);
+        let tick = std::cell::Cell::new(0);
         gr_switch_is_stuck_on(
             6,
             |reg| {
                 let engine = (reg - 0x2640) / 8;
                 assert!(reg % 8 == 0 && engine < 15, "{reg:x}");
-                let word = passes[pass.get()].iter().find(|w| w.0 == engine);
+                // Engine 0 opens a pass, so its word selects the pass's entry.
+                let index = if engine == 0 {
+                    let index = pass.get();
+                    pass.set(index + 1);
+                    index
+                } else {
+                    pass.get() - 1
+                };
+                let words = passes.get(index).or(passes.last()).expect("a pass");
+                let word = words.iter().find(|w| w.0 == engine);
                 word.map_or(Some(0x1002_1002), |w| (w.1 != u32::MAX).then_some(w.1))
             },
             || {
-                pass.set(pass.get() + 1);
-                pass.get() < passes.len()
+                let time = *clock.get(tick.get()).or(clock.last()).expect("a clock");
+                tick.set(tick.get() + 1);
+                time
             },
+            window,
+            || {},
         )
+    }
+
+    /// [`stuck_on_6_windowed`] with a window of 100 that ends after the last listed pass.
+    fn stuck_on_6(passes: &[&[(u32, u32)]]) -> bool {
+        let mut clock = [0; 64];
+        clock[passes.len() - 1] = 100;
+        stuck_on_6_windowed(passes, &clock, 100)
     }
 
     /// The words are composed from the field list of the GV100 `dev_fifo.ref`.
@@ -2660,6 +2701,50 @@ mod tests {
         // Only a copy engine is stuck, on the group itself.
         let copy: &[(u32, u32)] = &[(0, 0x9009_3006), (3, SAVE_6)];
         assert!(!stuck_on_6(&[copy, copy]));
+    }
+
+    /// The caller holds a lock: when graphics waits for another group, the check must not use up
+    /// the window first.
+    #[test]
+    fn ctxsw_timeout_check_does_not_wait_when_graphics_switches_another_group() {
+        for word in [0x1002_1002, 0x9009_b006, 0x9006_d009] {
+            let stuck = gr_switch_is_stuck_on(
+                6,
+                |reg| Some(if reg == 0x2640 { word } else { 0x1002_1002 }),
+                || 0,
+                100,
+                || panic!("waited for {word:x}"),
+            );
+            assert!(!stuck, "{word:x}");
+        }
+    }
+
+    /// The worker entered the check, was descheduled, and its first clock read is already a
+    /// window later. The window must still start at that read: the switch moves on one pass
+    /// after it, and a window measured from the entry would have confirmed the pass before.
+    #[test]
+    fn ctxsw_timeout_window_starts_after_the_first_pass() {
+        let held: &[(u32, u32)] = &[(0, 0x9009_d006)];
+        let moved: &[(u32, u32)] = &[(0, 0x9009_3006)];
+        assert!(!stuck_on_6_windowed(
+            &[held, held, moved],
+            &[1000, 1100, 1200],
+            100
+        ));
+    }
+
+    /// The window ends after the second pass. The third pass sees the switch move on, so the
+    /// two passes that fit the window are not enough: without the confirming pass the second
+    /// one alone would answer `true`.
+    #[test]
+    fn ctxsw_timeout_confirms_a_pass_after_the_window() {
+        let held: &[(u32, u32)] = &[(0, 0x9009_d006)];
+        let moved: &[(u32, u32)] = &[(0, 0x9009_3006)];
+        assert!(!stuck_on_6_windowed(
+            &[held, held, held, moved],
+            &[0, 99, 100],
+            100
+        ));
     }
 
     #[test]
