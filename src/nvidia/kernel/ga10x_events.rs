@@ -1026,24 +1026,28 @@ impl<const N: usize> KcbQueue<N> {
     /// it runs after this call, so its listener sees the new event too. A caller that userspace
     /// can repeat without limit thus holds one slot per listener.
     pub(crate) fn queue_once(&self, cb: PendingKernelCb) -> bool {
-        {
-            let _guard = self.lock_kcb();
-            let tail = self.tail.load(Ordering::Relaxed);
-            let mut idx = self.head.load(Ordering::Relaxed);
-            while idx != tail {
-                // SAFETY: every access to a slot between `head` and `tail` holds `lock_kcb`.
-                if unsafe { *self.ring[(idx as usize) % N].get() } == cb {
-                    return true;
-                }
-                idx = idx.wrapping_add(1);
+        // One lock hold for the search and the push: two callers cannot both miss.
+        let guard = self.lock_kcb();
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut idx = self.head.load(Ordering::Relaxed);
+        while idx != tail {
+            // SAFETY: every access to a slot between `head` and `tail` holds `lock_kcb`.
+            if unsafe { *self.ring[(idx as usize) % N].get() } == cb {
+                return true;
             }
+            idx = idx.wrapping_add(1);
         }
-        self.queue(cb)
+        self.push_unreserved(&guard, cb, 0)
     }
 
     /// Queues `cb` into unreserved capacity while leaving at least `reserve` unreserved slots.
     pub(crate) fn queue_with_reserve(&self, cb: PendingKernelCb, reserve: usize) -> bool {
-        let _guard = self.lock_kcb();
+        let guard = self.lock_kcb();
+        self.push_unreserved(&guard, cb, reserve)
+    }
+
+    /// [`Self::queue_with_reserve`] for a caller that holds `lock_kcb` (`_guard`).
+    fn push_unreserved(&self, _guard: &KcbLockGuard<'_>, cb: PendingKernelCb, reserve: usize) -> bool {
         if self.stopped.load(Ordering::Acquire) {
             return false;
         }
@@ -2781,5 +2785,53 @@ mod tests {
             order.borrow().as_slice(),
             &["modeset", "post_try_ebusy", "modeset", "post_ok", "modeset"]
         );
+    }
+
+    /// Callers that hold no common lock still take one slot for one listener: in every round all
+    /// of them succeed and the ring holds exactly one callback, the one they queued.
+    #[test]
+    fn queue_once_takes_one_slot_for_concurrent_callers() {
+        static RING: KcbQueue<8> = KcbQueue::new();
+        const CALLERS: u32 = 4;
+        const ROUNDS: u32 = 5_000;
+        let barrier = std::sync::Barrier::new(CALLERS as usize);
+        // Asserted after the threads end: a panic between two barrier waits would block the rest.
+        let accepted = AtomicU32::new(0);
+        let exactly_one = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..CALLERS {
+                scope.spawn(|| {
+                    for round in 0..ROUNDS {
+                        // New data each round: a callback left from an earlier one cannot count.
+                        let cb = PendingKernelCb {
+                            gpu: 1,
+                            client: 2,
+                            class: 0x78,
+                            h_event: 3,
+                            data: round,
+                            status: 0,
+                            callback_fn: 4,
+                            callback_arg: 5,
+                            ev_data: [0; 2],
+                            ev_data_words: 0,
+                        };
+                        barrier.wait();
+                        accepted.fetch_add(RING.queue_once(cb).into(), Ordering::Relaxed);
+                        if barrier.wait().is_leader() {
+                            let head = RING.head.load(Ordering::Relaxed);
+                            let tail = RING.tail.load(Ordering::Relaxed);
+                            // SAFETY: the other callers wait at the next barrier, so no other
+                            // thread accesses the ring.
+                            let queued = unsafe { *RING.ring[head as usize % 8].get() };
+                            let one = tail.wrapping_sub(head) == 1 && queued == cb;
+                            exactly_one.fetch_add(one.into(), Ordering::Relaxed);
+                            RING.head.store(tail, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(accepted.into_inner(), CALLERS * ROUNDS);
+        assert_eq!(exactly_one.into_inner(), ROUNDS);
     }
 }
