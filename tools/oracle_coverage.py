@@ -215,7 +215,14 @@ def profile_oracle_script(script_path: Path, *, symbols: list[str] | None = None
     emu = instances[0]
     target_syms = symbols or executed_functions(emu.functions, all_executed)
     from _file_digest import private_object_copy
-    object_copy = private_object_copy(rbe.ORIGINAL_BYTES)
+    try:
+        object_copy = private_object_copy(rbe.ORIGINAL_BYTES)
+    except OSError as error:
+        # Temporary storage is full or not writable: a named result, as for a run without calls.
+        report = {"script": str(script_path), "functions": [], "error": f"objdump input unavailable: {error}"}
+        if exit_code != 0:
+            report["exit_code"] = exit_code
+        return report
     try:
         disasm = disassemble_binary(object_copy, target_syms)
     finally:

@@ -94,6 +94,60 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
                 rbe.Emulator = old_emulator
                 rbe.ORIGINAL, rbe.ORIGINAL_BYTES = original, raw
 
+    def test_oracle_coverage_staging_failure_is_structured(self) -> None:
+        import _file_digest
+        import oracle_coverage
+        import rmapi_binary_emulator as rbe
+        raw = rbe.ORIGINAL_BYTES
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "coverage.json"
+            observed = {}
+
+            class FakeEmulator:
+                functions = []
+
+                def __init__(self): pass
+                def enable_coverage(self): pass
+                def call(self): pass
+                def reset(self): pass
+                def executed_addresses(self): return set()
+
+            def refuse(_data):
+                raise OSError(28, "No space left on device")
+
+            def must_not_disassemble(*_args, **_kwargs):
+                observed["disassembled"] = True
+                return {}
+
+            old_runpy = oracle_coverage.runpy.run_path
+            old_disassemble = oracle_coverage.disassemble_binary
+            old_emulator = rbe.Emulator
+            old_copy = _file_digest.private_object_copy
+            try:
+                def run_oracle(*_args, **_kwargs):
+                    instance = rbe.Emulator()
+                    instance.call()
+
+                oracle_coverage.runpy.run_path = run_oracle
+                oracle_coverage.disassemble_binary = must_not_disassemble
+                rbe.Emulator = FakeEmulator
+                rbe.ORIGINAL_BYTES = b"verified"
+                _file_digest.private_object_copy = refuse
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    rc = oracle_coverage.main(["unused.py", "-o", str(output)])
+                report = json.loads(stdout.getvalue())
+            finally:
+                oracle_coverage.runpy.run_path = old_runpy
+                oracle_coverage.disassemble_binary = old_disassemble
+                rbe.Emulator = old_emulator
+                rbe.ORIGINAL_BYTES = raw
+                _file_digest.private_object_copy = old_copy
+            self.assertEqual(rc, 1)
+            self.assertTrue(report["error"].startswith("objdump input unavailable: "))
+            self.assertNotIn("disassembled", observed)
+            self.assertEqual(json.loads(output.read_text()), report)
+
     def test_automatic_candidates_report_digest_rejections_and_fall_through(self) -> None:
         from _file_digest import pinned_object_snapshot
         with tempfile.TemporaryDirectory() as directory:
