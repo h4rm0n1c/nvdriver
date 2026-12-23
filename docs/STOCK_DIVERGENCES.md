@@ -234,6 +234,23 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`pex_counters`).
 - **Status:** open.
 
+## System sleep and teardown
+
+### SD-48: system sleep ends the programs' GPU work instead of saving it
+
+- **Stock**: `gpuPowerManagementEnter` (580.178.04 `gpu_suspend.c`) unloads the state with `GPU_STATE_FLAGS_PRESERVING`
+  and sends `UNLOADING_GUEST_DRIVER` with `bInPMTransition` 1. GSP-RM's state and the driver's own video memory are
+  saved, and the channels exist again after the resume. The contents of ordinary client video memory are not kept by
+  default in 580.178.04; 620.85.02 keeps them.
+- **nvdriver**: a full teardown. Every program's channel gets `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL` (45) in its error
+  notifier and its listeners are woken, then GSP-RM's clients are freed, then GSP-RM is unloaded with `bInPMTransition`
+  0. After the resume GSP-RM boots anew: OpenGL reports a guilty reset, CUDA returns an error, programs must start over.
+- **Why**: nothing saves GSP-RM's state or the video memory yet.
+- **Stock's likely reason**: users expect their programs to survive a sleep.
+- **Suspect it when**: a program loses its GPU context or stops with Xid 45 in its notifiers after a system sleep.
+- **Code**: `gsp_route::fail_user_channels`, `gsp_route::free_firmware_clients`, called by `Ga10xGpu::teardown`.
+- **Status**: Open.
+
 ## DisplayPort link training
 
 ### SD-19: SET_MANUAL_DISPLAYPORT is not sent when a DP connector is probed
