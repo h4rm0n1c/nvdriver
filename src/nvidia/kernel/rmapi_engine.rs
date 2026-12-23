@@ -6714,7 +6714,16 @@ impl LiveEngine {
             };
             (pde3, pde0, ring_vram, userd_vram, inst_vram)
         };
-        self.pramin_zero(ring_vram, 0x3000);
+        // A rebuild counts from 1 again: a semaphore word that keeps an old value could match.
+        if self.pramin_zero_checked(ring_vram, 0x3000).is_err() {
+            if !reused_backing {
+                self.vram_cursor = saved_cursor;
+                self.unmap_bar2_method_buffers(Some(METHOD_BUF_GROUP_INTERNAL));
+            }
+            self.scrub_ce.init_retry_pending = true;
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 10) };
+            return;
+        }
         self.pramin_zero(userd_vram, 0x1000);
         self.pramin_zero(inst_vram, 0x1000);
 
@@ -10828,9 +10837,14 @@ impl Engine for LiveEngine {
             ScrubCeOutcome::RetirePending { .. } => NvStatus(0x65), // NV_ERR_TIMEOUT: CE work may still be in flight
             ScrubCeOutcome::Unavailable => {
                 if bytes <= 0x1_0000 {
-                    self.pramin_zero(offset, bytes);
-                    self.flush_bus();
-                    status::OK
+                    // The caller hands the memory to a client: a lost write is not a clear.
+                    match self
+                        .pramin_zero_checked(offset, bytes)
+                        .and_then(|()| self.flush_bus_checked())
+                    {
+                        Ok(()) => status::OK,
+                        Err(st) => st,
+                    }
                 } else {
                     NvStatus(0x65) // NV_ERR_TIMEOUT
                 }
@@ -14953,6 +14967,29 @@ mod tests {
             crate::rmapi_node::hbm_instability_epoch(eng.gpu_id),
             reports + 1
         );
+
+        // The semaphore keeps an old 1 because it cannot be zeroed: that is not a completion.
+        mock.with(|m| {
+            m.vram.insert(sem, 1);
+            m.fail_write_phys = Some(sem);
+        });
+        assert_eq!(clear(&mut eng), NvStatus(0x65));
+        assert!(!eng.scrub_ce.active && eng.scrub_ce.init_retry_pending);
+        assert_eq!(
+            crate::rmapi_node::hbm_instability_epoch(eng.gpu_id),
+            reports + 1
+        );
+
+        // Without the CE, a small clear goes through PRAMIN: a lost write there is an error too.
+        let small = |eng: &mut LiveEngine| {
+            Engine::scrub_video_memory(eng, 0x994, 0x4000_0000, 0x1000, &Runlists)
+        };
+        assert_eq!(small(&mut eng), status::OK);
+        eng.scrub_ce.init_retry_pending = false;
+        mock.with(|m| m.fail_write_phys = Some(0x4000_0000));
+        assert_ne!(small(&mut eng), status::OK);
+        eng.scrub_ce.init_retry_pending = true;
+        mock.with(|m| m.fail_write_phys = None);
 
         // The CE answers again, but not while its runlist is held.
         mock.with(|m| m.ce_sem = Some(sem));
