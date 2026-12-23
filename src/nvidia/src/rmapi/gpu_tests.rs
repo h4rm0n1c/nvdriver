@@ -5266,6 +5266,57 @@ fn ctrl_ext5_and_ext6_rea_verified_handlers() {
 }
 
 #[test]
+fn bus_1830_get_pcie_cpl_atomics_caps_replies_ok_with_zero_mask() {
+    use super::ctrl_ext6;
+    // `_nv057437rm` -> `_nv057438rm`: the PF monolithic handler returns the BIF's cached
+    // completer-atomics mask (`OBJBIF+0xc64`). The `KernelBif+0x308` probe that would fill it
+    // is a no-op on every non-Blackwell chip, so the word is 0; the VF handler
+    // `_nv057439rm` also writes 0. Stock answers OK/0 on GM107 and GV100 [E] and on a P40 [O].
+    let mut caps = [0xAAu8; 4];
+    assert_eq!(
+        ctrl_ext6::dispatch(ctrl_ext6::CMD_BUS_1830, &mut caps),
+        Some(status::OK)
+    );
+    assert_eq!(caps, [0u8; 4]);
+
+    // Exactly the 4 parameter bytes are written.
+    let mut wide = [0xAAu8; 8];
+    assert_eq!(
+        ctrl_ext6::dispatch(ctrl_ext6::CMD_BUS_1830, &mut wide),
+        Some(status::OK)
+    );
+    assert_eq!(&wide[..4], &[0u8; 4]);
+    assert_eq!(&wide[4..], &[0xAAu8; 4][..]);
+
+    // Through the RM API node, on GM107, GP102 and GV100.
+    for (boot0, device_id) in [
+        (0x1170_00a2, 0x1380),
+        (0x1320_00a1, 0x1b38),
+        (0x1400_00a1, 0x1db5),
+    ] {
+        let reply = subdevice_control_on(
+            boot0,
+            device_id,
+            ctrl_ext6::CMD_BUS_1830,
+            std::vec![0xAA; 4],
+        );
+        assert_eq!(reply, (0, std::vec![0; 4]), "boot0 {boot0:#x}");
+    }
+
+    // The neighbouring BUS controls of the same batch keep their replies.
+    let mut b182e = [0u8; 32];
+    assert_eq!(
+        ctrl_ext6::dispatch(ctrl_ext6::CMD_BUS_182E, &mut b182e),
+        Some(status::NOT_SUPPORTED)
+    );
+    let mut b1831 = [0u8; 80];
+    assert_eq!(
+        ctrl_ext6::dispatch(ctrl_ext6::CMD_BUS_1831, &mut b1831),
+        Some(status::INVALID_STATE)
+    );
+}
+
+#[test]
 fn ctrl_ext7_and_ext8_rea_verified_handlers() {
     use super::{ctrl_ext7, ctrl_ext8};
 
