@@ -723,6 +723,59 @@ pub const GV100_PBDMA_COUNT: u32 = 14;
 pub const PFIFO_SCHED_ERROR_CTXSW_TIMEOUT: u32 = 0x0a;
 /// NVIDIA Xid 8 (`ROBUST_CHANNEL_FIFO_ERROR_IDLE_TIMEOUT` / `CTXSW_TIMEOUT`).
 pub const XID_FIFO_CTXSW_TIMEOUT: u32 = 8;
+/// `NV_PFIFO_ENGINE_STATUS__SIZE_1`.
+const GV100_ENGINE_STATUS_COUNT: usize = 15;
+
+/// `ID_TYPE:ID` (`ID_TYPE` 1 = TSGID) of the context that a context switch waits for, from an
+/// `NV_PFIFO_ENGINE_STATUS` word (GV100 `dev_fifo.ref`: `CTX_STATUS` in bits `15:13`): the
+/// incoming one of `CTXSW_LOAD` (5), the outgoing one of `CTXSW_SAVE` (6) and of `CTXSW_SWITCH` (7,
+/// "engine save hasn't started yet"). `None` when the engine is not in a context switch.
+const fn switching_context(status: u32) -> Option<u32> {
+    match (status >> 13) & 7 {
+        5 => Some((status >> 16) & 0x1fff),
+        6 | 7 => Some(status & 0x1fff),
+        _ => None,
+    }
+}
+
+/// Returns `true` when the graphics engine stays in one context switch that waits for group `tsg`,
+/// from the first pass over the engine status words until `wait` returns `false`, and no other
+/// engine stays in a switch that waits for another context.
+///
+/// `NV_PFIFO_INTR_SCHED_ERROR` does not say which engine timed out. A healthy engine is often in a
+/// switch too, but its status word moves on. The graphics engine is word 0.
+pub fn gr_switch_is_stuck_on(
+    tsg: u32,
+    mut read: impl FnMut(u32) -> Option<u32>,
+    mut wait: impl FnMut() -> bool,
+) -> bool {
+    // The word of each engine that has been in the same switch since the first pass, else 0.
+    let mut held = [u32::MAX; GV100_ENGINE_STATUS_COUNT];
+    loop {
+        for (reg, held) in (crate::fifo::load::ENGINE_STATUS..)
+            .step_by(8)
+            .zip(held.iter_mut())
+        {
+            // Bits 31:29 (engine busy, faulted, reload) can change in one and the same switch.
+            let Some(status) = read(reg).map(|word| word & 0x1fff_ffff) else {
+                return false;
+            };
+            if switching_context(status).is_none() || (*held != u32::MAX && *held != status) {
+                *held = 0;
+            } else if *held == u32::MAX {
+                *held = status;
+            }
+        }
+        if held[0] == 0 {
+            return false;
+        }
+        if !wait() {
+            return held
+                .iter()
+                .all(|&status| switching_context(status).is_none_or(|id| id == (0x1000 | tsg)));
+        }
+    }
+}
 /// NVIDIA Xid 32 (`ROBUST_CHANNEL_PBDMA_ERROR`).
 pub const XID_PBDMA_ERROR: u32 = 32;
 
@@ -1201,6 +1254,8 @@ impl StormGuardedServicer {
                             defer_sched_bit = true;
                             pfifo_deferred_for_batch = true;
                         } else {
+                            // Only a candidate: any engine can have timed out. The recovery
+                            // worker checks it with `gr_switch_is_stuck_on`.
                             let cur_ctx = io.read32(FECS_CURRENT_CTX)?;
                             let summary = PgraphExceptionSummary {
                                 current_ctx: if cur_ctx == u32::MAX { 0 } else { cur_ctx },
@@ -2537,6 +2592,74 @@ mod tests {
             Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)))
         );
         assert_eq!(gpu3.writes, 0);
+    }
+
+    /// Drives [`gr_switch_is_stuck_on`] for group 6 with `passes` over the status words; an engine
+    /// that a pass does not list reads as the stale-id idle word a V100 returns.
+    fn stuck_on_6(passes: &[&[(u32, u32)]]) -> bool {
+        let pass = std::cell::Cell::new(0);
+        gr_switch_is_stuck_on(
+            6,
+            |reg| {
+                let engine = (reg - 0x2640) / 8;
+                assert!(reg % 8 == 0 && engine < 15, "{reg:x}");
+                let word = passes[pass.get()].iter().find(|w| w.0 == engine);
+                word.map_or(Some(0x1002_1002), |w| (w.1 != u32::MAX).then_some(w.1))
+            },
+            || {
+                pass.set(pass.get() + 1);
+                pass.get() < passes.len()
+            },
+        )
+    }
+
+    /// The words are composed from the field list of the GV100 `dev_fifo.ref`.
+    #[test]
+    fn ctxsw_timeout_is_only_proven_by_a_graphics_switch_that_does_not_move() {
+        const LOAD_6: u32 = 0x9006_b009; // NEXT_ID 6, CTX_STATUS 5, ID 9
+        const SAVE_6: u32 = 0x9009_d006; // NEXT_ID 9, CTX_STATUS 6, ID 6
+        const SWITCH_6: u32 = 0x9009_f006; // NEXT_ID 9, CTX_STATUS 7, ID 6
+        for word in [LOAD_6, SAVE_6, SWITCH_6] {
+            let held: &[(u32, u32)] = &[(0, word)];
+            assert!(stuck_on_6(&[held, held, held]), "{word:x}");
+            // The busy, faulted and reload bits don't belong to the switch.
+            for flag in [1 << 31, 1 << 30, 1 << 29] {
+                let flagged: &[(u32, u32)] = &[(0, word ^ flag)];
+                assert!(stuck_on_6(&[held, flagged, held]), "{word:x} {flag:x}");
+            }
+            // It ends, moves on, or starts only after the first pass.
+            for other in [0x1002_1002, 0x9009_3006, 0x9009_b006, word ^ 0x2000] {
+                let moved: &[(u32, u32)] = &[(0, other)];
+                assert!(!stuck_on_6(&[held, held, moved]), "{word:x} {other:x}");
+                assert!(!stuck_on_6(&[moved, held, held]), "{word:x} {other:x}");
+                assert!(!stuck_on_6(&[held, moved, held]), "{word:x} {other:x}");
+            }
+            // Another engine that is stuck as well can be the one that timed out, unless it waits
+            // for the same group. One that only passes through a switch can't.
+            for engine in [1, 14] {
+                let two: &[(u32, u32)] = &[(0, word), (engine, 0x9008_f007)];
+                assert!(!stuck_on_6(&[two, two]), "{word:x}");
+                assert!(stuck_on_6(&[two, held, two]), "{word:x}");
+                let same: &[(u32, u32)] = &[(0, word), (engine, SAVE_6)];
+                assert!(stuck_on_6(&[same, same]), "{word:x}");
+                let lost: &[(u32, u32)] = &[(0, word), (engine, u32::MAX)];
+                assert!(!stuck_on_6(&[held, lost]), "{word:x}");
+            }
+        }
+        // The switch waits for another group, or for a channel with the number of the group.
+        for word in [
+            0x9009_b006,
+            0x9006_d009,
+            0x9006_f009,
+            0x9009_c006,
+            0x8006_b009,
+        ] {
+            let held: &[(u32, u32)] = &[(0, word)];
+            assert!(!stuck_on_6(&[held, held]), "{word:x}");
+        }
+        // Only a copy engine is stuck, on the group itself.
+        let copy: &[(u32, u32)] = &[(0, 0x9009_3006), (3, SAVE_6)];
+        assert!(!stuck_on_6(&[copy, copy]));
     }
 
     #[test]
