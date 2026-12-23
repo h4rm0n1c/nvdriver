@@ -508,19 +508,21 @@ a new entry starts at SD-26.
   (`dup_object`, `import_slot`, the import batch).
 - **Status:** open.
 
-### SD-91: a channel's own GPFIFO schedule does part of what stock does
+### SD-93: a channel's own GPFIFO schedule does part of what stock does
 - **Stock:** `_nv019339rm` (internal control of 0xa06f0103) clears physical +0x3b0 (the delayed scheduling flag) for
   each parameter set except [1, 1, 1], and passes a list of one channel to `_nv028267rm`, with the skip and disable
-  forms included.
-- **nvdriver:** in a group that is not in use, the call clears the flag and schedules the whole group. In a group that is
-  in use, only the plain form [1, 0, 0] starts a delayed channel. The other forms do not touch the channel, get the
-  answer of the group schedule (OK for a group that runs), and keep the flag, because the flag also records that the
-  channel's free has no engine work to undo.
-- **Why:** the partial work of the skip forms was not traced.
+  forms included. The disable forms do nothing to a channel that is not on the runlist, and answer OK.
+- **nvdriver:** in a group that runs, the plain form [1, 0, 0] starts the one delayed channel. In a group that is not
+  in use, the call schedules the whole group. It also does so when the submission of a group schedule was not confirmed:
+  that schedule is completed in the same submission, with the enable that a sibling still misses. The other forms start
+  nothing in a group that is in use, and get the answer of the group schedule (OK for a group that runs). A form that
+  starts nothing or is refused keeps the flag, because the flag also records that the channel's free has no engine work
+  to undo.
+- **Why:** the partial work of the skip forms was not traced. One group schedule at a time keeps one retry state.
 - **Stock's likely reason:** guess: bSkipSubmit and bSkipEnable let a client split one start into steps.
-- **Suspect it when:** a client that sets NVOS04 flags bit 6 uses a skip form and its channel does not run, or a sibling
-  runs before its own schedule.
-- **Code:** `src/nvidia/src/rmapi/channel.rs` (`Table::channel_schedule`, comment `stock divergence SD-91`).
+- **Suspect it when:** a client that sets NVOS04 flags bit 6 uses a skip form and its channel does not run, a disable
+  form does not end the delay, or a sibling runs before its own schedule.
+- **Code:** `src/nvidia/src/rmapi/channel.rs` (`Table::channel_schedule`, comment `stock divergence SD-93`).
 - **Status:** open.
 
 ## Failed teardown

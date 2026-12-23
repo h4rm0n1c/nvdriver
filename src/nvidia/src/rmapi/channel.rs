@@ -1862,12 +1862,21 @@ pub struct Group {
     /// The group state word's "in use" bit (`*(group+0x1b0)[sd]` bit 1): set by the enable
     /// path of a schedule. A channel that joins such a group is scheduled at once.
     pub in_use: bool,
-    /// True when a prior `schedule` submitted a runlist command whose hardware wait failed or
+    /// Set when a prior schedule submitted a runlist command whose hardware wait failed or
     /// timed out, so channel bindings remain live until a retry runlist submission succeeds.
-    pub schedule_pending: bool,
-    /// Fault recovery could not confirm that the group left the hardware. `in_use` then stays
-    /// set although the group does not run, and no delayed channel starts in it.
-    pub recovery_unconfirmed: bool,
+    pub schedule_pending: SchedulePending,
+}
+
+/// What the next schedule of a group in use has left to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchedulePending {
+    None,
+    /// The submission that listed one delayed channel ([`Table::channel_schedule`]) was not
+    /// confirmed. The other members were not part of it: only the submission is repeated.
+    Submit,
+    /// The submission of a group schedule was not confirmed. The retry stages what the members
+    /// still miss (for example the enable after bSkipEnable) and submits again.
+    Stage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2001,13 +2010,19 @@ pub struct Channel {
     /// The stop of the physical channel began. The channel does not start again, also when
     /// the stop could not be confirmed and `physical` stays set for the retry at the free.
     pub stop_began: bool,
+    /// Fault recovery took this channel off, but could not confirm that it left the hardware.
+    /// Its group then stays in use although it does not run, and no channel starts in it
+    /// ([`Table::recovery_unconfirmed`]). A confirmed recovery or stop clears this. Else it goes
+    /// with the record, which a free keeps until the unbind is confirmed.
+    pub recovery_unconfirmed: bool,
     /// True once `schedule` (or `schedule_joined`) has executed the enable/disable-ref step for
     /// this channel in the current scheduled lifetime (cleared on RC recovery or channel stop).
     pub enable_staged: bool,
     /// Physical channel +0x3b0 (allocation flags bit 6): the channel waits for its own
     /// 0xa06f0103. While it is set, no engine work was tried for the channel, so the schedule at
     /// allocation, the group schedule, fault recovery and the `_nv028267rm` teardown ops on
-    /// channel stop all leave the channel out. Never set again after the first bind.
+    /// channel stop all leave the channel out. Only the channel's own schedule clears it, in
+    /// [`Table::schedule_members`] before the first engine step. It is never set again.
     pub flag_3b0: bool,
     /// Handle of the RM-allocated 0xa06c group when the channel's parent was a Device
     /// (`bAllocatedByRm`); 0 when the caller supplied a group.
@@ -2459,13 +2474,12 @@ impl<A: RmAlloc> Table<A> {
 
     #[inline(always)]
     pub fn channel(&self, client: u32, handle: u32) -> Option<Channel> {
-        self.channels
-            .iter()
-            .flatten()
-            .find(|channel| {
-                !channel.retire_pending && channel.client == client && channel.handle == handle
-            })
-            .copied()
+        self.channel_ref(client, handle).copied()
+    }
+    fn channel_ref(&self, client: u32, handle: u32) -> Option<&Channel> {
+        self.channels.iter().flatten().find(|channel| {
+            !channel.retire_pending && channel.client == client && channel.handle == handle
+        })
     }
     fn channel_mut(&mut self, client: u32, handle: u32) -> Option<&mut Channel> {
         self.channels.iter_mut().flatten().find(|channel| {
@@ -2631,8 +2645,7 @@ impl<A: RmAlloc> Table<A> {
             graphics_context,
             legacy_shares: [0; 2],
             in_use: false,
-            schedule_pending: false,
-            recovery_unconfirmed: false,
+            schedule_pending: SchedulePending::None,
         });
         status::OK
     }
@@ -3313,6 +3326,7 @@ impl<A: RmAlloc> Table<A> {
             on_runlist: false,
             runlist_removal_state: 0,
             stop_began: false,
+            recovery_unconfirmed: false,
             enable_staged: false,
             flag_3b0,
             rm_group,
@@ -3347,7 +3361,7 @@ impl<A: RmAlloc> Table<A> {
         let Some(channel) = self.channel(client, handle) else {
             return status::INVALID_STATE;
         };
-        if Self::is_graphics(engine, &channel) != Some(false) {
+        if Self::is_graphics(engine, &channel, channel.runlist) != Some(false) {
             // The runlist add `_nv028159rm` refuses a channel for which `_nv040004rm` is
             // false (0x40); that predicate was not read. A graphics channel cannot be
             // context-bound at this point, so its outcome here is not established.
@@ -3531,22 +3545,23 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// Whether a channel's runlist is the graphics one (`kchannelGetEngine_GM107`: the
-    /// engine of the channel's runlist; `IS_GR`).
-    fn is_graphics(engine: &mut dyn Engine, channel: &Channel) -> Option<bool> {
+    /// Whether `runlist` is the graphics one on the channel's GPU (`kchannelGetEngine_GM107`:
+    /// the engine of the channel's runlist; `IS_GR`).
+    fn is_graphics(engine: &mut dyn Engine, channel: &Channel, runlist: u32) -> Option<bool> {
         engine
             .engine_runlist(channel.gpu, ENGINE_GR0)
-            .map(|runlist| runlist == channel.runlist)
+            .map(|graphics| graphics == runlist)
     }
 
-    /// `kchannelIsSchedulable` for one channel: its engine must resolve, and a graphics
-    /// channel in an externally owned space must be context-bound.
+    /// `kchannelIsSchedulable` for one channel on `runlist`: its engine must resolve, and a
+    /// graphics channel in an externally owned space must be context-bound.
     fn schedulable(
         engine: &mut dyn Engine,
         resolver: &dyn Resolver,
         channel: &Channel,
+        runlist: u32,
     ) -> NvStatus {
-        let Some(graphics) = Self::is_graphics(engine, channel) else {
+        let Some(graphics) = Self::is_graphics(engine, channel, runlist) else {
             return status::INVALID_STATE;
         };
         let external = resolver
@@ -3556,6 +3571,26 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_STATE;
         }
         status::OK
+    }
+
+    /// The runlist that a schedule gives to the members without one: the group's, else the
+    /// first one a member has, else the default.
+    fn schedule_runlist(&self, engine: &mut dyn Engine, group: &Group) -> Option<u32> {
+        if group.runlist_assigned {
+            return Some(group.runlist);
+        }
+        self.members(group.client, group.handle)
+            .find(|channel| channel.runlist_set)
+            .map(|channel| channel.runlist)
+            .or_else(|| engine.engine_runlist(group.gpu, ENGINE_GR0))
+    }
+
+    /// Whether a channel of the group, also one that was freed and is still retiring, may be in
+    /// the hardware after a fault recovery that was not confirmed.
+    fn recovery_unconfirmed(&self, group: &Group) -> bool {
+        self.channels.iter().flatten().any(|channel| {
+            channel.gpu == group.gpu && channel.group_id == group.id && channel.recovery_unconfirmed
+        })
     }
 
     /// `kfifoRunlistSetId_GM107`: fixes the runlist of a channel and, for the first
@@ -4299,6 +4334,20 @@ impl<A: RmAlloc> Table<A> {
         handle: u32,
         params: &[u8],
     ) -> NvStatus {
+        self.schedule_group(engine, resolver, client, handle, params, None)
+    }
+
+    /// The group schedule. `target` is the member whose own schedule asked for it: that one is
+    /// scheduled with the others although it has `flag_3b0`.
+    fn schedule_group(
+        &mut self,
+        engine: &mut dyn Engine,
+        resolver: &dyn Resolver,
+        client: u32,
+        handle: u32,
+        params: &[u8],
+        target: Option<u32>,
+    ) -> NvStatus {
         let Some((enable, skip_submit, skip_enable)) = schedule_param_values(params) else {
             return status::INVALID_PARAM_STRUCT;
         };
@@ -4311,24 +4360,13 @@ impl<A: RmAlloc> Table<A> {
         // kchannelIsSchedulable for every member, before anything else is done: a
         // graphics channel in an externally owned space must be context-bound.
         for channel in self.members(client, handle) {
-            let result = Self::schedulable(engine, resolver, channel);
+            let result = Self::schedulable(engine, resolver, channel, channel.runlist);
             if result != status::OK {
                 return result;
             }
         }
-        // The runlist: the group's, else the first one a member has, else the default.
-        let mut runlist = group.runlist_assigned.then_some(group.runlist);
-        for channel in self.members(client, handle) {
-            if channel.runlist_set && runlist.is_none() {
-                runlist = Some(channel.runlist);
-            }
-        }
-        let runlist = match runlist {
-            Some(runlist) => runlist,
-            None => match engine.engine_runlist(group.gpu, ENGINE_GR0) {
-                Some(runlist) => runlist,
-                None => return status::INVALID_STATE,
-            },
+        let Some(runlist) = self.schedule_runlist(engine, &group) else {
+            return status::INVALID_STATE;
         };
         if let Some(group) = self.group_mut(client, handle) {
             group.runlist = runlist;
@@ -4350,7 +4388,9 @@ impl<A: RmAlloc> Table<A> {
         if enable && skip_submit && skip_enable {
             return status::INVALID_ARGUMENT;
         }
-        if self.member_count(client, handle) == 0 || (group.in_use && !group.schedule_pending) {
+        if self.member_count(client, handle) == 0
+            || (group.in_use && group.schedule_pending == SchedulePending::None)
+        {
             return status::OK;
         }
         if !enable || skip_submit {
@@ -4358,12 +4398,13 @@ impl<A: RmAlloc> Table<A> {
             // flush were not read.
             return status::NOT_SUPPORTED;
         }
-        self.schedule_members(engine, client, handle, runlist, skip_enable, None)
+        let target = target.filter(|_| !self.recovery_unconfirmed(&group));
+        self.schedule_members(engine, client, handle, runlist, skip_enable, target)
     }
 
-    /// `_nv028267rm` in the enable direction, with its undo: `target` alone for the schedule of
-    /// one channel (`_nv019339rm` passes a one-channel list), else every member of the group that
-    /// does not wait for its own schedule.
+    /// `_nv028267rm` in the enable direction, with its undo. In a group that runs, `target`
+    /// alone (`_nv019339rm` passes a one-channel list), or no member when only the submission is
+    /// repeated. Else `target` and every member that does not wait for its own schedule.
     fn schedule_members(
         &mut self,
         engine: &mut dyn Engine,
@@ -4377,7 +4418,13 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_OBJECT;
         };
         let (was_in_use, was_schedule_pending) = (group.in_use, group.schedule_pending);
-        let group_was_pending = was_in_use && was_schedule_pending;
+        let group_was_pending = was_in_use && was_schedule_pending == SchedulePending::Stage;
+        let target_only = was_in_use && !group_was_pending;
+        if let Some(channel) = target.and_then(|target| self.channel_mut(client, target)) {
+            // `_nv019339rm` clears physical +0x3b0 before the first step, so a start that fails
+            // does not set it again.
+            channel.flag_3b0 = false;
+        }
         // Internal control 0xa06c0201 (`_nv039891rm` -> `_nv028266rm` -> `_nv028267rm`):
         // per channel in list order bind, enable and runlist membership; one flush for
         // the whole group. On a retry after `schedule_pending`, already-staged members keep
@@ -4415,7 +4462,8 @@ impl<A: RmAlloc> Table<A> {
             }
             // The index still advances, so the undo stays aligned.
             if channel.stop_began
-                || target.map_or(channel.flag_3b0, |target| channel.handle != target)
+                || channel.flag_3b0
+                || (target_only && Some(channel.handle) != target)
             {
                 touched += 1;
                 continue;
@@ -4429,7 +4477,6 @@ impl<A: RmAlloc> Table<A> {
                     bind_err = Some(status::INVALID_STATE);
                     break;
                 };
-                channel.flag_3b0 = false;
                 let result = engine.bind(channel.gpu, channel.id, word);
                 if result != status::OK {
                     bind_err = Some(result);
@@ -4479,7 +4526,7 @@ impl<A: RmAlloc> Table<A> {
         let (st, _, submit_attempted) = self.submit_runlist_internal(engine, group.gpu, runlist);
         if st == status::OK {
             if let Some(group) = self.group_mut(client, handle) {
-                group.schedule_pending = false;
+                group.schedule_pending = SchedulePending::None;
             }
         } else if !submit_attempted {
             self.rollback_schedule_state(
@@ -4496,7 +4543,11 @@ impl<A: RmAlloc> Table<A> {
                 &did_dec_disable,
             );
         } else if let Some(group) = self.group_mut(client, handle) {
-            group.schedule_pending = true;
+            group.schedule_pending = if target_only {
+                SchedulePending::Submit
+            } else {
+                SchedulePending::Stage
+            };
         }
         st
     }
@@ -4509,7 +4560,7 @@ impl<A: RmAlloc> Table<A> {
         handle: u32,
         touched: usize,
         was_in_use: bool,
-        was_schedule_pending: bool,
+        was_schedule_pending: SchedulePending,
         was_bound: &[u64; 2],
         was_enabled: &[u64; 2],
         was_on_runlist: &[u64; 2],
@@ -4764,55 +4815,69 @@ impl<A: RmAlloc> Table<A> {
         handle: u32,
         params: &[u8],
     ) -> NvStatus {
-        let Some(channel) = self.channel(client, handle) else {
+        // Only these fields: the kernel object may not copy the whole record (`memcpy`).
+        let Some((group_handle, delayed, settled)) = self.channel_ref(client, handle).map(|c| {
+            let settled = c.on_runlist || c.stop_began;
+            (c.group, c.flag_3b0, settled)
+        }) else {
             return status::OBJECT_NOT_FOUND;
         };
         let Some((enable, skip_submit, skip_enable)) = schedule_param_values(params) else {
             return status::INVALID_PARAM_STRUCT;
         };
-        let Some(group) = self.group(client, channel.group) else {
+        let Some(group) = self.group(client, group_handle) else {
             return status::INVALID_OBJECT;
         };
-        if group.runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
-            return status::BUSY_RETRY;
+        // In a group in use, a channel that is not on the runlist was allocated with delayed
+        // scheduling and has not started, or its stop began, or a recovery took it off. `bound`
+        // cannot decide this: EVICT_CTX clears it for each member.
+        let plain = enable && !skip_submit && !skip_enable;
+        if settled || (group.in_use && !plain) {
+            return self.schedule(engine, resolver, client, group_handle, params);
         }
-        let result = Self::schedulable(engine, resolver, &channel);
-        if result != status::OK {
-            return result;
-        }
-        if !group.in_use {
-            // `_nv019339rm` clears physical +0x3b0 for each parameter set that it accepts, so
-            // the group schedule below takes the channel with the others.
-            if !(enable && skip_submit && skip_enable)
-                && let Some(channel) = self.channel_mut(client, handle)
-            {
-                channel.flag_3b0 = false;
+        // In a group that runs the channel starts alone, as in stock. A group that does not run,
+        // or whose own schedule is not complete, is scheduled with it (stock divergence SD-93).
+        let alone = group.in_use && group.schedule_pending != SchedulePending::Stage;
+        if alone && self.recovery_unconfirmed(&group) {
+            // The group schedule retires the freed channels that it can.
+            let result = self.schedule(engine, resolver, client, group_handle, params);
+            if result != status::OK || self.recovery_unconfirmed(&group) {
+                return result;
             }
-        } else if enable
-            && !skip_submit
-            && !skip_enable
-            && !channel.on_runlist
-            && !channel.stop_began
-            && !group.recovery_unconfirmed
-        {
-            // Every other member of a group in use is on the runlist, or its stop began. So this one was allocated
-            // with delayed scheduling and has not started: schedule it alone, as stock does. The
-            // other forms do nothing here and keep the delay (stock divergence SD-91). `bound`
-            // cannot decide this: EVICT_CTX clears it and PROMOTE_CTX sets it for each member.
-            let result = self.set_runlist(client, handle, group.runlist);
+        }
+        // The runlist the channel will run on, which is not always the one in its record: a
+        // channel allocated into an emptied group keeps that group's old runlist until one is
+        // assigned. The checks below are for the runlist that is used.
+        let listed = self
+            .members(client, group_handle)
+            .find(|member| alone && member.on_runlist)
+            .map(|member| member.runlist);
+        let Some(runlist) = listed.or_else(|| self.schedule_runlist(engine, &group)) else {
+            return status::INVALID_STATE;
+        };
+        if alone || delayed {
+            if runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
+                return status::BUSY_RETRY;
+            }
+            let result = self
+                .channel_ref(client, handle)
+                .map_or(status::OBJECT_NOT_FOUND, |channel| {
+                    Self::schedulable(engine, resolver, channel, runlist)
+                });
             if result != status::OK {
                 return result;
             }
-            return self.schedule_members(
-                engine,
-                client,
-                channel.group,
-                group.runlist,
-                false,
-                Some(handle),
-            );
         }
-        self.schedule(engine, resolver, client, channel.group, params)
+        let target = Some(handle);
+        if !alone {
+            return self.schedule_group(engine, resolver, client, group_handle, params, target);
+        }
+        let result = self.set_runlist(client, handle, runlist);
+        if result != status::OK {
+            return result;
+        }
+        self.reap_retired_channels(engine, group.gpu, runlist);
+        self.schedule_members(engine, client, group_handle, runlist, false, target)
     }
 
     /// 0xa06f0104 `NVA06F_CTRL_CMD_BIND` (`_nv039927rm`, 4 bytes) on a channel:
@@ -5054,6 +5119,14 @@ impl<A: RmAlloc> Table<A> {
                     if ch.on_runlist || ch.runlist_removal_state != 0 {
                         needs_runlist_removal = true;
                     }
+                    if ch.on_runlist
+                        || ch.runlist_removal_state != 0
+                        || (ch.stop_began && ch.physical != 0)
+                    {
+                        // Until the end of this recovery says otherwise. A member that is in
+                        // none of these states (its start failed) is not in the hardware.
+                        ch.recovery_unconfirmed = true;
+                    }
                     if ch.bound {
                         had_bound = true;
                     }
@@ -5156,8 +5229,14 @@ impl<A: RmAlloc> Table<A> {
             if all_unbound {
                 group.in_use = false;
             }
-            group.schedule_pending = false;
-            group.recovery_unconfirmed = !all_unbound;
+            group.schedule_pending = SchedulePending::None;
+        }
+        if all_unbound {
+            for ch in self.channels.iter_mut().flatten() {
+                if !ch.retire_pending && ch.client == client && ch.group == group_handle {
+                    ch.recovery_unconfirmed = false;
+                }
+            }
         }
 
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
@@ -5363,7 +5442,12 @@ impl<A: RmAlloc> Table<A> {
         let result = engine.promote_ctx(gpu_id, group_id, ch_id, ch_inst, &entries[..entry_count]);
         if result == status::OK && has_main {
             for slot in self.channels.iter_mut().flatten() {
-                if slot.client == target_client && slot.gpu == gpu_id && slot.group == group_handle
+                // Not a channel with `flag_3b0`: its free and a recovery have no engine work, so
+                // nothing would take the bit back.
+                if slot.client == target_client
+                    && slot.gpu == gpu_id
+                    && slot.group == group_handle
+                    && !slot.flag_3b0
                 {
                     slot.bound = true;
                 }
@@ -5805,6 +5889,7 @@ impl<A: RmAlloc> Table<A> {
             && let Some(channel) = self.channels[index].as_mut()
         {
             channel.physical = 0;
+            channel.recovery_unconfirmed = false;
         }
     }
 
@@ -6398,8 +6483,7 @@ mod unit_tests {
                 graphics_context: 0,
                 legacy_shares: [0; 2],
                 in_use: false,
-                schedule_pending: false,
-                recovery_unconfirmed: false,
+                schedule_pending: SchedulePending::None,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -6441,6 +6525,7 @@ mod unit_tests {
                 on_runlist: false,
                 runlist_removal_state: 0,
                 stop_began: false,
+                recovery_unconfirmed: false,
                 enable_staged: false,
                 context_bound: false,
                 rm_group: 0,
@@ -6706,8 +6791,7 @@ mod unit_tests {
             graphics_context: 0,
             legacy_shares: [0; 2],
             in_use: false,
-            schedule_pending: false,
-            recovery_unconfirmed: false,
+            schedule_pending: SchedulePending::None,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -6749,6 +6833,7 @@ mod unit_tests {
             on_runlist: false,
             runlist_removal_state: 0,
             stop_began: false,
+            recovery_unconfirmed: false,
             enable_staged: false,
             context_bound: false,
             rm_group: 0,
@@ -6806,7 +6891,10 @@ mod unit_tests {
         assert_eq!(eng1.binds, 1);
         assert_eq!(eng1.enables, 1);
         assert!(t1.group(client, group).unwrap().in_use);
-        assert!(t1.group(client, group).unwrap().schedule_pending);
+        assert_eq!(
+            t1.group(client, group).unwrap().schedule_pending,
+            SchedulePending::Stage
+        );
 
         eng1.fail_submit = None;
         assert_eq!(
@@ -6816,7 +6904,10 @@ mod unit_tests {
         assert_eq!(eng1.binds, 1);
         assert_eq!(eng1.enables, 1);
         assert_eq!(eng1.emitted_channels, 1);
-        assert!(!t1.group(client, group).unwrap().schedule_pending);
+        assert_eq!(
+            t1.group(client, group).unwrap().schedule_pending,
+            SchedulePending::None
+        );
 
         // 2. If RC recovery runs after schedule_pending was set, membership and schedule_pending
         // are cleared so the next schedule takes the full bind/enable/runlist path.
@@ -6837,7 +6928,10 @@ mod unit_tests {
             .rc_recover_by_instance(&mut eng2, &mut os2, 0, 0x4000, 31, 0)
             .is_some());
         assert!(!t2.group(client, group).unwrap().in_use);
-        assert!(!t2.group(client, group).unwrap().schedule_pending);
+        assert_eq!(
+            t2.group(client, group).unwrap().schedule_pending,
+            SchedulePending::None
+        );
         assert!(!t2.channel(client, channel).unwrap().bound);
         assert!(!t2.channel(client, channel).unwrap().enabled);
         assert!(!t2.channel(client, channel).unwrap().on_runlist);
@@ -6858,7 +6952,7 @@ mod unit_tests {
         let mut t3 = Table::new();
         seed_group_and_channel(&mut t3, client, group, channel);
         let mut eng3 = ScheduleRetryEngine::new(None);
-        t3.group_mut(client, group).unwrap().schedule_pending = true;
+        t3.group_mut(client, group).unwrap().schedule_pending = SchedulePending::Stage;
         assert_eq!(
             t3.schedule(&mut eng3, &resolver, client, group, &enable_params),
             status::OK
@@ -6869,7 +6963,10 @@ mod unit_tests {
         assert!(t3.channel(client, channel).unwrap().bound);
         assert!(t3.channel(client, channel).unwrap().enabled);
         assert!(t3.channel(client, channel).unwrap().on_runlist);
-        assert!(!t3.group(client, group).unwrap().schedule_pending);
+        assert_eq!(
+            t3.group(client, group).unwrap().schedule_pending,
+            SchedulePending::None
+        );
     }
 
     #[test]
@@ -6895,7 +6992,10 @@ mod unit_tests {
         assert_eq!(eng1.enables, 0);
         assert!(!t1.channel(client, ch_a).unwrap().enabled);
         assert!(!t1.channel(client, ch_a).unwrap().enable_staged);
-        assert!(t1.group(client, group).unwrap().schedule_pending);
+        assert_eq!(
+            t1.group(client, group).unwrap().schedule_pending,
+            SchedulePending::Stage
+        );
 
         // Identical [1, 0, 1] retry stays submit-only.
         assert_eq!(
@@ -6915,7 +7015,10 @@ mod unit_tests {
         assert_eq!(eng1.enables, 1);
         assert!(t1.channel(client, ch_a).unwrap().enabled);
         assert!(t1.channel(client, ch_a).unwrap().enable_staged);
-        assert!(!t1.group(client, group).unwrap().schedule_pending);
+        assert_eq!(
+            t1.group(client, group).unwrap().schedule_pending,
+            SchedulePending::None
+        );
 
         // 2. Channel A with 2 disable references loses only 1 on initial schedule timeout; when
         // flag_3b0 channel B joins, the retry leaves B out (`_nv028267rm`) and does not consume
@@ -6933,7 +7036,10 @@ mod unit_tests {
         assert_eq!(t2.channel(client, ch_a).unwrap().disables, 1);
         assert!(!t2.channel(client, ch_a).unwrap().enabled);
         assert!(t2.channel(client, ch_a).unwrap().enable_staged);
-        assert!(t2.group(client, group).unwrap().schedule_pending);
+        assert_eq!(
+            t2.group(client, group).unwrap().schedule_pending,
+            SchedulePending::Stage
+        );
 
         let b_slot = t2.channels.alloc_slot().unwrap();
         t2.channels[b_slot] = Some(Channel {
@@ -6975,6 +7081,7 @@ mod unit_tests {
             on_runlist: false,
             runlist_removal_state: 0,
             stop_began: false,
+            recovery_unconfirmed: false,
             enable_staged: false,
             context_bound: false,
             rm_group: 0,
@@ -6996,7 +7103,10 @@ mod unit_tests {
         assert!(!t2.channel(client, ch_b).unwrap().enabled);
         assert!(!t2.channel(client, ch_b).unwrap().on_runlist);
         assert!(!t2.channel(client, ch_b).unwrap().enable_staged);
-        assert!(!t2.group(client, group).unwrap().schedule_pending);
+        assert_eq!(
+            t2.group(client, group).unwrap().schedule_pending,
+            SchedulePending::None
+        );
 
         // 3. RC recovery invalidates prior staging so the next schedule stages members again.
         let mut os2 = NoOs;
@@ -7165,8 +7275,7 @@ mod unit_tests {
                 graphics_context: 0,
                 legacy_shares: [0; 2],
                 in_use: true,
-                schedule_pending: false,
-                recovery_unconfirmed: false,
+                schedule_pending: SchedulePending::None,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -7208,6 +7317,7 @@ mod unit_tests {
                 on_runlist: true,
                 runlist_removal_state: 0,
                 stop_began: false,
+                recovery_unconfirmed: false,
                 enable_staged: true,
                 context_bound: false,
                 rm_group: 0,
@@ -7413,8 +7523,7 @@ mod unit_tests {
             graphics_context: 0,
             legacy_shares: [0; 2],
             in_use: true,
-            schedule_pending: false,
-            recovery_unconfirmed: false,
+            schedule_pending: SchedulePending::None,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -7456,6 +7565,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             stop_began: false,
+            recovery_unconfirmed: false,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -7536,6 +7646,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             stop_began: false,
+            recovery_unconfirmed: false,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -7789,8 +7900,7 @@ mod unit_tests {
             graphics_context: 0,
             legacy_shares: [0; 2],
             in_use: true,
-            schedule_pending: false,
-            recovery_unconfirmed: false,
+            schedule_pending: SchedulePending::None,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).
@@ -7875,6 +7985,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             stop_began: false,
+            recovery_unconfirmed: false,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -7920,6 +8031,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             stop_began: false,
+            recovery_unconfirmed: false,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -7993,8 +8105,7 @@ mod unit_tests {
                 graphics_context: 0,
                 legacy_shares: [0; 2],
                 in_use: true,
-                schedule_pending: false,
-                recovery_unconfirmed: false,
+                schedule_pending: SchedulePending::None,
             });
             for (handle, id) in [(0xc56f_0001u32, 7u32), (0xc56f_0002, 8)] {
                 let slot = table.channels.alloc_slot().unwrap();
@@ -8036,6 +8147,7 @@ mod unit_tests {
                     on_runlist: true,
                     runlist_removal_state: 0,
                     stop_began: false,
+                    recovery_unconfirmed: false,
                     enable_staged: true,
                     context_bound: true,
                     rm_group: 0,
@@ -8080,7 +8192,10 @@ mod unit_tests {
             table.schedule(&mut eng, &resolver, client, group, &enable_params),
             NvStatus(0x65)
         );
-        assert!(table.group(client, group).unwrap().schedule_pending);
+        assert_eq!(
+            table.group(client, group).unwrap().schedule_pending,
+            SchedulePending::Stage
+        );
         assert_eq!(eng.enables, 1);
 
         assert!(table.mark_stopped(client, channel));
