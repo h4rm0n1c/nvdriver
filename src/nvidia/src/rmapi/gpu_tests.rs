@@ -22701,7 +22701,7 @@ mod pr10_tests {
         };
         for bad_idx in [
             0x0u32, 0x1, 0x2, 0x3, 0xc, 0xe, 0xf, 0x15, 0x1c, 0x1e, 0x21, 0x24, 0x29, 0x2a, 0x2c,
-            0x2f, 0x31, 0x35, 0x38, 0x39,
+            0x2f, 0x31, 0x35, 0x39,
         ] {
             let mut fb_params = [0u8; 12];
             fb_params[0..4].copy_from_slice(&1u32.to_le_bytes());
@@ -22712,15 +22712,18 @@ mod pr10_tests {
                 "unbacked FB_GET_INFO index {bad_idx:#x} must return INVALID_ARGUMENT"
             );
         }
-        // PARTITION_MASK_1 (0x37) is answered: 0, the high half of the FBPA mask (stock [E]).
-        let mut fb_37 = [0u8; 12];
-        fb_37[0..4].copy_from_slice(&1u32.to_le_bytes());
-        fb_37[4..8].copy_from_slice(&0x37u32.to_le_bytes());
-        assert_eq!(
-            fb_info_v2_with_heap(&bars, 0x2_0000_0000, None, 0, &mut fb_37),
-            status::OK
-        );
-        assert_eq!(u32::from_le_bytes(fb_37[8..12].try_into().unwrap()), 0);
+        // PARTITION_MASK_1 (0x37) and LTC_MASK_1 (0x38) are answered: 0, the high halves (stock [E]).
+        for high_half in [0x37u32, 0x38] {
+            let mut fb = [0u8; 12];
+            fb[0..4].copy_from_slice(&1u32.to_le_bytes());
+            fb[4..8].copy_from_slice(&high_half.to_le_bytes());
+            fb[8..12].fill(0xaa);
+            assert_eq!(
+                fb_info_v2_with_heap(&bars, 0x2_0000_0000, None, 0, &mut fb),
+                status::OK
+            );
+            assert_eq!(u32::from_le_bytes(fb[8..12].try_into().unwrap()), 0);
+        }
         let mut fb_78 = [0u8; 20];
         fb_78[0..4].copy_from_slice(&2u32.to_le_bytes());
         fb_78[4..8].copy_from_slice(&0x7u32.to_le_bytes());

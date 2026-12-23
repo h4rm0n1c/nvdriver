@@ -3775,6 +3775,14 @@ mod tests {
         assert_eq!(topo.ltc_count, 6);
         assert_eq!(topo.ltc_mask, 0x3f);
         assert_eq!(topo.bank_swizzle_alignment, Some(0x1000));
+        // The queued request asks for these indices, in the order that the reply is read. The numbers are
+        // NV2080_CTRL_FB_INFO_INDEX_* of ctrl2080fb.h.
+        let mut request = std::vec![0u8; 4 + 8 * 8];
+        idx::put_u32(&mut request, 0, 8);
+        for (i, index) in [0x19u32, 0x0b, 0x0d, 0x14, 0x1a, 0x1b, 0x22, 0x2b].into_iter().enumerate() {
+            idx::put_u32(&mut request, 4 + i * 8, index);
+        }
+        assert!(shared_buf.windows(request.len()).any(|w| w == &request[..]));
     }
 
     #[test]

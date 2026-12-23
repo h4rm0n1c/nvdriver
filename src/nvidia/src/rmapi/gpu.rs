@@ -4279,8 +4279,9 @@ fn fb_info_index_val(
             None => return Err(status::NOT_SUPPORTED),
         },
         // PARTITION_MASK_1, the high 32 bits of the same FBPA mask: no chip has more than
-        // 32 FBPAs, so stock answers 0 wherever 0x14 is answered.
-        0x37 => match topology {
+        // 32 FBPAs, so stock answers 0 wherever 0x14 is answered. LTC_MASK_1 (0x38) is the
+        // high half of LTC_MASK (0x2b) in the same way.
+        0x37 | 0x38 => match topology {
             Some(_) => 0,
             None => return Err(status::NOT_SUPPORTED),
         },
