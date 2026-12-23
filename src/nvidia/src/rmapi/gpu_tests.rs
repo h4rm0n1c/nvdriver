@@ -3825,6 +3825,7 @@ fn timer_get_time_returns_the_live_ptimer_time() {
 
     // Any length but 8 is INVALID_ARGUMENT before the copy and before the handler, as
     // `_rmapiRmControl` answers: no PTIMER read (a read would give `ptimer_error`), no write.
+    // `control_plan` answers these first; the check in the handler is a second barrier.
     engine.ptimer_error = Some(crate::gpu::stage::GPU_IS_LOST);
     for len in [0usize, 1, 4, 7, 9, 12, 16, 24] {
         let mut wrong = [0xa5u8; 24];

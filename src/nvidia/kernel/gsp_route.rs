@@ -14480,7 +14480,8 @@ mod tests {
                 assert_eq!(rd(&mut top, 28), 0x56);
                 assert_eq!(params, [0xa5u8; 16]);
                 // Any other length is INVALID_ARGUMENT, as `_rmapiRmControl` answers: refused here,
-                // not sent to GSP-RM (`None`), with the parameters untouched.
+                // not sent to GSP-RM (`None`), with the parameters untouched. `validate` answers these
+                // first; the check in the arm is a second barrier that this test cannot separate.
                 for (cmd, len) in [0usize, 1, 4, 7, 9, 12, 16, 24]
                     .map(|len| (0x2080_0403u32, len))
                     .into_iter()

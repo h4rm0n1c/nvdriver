@@ -318,6 +318,7 @@ pub const CMD_SUBDEV_0309: u32 = 0x2080_0309;
 /// `_nv057620rm` (24 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_030A: u32 = 0x2080_030a;
 /// `_nv058662rm` (16 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
+/// TIMER_SCHEDULE is refused: stock divergence SD-72.
 pub const CMD_SUBDEV_0401: u32 = 0x2080_0401;
 /// `_nv058661rm` (8 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_0403: u32 = 0x2080_0403;
