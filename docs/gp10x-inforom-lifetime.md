@@ -28,7 +28,7 @@ The DCB version gate reads the legacy DCB pointer at image offset `0x36`, then u
 byte to decide whether to mount the InfoROM. Stock's `_nv021800rm` reads image+`0x36` into
 OBJVBIOS+`0x514`; `_nv000063rm` reads image+offset, `_nv000055rm` stores the byte at
 OBJVBIOS+`0x510`/`0x17c`, and `_nv000059rm` compares the version with `0x3f` before the InfoROM
-SPI path. The existing call-site REA summary is in `src/nvidia/kernel/rmapi_node.rs` above
+SPI path. The existing call-site REA summary is in `src/nvidia/kernel/rmapi_inforom.rs` above
 `mount_ri_block_fs`.
 
 In nvdriver, `PciPromRegs::read32` returns the raw BAR0 `readl` value when the PCI access
@@ -58,6 +58,10 @@ PROM aperture behavior remains unobserved here.
 
 ## nvdriver lifetime and synchronization [D/I]
 
+The slot claim, publication and release functions, the `RI` mount and their tests are in
+`src/nvidia/kernel/rmapi_inforom.rs`. The slot storage, `refresh_flash_inforom` (GV100) and the
+two activation paths that call them are in `src/nvidia/kernel/rmapi_node.rs`.
+
 `activate_legacy_runtime` in `src/nvidia/kernel/rmapi_node.rs` is called by the legacy worker
 in `adapter_start.rs`. The worker holds `nv_rs_rm_api_lock`. It also holds the RMAPI node lock
 for the facts, the PROM and ACPI reads, and the PBL step (#2388). Only the private InfoROM read
@@ -86,9 +90,10 @@ joins its worker: Linux 6.12 serializes probe and release with the device-driver
 the driver's synchronous remove callback at `pci-driver.c:469-488` (line 483). This is a
 source-based serialization argument, not a host test. A different admitted PCI function at
 the same slot can alias the ID in code: the PCI ID table admits all NVIDIA display functions
-(`kernel-open/nvidia/pci_driver.c:1214-1219`), probe records `PCI_FUNC(pdev->devfn)`
-(`kernel-open/nvidia/rmapi_node.c:12718`), and `gpuGenerate32BitId` omits the function from
-the ID (`src/nvidia/kernel/rmapi_node.rs:6585-6586`). No such board topology is established.
+(`nv_rs_ids` in `kernel-open/nvidia/pci_driver.c`), probe records `PCI_FUNC(pdev->devfn)`
+(`nv_rs_rmapi_node_gpu_add_owned` in `kernel-open/nvidia/rmapi_node.c`), and
+`gpuGenerate32BitId` omits the function from the ID (`nv_rs_rmapi_gpu_add` in
+`src/nvidia/kernel/rmapi_node.rs`). No such board topology is established.
 
 The firmware/facts phase, BIOS triple, power limits, PBL ledger and cache handling retain
 upstream master behavior and ordering. The PBL retired-page step follows the InfoROM slot

@@ -1261,7 +1261,7 @@ a new entry starts at SD-26.
   the safe answer: the three controls then answer as on a board without an `RI` record.
 - **Stock's likely reason:** guess: stock shares one SPI device object with the firmware update path, which also writes.
 - **Suspect it when:** stock reports no InfoROM on a Pascal board and nvdriver reports one, or the other way round.
-- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`mount_ri_block_fs`), `src/nvidia/src/gpu/inforom_locate.rs` (`admits_mount`).
+- **Code:** `src/nvidia/kernel/rmapi_inforom.rs` (`mount_ri_block_fs`), `src/nvidia/src/gpu/inforom_locate.rs` (`admits_mount`).
 - **Status:** open.
 
 ## VBIOS BIT token admission
