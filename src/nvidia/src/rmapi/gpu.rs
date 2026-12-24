@@ -15196,6 +15196,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 let channels = self.engine.kernel_ids(entry.gpu_id).channels;
                 ctrl_ext6::fifo_info(params, &|index| gpu.fifo_info_value(index, channels))
             }
+            // `_nv057760rm`: channel ids of the GPU, then the group ids in use.
+            ctrl_ext7::CMD_SUBDEV_1108 if gpu.maxwell_pascal_chip().is_some() || gpu.is_gv100() => {
+                let kernel = self.engine.kernel_ids(entry.gpu_id);
+                let in_use = self
+                    .classes
+                    .channels
+                    .group_ids_in_use(entry.gpu_id, &kernel);
+                put(params, 0, kernel.channels);
+                put(params, 4, in_use);
+                status::OK
+            }
             // `_nv058407rm` (`0x2080a034`, 20 bytes): the VBIOS PERF TEST SPEC record.
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
                 ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())
