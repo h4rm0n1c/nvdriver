@@ -14945,7 +14945,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ctrl_ext6::CMD_FB_1346
                 if params.len() >= 8 && matches!(gpu.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) =>
             {
-                if gpu.arch()[0] != 0x110 && gpu.l2_layout.is_none() {
+                // A count that stock refuses gets its own answer from `fs_info`.
+                let queries = matches!(get(params, 0) as u16, 1..=0x78);
+                if queries && gpu.arch()[0] != 0x110 && gpu.l2_layout.is_none() {
                     return status::NOT_SUPPORTED;
                 }
                 super::l2_layout::fs_info(gpu.is_gv100(), gpu.l2_layout.as_ref(), params)

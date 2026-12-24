@@ -90,6 +90,7 @@ pub fn fs_info(volta: bool, layout: Option<&L2Layout>, params: &mut [u8]) -> NvS
     }
     for query in params[8..8 + 0x20 * count].as_chunks_mut::<0x20>().0 {
         let kind = u16(query, 0);
+        // Stock passes the low byte of the partition on, for each of these types.
         let fbp = u32(query, 8) as u8;
         // The constants are from `_nv044755rm`, `_nv044746rm` and `_nv044744rm`.
         let [ltcs, slices] = layout.map_or([1, 0], |layout| layout.partition(fbp));

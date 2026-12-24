@@ -15939,6 +15939,8 @@ fn fs_info_matches_stock_on_maxwell_pascal_and_volta() {
     ] {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
         assert_eq!(ask(&mut sub, &batch(0)).0, UNSUPPORTED, "not read yet");
+        assert_eq!(ask(&mut sub, &[]).0, 0x10006);
+        assert_eq!(ask(&mut sub, &[(1, 0); 0x79]).0, status::INVALID_ARGUMENT.0);
         let architecture = sub.facts().arch()[0];
         let read = |fuse_fbp: u32, fuse_ltc_fbp0: u32| {
             L2Layout::read(architecture, |offset| {
@@ -15963,6 +15965,8 @@ fn fs_info_matches_stock_on_maxwell_pascal_and_volta() {
             (0x20, 0, 0, all & !0x20, present),
             (0, 2, 0, all, [1, slices, fbpa_mask]),
             (0, 2, 1, all, present),
+            // Stock uses only the low byte of the partition.
+            (0, 2, 0x100, all, [1, slices, fbpa_mask]),
         ] {
             sub.facts().l2_layout = read(fuse_fbp, fuse_ltc);
             assert_eq!(
