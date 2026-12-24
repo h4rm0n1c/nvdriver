@@ -2610,6 +2610,14 @@ fn video_engine_present(records: &[EngineRecord], descriptor: u32) -> bool {
         .any(|record| record.descriptor() == descriptor)
 }
 
+/// Order of `pmu_pmgr::VIDEO_IDLE_MASKS`.
+#[cfg(not(nv_rs_edu_guest))]
+fn idle_counted_video_engines(records: &[EngineRecord]) -> [bool; 4] {
+    const NVENC: u32 = nv_rs_core::rmapi::channel::ENGDESC_NVENC;
+    [flcn::NVDEC_ENGINE, NVENC, NVENC | 1, NVENC | 2]
+        .map(|descriptor| video_engine_present(records, descriptor))
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 fn runtime_video_mask(records: &[EngineRecord], skip_nvdec: bool) -> u32 {
     use nv_rs_core::gpu::video_falcon::VideoEngine;
@@ -2949,6 +2957,10 @@ fn run_runtime_engines(
                                 };
                                 // 1) Initialize GV100 hardware PMU idle counters (GR + FB/LTC).
                                 pmu_pmgr::init_hw_idle_counters(io.registers);
+                                pmu_pmgr::init_video_idle_counters(
+                                    io.registers,
+                                    idle_counted_video_engines(io.parts.records),
+                                );
 
                                 // If a probe-time fuse read failed transiently while a verified
                                 // GV100 recovery record waited for this die, claim it now.
@@ -3385,7 +3397,11 @@ fn run_runtime_engines(
                                     // no read-to-reset blind window; reset right after the HBM step.
                                     let (hw_idle_sample, hw_util) = if is_1hz_tick {
                                         let sample = pmu_pmgr::peek_hw_idle_counters(regs);
-                                        let u = sample.map(|s| (s.gpu_pct, s.mem_pct));
+                                        let u = sample.map(|s| pmu_pmgr::HwUtil {
+                                            gpu_pct: s.gpu_pct,
+                                            mem_pct: s.mem_pct,
+                                            video: pmu_pmgr::peek_video_idle_counters(regs),
+                                        });
                                         tick_aux.last_hw_util = u;
                                         (sample, u)
                                     } else {
@@ -3802,7 +3818,7 @@ fn run_runtime_engines(
                                     // low-power idle (`300 MHz / 650 mV` w/ V/F, or `555 MHz`
                                     // boot-rail) after `idle_pstate_delay_s` of 0% utilization
                                     // and wake immediately on hardware utilization or RM activity.
-                                    let util_pct = hw_util.map(|(g, _)| g).unwrap_or(100);
+                                    let util_pct = hw_util.map_or(100, |u| u.gpu_pct);
                                     let vf_active = volt_raised && p0_state.pmu_volt_loaded;
                                     let (_, idle_vbios_vmax) = vbios_vf_volt_bounds(vbios_vf);
                                     let base_idle_ndiv = pmu_pmgr::idle_gpc_ndiv_for_khz_with_vf(
@@ -4857,7 +4873,7 @@ struct TickAux {
     prev_ecc_sbe: u64,
     prev_ecc_dbe: u64,
     known_subp_dbe: nv_rs_core::gpu::hbm_clock::SubpDbe,
-    last_hw_util: Option<(u32, u32)>,
+    last_hw_util: Option<pmu_pmgr::HwUtil>,
     hbm_deferred: nv_rs_core::gpu::hbm_clock::HbmDeferredStep,
     saved_idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
     idle_gov: pmu_pmgr::IdlePstateGovernor,
