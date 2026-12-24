@@ -9515,3 +9515,51 @@ fn a_delayed_channel_waits_until_the_group_left_its_old_runlist() {
     assert_eq!(log[3], format!("unbind ch={freed:x}"));
     assert_eq!(log[4..], start_of(&world, CH1));
 }
+
+/// The world of `World::bare` on another chip, with its device and subdevice.
+fn chip_world(boot: u32, pci: u32, channels: u32) -> World {
+    let mut world = World::bare();
+    *world.node.gpus.facts_mut(GPU).unwrap() =
+        GpuFacts::new(boot, pci << 16 | 0x10de, 0x10de, boot as u8);
+    world.engine.kernel.channels = channels;
+    let mut device = [0u8; 56];
+    put(&mut device, 4, world.client);
+    device[48] = 2;
+    assert_eq!(world.alloc(world.client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(world.alloc(DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0, 0);
+    world
+}
+
+/// NV2080_CTRL_CMD_FIFO_GET_INFO of stock 580.178.04. GP102: `_nv057711rm` executed offline with a
+/// Tesla P40 trace. GM107 and GV100: read from the functions it calls; the GV100 channel and
+/// subcontext counts are registers 0x2008 and 0x404030 of the traced V100.
+#[test]
+fn fifo_info_gives_the_capacities_of_stock() {
+    const FIFO_GET_INFO: u32 = 0x2080_1109;
+    const INDICES: [u32; 5] = [1, 2, 3, 5, 10];
+    for (boot, pci, stock) in [
+        (0x1170_00a2, 0x1380, [0x800, 32, 1, 1024, 1]),
+        (0x1320_00a1, 0x1b38, [0x1000, 32, 2, 1024, 2]),
+        (0x1400_00a1, 0x1db5, [0x1000, 128, 64, 1024, 64]),
+    ] {
+        let mut world = chip_world(boot, pci, stock[0]);
+        let mut params = [0u8; 2056];
+        put(&mut params, 0, INDICES.len() as u32);
+        for (entry, index) in INDICES.into_iter().enumerate() {
+            put(&mut params, 4 + 8 * entry, index);
+            put(&mut params, 8 + 8 * entry, 0xa5a5_a5a5);
+        }
+        let (status, reply) = world.control(SUBDEVICE, FIFO_GET_INFO, &params);
+        let values = [0, 1, 2, 3, 4].map(|entry| word(&reply, 8 + 8 * entry));
+        assert_eq!((status, values), (0, stock), "{boot:#x}");
+
+        // An unknown index stops the list, a count above 0x100 the request.
+        put(&mut params, 4 + 8 * 2, 11);
+        let (status, reply) = world.control(SUBDEVICE, FIFO_GET_INFO, &params);
+        let values = [0, 1, 2].map(|entry| word(&reply, 8 + 8 * entry));
+        assert_eq!(status, 0x1f);
+        assert_eq!(values, [stock[0], stock[1], 0xa5a5_a5a5], "{boot:#x}");
+        put(&mut params, 0, 0x101);
+        assert_eq!(world.control(SUBDEVICE, FIFO_GET_INFO, &params).0, 0x3a);
+    }
+}
