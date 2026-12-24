@@ -1790,7 +1790,7 @@ a new entry starts at SD-26.
 - **nvdriver:** version `0x30`, so NVML uses `0x2080a0a8`, `0x2080a0a4` and `0x2080a0a6`. The rated and the boost clock
   come from the VBIOS. Max Clocks and Max Customer Boost show the boost clock, and the maximum video clock is a
   constant (1372 MHz). `0x800` gives the clock of `0x200`: the same on all GM107 and GM108 images looked at, different
-  on 5 of 289 GM20x images.
+  on 5 of 286 GM20x images.
 - **Why:** the controls depend on each other. They must change together.
 - **Stock's likely reason:** guess: the P-state table of these boards (4.0) has no clock ranges.
 - **Suspect it when:** `nvidia-smi -q` shows other Max Clocks or a Max Customer Boost on a Maxwell board.

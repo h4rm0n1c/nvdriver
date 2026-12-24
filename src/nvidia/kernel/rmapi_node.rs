@@ -5440,6 +5440,8 @@ unsafe fn read_vbios_facts(
     Option<(u32, u8)>,
     Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits>,
 ) {
+    // SAFETY: the caller gives the `nv_rs_pci` token of the GPU that it activates, or null, which
+    // `read_acpi_rom_chunk` refuses. That call is the only unsafe one in this block.
     unsafe {
         // A record from an earlier activation must not survive a failed read below.
         facts.perf_test_spec = None;
