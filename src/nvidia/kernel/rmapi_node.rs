@@ -16179,7 +16179,8 @@ fn read_vbios_facts_takes_the_auto_boost_flag() {
 /// image, and the first fetch of that page fails. The flag is then unknown, but the clocks are still
 /// read. A GPU that uses GSP-RM does not read the flag, so nothing fetches that page before its clock
 /// read. The maximum clocks are read on GM107 only.
-#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[cfg(test)]
+#[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
     use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
