@@ -10190,3 +10190,55 @@ fn physical_channel_count_follows_the_channel_table() {
     world.engine.kernel.channels = engine;
     assert_eq!(count(&mut world), (0x1000, 1));
 }
+
+/// `mmuFault` in the reply of READ_ALL_SM_ERROR_STATES (0x83de030c) to a debugger session.
+fn mmu_fault_of(world: &mut World, session: u32) -> [u32; 3] {
+    let mut params = [0u8; 0x12d8];
+    put(&mut params, 4, 1);
+    let (status, reply) = world.control(session, 0x83de_030c, &params);
+    assert_eq!(status, 0);
+    [0x12c8, 0x12cc, 0x12d0].map(|at| word(&reply, at))
+}
+
+/// Stock keeps an MMU fault in the graphics context that raised it (`_nv041138rm`, `_nv041130rm`). A
+/// fault of one process must not show up in another process, nor in the next context of the same one.
+#[test]
+fn an_mmu_fault_is_reported_to_the_debugger_of_its_context_only() {
+    const COMPUTE: u32 = 0x5c00_0050;
+    const SESSION: u32 = 0x5c00_0060;
+    // A context as libcuda makes it: group, channel, compute object, and a debugger session on it.
+    fn context(world: &mut World, app_client: u32) {
+        world.compute_group(TSG, SHARE);
+        let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+        assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+        let compute = channel::CLASS_COMPUTE;
+        assert_eq!(world.alloc(CH0, COMPUTE, compute, &[0; 16]).0, 0);
+        let mut session = [0u8; 12];
+        put(&mut session, 4, app_client);
+        put(&mut session, 8, COMPUTE);
+        assert_eq!(world.alloc(DEVICE, SESSION, 0x83de, &session).0, 0);
+    }
+    let mut world = World::new();
+    context(&mut world, 0);
+    let (first, first_owner) = (world.client, world.who.owner);
+    let second = world.root(0x2000);
+    world.populate(second);
+    (world.client, world.who.owner) = (second, 0x2000);
+    context(&mut world, second);
+    assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+
+    recover(&mut world);
+    let [info, valid, same] = mmu_fault_of(&mut world, SESSION);
+    assert!(valid == 1 && info != 0 && info == same);
+    (world.client, world.who.owner) = (first, first_owner);
+    assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+
+    // The fault ends with its context, also for a session that outlives it.
+    recover(&mut world);
+    assert_eq!(mmu_fault_of(&mut world, SESSION)[1], 1);
+    assert_eq!(world.free(TSG), 0);
+    assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+    assert_eq!(world.free(SESSION), 0);
+    context(&mut world, 0);
+    assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+}

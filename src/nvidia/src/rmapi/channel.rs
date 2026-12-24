@@ -1950,6 +1950,9 @@ pub struct Group {
     /// Set when a prior schedule submitted a runlist command whose hardware wait failed or
     /// timed out, so channel bindings remain live until a retry runlist submission succeeds.
     pub schedule_pending: SchedulePending,
+    /// `NV_PFIFO_INTR_MMU_FAULT_INFO` of the last MMU fault that stopped the group. Stock keeps it in
+    /// the graphics context (+0x598, `_nv041138rm`): it ends with the context.
+    pub mmu_fault: Option<u32>,
 }
 
 /// What the next schedule of a group in use has left to do.
@@ -2602,6 +2605,12 @@ impl<A: RmAlloc> Table<A> {
             .find(|object| object.client == client && object.handle == handle)
             .copied()
     }
+    /// The MMU fault that stopped the group whose channel holds the engine object `(client, handle)`.
+    pub fn object_mmu_fault(&self, client: u32, handle: u32) -> Option<u32> {
+        let object = self.object(client, handle)?;
+        let group = self.channel_ref(client, object.channel)?.group;
+        self.group(client, group)?.mmu_fault
+    }
     /// Member channels of a group, in the order they joined (`pChanList`).
     fn members(&self, client: u32, group: u32) -> impl Iterator<Item = &Channel> + '_ {
         self.channels.iter().flatten().filter(move |channel| {
@@ -2786,6 +2795,7 @@ impl<A: RmAlloc> Table<A> {
             legacy_shares: [0; 2],
             in_use: false,
             schedule_pending: SchedulePending::None,
+            mmu_fault: None,
         });
         status::OK
     }
@@ -5522,6 +5532,11 @@ impl<A: RmAlloc> Table<A> {
                 group.in_use = false;
             }
             group.schedule_pending = SchedulePending::None;
+            if xid_code == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
+                // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
+                // | replayable(bit 7) | fault_type=PDE(0).
+                group.mmu_fault = Some(0x8012_0080);
+            }
         }
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
         let xid = XidNotification {
@@ -6986,6 +7001,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: false,
                 schedule_pending: SchedulePending::None,
+                mmu_fault: None,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -7321,6 +7337,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: false,
             schedule_pending: SchedulePending::None,
+            mmu_fault: None,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -7807,6 +7824,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: true,
                 schedule_pending: SchedulePending::None,
+                mmu_fault: None,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -8056,6 +8074,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: true,
             schedule_pending: SchedulePending::None,
+            mmu_fault: None,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -8445,6 +8464,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: true,
             schedule_pending: SchedulePending::None,
+            mmu_fault: None,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).
@@ -8661,6 +8681,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: true,
                 schedule_pending: SchedulePending::None,
+                mmu_fault: None,
             });
             for (handle, id) in [(0xc56f_0001u32, 7u32), (0xc56f_0002, 8)] {
                 let slot = table.channels.alloc_slot().unwrap();
