@@ -5458,6 +5458,8 @@ unsafe fn read_vbios_facts(
         let mut acpi_boost_caps = None;
         let mut acpi_no_pwr_limit = None;
         let [arch, implementation, _] = facts.arch();
+        // Maxwell and Pascal only: the GV100 governor needs a limit, and it keeps the fallback.
+        let no_pwr_limit_applies = matches!(arch, 0x110 | 0x120 | 0x130);
         // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
         let mut bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
         if perf_spec_without_bios_version {
@@ -5582,14 +5584,6 @@ unsafe fn read_vbios_facts(
                     } else {
                         acpi_pwr
                     };
-                    if acpi_pwr.is_none() {
-                        acpi_cache.clear_failed_page();
-                        acpi_no_pwr_limit =
-                            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_no_pwr_limit(
-                                |addr| acpi_cache.read32_checked(addr, acpi_fetch),
-                            );
-                        acpi_cache.clear_failed_page();
-                    }
                     vbios_pwr = acpi_pwr
                         .or_else(|| nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd));
                     let acpi_ina = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(|addr| {
@@ -5662,9 +5656,9 @@ unsafe fn read_vbios_facts(
                             );
                     }
                     if thermal_policy.is_some() {
-                        // Last on `acpi_cache`: clear any earlier page failure before decoding,
-                        // and clear any policy-page failure afterward so subsequent cache
-                        // users stay isolated.
+                        // After the readers above on `acpi_cache`: clear any earlier page failure
+                        // before decoding, and clear any policy-page failure afterward so
+                        // subsequent cache users stay isolated.
                         acpi_cache.clear_failed_page();
                         if let Some(slot) = thermal_policy.as_deref_mut() {
                             *slot = decode_vbios_thermal_policy(|addr| {
@@ -5672,6 +5666,16 @@ unsafe fn read_vbios_facts(
                             })
                             .or_else(|| decode_vbios_thermal_policy(try_rd));
                         }
+                        acpi_cache.clear_failed_page();
+                    }
+                    if no_pwr_limit_applies && vbios_pwr.is_none() {
+                        // Last and on its own, so it changes neither the page nor the failure
+                        // mark that a reader above sees.
+                        acpi_cache.clear_failed_page();
+                        acpi_no_pwr_limit =
+                            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_no_pwr_limit(
+                                |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                            );
                         acpi_cache.clear_failed_page();
                     }
                 }
@@ -5719,8 +5723,7 @@ unsafe fn read_vbios_facts(
             None
         };
         facts.vbios_pwr_limits_not_tgp = vbios_pwr.is_some_and(|policy| !policy.tgp);
-        // Maxwell and Pascal only: the GV100 governor needs a limit, and it keeps the fallback.
-        facts.vbios_no_pwr_limit = matches!(arch, 0x110 | 0x120 | 0x130)
+        facts.vbios_no_pwr_limit = no_pwr_limit_applies
             && vbios_pwr.is_none()
             && acpi_no_pwr_limit.or_else(|| {
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_no_pwr_limit(try_rd)
@@ -5763,7 +5766,9 @@ fn apply_vbios_power_limits(
 
 /// [`read_vbios_facts`] for the legacy path. The caller holds the node lock: the facts and the
 /// per-GPU power-limit slot change together, because a power control copies the slot's limits
-/// into the facts, without the mark `vbios_pwr_limits_not_tgp`.
+/// into the facts, without the mark `vbios_pwr_limits_not_tgp`. A later step of the activation
+/// that fails does not bring the old limits back: the facts already hold what this board's VBIOS
+/// gave, and the slot must not differ from them.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn read_legacy_vbios_facts(
     pci: *mut core::ffi::c_void,
@@ -15936,9 +15941,11 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
     // A legacy GPU starts again and its VBIOS read fails: such limits leave the facts and the
     // slot together, so no power control can bring them back without the mark.
     let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1170_00a2, 0x139b_10de, 0, 0xa1);
+    // SAFETY: the test GPU has no PCI handle to use, and the facts are the test's own.
     unsafe { read_legacy_vbios_facts(pci, &mut facts, gpu_id, rd, try_rd, None, None) };
     assert!(facts.vbios_pwr_limits_not_tgp && facts.vbios_pwr_limits.is_some());
     assert_eq!(gpu_vbios_power_limits(gpu_id), facts.vbios_pwr_limits);
+    // SAFETY: the test GPU has no PCI handle to use, and the facts are the test's own.
     unsafe { read_legacy_vbios_facts(pci, &mut facts, gpu_id, |_| 0, none, None, None) };
     assert!(!facts.vbios_pwr_limits_not_tgp && facts.vbios_pwr_limits.is_none());
     assert_eq!(gpu_vbios_power_limits(gpu_id), None);
@@ -15962,9 +15969,11 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
     ] {
         let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, device, 0, 0xa1);
         let (_, limits) =
+            // SAFETY: the test GPU has no PCI handle to use, and the facts are the test's own.
             unsafe { read_vbios_facts(pci, &mut facts, rd, try_rd, false, None, None) };
         assert_eq!((limits, facts.vbios_no_pwr_limit), (None, expected));
         assert_eq!(facts.pwr_limits().default_mw, if device == 0x1e30_10de { 260_000 } else { 300_000 });
+        // SAFETY: the test GPU has no PCI handle to use, and the facts are the test's own.
         unsafe { read_vbios_facts(pci, &mut facts, rd, table_fails, false, None, None) };
         assert!(!facts.vbios_no_pwr_limit);
     }
@@ -16241,6 +16250,47 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
     assert_eq!(read(0x1170_00a2, 0x1000), (None, Some(2_700_000)));
     assert_eq!(read(0x1620_00a1, 0), (None, Some(2_700_000)));
     assert_eq!(read(0x1620_00a1, 0x1000), (None, None), "the clock read is the first to fetch it");
+}
+
+/// The power policy table and the voltage rail table are on the second page of the `_ROM` image,
+/// and the first fetch of that page fails. The new "no limit" read fetches it again, but only
+/// after the older readers: the rail table stays unknown, as without the new read.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_no_power_limit_read_changes_no_older_read() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    unsafe extern "C" {
+        fn nv_rs_test_rom_acpi_set_image(image: *const u8, image_len: usize);
+        fn nv_rs_test_rom_acpi_fail_once(offset: u32);
+        fn nv_rs_test_rom_acpi_reset();
+    }
+    let mut rom = [0u8; 0x2000];
+    rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x02");
+    prom_token(&mut rom, 0x10c, b'B', 0, 0, 0x200);
+    prom_token(&mut rom, 0x112, b'P', 2, 0x74, 0x300);
+    rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte));
+    put_u32(&mut rom, 0x200, 0x8600_0000);
+    // A 3.0 policy table with each index 0xff, and a rail table without a rail.
+    put_u32(&mut rom, 0x300 + 0x2c, 0x1100);
+    rom[0x1100..0x1104].copy_from_slice(&[0x30, 0x1e, 14, 1]);
+    (rom[0x110a], rom[0x110d]) = (0xff, 0xff);
+    put_u32(&mut rom, 0x300 + 0x68, 0x1200);
+    rom[0x1200..0x1205].copy_from_slice(&[0x10, 5, 11, 0, 0]);
+    let read = |boot0: u32, fail: u32| {
+        let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, 0x1b80_10de, 0, 0xa1);
+        // SAFETY: no PCI handle is used; the `_ROM` image outlives its use by the reader.
+        unsafe {
+            nv_rs_test_rom_acpi_set_image(rom.as_ptr(), rom.len());
+            nv_rs_test_rom_acpi_fail_once(fail);
+            read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None);
+            nv_rs_test_rom_acpi_reset();
+        }
+        (facts.vbios_no_pwr_limit, facts.vbios_volt3x_built)
+    };
+    for (boot0, no_limit) in [(0x1170_00a2, true), (0x1340_00a1, true), (0x1400_00a1, false)] {
+        assert_eq!(read(boot0, 0), (no_limit, Some(false)), "{boot0:#x}");
+        assert_eq!(read(boot0, 0x1000), (no_limit, None), "{boot0:#x}");
+    }
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
