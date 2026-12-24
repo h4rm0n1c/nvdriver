@@ -5244,15 +5244,17 @@ unsafe fn read_vbios_facts(
                     } else {
                         acpi_sku
                     };
-                    let acpi_caps = nv_rs_core::rmapi::nvml_ctrl::read_prom_boost_caps(
-                        [arch, implementation],
-                        |addr| Some(acpi_cache.read32(addr, acpi_fetch)),
-                    );
-                    acpi_boost_caps = if acpi_cache.take_read_failure() {
-                        None
-                    } else {
-                        acpi_caps
-                    };
+                    if facts.is_pre_gsp() {
+                        // On its own, as the thermal policy below: a page that failed for another
+                        // reader is fetched again here, and one that fails here is fetched again
+                        // for the clocks.
+                        acpi_cache.clear_failed_page();
+                        acpi_boost_caps = nv_rs_core::rmapi::nvml_ctrl::read_prom_boost_caps(
+                            [arch, implementation],
+                            |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                        );
+                        acpi_cache.clear_failed_page();
+                    }
                     let acpi_clocks =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(|addr| {
                             acpi_cache.read32(addr, acpi_fetch)
@@ -15574,6 +15576,48 @@ fn read_vbios_facts_takes_the_auto_boost_flag() {
         assert_eq!(read(boot0, &none, None, false), None, "{boot0:#x}");
     }
     assert_eq!(read(0x1620_00a1, &with, None, false), None);
+}
+
+/// The boost flag and the P0 memory clock are on the second page of the `_ROM` image, and the first
+/// fetch of that page fails. The flag is then unknown, but the clock is still read. A GPU that uses
+/// GSP-RM does not read the flag, so nothing fetches that page before its clock read.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    unsafe extern "C" {
+        fn nv_rs_test_rom_acpi_set_image(image: *const u8, image_len: usize);
+        fn nv_rs_test_rom_acpi_fail_once(offset: u32);
+        fn nv_rs_test_rom_acpi_reset();
+    }
+    let mut rom = [0u8; 0x2000];
+    rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x03");
+    prom_token(&mut rom, 0x10c, b'B', 0, 0, 0x200);
+    // The flag byte 0x45 is at 0x1000; the bytes that the other readers use are before it.
+    prom_token(&mut rom, 0x112, b'i', 2, 0x46, 0xfbb);
+    prom_token(&mut rom, 0x118, b'P', 2, 4, 0x300);
+    rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte));
+    put_u32(&mut rom, 0x200, 0x8200_0000);
+    rom[0x1000] = 0x10;
+    // P-state table 4.0 with one entry: P0, memory clock (domain 3) 2700 MHz.
+    put_u32(&mut rom, 0x300, 0x1100);
+    rom[0x1100..0x1107].copy_from_slice(&[0x40, 6, 1, 2, 4, 1, 0x0f]);
+    rom[0x110d..0x110f].copy_from_slice(&2700u16.to_le_bytes());
+    let read = |boot0: u32, fail: u32| {
+        let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, 0x1380_10de, 0, 0xa1);
+        // SAFETY: no PCI handle is used; the `_ROM` image outlives its use by the reader.
+        unsafe {
+            nv_rs_test_rom_acpi_set_image(rom.as_ptr(), rom.len());
+            nv_rs_test_rom_acpi_fail_once(fail);
+            read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None);
+            nv_rs_test_rom_acpi_reset();
+        }
+        (facts.vbios_boost_caps, facts.vbios_clocks.map(|clocks| clocks.p0_mclk_khz))
+    };
+    assert_eq!(read(0x1170_00a2, 0), (Some(0x0100_0001), Some(2_700_000)));
+    assert_eq!(read(0x1170_00a2, 0x1000), (None, Some(2_700_000)));
+    assert_eq!(read(0x1620_00a1, 0), (None, Some(2_700_000)));
+    assert_eq!(read(0x1620_00a1, 0x1000), (None, None), "the clock read is the first to fetch it");
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]

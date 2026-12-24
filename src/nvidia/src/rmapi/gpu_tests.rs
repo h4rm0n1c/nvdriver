@@ -17156,9 +17156,29 @@ fn boost_caps_come_from_the_vbios() {
             assert_eq!(read(chip, &rom, Some(addr)), None, "{name} {addr:#x}");
         }
     }
+    // A second 'i' token with its own data. The replies are those of stock `_nv037435rm`, `_nv000268rm`
+    // and `_nv000208rm`, run offline on a GTX 750 Ti image with this token added [E]: the last token of
+    // version 0 to 2 counts, and one without byte 0x45 clears the flags.
+    for (first, version, size, flags, expected) in [
+        (0x10, 2, 0x46, 0x00, 0),
+        (0x00, 2, 0x46, 0x10, AUTO),
+        (0x10, 2, 0x45, 0x10, 0),
+        (0x10, 1, 0x46, 0x10, 0),
+        (0x10, 0, 0x46, 0x10, 0),
+        (0x10, 3, 0x46, 0x00, AUTO),
+        (0x00, 3, 0x46, 0x10, 0),
+    ] {
+        let mut rom = image(0x010f_3015, b"20100050", first);
+        rom[0x10a] = 2;
+        rom[0x112..0x118].copy_from_slice(&[b'i', version, size, 0, 0x00, 0x03]);
+        rom.copy_within(0x200..0x245, 0x300);
+        rom[0x345] = flags;
+        let name = (first, version, size, flags);
+        assert_eq!(read(0x117, &rom, None), Some(expected), "{name:x?}");
+    }
     let mut rom = image(0x0144_c7c2, b"G6100200", 0x12);
-    rom[0x10e] = 0x45;
-    assert_eq!(read(0x132, &rom, None), None, "no byte 0x45");
+    rom[0x110..0x112].fill(0);
+    assert_eq!(read(0x132, &rom, None), None, "no data");
     assert_eq!(read(0x132, &[0xff; 0x1000], None), None, "no VBIOS");
 
     let mut gtx = Gp100Subdevice::with_chip(0x1360_00a1, 0x1c03_10de);
