@@ -105,6 +105,8 @@ pub(super) fn gp100_inforom_seed_function(
 }
 
 /// Copies every semantic field without copying the padded aggregate as bytes.
+/// A struct copy or a plain loop can become a `memcpy` call, which the kernel build cannot link;
+/// `black_box` keeps each store a scalar one.
 /// The exhaustive pattern fails to compile if `Gp100InfoRom` gains a field.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
