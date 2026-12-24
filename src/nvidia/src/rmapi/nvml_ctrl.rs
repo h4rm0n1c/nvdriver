@@ -574,8 +574,8 @@ fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Optio
     (ptr < PROM_BYTES).then_some(ptr)
 }
 
-/// Clock (kHz) of virtual P-state `0x400` from the VBIOS Virtual P-state Table **1.0**
-/// (`0x10`), which Maxwell ships instead of the 2.0 table. Table 1.0 has its own header
+/// Clocks (kHz) of virtual P-states `0x200` and `0x400` from the VBIOS Virtual P-state Table
+/// **1.0** (`0x10`), which Maxwell ships instead of the 2.0 table. Table 1.0 has its own header
 /// and entries, so it cannot share the 2.0 decoder in the caller. Static REA of NVIDIA
 /// 580.178.04 (`reports/vpstate10-rea/byte16-to-0x400.md`) shows `_nv000272rm` routes header
 /// byte 16 through `_nv013015rm` into internal slot `0x12`; `_nv058431rm` reads slot `0x12`
@@ -585,6 +585,12 @@ fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Optio
 /// values only. The analysis does not establish the clock-domain name: 850M's static
 /// 1,803,000 kHz result remains a GPC2CLK hypothesis, not a hardware measurement. This function
 /// returns the table value; downstream CUDA-facing scaling is separate.
+///
+/// Header byte 15 names the row of `0x200`, the rated clock: on a GTX 750 Ti (bytes 15/16/17 =
+/// 02 00 01, rows 0-2 = 2169, 2039, 2039 MHz) stock answers `0x2080a026` with 2039000 kHz for
+/// `0x200` and `0x800` and 2169000 kHz for `0x400` [E], and prints Applications Clocks 1019 MHz
+/// [O]. Byte 17 (`0x800`) is not read (stock divergence SD-157): in the 179 GM107 and GM108
+/// images looked at, it names a row with the same clock as byte 15.
 ///
 /// Header size: Maxwell ships `0x17` (older builds) and `0x18` (GM200 `84.00.45`/`84.00.4B`,
 /// GM204 `84.04.88`, GM206 `84.06.3D` and later). [O] In 11 of 260 GM20x images (maintainer
@@ -599,20 +605,23 @@ fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Optio
 /// 2582 MHz, i.e. 1,291,000 kHz, the value stock reports.
 ///
 /// Returns `None` for any other version or header size, on a header that is not the 1.0
-/// layout, when the selected entry's P-state byte is not in `0x01..=0x0f`, the declared table
-/// falls outside the PROM, or its clock is outside the GPU range.
+/// layout, or when the declared table falls outside the PROM. One clock is `None` when the
+/// header names no row for it, the row's P-state byte is not in `0x01..=0x0f`, or its clock is
+/// outside the GPU range.
 #[inline(never)]
-fn prom_vpstate_v10_boost_khz(
+fn prom_vpstate_v10_clocks(
     rd32: &mut impl FnMut(u64) -> u32,
     vpstate_raw: u32,
     image0_end: u32,
     expansion_delta: u32,
-) -> Option<u32> {
+) -> Option<VpstateV10Clocks> {
     /// Declared header sizes this decoder accepts; rows start at `table + size`.
     const HEADER_SIZES: [u32; 2] = [0x17, 0x18];
     /// Shortest accepted header: every byte this decoder reads lies inside it.
     const MIN_HEADER_BYTES: u32 = 0x17;
-    /// Header byte holding the zero-based Table 1.0 row index for slot `0x12` (`0x400`).
+    /// Header bytes holding the zero-based Table 1.0 row indexes of `0x200` and of `0x400`
+    /// (slot `0x12`).
+    const RATED_ROW_BYTE: u32 = 15;
     const BOOST_ROW_BYTE: u32 = 16;
     const ENTRY_STRIDE: u32 = 7;
 
@@ -627,12 +636,10 @@ fn prom_vpstate_v10_boost_khz(
         return None;
     }
     let entry_count = u32::from(prom_u8(rd32, vptr + 5));
-    let boost_row = u32::from(prom_u8(rd32, vptr + BOOST_ROW_BYTE));
     if u32::from(prom_u8(rd32, vptr + 2)) != 5
         || u32::from(prom_u8(rd32, vptr + 3)) != 2
         || u32::from(prom_u8(rd32, vptr + 4)) != 1
         || entry_count == 0
-        || boost_row >= entry_count
     {
         return None;
     }
@@ -641,13 +648,25 @@ fn prom_vpstate_v10_boost_khz(
     if table_end > PROM_BYTES {
         return None;
     }
-    let entry = entries.checked_add(boost_row.checked_mul(ENTRY_STRIDE)?)?;
-    let pstate = prom_u8(rd32, entry);
-    if !(1..=0x0f).contains(&pstate) {
-        return None;
-    }
-    let khz = (u32::from(prom_u16(rd32, entry + 5)) & 0x3fff).saturating_mul(500);
-    (100_000..=3_500_000).contains(&khz).then_some(khz)
+    // The whole table lies inside the PROM, so no sum below can overflow.
+    let mut clock_khz = |row_byte: u32| {
+        let row = u32::from(prom_u8(rd32, vptr + row_byte));
+        if row >= entry_count {
+            return None;
+        }
+        let entry = entries + row * ENTRY_STRIDE;
+        let pstate = prom_u8(rd32, entry);
+        if !(1..=0x0f).contains(&pstate) {
+            return None;
+        }
+        let khz = (u32::from(prom_u16(rd32, entry + 5)) & 0x3fff).saturating_mul(500);
+        VBIOS_GPC_KHZ_RANGE.contains(&khz).then_some(khz)
+    };
+    let clocks = VpstateV10Clocks {
+        rated_khz: clock_khz(RATED_ROW_BYTE),
+        boost_khz: clock_khz(BOOST_ROW_BYTE),
+    };
+    (clocks.rated_khz.is_some() || clocks.boost_khz.is_some()).then_some(clocks)
 }
 
 /// P0 memory clock (kHz) from the VBIOS P-state Table **4.0** (`0x40`, Maxwell). The header is
@@ -916,7 +935,7 @@ fn vpstate_v20_has_distinct_cuda_max(
 /// Reads optional `BIT 'P'` v2 `+0x98` Factory OC v1.0 overrides for P-state 5.0 boards.
 ///
 /// Kept separate from [`read_prom_vbios_p0_clocks`] (matching
-/// [`read_prom_vbios_vpstate_v10_boost_khz`]) so callers reading through a fallible ACPI
+/// [`read_prom_vbios_vpstate_v10_clocks`]) so callers reading through a fallible ACPI
 /// `_ROM` cache never let an unreadable optional Factory OC pointer/page discard valid
 /// baseline P0 clocks, Maxwell VPSTATE 1.0 ratings, or ECC capability reads.
 #[inline(never)]
@@ -1108,7 +1127,7 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
 
     // Maxwell (P-state Table 4.0): only the P0 memory clock is taken. The graphics clocks of
     // this table are not decoded here, and the Virtual P-state 1.0 table has its own entry
-    // point (`read_prom_vbios_vpstate_v10_boost_khz`), so a failed read for it cannot discard
+    // point (`read_prom_vbios_vpstate_v10_clocks`), so a failed read for it cannot discard
     // this result.
     if let Some(p0_mclk_khz) =
         prom_pstate40_p0_mclk_khz(&mut rd32, perf_table_raw, image0_end, expansion_delta)
@@ -5222,12 +5241,24 @@ pub fn gsp_pmgr_legacy_policy_remap_candidates(
     out
 }
 
-/// Clock (kHz) of virtual P-state `0x400` on a Maxwell VBIOS, which ships Virtual P-state
-/// Table 1.0 (`0x10`) that `read_prom_vbios_p0_clocks` never reads. A caller with a fallible
+/// Graphics clocks (kHz) of a Maxwell Virtual P-state Table 1.0 (`0x10`). `None`: the header
+/// names no usable row for that virtual P-state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VpstateV10Clocks {
+    /// Virtual P-state `0x200`, the rated clock (header byte 15): the applications clock.
+    pub rated_khz: Option<u32>,
+    /// Virtual P-state `0x400` (header byte 16).
+    pub boost_khz: Option<u32>,
+}
+
+/// Clocks of virtual P-states `0x200` and `0x400` on a Maxwell VBIOS, which ships Virtual
+/// P-state Table 1.0 (`0x10`) that `read_prom_vbios_p0_clocks` never reads. A caller with a fallible
 /// page source runs this separately: a failed fetch here must not discard the other clocks.
 /// A P-state 5.0 board returns `None` whatever its table says.
 #[inline(never)]
-pub fn read_prom_vbios_vpstate_v10_boost_khz(mut rd32: impl FnMut(u64) -> u32) -> Option<u32> {
+pub fn read_prom_vbios_vpstate_v10_clocks(
+    mut rd32: impl FnMut(u64) -> u32,
+) -> Option<VpstateV10Clocks> {
     let tables = prom_perf_tables(&mut rd32, 4)?;
     let pstate50 = adjust_prom_ptr(
         tables.perf_table_raw,
@@ -5238,7 +5269,7 @@ pub fn read_prom_vbios_vpstate_v10_boost_khz(mut rd32: impl FnMut(u64) -> u32) -
     if pstate50 {
         return None;
     }
-    prom_vpstate_v10_boost_khz(
+    prom_vpstate_v10_clocks(
         &mut rd32,
         tables.vpstate_raw,
         tables.image0_end,
@@ -5246,12 +5277,13 @@ pub fn read_prom_vbios_vpstate_v10_boost_khz(mut rd32: impl FnMut(u64) -> u32) -
     )
 }
 
-/// Puts a Virtual P-state 1.0 boost clock into the record; without one the record is unchanged.
-pub fn with_vpstate_v10_boost(
+/// Puts the Virtual P-state 1.0 clocks into the record; a clock that the table does not give
+/// leaves its field unchanged.
+pub fn with_vpstate_v10_clocks(
     clocks: Option<VbiosP0Clocks>,
-    boost_gpc_khz: Option<u32>,
+    vpstate: Option<VpstateV10Clocks>,
 ) -> Option<VbiosP0Clocks> {
-    let Some(boost_gpc_khz) = boost_gpc_khz else {
+    let Some(vpstate) = vpstate else {
         return clocks;
     };
     let mut merged = clocks.unwrap_or(VbiosP0Clocks {
@@ -5261,7 +5293,12 @@ pub fn with_vpstate_v10_boost(
         p0_gpc_max_khz: 0,
         p0_mclk_khz: 0,
     });
-    merged.boost_gpc_khz = boost_gpc_khz;
+    if let Some(rated_khz) = vpstate.rated_khz {
+        merged.base_gpc_khz = rated_khz;
+    }
+    if let Some(boost_khz) = vpstate.boost_khz {
+        merged.boost_gpc_khz = boost_khz;
+    }
     Some(merged)
 }
 
@@ -5269,7 +5306,7 @@ pub fn with_vpstate_v10_boost(
 pub fn read_prom_vbios_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP0Clocks> {
     let clocks = read_prom_vbios_p0_clocks(&mut rd32);
     let clocks = with_factory_oc(clocks, read_prom_vbios_factory_oc(&mut rd32));
-    with_vpstate_v10_boost(clocks, read_prom_vbios_vpstate_v10_boost_khz(&mut rd32))
+    with_vpstate_v10_clocks(clocks, read_prom_vbios_vpstate_v10_clocks(&mut rd32))
 }
 
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
@@ -7724,7 +7761,7 @@ mod tests {
             Some(900_000)
         );
         assert_eq!(
-            read_prom_vbios_vpstate_v10_boost_khz(&mut rd),
+            read_prom_vbios_vpstate_v10_clocks(&mut rd).and_then(|c| c.boost_khz),
             Some(901_500)
         );
         assert_eq!(read_prom_vbios_factory_oc(&mut rd), None);
@@ -7900,8 +7937,54 @@ mod tests {
         );
     }
 
-    /// Maxwell's Virtual P-state Table 1.0 supplies the 0x400 boost clock on its own; the other
-    /// three fields stay 0 (not provided) for the caller's architecture defaults.
+    /// A GTX 750 Ti (VBIOS 82.07.32.00.50; header bytes 15/16/17 = 02 00 01) gives the rated
+    /// clock next to the boost clock, and NVML's virtual P-state replies carry it in the entry of
+    /// "Applications Clocks". Expected values from stock: `0x2080a026` 2039000 kHz for `0x200` and
+    /// 2169000 kHz for `0x400`, both twice the GPC clock; printed Applications Clocks 1019 MHz.
+    #[test]
+    fn maxwell_vpstate_v10_rated_clock_is_the_applications_clock() {
+        let mut header = VPSTATE_V10_HEADER;
+        (header[15], header[17]) = (2, 1);
+        let rows = [
+            [0x0f, 0x00, 0x00, 0x00, 0x00, 0x79, 0x08],
+            [0x0f, 0x00, 0x00, 0x00, 0x00, 0xf7, 0x07],
+            [0x0f, 0x00, 0x00, 0x00, 0x00, 0xf7, 0x07],
+        ];
+        let prom = prom_with_vpstate_v10(&header, &rows);
+        let clocks = read_prom_vbios_clocks(prom_reader(&prom));
+        assert_eq!(
+            clocks.map(|c| (c.base_gpc_khz, c.boost_gpc_khz)),
+            Some((2_039_000 / 2, 2_169_000 / 2))
+        );
+        let mhz = |p: &[u8], at: usize| u16::from_le_bytes([p[at], p[at + 1]]);
+        let mut info = [0u8; 67396];
+        assert_eq!(
+            perf_vpstates_info_with_clocks(clocks, &mut info),
+            status::OK
+        );
+        assert_eq!((mhz(&info, 0x52), mhz(&info, 0x15a)), (1019, 1084));
+        let mut control = [0u8; 34720];
+        assert_eq!(
+            perf_vpstates_control_with_clocks(clocks, &mut control),
+            status::OK
+        );
+        assert_eq!((mhz(&control, 0x2e), mhz(&control, 0xb6)), (1019, 1084));
+
+        // Each clock stands on its own: a header without one of the rows keeps the other clock.
+        for (byte, want) in [(15, (0, 1_084_500)), (16, (1_019_500, 0))] {
+            let mut one = header;
+            one[byte] = 0xff;
+            let prom = prom_with_vpstate_v10(&one, &rows);
+            assert_eq!(
+                read_prom_vbios_clocks(prom_reader(&prom))
+                    .map(|c| (c.base_gpc_khz, c.boost_gpc_khz)),
+                Some(want)
+            );
+        }
+    }
+
+    /// Maxwell's Virtual P-state Table 1.0 supplies the 0x200 and 0x400 clocks on its own; the
+    /// other fields stay 0 (not provided) for the caller's architecture defaults.
     #[test]
     fn read_prom_vbios_p0_clocks_reads_maxwell_vpstate_v10_boost() {
         let prom = prom_with_vpstate_v10(
@@ -7914,7 +7997,7 @@ mod tests {
         assert_eq!(
             read_prom_vbios_clocks(prom_reader(&prom)),
             Some(VbiosP0Clocks {
-                base_gpc_khz: 0,
+                base_gpc_khz: 901_500,
                 boost_gpc_khz: 901_500,
                 cuda_max_gpc_khz: 0,
                 p0_gpc_max_khz: 0,
@@ -7990,9 +8073,9 @@ mod tests {
     /// the table unusable.
     #[test]
     fn read_prom_vbios_p0_clocks_rejects_unusable_maxwell_vpstate_v10() {
-        // Byte 16 = 0xff (no key for 0x400).
+        // Bytes 15 and 16 = 0xff (no key for 0x200 and 0x400).
         let mut no_index = VPSTATE_V10_HEADER;
-        no_index[16] = 0xff;
+        no_index[15..17].fill(0xff);
         let prom = prom_with_vpstate_v10(&no_index, &[[0x0f, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x07]]);
         assert_eq!(read_prom_vbios_clocks(prom_reader(&prom)), None);
 
@@ -8014,7 +8097,7 @@ mod tests {
         // A key outside the available row count is also rejected.
         let mut out_of_range = VPSTATE_V10_HEADER;
         out_of_range[5] = 1;
-        out_of_range[16] = 5;
+        out_of_range[15..17].fill(5);
         let prom =
             prom_with_vpstate_v10(&out_of_range, &[[0x0f, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x07]]);
         assert_eq!(read_prom_vbios_clocks(prom_reader(&prom)), None);

@@ -1781,6 +1781,22 @@ a new entry starts at SD-26.
 - **nvdriver**: `BitDirHeader::find_token` requires the whole declared span to fit. This treats an incomplete declaration as malformed even when the requested slot fits. **Stock's likely reason**: The format reader only needs the bytes it decodes. **Suspect it when**: A usable prefix of a truncated BIT token is skipped. **Code**: `src/nvidia/src/gpu/rom_bit.rs` (`BitDirHeader::find_token`). **Status**: Open.
 - **GV100 thermal selection**: Applies SD-86 and SD-87 to the last matching P v2 entry. Stock updates the thermal fields only after unpack succeeds and retains earlier fields after a failed unpack. A later token read can replace the directory status. The thermal view rejects an inadmissible final P v2 payload so it cannot expose pointers from an earlier entry. Other checked BIT consumers retain their existing search for a usable entry.
 
+### SD-157: the clock tables of Maxwell are answered in the form of newer boards
+- **Stock:** on a GTX 750 Ti `0x2080a0a7` gives version `0x20`. NVML then takes the maximum clocks from `0x2080a06b`
+  and the applications clocks from `0x2080a026`, with GPC2CLK and SYS2CLK as the domains of `0x20809064`. It shows Max
+  Clocks 1293 (graphics) and 1164 (video), and Max Customer Boost N/A. `0x2080a026` reads one VBIOS row for each of
+  the virtual P-states `0x200`, `0x400` and `0x800`.
+- **nvdriver:** version `0x30`, so NVML uses `0x2080a0a8`, `0x2080a0a4` and `0x2080a0a6`. The rated and the boost clock
+  come from the VBIOS. Max Clocks and Max Customer Boost show the boost clock, and the maximum video clock is a
+  constant (1372 MHz). `0x800` gives the clock of `0x200`: the same on all GM107 and GM108 images looked at, different
+  on 5 of 289 GM20x images.
+- **Why:** the controls depend on each other. They must change together.
+- **Stock's likely reason:** guess: the P-state table of these boards (4.0) has no clock ranges.
+- **Suspect it when:** `nvidia-smi -q` shows other Max Clocks or a Max Customer Boost on a Maxwell board.
+- **Code:** `prom_vpstate_v10_clocks` and `perf_pstates_info` in `src/nvidia/src/rmapi/nvml_ctrl.rs`,
+  `CMD_PERF_GET_VIRTUAL_PSTATE_INFO` in `src/nvidia/src/rmapi/gpu.rs`.
+- **Status:** open.
+
 ### SD-137: the boost query `0x2080a084` reports auto boost when no VBIOS data was read
 - **Stock:** `_nv058403rm` returns what the start of the GPU took from the VBIOS (`_nv000268rm`, `_nv000208rm`, and a
   board list on GM107 and GP102). A client's own setting can change byte 2, and the registry key
