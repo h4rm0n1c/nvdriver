@@ -107,7 +107,11 @@ fn link_counters(
     };
     let mut lanes = 0u64;
     if mask & (0xff << LANE_CRC) != 0 {
+        // The lane order is a setting, not a count: a fault word is refused, also if the link state is good.
         let config = read(RX_CONFIG)?;
+        if is_pri_fault_word(config) {
+            return Err(status::NOT_SUPPORTED);
+        }
         lanes = u64::from(read(LANE_CRC_COUNT)?) | u64::from(read(LANE_CRC_COUNT + 4)?) << 32;
         // `_nv037860rm`: bit 24 tells if the lanes are reversed if bit 29 is set, else bit 8.
         let reversed = if config & 1 << 29 != 0 { 24 } else { 8 };
@@ -153,13 +157,13 @@ mod tests {
         })
     }
 
-    /// The status for the link masks at `+0` and `+0x10` and the counter mask at `+0x18` and `+0x20`, and the words of
-    /// the reply that changed. Link 5 is not active.
+    /// The status for the link masks at `+0` and `+0x10` and the counter mask at `+0x18` and `+0x20`, and each 8 bytes
+    /// of the block that changed. Link 5 is not active.
     fn ask(
         links: (u32, u64),
         mask: (u64, u64),
         read: impl Fn(u32) -> Option<u32>,
-    ) -> (u32, Vec<(usize, u32)>) {
+    ) -> (u32, Vec<(usize, u64)>) {
         let mut params = std::vec![0xa5u8; COUNTERS_PARAMS];
         crate::le::idx::put_u32(&mut params, 0, links.0);
         for (at, word) in [(0x10, links.1), (0x18, mask.0), (0x20, mask.1)] {
@@ -168,28 +172,24 @@ mod tests {
         let sent = params.clone();
         let read = |register| read(register).ok_or(status::INVALID_STATE);
         let status = counters_gv100(|link| link != 5, read, &mut params);
-        let word = |at: usize| (at, crate::le::idx::u32(&params, at));
         let changed = (0..COUNTERS_PARAMS)
             .step_by(8)
             .filter(|&at| params[at..at + 8] != sent[at..at + 8]);
-        let changed = changed.map(|at| [word(at), word(at + 4)]);
-        (
-            status.0,
-            changed.map(|[low, high]| (low.0, low.1 | high.1)).collect(),
-        )
+        let changed = changed.map(|at| (at, crate::le::idx::u64(&params, at)));
+        (status.0, changed.collect())
     }
 
     /// Requests and replies of stock 580.178.04, whose `0x20803050` was run offline for GV100.
     #[test]
     fn the_link_counters_are_the_ones_of_the_stock_control() {
         // the counters from `at`: the lanes, then recovery, replay, bit 19 and CRC flit
-        let reply = |at: usize, lanes: [u32; 8]| -> Vec<(usize, u32)> {
+        let reply = |at: usize, lanes: [u64; 8]| -> Vec<(usize, u64)> {
             let others = [(8, 0x2a5), (9, 0x4321), (11, 0), (12, 0x5678)];
             let counters = (0..).zip(lanes).chain(others);
             counters.map(|(n, value)| (at + 16 * n, value)).collect()
         };
-        const LANES: [u32; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-        const REVERSED: [u32; 8] = [0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
+        const LANES: [u64; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        const REVERSED: [u64; 8] = [0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
         let link0 = reply(0xb0, LANES);
         assert_eq!(ask((0, 1), (ALL, 0), stock), (0, link0.clone()));
         let both = [link0, reply(0x5f0, LANES)].concat();
@@ -245,6 +245,19 @@ mod tests {
             let read = |r| Some(state.iter().find(|s| s.0 == r).map_or(0, |s| s.1));
             let expected = std::vec![(0xb0, lanes[0]), (0xe0, lanes[1])];
             assert_eq!(ask((0, 1), (0x900, 0), read), (0, expected));
+            // the lane order is not a count, and only the lanes need it
+            let read = |r| {
+                if r == 0xa1_3000 {
+                    Some(word)
+                } else {
+                    stock(r).or(Some(0x890a_0003))
+                }
+            };
+            for mask in [ALL, 0x100, 0x8000] {
+                assert_eq!(ask((0, 1), (mask, 0), read), (0x56, Vec::new()));
+            }
+            let flits = std::vec![(0x170, 0x5678)];
+            assert_eq!(ask((0, 1), (1 << 20, 0), read), (0, flits));
         }
     }
 }

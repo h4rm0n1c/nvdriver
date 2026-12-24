@@ -921,7 +921,8 @@ a new entry starts at SD-26.
   becomes a count.
 - **nvdriver:** `counters_gv100` answers `NOT_SUPPORTED` for a link that nvdriver has not brought up. A PRI fault word
   (`0xbadXXXXX` or all ones) also gives `NOT_SUPPORTED` if the link state register of that link gives one too; if not,
-  the word is taken as a count. Nothing is written with an error.
+  the word is taken as a count. A fault word for the lane order (`0x3000`), which is not a count, always gives
+  `NOT_SUPPORTED`. Nothing is written with an error.
 - **Why:** a count that was not read must not look like a count. NVML asks only for links that `0x20803002` gives as
   active.
 - **Stock's likely reason:** guess: it starts all links itself, and its register access reports a fault in the log only.
