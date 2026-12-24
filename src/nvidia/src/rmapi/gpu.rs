@@ -3487,7 +3487,7 @@ impl GpuFacts {
 
     /// Whether an activation reads the list of retired pages from the flash file system: Pascal and
     /// GV100 (whose own activation path always does). Stock's reader `_nv037253rm` has no chip test
-    /// (stock divergence SD-127).
+    /// (stock divergence SD-128).
     pub fn has_flash_page_list(&self) -> bool {
         self.arch()[0] == 0x130 || self.is_gv100()
     }

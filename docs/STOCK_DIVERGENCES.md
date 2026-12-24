@@ -1574,7 +1574,7 @@ a new entry starts at SD-26.
   `OBD`, `OEM`, `ROM` on the boards seen) the first of the two in flash is read, good or not. The same goes for current
   blocks at different offsets that overlap, in every object: `_nv013754rm` (`76ec48` to `76ec64`) takes the first one
   in flash that covers the wanted byte, whatever the sequence bytes say, and a bad checksum there is the answer 0x25.
-- **nvdriver:** on the Tesla P100 PCIe 16 GB and GV100, and for `PBL` on every Pascal board (SD-127), it scans the
+- **nvdriver:** on the Tesla P100 PCIe 16 GB and GV100, and for `PBL` on every Pascal board (SD-128), it scans the
   PROM window for the `JFFS` block and writes no register. A missing and a damaged `IMG` both answer `NOT_SUPPORTED`,
   and so does an empty version string; the 16th version byte is always 0. The bytes of `0x2080013f` past `board699PartNumber`, which stock leaves alone, are zeroed.
   It compares two current blocks for the same part in every object, whatever state bit 2 says. Of overlapping blocks at
@@ -1636,7 +1636,7 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`, `nv_rs_rmapi_gpu_add`).
 - **Status:** open.
 
-### SD-127: a GeForce with a list of retired pages would keep them out of use
+### SD-128: a GeForce with a list of retired pages would keep them out of use
 - **Stock:** `_nv043894rm` asks for the list when it builds the heap only on a Tesla and on some Quadro boards
   (`_nv030208rm`, GPU slot `0x3b8`). The query `0x20801322` has no such test, and no test of the chip (`_nv037253rm`).
 - **nvdriver:** the page allocator gets the list of every Pascal board and of GV100. It keeps back what the query reports.
