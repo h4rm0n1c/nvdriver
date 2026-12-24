@@ -8712,7 +8712,7 @@ fn a_delayed_channel_is_checked_for_the_runlist_that_it_gets() {
 }
 
 /// An ordinary channel that joined an emptied group runs on the group's old runlist. A delayed
-/// member starts on that one too, or not at all: a group runs on one runlist.
+/// member starts on that one too, and can't be bound to another: a group runs on one runlist.
 #[test]
 fn a_delayed_channel_starts_on_the_runlist_of_the_running_members() {
     for other_engine in [false, true] {
@@ -8726,18 +8726,12 @@ fn a_delayed_channel_starts_on_the_runlist_of_the_running_members() {
         if other_engine {
             let engine = channel::ENGINE_GR0.to_le_bytes();
             let bound = world.control(CH2, channel::CMD_CHANNEL_BIND, &engine);
-            assert_eq!(bound.0, 0);
+            assert_eq!(bound.0, status::INVALID_STATE.0);
         }
         world.engine.take();
-        let result = channel_schedule(&mut world, CH2, [1, 0, 0]);
-        if other_engine {
-            assert_eq!(result, status::INVALID_STATE.0);
-            assert!(steps(&mut world).is_empty());
-        } else {
-            assert_eq!(result, 0);
-            assert_eq!(steps(&mut world), start_of(&world, CH2));
-            assert_eq!(record(&world, CH1).runlist, record(&world, CH2).runlist);
-        }
+        assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+        assert_eq!(steps(&mut world), start_of(&world, CH2));
+        assert_eq!(record(&world, CH1).runlist, record(&world, CH2).runlist);
     }
 }
 
