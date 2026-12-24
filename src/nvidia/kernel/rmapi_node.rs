@@ -5150,7 +5150,8 @@ unsafe fn flush_gpu_cache(node: *mut Node, gpu_id: u32) {
 }
 
 /// Reads VBIOS PROM facts into `facts`: BIOS version, P0 clocks, perf test spec, ECC gate,
-/// factory OC, voltage/PWM table, `PWR_POLICY` limits, INA3221 configuration and chip SKU.
+/// factory OC, voltage/PWM table, `PWR_POLICY` limits, INA3221 configuration, chip SKU and the
+/// auto boost flag.
 /// Reads the chip's PROM first, then the ACPI `_ROM` fallback, and returns the BIOS version
 /// tuple for `publish_bios_version` plus the `PWR_POLICY` limits for
 /// [`apply_vbios_power_limits`]. The read does not change `facts.vbios_pwr_limits`, the
@@ -5189,6 +5190,8 @@ unsafe fn read_vbios_facts(
         // Chip SKU carried by the ACPI `_ROM` image, read in the fallback block below;
         // the final read imports it and keeps the BAR0 value only when `_ROM` had none.
         let mut acpi_chip_sku: Option<[u8; 4]> = None;
+        let mut acpi_boost_caps = None;
+        let [arch, implementation, _] = facts.arch();
         // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
         let mut bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
         if perf_spec_without_bios_version {
@@ -5240,6 +5243,15 @@ unsafe fn read_vbios_facts(
                         None
                     } else {
                         acpi_sku
+                    };
+                    let acpi_caps = nv_rs_core::rmapi::nvml_ctrl::read_prom_boost_caps(
+                        [arch, implementation],
+                        |addr| Some(acpi_cache.read32(addr, acpi_fetch)),
+                    );
+                    acpi_boost_caps = if acpi_cache.take_read_failure() {
+                        None
+                    } else {
+                        acpi_caps
                     };
                     let acpi_clocks =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(|addr| {
@@ -5421,6 +5433,15 @@ unsafe fn read_vbios_facts(
         facts.vbios_chip_sku = acpi_chip_sku
             .or_else(|| nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd))
             .unwrap_or([0; 4]);
+        // Likewise on every activation, from `_ROM` first. GSP-RM answers `0x2080a084` for the
+        // later GPUs.
+        facts.vbios_boost_caps = if facts.is_pre_gsp() {
+            acpi_boost_caps.or_else(|| {
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_boost_caps([arch, implementation], try_rd)
+            })
+        } else {
+            None
+        };
         (bios, vbios_pwr_limits)
     }
 }
@@ -15502,6 +15523,57 @@ fn read_vbios_facts_imports_chip_sku_from_acpi_rom_fallback() {
         facts.vbios_chip_sku, *b"1E3\0",
         "a chip SKU readable only from the ACPI `_ROM` image must be imported"
     );
+}
+
+/// The auto boost flag of `0x2080a084` comes from the ACPI `_ROM` image when that one gave the
+/// version, else from the PROM window. A read that fails replaces the value of an earlier
+/// activation, and a GPU that uses GSP-RM gets none.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_takes_the_auto_boost_flag() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    unsafe extern "C" {
+        fn nv_rs_test_rom_acpi_image_set(img: *const u8);
+    }
+    const AUTO: Option<u32> = Some(0x0100_0001);
+    // A version token and BIT 'i' data with the flag byte.
+    let image = |flags: u8| {
+        let mut rom = [0u8; 0x1000];
+        rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x02");
+        prom_token(&mut rom, 0x10c, b'B', 0, 0, 0x200);
+        prom_token(&mut rom, 0x112, b'i', 2, 0x46, 0x500);
+        rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte));
+        put_u32(&mut rom, 0x200, 0x8600_0000);
+        rom[0x545] = flags;
+        rom
+    };
+    let (with, without, none) = (image(0x12), image(0x02), [0u8; 0x1000]);
+    let read = |boot0: u32, prom: &[u8], acpi: Option<&[u8; 0x1000]>, fails: bool| {
+        let try_rd = |addr: u64| {
+            let at = addr.checked_sub(0x30_0000)? as usize;
+            let word = prom.get(at..at + 4)?;
+            (!fails || at != 0x544).then(|| u32::from_le_bytes(word.try_into().unwrap()))
+        };
+        let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, 0x1b38_10de, 0, 0xa1);
+        facts.vbios_boost_caps = Some(0x5555);
+        // SAFETY: no PCI handle is used; the `_ROM` image outlives its use by the reader.
+        unsafe {
+            nv_rs_test_rom_acpi_image_set(acpi.map_or(ptr::null(), |rom| rom.as_ptr()));
+            let rd = |addr| try_rd(addr).unwrap_or(0);
+            read_vbios_facts(ptr::null_mut(), &mut facts, rd, try_rd, false, None, None);
+            nv_rs_test_rom_acpi_image_set(ptr::null());
+        }
+        facts.vbios_boost_caps
+    };
+    for boot0 in [0x1170_00a1, 0x1320_00a1, 0x1400_00a1] {
+        assert_eq!(read(boot0, &with, None, false), AUTO, "{boot0:#x}");
+        assert_eq!(read(boot0, &without, None, false), Some(0), "{boot0:#x}");
+        assert_eq!(read(boot0, &with, None, true), None, "{boot0:#x}");
+        assert_eq!(read(boot0, &none, Some(&without), false), Some(0), "{boot0:#x}");
+        assert_eq!(read(boot0, &none, Some(&with), false), AUTO, "{boot0:#x}");
+        assert_eq!(read(boot0, &none, None, false), None, "{boot0:#x}");
+    }
+    assert_eq!(read(0x1620_00a1, &with, None, false), None);
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
