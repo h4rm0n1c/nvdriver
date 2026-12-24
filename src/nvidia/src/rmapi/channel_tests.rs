@@ -7268,6 +7268,15 @@ fn a_retired_channel_keeps_its_instance_until_a_preempt_is_confirmed() {
     assert!(log[3].starts_with("instance-free"), "{log:?}");
 }
 
+/// Allocates a channel of a group that can be scheduled, and gives its hardware id.
+fn ready_member(world: &mut World, group: u32, share: u32, handle: u32, slot: u64) -> u32 {
+    let params = ChannelParams::workload(slot, 0, share);
+    assert_eq!(world.channel(group, handle, &params).0, 0);
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(world.client, handle, true));
+    channels.channel(world.client, handle).unwrap().id
+}
+
 /// Retired channels are unbound while the members that still run are off. A failed disable or a
 /// failed unbind keeps both of them.
 #[test]
@@ -7280,13 +7289,7 @@ fn retired_channels_are_unbound_before_their_group_runs_again() {
     let ids: Vec<u32> = [CH0, CH1, CH2]
         .iter()
         .zip(0..)
-        .map(|(&handle, slot)| {
-            let params = ChannelParams::workload(slot, 0, SHARE);
-            assert_eq!(world.channel(TSG, handle, &params).0, 0);
-            let channels = &mut world.node.classes.channels;
-            assert!(channels.set_context_bound(world.client, handle, true));
-            channels.channel(world.client, handle).unwrap().id
-        })
+        .map(|(&handle, slot)| ready_member(&mut world, TSG, SHARE, handle, slot))
         .collect();
     assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
     let live = ids[2];
@@ -7331,6 +7334,72 @@ fn retired_channels_are_unbound_before_their_group_runs_again() {
     assert!(at(&format!("unbind ch={:x}", ids[1])) < at(&on), "{log:?}");
     let count = |prefix: &str| log.iter().filter(|line| line.starts_with(prefix)).count();
     assert_eq!(count("instance-free"), 2, "{log:?}");
+}
+
+/// The free of a channel also releases a retired channel of its group. The member that still runs
+/// is enabled only after both are unbound.
+#[test]
+fn a_free_that_releases_a_retired_channel_keeps_its_group_off() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    const CH2: u32 = 0x5c00_0028;
+    let ids: Vec<u32> = [CH0, CH1, CH2]
+        .iter()
+        .zip(0..)
+        .map(|(&handle, slot)| ready_member(&mut world, TSG, SHARE, handle, slot))
+        .collect();
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    world.engine.fail = None;
+    world.engine.take();
+
+    assert_eq!(world.free(CH1), 0);
+    let log = world.engine.take();
+    let at = |line: String| {
+        let found = log.iter().position(|entry| *entry == line);
+        found.unwrap_or_else(|| panic!("no {line}: {log:?}"))
+    };
+    let on = at(format!("enable ch={:x}", ids[2]));
+    assert!(at(format!("unbind ch={:x}", ids[0])) < on, "{log:?}");
+    assert!(at(format!("unbind ch={:x}", ids[1])) < on, "{log:?}");
+}
+
+/// The retired channels of two groups alternate in the table. Each submission preempts each of the
+/// groups one time, also when the preempt fails.
+#[test]
+fn retired_channels_of_alternating_groups_need_one_preempt_for_each_group() {
+    let mut world = World::new();
+    const GROUPS: [(u32, u32); 3] = [
+        (TSG, SHARE),
+        (0x5c00_0040, 0x5c00_0041),
+        (0x5c00_0050, 0x5c00_0051),
+    ];
+    for (group, share) in GROUPS {
+        world.compute_group(group, share);
+    }
+    let handles = [CH0, CH1, 0x5c00_0028, 0x5c00_0029];
+    for (slot, handle) in (0..).zip(handles) {
+        let (group, share) = GROUPS[slot as usize % 2];
+        ready_member(&mut world, group, share, handle, slot);
+    }
+    for (group, _) in &GROUPS[..2] {
+        let scheduled = world.control(*group, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        assert_eq!(scheduled.0, 0);
+    }
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    for handle in handles {
+        assert_eq!(world.free(handle), 0);
+    }
+    for (fail, freed) in [(world.engine.fail, 0), (None, 4)] {
+        world.engine.fail = fail;
+        world.engine.take();
+        world.control(GROUPS[2].0, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        let log = world.engine.take();
+        let count = |prefix: &str| log.iter().filter(|line| line.starts_with(prefix)).count();
+        assert_eq!(count("preempt"), 2, "{log:?}");
+        assert_eq!(count("instance-free"), freed, "{log:?}");
+    }
 }
 
 // The engine takes a freed block back only if the arena handed it out and it is
