@@ -2076,16 +2076,24 @@ a new entry starts at SD-26.
   `+0x7044` or `+0x7320`) when byte `0x8` (add the offset) and byte `0x14` (the temperature has the offset) of the
   request ask for it. On Maxwell the first value comes from the VBIOS thermal table or from `_nv059296rm`. A GTX 750 Ti
   has 9 C: executed offline, event 6 gives 96 C without the offset and 105 C with it.
+  Stock keeps a copy of the enable word `0x20798` from the start of the GPU (`_nv059382rm`), but reads the register of
+  the event for each request (`_nv059340rm`, `_nv059330rm`). It answers event 9 with the low byte of `0x20724` minus
+  64 C when that event is enabled and a PMU flag (`+0x99f`) is 0 (`_nv059384rm`). For an enabled event 0, 1 or 2 it
+  answers `OK` with the temperature `0x7fffffff`. Both were executed offline with the bits set by hand; with the
+  registers of a GTX 750 Ti stock refuses these four events.
 - **nvdriver:** answers only a request with both bytes 0, and `NOT_SUPPORTED` for the others. An event register with 0 C
-  is also `NOT_SUPPORTED`; stock answers 0.
+  is also `NOT_SUPPORTED`; stock answers 0. Events 0, 1, 2 and 9 are always `NOT_SUPPORTED`. The enable word and the
+  registers of events 3 to 8 are read once, each time the GPU is activated, and not for each request.
 - **Why:** nvdriver does not read this offset. Without it, the answer would be a wrong limit. 0 C is an event register
-  that nothing has set.
-- **Stock's likely reason:** the limits of some sensors are for the hottest place of the chip, and a client can ask for
-  the limit at the sensor or at that place.
+  that nothing has set. NVML asks only for events 3 to 8. A request does not have to read the GPU.
+- **Stock's likely reason:** guess: the limits of some sensors are for the hottest place of the chip, and a client can
+  ask for the limit at the sensor or at that place.
 - **Suspect it when:** a client other than `nvidia-smi` finds no slowdown or shutdown limit on Maxwell, or a trace shows
-  `0x20808546` with byte `0x8` or byte `0x14` set.
-- **Code:** `src/nvidia/src/rmapi/maxwell_therm.rs` (`event_temperature`), comment `stock divergence SD-147`.
-- **Status:** open, until the offset is read from the VBIOS.
+  `0x20808546` with byte `0x8` or byte `0x14` set, or with event 0, 1, 2 or 9. Also when a limit does not change after
+  something wrote `0x2070c` to `0x20720` on a running GPU.
+- **Code:** `src/nvidia/src/rmapi/maxwell_therm.rs` (`event_temperature`, `MaxwellThermalLimits`), comment
+  `stock divergence SD-147`; read in `activate_legacy_runtime` in `src/nvidia/kernel/rmapi_node.rs`.
+- **Status:** open, until the offset is read from the VBIOS. No client is known that needs the other differences.
 
 ### SD-124: a kernel caller cannot send an engine or class list above 1 MiB
 - **Stock:** `embeddedParamCopyIn` (580.178.04, `embedded_param_copy.c`) returns first for a kernel caller, so the
