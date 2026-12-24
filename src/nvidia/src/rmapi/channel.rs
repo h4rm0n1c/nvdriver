@@ -5701,7 +5701,12 @@ impl<A: RmAlloc> Table<A> {
         let result = group_status(stopped, enabled);
         if result == status::OK {
             for slot in self.channels.iter_mut().flatten() {
-                if slot.client == target_client && slot.gpu == gpu_id && slot.group == group_handle
+                // Without `on_runlist`, `bound` is the only record that the channel is still in
+                // the hardware (the undo of its start could not unbind it).
+                if slot.client == target_client
+                    && slot.gpu == gpu_id
+                    && slot.group == group_handle
+                    && slot.on_runlist
                 {
                     slot.bound = false;
                 }
@@ -6827,6 +6832,10 @@ mod unit_tests {
                 .bound
         );
 
+        // EVICT_CTX takes `bound` only from channels that were submitted.
+        for channel in table.channels.iter_mut().flatten() {
+            channel.on_runlist = true;
+        }
         let mut evict = [0u8; 20];
         put(&mut evict, 12, 0xc1d0_0001);
         put(&mut evict, 16, shared_chan_handle);
