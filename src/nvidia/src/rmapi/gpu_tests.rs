@@ -4132,6 +4132,37 @@ fn ecc_configuration_follows_the_flash_and_not_the_stored_bit() {
     }
 }
 
+/// `0x20800157` has no parameters: stock `_nv057879rm` answers OK with a valid `EEN` object and an open VBIOS gate, else
+/// NOT_SUPPORTED, by the same function as `0x20800133` [D]. If the InfoROM was not read, a closed gate still refuses.
+#[test]
+fn inforom_ecc_support_follows_the_inforom_and_the_vbios_gate() {
+    use crate::{gpu::gp100_inforom::Gp100InfoRom, rmapi::nvml_ctrl::read_ecc_modes};
+    const CMD: u32 = CMD_GPU_QUERY_INFOROM_ECC_SUPPORT;
+    // The answer that an activation stores for a mounted InfoROM without `EEN`.
+    let refused = Some(read_ecc_modes(Some(&Gp100InfoRom::EMPTY), |_| Some(0)));
+    for (boot0, device) in [
+        (0x1400_00a1, 0x1db5), // Tesla V100
+        (0x1320_00a1, 0x1b38), // Tesla P40
+        (0x1340_00a1, 0x1b80), // GTX 1080
+        (0x1170_00a1, 0x1380), // GTX 750 Ti
+    ] {
+        for (modes, gate, want) in [
+            (Some(Ok((false, false))), Some(true), 0),
+            (Some(Ok((true, true))), None, 0),
+            (refused, Some(false), 0x56),
+            (refused, Some(true), 0x56),
+            (refused, None, 0x56),
+            (None, Some(false), 0x56),
+            (None, Some(true), 0),
+            (None, None, 0),
+        ] {
+            let set = |f: &mut GpuFacts| (f.ecc_modes, f.vbios_ecc_capable) = (modes, gate);
+            let (st, _) = subdevice_control_with(boot0, device, set, CMD, std::vec![]);
+            assert_eq!(st, want, "{boot0:#x} {modes:?} {gate:?}");
+        }
+    }
+}
+
 /// GV100 with ECC off and an intact `EEN` object: stock `_nv031075rm` answers OK, no unit enabled and
 /// units 3 to 6 supported [D]. With ECC on for all units the reply is the recorded one. Bit 0 of
 /// `0x9a050c` (`ecc_enabled`) decides neither, only the rest.
@@ -14952,7 +14983,10 @@ fn subdevice_control_after(
     req[0..4].copy_from_slice(&client.to_le_bytes());
     req[4..8].copy_from_slice(&subdev.to_le_bytes());
     req[8..12].copy_from_slice(&cmd.to_le_bytes());
-    req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    // A control without parameters has a null pointer.
+    if !params.is_empty() {
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    }
     req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
     let call = Call {
         caller: who,

@@ -1351,7 +1351,8 @@ a new entry starts at SD-26.
   graphics unit is on with its own bit (12, 13, 14 and 17: `_nv033918rm`, `_nv033911rm`, `_nv033914rm`, `_nv033905rm`)
   or with its override byte, which `_nv044618rm` sets for all four once bit 15 or 16 is set and the checks pass: a VBIOS
   gate that is missing or open and, with bit 16 set, bit 4 of `0x9a050c` (`_nv044317rm`). `0x20800133` answers from the
-  `EEN` object and a VBIOS bit (`_nv057868rm`). UVM is told ECC is on only if `0x2080012f` shows a supported unit and
+  `EEN` object and a VBIOS bit (`_nv057868rm`), and `0x20800157` is OK or NOT_SUPPORTED by the same function
+  (`_nv057879rm`). UVM is told ECC is on only if `0x2080012f` shows a supported unit and
   all of those enabled (`_nv046795rm`). No stock test of bit 0 of `0x9a050c` was found. `0x20800133` is NOT_SUPPORTED
   without `EEN`. On a virtual GPU (`_nv057869rm`) it is NOT_SUPPORTED, or the ECC state set for the guest and 1.
 - **nvdriver:** only `0x2080012f` and, for units 8 and 9, `0x2080b402` use `0x409660`:
@@ -1377,6 +1378,8 @@ a new entry starts at SD-26.
   directly to the caller. Only the local fallback uses bit 0 for both words before
   activation (`runtime_engines=0`), with `disable_ecc=1`, on a virtual GPU, on a Pascal board without a mounted InfoROM
   (no free slot, or a state that the mount refuses and stock may accept, SD-97) and on every other chip.
+  Where `0x20800133` uses bit 0, `0x20800157` is NOT_SUPPORTED if the VBIOS gate was read and is closed, else OK. On all
+  other boards without GSP-RM it has the status of `0x20800133`. GSP-RM's NOT_SUPPORTED for it is final.
 - **Why:** the scrub-done byte of a mixed state depends on the hardware scrub, which is not modelled, and no mixed state
   was ever recorded. On 2026-12-24 three GV100 had ECC off, every unit off and bit 0 set. With two switched to ECC on,
   bit 0 stayed set, and stock's `0x20800133` gave 1, 0 on one and 1, 1 on the other, where the VBIOS bit is set. No
@@ -1387,9 +1390,9 @@ a new entry starts at SD-26.
   or N/A for the L2 or DRAM counts while that unit is on, or `0x2080b402` takes or refuses another GPC, TPC, LTC, slice
   or FBPA than stock, or UVM checks for ECC errors on a GV100 with ECC off.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_GPU_ECC_STATUS`, `CMD_GPU_QUERY_ECC_CONFIGURATION`,
-  `CMD_ECC_GET_DETAILED_ERROR_COUNTS`), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`read_gv100_ecc_units`, `read_ecc_modes`),
-  `src/nvidia/kernel/rmapi_node.rs` (`finish_runtime_activation`, `refresh_ecc_modes`),
-  `src/nvidia/kernel/uvm_interface_ffi.rs` (`register_live_gv100`).
+  `CMD_GPU_QUERY_INFOROM_ECC_SUPPORT`, `CMD_ECC_GET_DETAILED_ERROR_COUNTS`), `src/nvidia/src/rmapi/nvml_ctrl.rs`
+  (`read_gv100_ecc_units`, `read_ecc_modes`), `src/nvidia/kernel/rmapi_node.rs` (`finish_runtime_activation`,
+  `refresh_ecc_modes`), `src/nvidia/kernel/uvm_interface_ffi.rs` (`register_live_gv100`).
 - **Status:** open.
 
 ### SD-126: the video decoder capabilities have no VBIOS part, and an unreadable register is an error

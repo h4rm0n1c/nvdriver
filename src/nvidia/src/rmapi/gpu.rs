@@ -278,7 +278,7 @@ pub const CMD_GPU_QUERY_ECC_CONFIGURATION: u32 = 0x2080_0133;
 pub const CMD_GPU_GET_OEM_BOARD_INFO: u32 = 0x2080_013f;
 pub const CMD_GPU_GET_INFOROM_OBJECT_VERSION: u32 = 0x2080_014b;
 pub const CMD_GPU_GET_INFOROM_IMAGE_VERSION: u32 = 0x2080_0156;
-pub const CMD_GPU_VALIDATE_INFOROM: u32 = 0x2080_0157;
+pub const CMD_GPU_QUERY_INFOROM_ECC_SUPPORT: u32 = 0x2080_0157;
 pub const CMD_GPU_GET_FABRIC_PROBE_STATE: u32 = 0x2080_01a3;
 pub const CMD_GPU_GET_PART_NUMBER: u32 = 0x2080_01a4;
 pub const CMD_FB_GET_OFFLINED_PAGES: u32 = 0x2080_1322;
@@ -475,7 +475,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     CMD_GPU_GET_OEM_BOARD_INFO,
     CMD_GPU_GET_INFOROM_OBJECT_VERSION,
     CMD_GPU_GET_INFOROM_IMAGE_VERSION,
-    CMD_GPU_VALIDATE_INFOROM,
+    CMD_GPU_QUERY_INFOROM_ECC_SUPPORT,
     crate::rmapi::pid_info::CMD_GET_PIDS,
     CMD_GPU_GET_FABRIC_PROBE_STATE,
     CMD_GPU_GET_PART_NUMBER,
@@ -2739,6 +2739,7 @@ pub struct GpuFacts {
     /// `None` when unknown, mixed or with `disable_ecc=1`. Only `ecc_units_enabled` uses it.
     pub gv100_ecc_units: Option<bool>,
     /// The answer to `0x20800133` from `nvml_ctrl::read_ecc_modes`; `None` when not read, then `ecc_enabled` answers.
+    /// `0x20800157` takes its status from here too.
     pub ecc_modes: Option<crate::rmapi::nvml_ctrl::EccModes>,
     /// Active GV100 NVLink link bitmask from `NV_PNVL_LINK_STATE` (`0xa10000 + 0x8000 * i`,
     /// bits `[7:0] == 3` ACTIVE). 0 on single-GPU VFIO / PCIe; 0x3f on 8-GPU SXM2 NVLink.
@@ -2782,7 +2783,7 @@ pub struct GpuFacts {
     /// The VBIOS ECC gate (OBJVBIOS+0x2c2 / +0x53c bit 0 in 580.178.04): `Some(bit)` from
     /// PROM BIT `'i'` v2 data byte `0x43` (`nvml_ctrl::read_prom_vbios_ecc_capable`), `None`
     /// where stock leaves the gate unset or it was not read. `Some(false)` makes
-    /// `0x2080012f` answer `NV_ERR_NOT_SUPPORTED`. Only the Maxwell/Pascal activation path
+    /// `0x2080012f` answer `NV_ERR_NOT_SUPPORTED`, and `0x20800157` when `ecc_modes` is `None`. Only the Maxwell/Pascal activation path
     /// reads it; GV100 keeps `None` (the prior reply) although stock parses the same BIT
     /// `'i'` token there and GV100's MemorySystem ECC init (`_nv044618rm`) checks the same gate.
     pub vbios_ecc_capable: Option<bool>,
@@ -14023,7 +14024,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     crate::rmapi::nvml_ctrl::gpu_inforom_image_version(params)
                 }
             }
-            CMD_GPU_VALIDATE_INFOROM => status::OK,
+            // Stock `_nv057879rm`: NOT_SUPPORTED with a closed VBIOS gate or without a valid `EEN`, as in
+            // `0x20800133`. A board where neither was read keeps OK (stock divergence SD-113).
+            CMD_GPU_QUERY_INFOROM_ECC_SUPPORT => match gpu.ecc_modes {
+                Some(Err(refused)) => refused,
+                None if gpu.vbios_ecc_capable == Some(false) => status::NOT_SUPPORTED,
+                _ => status::OK,
+            },
             CMD_GPU_GET_FABRIC_PROBE_STATE => {
                 clear(params);
                 status::OK
