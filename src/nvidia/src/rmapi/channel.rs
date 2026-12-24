@@ -4705,7 +4705,8 @@ impl<A: RmAlloc> Table<A> {
                 channel.disables = channel.disables.saturating_add(1);
             }
             channel.enable_staged = get_bit(was_enable_staged, m);
-            if !get_bit(was_bound, m) && channel.bound {
+            // A runlist can list a member that EVICT_CTX took `bound` from: it stays bound.
+            if !get_bit(was_bound, m) && !get_bit(was_on_runlist, m) && channel.bound {
                 // Not confirmed: the channel stays bound, so its free keeps the instance.
                 channel.bound = engine.unbind(channel.gpu, channel.id) != status::OK;
             }
