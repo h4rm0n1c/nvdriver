@@ -407,6 +407,33 @@ a new entry starts at SD-26.
   `retire_detached_tables`), `src/nvidia/kernel/gsp_route.rs` (the callers of `unsparsify_range`).
 - **Status:** open.
 
+### SD-109: GA10x-route video memory asked for optional compression is allocated uncompressed
+- **Stock:** on Turing and later the CPU-RM grants a vidmem request with `NVOS32_ATTR_COMPR_ANY` a compressible PTE kind
+  (`memmgrAllocHal_GM107`, `memmgrChooseKind_TU102`, `kmemsysAllocComprResources_KERNEL`: `GENERIC_MEMORY_COMPRESSIBLE`
+  0x08, `COMPR_REQUIRED` and `ZBC_PREFER_ZBC` written back) and scrubs it with a compressible kind
+  (`memmgrGetPteKindForScrubber_TU102`, kind 0x09), through CeUtils in virtual mode when comptags are 1:1
+  (`memmgrInitCeUtils_IMPL`), so the CE memset also clears the compression bits. Observed [O]: stock
+  620.85.02 on an RTX 3090 answers the Vulkan video images' `NVOS32_FUNCTION_ALLOC_SIZE` (flags 0xc10d, attr
+  0x01002000, attr2 0x4) with attr 0x11001000, attr2 0x6, format 0x08.
+- **nvdriver:** with `ga10x_gsp=1` the asynchronous scrubber (`ga10x_scrub`) is up, so client video allocations
+  (class 0x40) come back as clean grants (`ScrubGrant::Clean`). `Bound::video_memory`'s clean branch
+  (`clean_grant_compr`, `downgrade_compressible`) rewrites a compressible kind to the uncompressed one, because that
+  scrubber zeroes through the physical aperture and leaves the compression bits alone: attr 0x11000000
+  (`COMPR_NONE`), attr2 0x5 (`ZBC_PREFER_NO_ZBC`), format 0x06. `COMPR_REQUIRED` fails with NOT_SUPPORTED. When the
+  scrubber is down, the synchronous path does the same: `scrub_video_memory_for_kind` refuses the compressible kind
+  and `video_memory` downgrades. The GSP-RM sessions of `gsp_bringup` keep compression when their scrubber has a BAR1
+  scratch window.
+- **Why:** there is no compression-aware scrub on that route; a compressible surface zeroed with an uncompressed kind
+  could read back stale compressed data.
+- **Stock's likely reason:** guess: memory bandwidth, and ZBC fast clears, which need a compressible surface.
+- **Suspect it when:** a graphics or video workload passes on stock and fails or runs slower here, and the capture
+  shows `COMPR_ANY` allocations answered with format 0x06 instead of 0x08 (for example #2518, Vulkan encode QP
+  feedback, where this is the only allocation-level difference before the first failing query; not confirmed as the
+  cause).
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`Bound::video_memory`, `clean_grant_compr`, `downgrade_compressible`),
+  `src/nvidia/kernel/rmapi_engine.rs` (`scrub_video_memory_for_kind`).
+- **Status:** open.
+
 ### SD-112: a double-bit memory error on GV100 is reported once a second, without its address
 - **Stock:** the FBPA ECC interrupt service `_nv044644rm` prints Xid 48 and Xid 171 with physical address, partition and
   subpartition (`0x478588`, `0x4785cb`), if the address differs from the last one printed for the GPU (`0x478553`).
@@ -1401,19 +1428,22 @@ a new entry starts at SD-26.
   (the VF register is not read). It refuses a PRI-fault or all-ones `0xe208` word with status 0x40, the status of an
   unaligned offset. The DCB check gives no version when the word with the DCB pointer or the word with the version is a
   PRI-fault or all-ones word, or when the pointer is below 0x40. The Pascal mount applies all these
-  checks. It reads the PROM window without an SPI object, so the flag and the device count as present
+  checks. It also refuses a VBIOS image that does not start at PROM offset 0 (an image with an NVGI prefix), before it
+  looks for the `RI` record. It reads the PROM window without an SPI object, so the flag and the device count as present
   (`Gates { spi_flag: true, spi_device: true }`) and their allocation or construction can't fail. The reset flags have
   no counterpart, and `0xe208` is only read. After a refusal the three InfoROM controls answer as on a board without an
   `RI` record.
 - **Why:** these words are the only input for each decision, and the reader takes them from the card and not from a
   checked copy. A fault word can look like an aligned offset or a valid version. Where stock's answer is not known or
-  needs a register that is not modelled, "no InfoROM" is the safe answer. This driver has no SPI object and does no
+  needs a register that is not modelled, "no InfoROM" is the safe answer. Only the zero-based view has evidence (a Tesla
+  P40 dump and the trace of #1454): the offsets are not translated for another base, and stock's answer for such an
+  image is not established. This driver has no SPI object and does no
   such reset.
 - **Stock's likely reason:** guess: a card that returns fault words this early fails elsewhere in stock's bring-up, so
   this path does not check again. Also a guess: stock shares one SPI device object with the firmware update path, which
   also writes.
 - **Suspect it when:** nvdriver reports no InfoROM on a Pascal board where stock reports one, most of all when bits 17:16
-  of `NV_PMC_BOOT_1` are 1; or stock reports none and nvdriver reports one.
+  of `NV_PMC_BOOT_1` are 1 or the VBIOS image has an NVGI prefix; or stock reports none and nvdriver reports one.
 - **Code:** `src/nvidia/src/gpu/inforom_locate.rs` (`boot1_admits_vbios_path`, `admits_mount`, `flash_offset_on_card`),
   `src/nvidia/src/gpu/rom_dcb.rs` (`inforom_version`), `src/nvidia/kernel/rmapi_inforom.rs` (`mount_ri_block_fs`).
 - **Status:** open.

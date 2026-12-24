@@ -3467,6 +3467,15 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
     }
+    /// Shortest TSG timeslice in microseconds that 0xa06c0103 takes: 60 on GP102..GP108, no minimum
+    /// elsewhere. KernelFifo slot 0x130 of 580.178.04, which `_nv040216rm` compares the request
+    /// with (`_nv040409rm` returns 60, `_nv040408rm` 0).
+    pub fn min_timeslice_us(&self) -> u64 {
+        match self.arch() {
+            [0x130, 2 | 4 | 6 | 7 | 8, _] => 60,
+            _ => 0,
+        }
+    }
     /// The InfoROM read from the flash file system, which answers the board-info, image and
     /// object-version queries on Pascal and GV100; `None` on other architectures, or when it was
     /// not found. Stock 580.178.04 runs the same handlers on GP100 and GV100 (chip HAL 0x1d and
@@ -6017,6 +6026,7 @@ pub const P2P_LINKS: usize = 32;
 /// What a clean scrub grant does with a compressible PTE kind.
 /// Physical CE memset does not clear the compression bit cache. Until a virtual `0x09`
 /// scrub exists, `COMPR_REQUIRED` fails closed and `COMPR_ANY` downgrades without a VRAM write.
+/// Stock divergence SD-109.
 enum ComprPolicy {
     Reject,
     Downgrade,
@@ -10421,7 +10431,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             let mut scrub_res =
                 channel::zero_granted_video(memory, engine, channels, gpu_id, &granted, pte_kind);
             // Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`):
-            // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`),
+            // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`, stock divergence SD-109),
             // fall back to the matching uncompressed Turing+ kind, clear the granted compression
             // and ZBC flags in `reply`, and scrub with the uncompressed kind.
             // `COMPR_REQUIRED` (`compr_req == 1`) continues to fail closed.
@@ -11419,9 +11429,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         .schedule(&mut *self.engine, &view, client, handle, params)
                 }
                 (Kind::ChannelGroup, channel::CMD_SET_TIMESLICE) => {
-                    classes
-                        .channels
-                        .set_timeslice(&mut *self.engine, client, handle, params)
+                    let minimum = device
+                        .and_then(|device| self.gpus.facts(device.gpu_id))
+                        .map_or(0, GpuFacts::min_timeslice_us);
+                    if params.len() >= 8 && quad(params, 0) < minimum {
+                        // Refused before anything changes: the group keeps its slice.
+                        status::NOT_SUPPORTED
+                    } else {
+                        classes
+                            .channels
+                            .set_timeslice(&mut *self.engine, client, handle, params)
+                    }
                 }
                 (Kind::ChannelGroup, channel::CMD_PREEMPT) => {
                     classes
@@ -14845,6 +14863,30 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     Some(stage) => kernel_ce::engines_for_arch(arch, stage, params),
                     // The copy-engine registers were never read from the GPU.
                     None => status::NOT_SUPPORTED,
+                }
+            }
+            // `_nv057795rm`. On later chips GSP-RM owns the engine list, not `class_db`.
+            ctrl_ext3::CMD_GPU_0124 if gpu.arch()[0] < 0x160 => {
+                let Some(descriptor) = kernel_ce::engine_descriptor(get(params, 0)) else {
+                    return status::INVALID_ARGUMENT;
+                };
+                // The stage of `CMD_ENGINES`, so both controls name the same engines.
+                let Some(stage) = gpu.engine_stage() else {
+                    return status::NOT_SUPPORTED;
+                };
+                let list = (quad(params, 8) != 0).then_some(&mut *self.nested);
+                match class_db::engine_class_list_for_arch(
+                    gpu.arch(),
+                    stage,
+                    descriptor,
+                    get(params, 4),
+                    list,
+                ) {
+                    Ok(count) => {
+                        put(params, 4, count);
+                        status::OK
+                    }
+                    Err(status) => status,
                 }
             }
             vaspace::CMD_VA_CAPS => self.va_caps(&entry, params),
