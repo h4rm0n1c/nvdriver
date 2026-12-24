@@ -3447,6 +3447,17 @@ impl<A: RmAlloc> Table<A> {
         if channel.runlist == 0 && engine.gr_reset_in_flight(channel.gpu) {
             return status::BUSY_RETRY;
         }
+        let Some(group) = self.group(client, channel.group) else {
+            return status::INVALID_STATE;
+        };
+        // No channel starts in the group while a recovery of it is not confirmed. Freed members
+        // are retired first: the allocation can be the only call that the client repeats.
+        if self.recovery_unconfirmed(&group) {
+            self.reap_retired_channels(engine, channel.gpu, channel.runlist);
+            if self.recovery_unconfirmed(&group) {
+                return status::BUSY_RETRY;
+            }
+        }
         let Ok(word) = fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
         else {
             return status::INVALID_STATE;
