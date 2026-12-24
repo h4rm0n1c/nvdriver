@@ -33,6 +33,9 @@ use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
 extern crate std;
 use std::{boxed::Box, collections::BTreeMap, format, string::String, vec, vec::Vec};
 
+#[path = "channel_model_tests.rs"]
+mod channel_model_tests;
+
 type Node = ControlNode<8, 256>;
 
 const GPU: u32 = 0xb300;
