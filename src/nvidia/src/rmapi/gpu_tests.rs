@@ -3262,6 +3262,11 @@ mod failed_attach_reads {
             node.gpu_attach_registers(0, &v100_words()).unwrap();
             assert!(matches!(facts(&node).ce, CeState::Loaded(_)));
         }
+        // During a change of the copy-engine topology only `refresh_invalidated_ce` gives the map again.
+        let (mut node, ..) = open(V100);
+        node.gpus.facts_mut(0xb300).unwrap().ce = CeState::Invalidated;
+        node.gpu_attach_registers(0, &v100_words()).unwrap();
+        assert_eq!(facts(&node).ce, CeState::Invalidated);
     }
 
     #[test]

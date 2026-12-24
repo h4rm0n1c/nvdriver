@@ -7077,6 +7077,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             CeMapping::from_registers_for_arch(arch, &words)
         };
         facts.ce = match mapping {
+            // `refresh_invalidated_ce` reads the map again when the topology change is complete.
+            _ if facts.ce == CeState::Invalidated => facts.ce,
             Some(mapping) => CeState::Loaded(mapping),
             None if facts.ce == CeState::NotLoaded => CeState::Unknown,
             None => facts.ce,

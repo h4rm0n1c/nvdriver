@@ -2476,7 +2476,7 @@ impl GrFloorsweeping {
 
     /// [`Self::from_registers`] for words read from the GPU: `None` when a word that it uses is a failed
     /// read. The TPC words of GPCs that the chip does not have or that are fused off are not used
-    /// (stock divergence SD-159).
+    /// (stock divergence SD-162).
     pub fn from_read(words: &[u32; 9]) -> Option<Self> {
         let failed = |index: usize| crate::gpu::bar0_poll::is_pri_fault_word(words[index]);
         let gpcs = (words[0] & 0x1f).min(6) as usize;

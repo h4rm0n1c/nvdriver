@@ -13164,9 +13164,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                 }
                 // If display is not fused off (NV_FUSE_STATUS_OPT_DISPLAY bit 0 == 0),
                 // configure live NVDisplay heads in modeset_ffi using the real `boot0`
-                // (not `words[0]`, which is `0x1373a0` JTAG). Once: a later read of failed words
-                // must not reset a display in use.
-                if !display_known && (words[1] & 1) == 0 {
+                // (not `words[0]`, which is `0x1373a0` JTAG).
+                let [jtag, fuse, ..] = words;
+                let fuse = nv_rs_core::rmapi::providers::class_db::DisplayFuse { jtag, fuse };
+                if fuse.sets_up_heads(display_known) {
                     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
                     {
                         let boot0 = (&*node)
