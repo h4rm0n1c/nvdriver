@@ -31054,6 +31054,16 @@ fn gv100_global_sm_order_is_the_one_in_the_registers() {
         }
         assert_eq!(seen.len(), 40);
     }
+    // Fuse words that show no TPC, for example after failed reads: no SM order, as in stock.
+    let facts = node.gpus.facts_mut(0xb300).unwrap();
+    facts.gr_fs.as_mut().unwrap().tpc_masks = [0; 8];
+    let mut reply = std::vec![0xa5u8; 9240];
+    let engine = &mut super::channel::NoEngine;
+    let object = [owner, subdevice];
+    let cmd = CMD_GR_GLOBAL_SM_ORDER;
+    let st = capability_control(&mut node, engine, &call, object, cmd, &mut reply, &mut []);
+    assert_eq!(st, status::INVALID_STATE.0);
+    assert!(reply.iter().all(|&b| b == 0xa5));
 }
 
 /// GR_GET_CAPS on a GTX 1060 3GB (GP106, 10de:1c02) in all three layouts, against stock 580.196.07

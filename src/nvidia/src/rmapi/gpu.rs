@@ -5736,9 +5736,13 @@ pub fn gr_global_sm_order_gv100(fs: &GrFloorsweeping, params: &mut [u8]) -> NvSt
         9240.. => (18, 0x2400),
         _ => return status::INVALID_PARAM_STRUCT,
     };
-    clear(params);
     let gpcs = fs.gpc_mask.count_ones() as usize;
     let tpc_counts = fs.tpc_masks.iter().take(gpcs).map(|mask| mask.count_ones());
+    // No TPC in the fuse words, for example after failed reads: stock has no SM order then either.
+    if tpc_counts.clone().sum::<u32>() == 0 {
+        return status::INVALID_STATE;
+    }
+    clear(params);
     let (mut sms, mut tpcs) = (0u16, 0u16);
     // 0x100 TPCs fill the 0x200 entries; a GV100 has at most 42.
     for (gpc, tpc) in crate::gpu::gr_golden::cwd_sm_order(tpc_counts).take(0x100) {
