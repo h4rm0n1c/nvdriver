@@ -28,6 +28,7 @@ use super::status;
 use super::system::Gpu;
 use super::vaspace::{self, VaSpace};
 use crate::fifo::{self, RamfcParameters, RamfcServices, RunlistChannel};
+use crate::gpu::sm_errors::SmErrorWords;
 use crate::mmu::{ramin::Aperture, vram};
 use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
 extern crate std;
@@ -81,6 +82,8 @@ pub(super) struct RecordingEngine {
     /// A preempt on this runlist confirms nothing.
     unconfirmed_runlist: Option<u32>,
     pub gr_reset: bool,
+    /// SM errors that the interrupt found: (instance block, SM number, words).
+    pub sm_errors: Vec<(u64, u32, SmErrorWords)>,
     pub scrub_rebuild_runlist: Option<u32>,
     pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
@@ -124,6 +127,7 @@ impl Default for RecordingEngine {
             fail_disable: None,
             unconfirmed_runlist: None,
             gr_reset: false,
+            sm_errors: Vec::new(),
             scrub_rebuild_runlist: None,
             runlist_prefix: 0,
             timeslice: None,
@@ -465,6 +469,11 @@ impl Engine for RecordingEngine {
     }
     fn gr_reset_in_flight(&self, _: u32) -> bool {
         self.gr_reset
+    }
+    fn take_sm_errors(&mut self, _: u32, at: u64, each: &mut dyn FnMut(u32, SmErrorWords)) {
+        for (_, sm, words) in self.sm_errors.extract_if(.., |error| error.0 == at) {
+            each(sm, words);
+        }
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
@@ -10329,4 +10338,39 @@ fn a_compute_object_and_its_debugger_session_cannot_be_duplicated() {
         let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &top, &[], &mut []);
         assert_eq!((rc, word(&reply, 24)), (0, status::INVALID_ARGUMENT.0));
     }
+}
+
+/// The recovery moves the SM errors of the context that it stops into its channel group, and only
+/// those. Stock keeps them in the graphics context (`_nv056697rm`), so they end with the group.
+#[test]
+fn a_recovery_keeps_the_sm_errors_with_the_group_that_it_stops() {
+    let errors = |world: &World, client: u32| -> Vec<(u32, u32)> {
+        let table = &world.node.classes.channels;
+        table
+            .sm_errors((client, TSG))
+            .map(|(sm, words)| (sm, words[1]))
+            .collect()
+    };
+    let mut world = World::new();
+    debugged_context(&mut world, SESSION, 0);
+    let first = (world.client, world.who.owner);
+    let mine = record(&world, CH0).instance.address;
+    let second = second_client(&mut world);
+    (world.client, world.who.owner) = second;
+    debugged_context(&mut world, SESSION, 0);
+    let other = record(&world, CH0).instance.address;
+    let found = [(mine, 6, 0xe), (other, 6, 0xf), (other, 7, 0x10)];
+    world.engine.sm_errors = found.map(|(at, sm, warp)| (at, sm, [warp; 12])).into();
+
+    recover(&mut world);
+    assert_eq!(errors(&world, second.0), [(6, 0xf), (7, 0x10)]);
+    assert_eq!(errors(&world, first.0), []);
+    (world.client, world.who.owner) = first;
+    recover(&mut world);
+    assert_eq!(errors(&world, first.0), [(6, 0xe)]);
+    // A later group with the same handle starts without errors.
+    assert_eq!(world.free(TSG), 0);
+    world.compute_group(TSG, SHARE);
+    assert_eq!(errors(&world, first.0), []);
+    assert_eq!(errors(&world, second.0), [(6, 0xf), (7, 0x10)]);
 }

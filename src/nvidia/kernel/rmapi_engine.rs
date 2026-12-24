@@ -28,6 +28,7 @@ use nv_rs_core::gpu::rc_recovery::{
     KernelMigManager, MigComputeInstance, MigGiProfile, MigGpuInstance,
 };
 use nv_rs_core::gpu::registers::RegisterIo;
+use nv_rs_core::gpu::sm_errors::{SmErrorWords, SmErrors};
 use nv_rs_core::gpu::thermal_power::{
     ClockPerfTable, FanPolicyState, NvTemp, PowerPolicyState, ThermalPolicyState,
     ThermalThrottleLevel, NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
@@ -477,6 +478,8 @@ struct LiveIrqContext {
     active_mask: AtomicU32,
     stuck_mask: AtomicU32,
     total_serviced: AtomicU32,
+    /// SM errors of contexts that the recovery has not stopped yet.
+    sm_errors: SmErrors,
 }
 
 impl LiveIrqContext {
@@ -489,6 +492,7 @@ impl LiveIrqContext {
             active_mask: AtomicU32::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
+            sm_errors: SmErrors::new(),
         }
     }
 
@@ -547,7 +551,7 @@ impl LiveIrqContext {
         let gpu_id = self.gpu_id.load(Ordering::Acquire);
         let runtime_gen = self.runtime_gen.load(Ordering::Acquire);
         batch.set_gpu_id(gpu_id);
-        let mut io = IrqCheckedIo(pci);
+        let mut io = IrqCheckedIo(pci, Some(&self.sm_errors));
         let mut last_err = status::OK;
         let mut outcome = ServiceOutcome::default();
         let mut succeeded = false;
@@ -650,15 +654,34 @@ static LIVE_IRQ_CONTEXTS: [LiveIrqContext; MAX_LIVE_GPUS] =
 
 /// Checked `RegisterIo` adapter over a raw PCI handle used by `LiveIrqContext::thread_service`
 /// without borrowing `LiveEngine`.
-struct IrqCheckedIo(*mut c_void);
+struct IrqCheckedIo<'a>(*mut c_void, Option<&'a SmErrors>);
 
-impl RegisterIo for IrqCheckedIo {
+impl RegisterIo for IrqCheckedIo<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         pci_read32_checked(self.0, u64::from(offset))
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         pci_write32_checked(self.0, u64::from(offset), value)
+    }
+
+    fn sm_error(&mut self, instance: u64, sm: u32, words: &SmErrorWords) {
+        if let Some(errors) = self.1 {
+            keep_sm_error(self.0, errors, instance, sm, words);
+        }
+    }
+}
+
+fn keep_sm_error(
+    pci: *mut c_void,
+    errors: &SmErrors,
+    instance: u64,
+    sm: u32,
+    words: &SmErrorWords,
+) {
+    if errors.add(instance, sm, words) {
+        // SAFETY: `pci` is the live handle that the caller read these registers with.
+        unsafe { nv_rs_bringup_note(pci, NOTE_SM_ERROR_DROPPED, sm) };
     }
 }
 
@@ -994,6 +1017,8 @@ const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
 const NOTE_IRQ_STORM: u32 = 0x4952_0002;
 const NOTE_PGRAPH_EXCEPTION: u32 = 0x4952_0003;
 const NOTE_PGRAPH_EXCEPTION_DETAIL: u32 = 0x4952_0004;
+/// An SM error was dropped because the table was full; the value is the SM number.
+const NOTE_SM_ERROR_DROPPED: u32 = 0x4952_0005;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 /// Internal VRAM window: size in KiB (`..._0001`) and bytes consumed so far in KiB (`..._0002`).
@@ -2141,7 +2166,7 @@ impl LiveEngine {
         {
             return;
         }
-        let mut io = IrqCheckedIo(self.pci);
+        let mut io = IrqCheckedIo(self.pci, None);
         if self.fault_ring.enable(&mut io, phys, entries, false).is_ok() {
             self.fault_ring_phys = phys;
             self.fault_ring_cpu = cpu;
@@ -2166,7 +2191,7 @@ impl LiveEngine {
             self.fault_ring.enabled = false;
             self.fault_ring.clear_pending_cancel();
         } else if self.fault_ring.enabled && !self.pci.is_null() {
-            let mut io = IrqCheckedIo(self.pci);
+            let mut io = IrqCheckedIo(self.pci, None);
             let _ = self.fault_ring.disable(&mut io);
         } else {
             self.fault_ring.enabled = false;
@@ -2208,7 +2233,7 @@ impl LiveEngine {
                 self.fault_ring_entries as usize,
             )
         };
-        let mut io = IrqCheckedIo(self.pci);
+        let mut io = IrqCheckedIo(self.pci, None);
         let pending = matches!(self.fault_ring.has_pending_faults(&mut io, entries), Ok(true));
         if !pending {
             return None;
@@ -6447,6 +6472,9 @@ impl LiveEngine {
         self.retired_pages.load(gpu_id, retired_pages);
         self.free_blocks.clear_and_free();
         self.disarm_pgraph_irq();
+        if let Some(irq) = self.live_irq_ctx() {
+            irq.sm_errors.clear();
+        }
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
@@ -9685,6 +9713,11 @@ impl RegisterIo for LiveEngine {
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.pci_write32_checked(u64::from(offset), value)
     }
+    fn sm_error(&mut self, instance: u64, sm: u32, words: &SmErrorWords) {
+        if let Some(irq) = self.live_irq_ctx() {
+            keep_sm_error(self.pci, &irq.sm_errors, instance, sm, words);
+        }
+    }
 }
 
 #[inline]
@@ -10468,8 +10501,10 @@ impl Engine for LiveEngine {
         // deferred teardown and constructor rollback recycle identically to immediate free.
     }
 
-    fn instance_alloc(&mut self, _gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
+    fn instance_alloc(&mut self, gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
         let addr = self.alloc_block().ok_or(status::NO_MEMORY)?;
+        // An interrupt that ran beside the last `instance_free` can have left an error behind.
+        self.take_sm_errors(gpu, addr, &mut |_, _| {});
         self.pramin_zero(addr, 0x1000);
         self.flush_bus();
         Ok(Instance {
@@ -10502,6 +10537,7 @@ impl Engine for LiveEngine {
         if self.arch_mode.is_pascal() || self.arch_mode.is_maxwell() {
             self.drop_pascal_mmu_faults_of(instance.address);
         }
+        self.take_sm_errors(gpu, instance.address, &mut |_, _| {});
         if instance.aperture == Aperture::Video {
             // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
             // instance address before returning the block to the free pool so a late
@@ -10990,6 +11026,12 @@ impl Engine for LiveEngine {
         allow_shared_gr_reset: bool,
     ) -> bool {
         self.rc_recover_preempt_timeout_local(runlist, allow_shared_gr_reset, None)
+    }
+
+    fn take_sm_errors(&mut self, _gpu: u32, instance: u64, each: &mut dyn FnMut(u32, SmErrorWords)) {
+        if let Some(irq) = self.live_irq_ctx() {
+            irq.sm_errors.take(instance, each);
+        }
     }
 
     fn rc_recover_preempt_timeout_for_context(
@@ -13556,6 +13598,12 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn take_sm_errors(&mut self, gpu: u32, instance: u64, each: &mut dyn FnMut(u32, SmErrorWords)) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.take_sm_errors(gpu, instance, each);
+        }
+    }
+
     fn rc_recover_preempt_timeout_for_context(
         &mut self,
         gpu: u32,
@@ -14296,7 +14344,9 @@ mod tests {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_bringup_note(_pci: *mut c_void, _code: u32, _value: u32) {}
+    extern "C" fn nv_rs_bringup_note(_pci: *mut c_void, code: u32, value: u32) {
+        NOTES.with_borrow_mut(|notes| notes.push((code, value)));
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_v100_internal_vram_mb() -> u32 {
@@ -14352,6 +14402,8 @@ mod tests {
         static SCHEDULED_RC: RefCell<Vec<(u64, u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
         /// Makes the RC slot reservation fail, as with a full per-GPU ring.
         static RC_RING_FULL: Cell<bool> = const { Cell::new(false) };
+        /// The notes that the engine logged, as `(code, value)`.
+        static NOTES: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
     }
 
     #[unsafe(no_mangle)]
@@ -27391,6 +27443,59 @@ mod tests {
         assert_eq!(g3, GPU);
         let f3 = s3.first_cancelled.unwrap();
         assert_eq!((f3.inst_ptr, f3.page_va), (CH1_INST, VA1));
+    }
+
+    /// The SM errors belong to one instance block of one GPU. They must not reach the next channel
+    /// that gets the block, and a full table must show in the log.
+    #[test]
+    fn sm_errors_stay_with_their_gpu_and_instance_block() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        // Other tests use the first engines, and the tables are static.
+        const GPUS: [(usize, u32); 2] = [(MAX_LIVE_GPUS - 2, 0x1600), (MAX_LIVE_GPUS - 1, 0x1700)];
+        const BLOCKS: [u64; 2] = [0x12_3000, 0x45_6000];
+        for (slot, gpu) in GPUS {
+            let engine = &mut pool.engines[slot];
+            (engine.active, engine.gpu_id, engine.pci) = (true, gpu, mock.pci());
+        }
+        let found = |pool: &mut LiveEnginePool, slot: usize, block: u64, sm: u32| {
+            pool.engines[slot].sm_error(block, sm, &[1; 12]);
+        };
+        let left = |pool: &mut LiveEnginePool, gpu: u32| {
+            let mut left = Vec::new();
+            for block in BLOCKS {
+                pool.take_sm_errors(gpu, block, &mut |sm, _| left.push((block, sm)));
+            }
+            left
+        };
+        let block = |address: u64| Instance {
+            address,
+            aperture: Aperture::Video,
+        };
+
+        // The same block on two GPUs.
+        found(&mut pool, GPUS[0].0, BLOCKS[0], 3);
+        found(&mut pool, GPUS[1].0, BLOCKS[0], 4);
+        assert_eq!(left(&mut pool, GPUS[1].1), [(BLOCKS[0], 4)]);
+        assert_eq!(left(&mut pool, GPUS[0].1), [(BLOCKS[0], 3)]);
+
+        // The channel goes without a recovery; an interrupt beside it writes late.
+        found(&mut pool, GPUS[0].0, BLOCKS[0], 3);
+        found(&mut pool, GPUS[0].0, BLOCKS[1], 5);
+        pool.instance_free(GPUS[0].1, 0, block(BLOCKS[0]));
+        assert_eq!(left(&mut pool, GPUS[0].1), [(BLOCKS[1], 5)]);
+        found(&mut pool, GPUS[0].0, BLOCKS[0], 6);
+        pool.engines[GPUS[0].0].free_blocks.clear_and_free();
+        let _ = pool.engines[GPUS[0].0].free_blocks.push(BLOCKS[0]);
+        assert_eq!(pool.instance_alloc(GPUS[0].1, 0).unwrap(), block(BLOCKS[0]));
+        assert_eq!(left(&mut pool, GPUS[0].1), []);
+
+        for sm in 0..200 {
+            found(&mut pool, GPUS[1].0, BLOCKS[1], sm);
+        }
+        let kept = left(&mut pool, GPUS[1].1).len() as u32;
+        let notes = NOTES.with_borrow(|notes| notes.iter().filter(|note| note.0 == NOTE_SM_ERROR_DROPPED).copied().collect::<Vec<_>>());
+        assert_eq!(notes, [(NOTE_SM_ERROR_DROPPED, kept)]);
     }
 
     #[test]

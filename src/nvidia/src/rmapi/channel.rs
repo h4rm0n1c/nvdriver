@@ -28,6 +28,7 @@
 //! Storage is fixed-size; a full table answers INSUFFICIENT_RESOURCES where the original
 //! would allocate.
 use crate::fifo::{self, RamfcParameters, RamfcServices};
+use crate::gpu::sm_errors::{self, SmErrorWords};
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
 use crate::rmapi::memory::{self, Backing, OsMemory, OsToken};
@@ -631,6 +632,16 @@ pub trait Engine {
         _allow_shared_gr_reset: bool,
     ) -> bool {
         false
+    }
+
+    /// Hands out the errors that the interrupt found on the shader processors (SM) for the context
+    /// with this instance block, as (SM number, words), and forgets them.
+    fn take_sm_errors(
+        &mut self,
+        _gpu: u32,
+        _instance: u64,
+        _each: &mut dyn FnMut(u32, SmErrorWords),
+    ) {
     }
 
     /// Context-aware variant of [`Self::rc_recover_preempt_timeout`]: supplies a predicate
@@ -2277,6 +2288,17 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     uvm_pins: Slab<UvmPin, 0, A>,
     /// Retired channel instance blocks waiting for their last UVM retain to drop.
     deferred_instances: Slab<DeferredInstance, 0, A>,
+    /// The SM errors that stopped a group. They end with the group.
+    sm_errors: DynVec<SmErrorState, A>,
+}
+
+/// The error of one shader processor (SM) in the graphics context of a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SmErrorState {
+    /// Client and handle of the group: exact, because the error ends with the group.
+    group: (u32, u32),
+    sm: u32,
+    words: SmErrorWords,
 }
 
 /// One UVM retain of a channel: stock pins the instance memdesc for the whole retain
@@ -2417,6 +2439,27 @@ impl<A: RmAlloc> Table<A> {
             roots: Slab::new(),
             uvm_pins: Slab::new(),
             deferred_instances: Slab::new(),
+            sm_errors: DynVec::new(),
+        }
+    }
+
+    /// Without memory for it the error is lost: the reader then sees no error on that SM.
+    fn keep_sm_error(&mut self, new: SmErrorState) {
+        let mut kept = self.sm_errors.iter_mut();
+        if let Some(old) = kept.find(|old| (old.group, old.sm) == (new.group, new.sm)) {
+            sm_errors::merge(&mut old.words, &new.words);
+        } else {
+            self.sm_errors.try_push(new);
+        }
+    }
+
+    fn drop_sm_errors(&mut self, group: (u32, u32)) {
+        for i in (0..self.sm_errors.len()).rev() {
+            if self.sm_errors[i].group == group {
+                let last = self.sm_errors.len() - 1;
+                self.sm_errors.swap(i, last);
+                self.sm_errors.pop();
+            }
         }
     }
 
@@ -2618,6 +2661,13 @@ impl<A: RmAlloc> Table<A> {
         let mut groups = self.groups.iter().flatten();
         groups.find(|group| group.client == object.client && group.handle == handle)
     }
+    /// The SM errors that stopped the group (client, handle), as (SM number, words).
+    pub fn sm_errors(&self, group: (u32, u32)) -> impl Iterator<Item = (u32, &SmErrorWords)> {
+        let errors = self.sm_errors.iter();
+        errors
+            .filter(move |error| error.group == group)
+            .map(|error| (error.sm, &error.words))
+    }
     /// Member channels of a group, in the order they joined (`pChanList`).
     fn members(&self, client: u32, group: u32) -> impl Iterator<Item = &Channel> + '_ {
         self.channels.iter().flatten().filter(move |channel| {
@@ -2815,6 +2865,7 @@ impl<A: RmAlloc> Table<A> {
             return;
         };
         let group = slot.take().expect("slot is live");
+        self.drop_sm_errors((client, handle));
         // Keep the group's fault method buffers mapped until every unretired
         // member channel has confirmed retirement so CE_SHIM cannot fault or
         // alias recycled BAR2 slots while a bound channel is still draining.
@@ -5546,6 +5597,18 @@ impl<A: RmAlloc> Table<A> {
                 // | replayable(bit 7) | fault_type=PDE(0).
                 group.mmu_fault = Some(0x8012_0080);
             }
+        }
+        for idx in 0..self.channels.len() {
+            let member = |ch: &&Channel| {
+                (ch.client, ch.group, ch.retire_pending) == (client, group_handle, false)
+            };
+            let Some(ch) = self.channels[idx].as_ref().filter(member) else {
+                continue;
+            };
+            engine.take_sm_errors(gpu, ch.instance.address, &mut |sm, words| {
+                let group = (client, group_handle);
+                self.keep_sm_error(SmErrorState { group, sm, words });
+            });
         }
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
         let xid = XidNotification {
