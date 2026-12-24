@@ -247,7 +247,16 @@ pub fn read_prom_bios_version(mut rd32: impl FnMut(u64) -> u32) -> Option<(u32, 
 /// copied into a buffer, while this one reads the PROM through 32-bit BAR0 reads with no
 /// stack buffer (kernel frames are capped at 1 KiB), like `read_prom_bios_version`.
 #[inline(never)]
-pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
+pub fn read_prom_vbios_ecc_capable(rd32: impl FnMut(u64) -> u32) -> Option<bool> {
+    read_prom_vbios_ecc_gate(rd32, &mut 0, &mut 0)
+}
+
+/// [`read_prom_vbios_ecc_capable`], with the gate byte's word in `word` and the token data's PROM offset in `data`.
+fn read_prom_vbios_ecc_gate(
+    mut rd32: impl FnMut(u64) -> u32,
+    word: &mut u32,
+    data: &mut u32,
+) -> Option<bool> {
     const TOKEN_INFO: u8 = 0x69;
     const ECC_FLAGS_BYTE: u32 = 0x43;
     let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(&mut rd32)?;
@@ -274,7 +283,10 @@ pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<b
         }
         if version == 2 && size > ECC_FLAGS_BYTE {
             gate_set = true;
-            gate_bit = prom_u8(&mut rd32, dptr + ECC_FLAGS_BYTE) & 1 != 0;
+            *data = dptr;
+            let at = dptr + ECC_FLAGS_BYTE;
+            *word = rd32(PROM_BASE + u64::from(at & !3));
+            gate_bit = prom_u8(&mut |_| *word, at) & 1 != 0;
         } else {
             gate_bit = false;
         }
@@ -283,6 +295,73 @@ pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<b
         Some(gate_bit)
     } else {
         None
+    }
+}
+
+/// GV100: `Some(true)` with ECC on for all six units, `Some(false)` with ECC off for all of them and the VBIOS gate
+/// open, `None` for anything else, also after a failed read (`rd32` gives `None`) or a PRI error word. With
+/// `report_disabled` (`disable_ecc=1`) this function reads nothing and the answer is `None`.
+///
+/// Stock 580.178.04 takes the ECC state of the `0x2080012f` units from FECS register `0x409660` [D]: bit 16 for unit 0
+/// (FBPA) and bit 15 for unit 1 (L2) in `_nv031834rm`. Units 3 to 6 are on with bit 12, 13, 14 or 17 (`_nv033918rm`,
+/// `_nv033911rm`, `_nv033914rm`, `_nv033905rm`) or with an override byte, which `_nv044618rm` sets for all four once
+/// bit 15 or 16 passes its checks. With ECC on the two registers read `0x3f100` and `0x111` [O]. With ECC off
+/// `_nv037353rm` loads the `EEN` object, which the reply needs, only when the VBIOS sets the gate and its bit [D], so
+/// no gate is not enough there.
+#[inline(never)]
+pub fn read_gv100_ecc_units(
+    report_disabled: bool,
+    mut rd32: impl FnMut(u64) -> Option<u32>,
+) -> Option<bool> {
+    const FECS_ECC_READOUT: u64 = 0x40_9660;
+    const FBPA_ECC_CONTROL: u64 = 0x9a_050c;
+    const UNITS: u32 = 0x3_f000;
+    if report_disabled {
+        return None;
+    }
+    let known = |word: &u32| !crate::gpu::bar0_poll::is_pri_fault_word(*word);
+    let readout = rd32(FECS_ECC_READOUT).filter(known)?;
+    let (mut status, mut gate_word) = (PromReadStatus::default(), 0);
+    let gate = read_prom_vbios_ecc_gate(status.reader(&mut rd32), &mut gate_word, &mut 0);
+    let gate = status.finish(Some(gate))?;
+    match readout & UNITS {
+        // Flash may hold all ones (`prom_read32_checked`) or the pattern of a PRI error, but a lost GPU or a failed read
+        // returns them too, and here they could open the gate. Unknown is safe: bit 0 of `0x9a050c` then decides.
+        _ if !known(&gate_word) => None,
+        UNITS => {
+            let control = rd32(FBPA_ECC_CONTROL).filter(known)?;
+            // Otherwise `_nv044618rm` leaves FBPA and L2 off (bit 4: `_nv044317rm`) [D].
+            (control & 0x10 != 0 && gate != Some(false)).then_some(true)
+        }
+        0 => (gate == Some(true)).then_some(false),
+        _ => None,
+    }
+}
+
+/// What `0x20800133` answers: the configured ECC mode (pending in NVML) and the default mode, or the status.
+pub type EccModes = Result<(bool, bool), NvStatus>;
+
+/// Reads the [`EccModes`] from flash. Stock `_nv057868rm` takes the first word from `EEN` (`_nv037256rm`), the second
+/// from bit 3 of OBJVBIOS+0x534, which `_nv037435rm` fills at `0x26347b` from slot 20 of the BIT `'i'` token: data byte
+/// `0x25` in every format that has it. Without a valid `EEN` the answer is NOT_SUPPORTED, and `_nv037353rm` loads `EEN`
+/// only with the gate set and its bit set. The last token handled has more than `0x43` bytes, so it also filled +0x534
+/// [D]. Also NOT_SUPPORTED: a failed read, all ones or a PRI error at either byte (stock divergence SD-113).
+#[inline(never)]
+pub fn read_ecc_modes(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    mut rd32: impl FnMut(u64) -> Option<u32>,
+) -> EccModes {
+    let een_on = inforom.and_then(|ir| ir.een_on.filter(|_| ir.een_valid));
+    let een_on = een_on.ok_or(status::NOT_SUPPORTED)?;
+    let (mut prom, mut gate_word, mut data) = (PromReadStatus::default(), 0, 0);
+    let gate = read_prom_vbios_ecc_gate(prom.reader(&mut rd32), &mut gate_word, &mut data);
+    let at = data + 0x25;
+    let word = prom.reader(&mut rd32)(PROM_BASE + u64::from(at & !3));
+    let default_on = prom_u8(&mut |_| word, at) & 8 != 0;
+    let known = |word| !crate::gpu::bar0_poll::is_pri_fault_word(word);
+    match prom.finish(gate) {
+        Some(true) if known(gate_word) && known(word) => Ok((een_on, default_on)),
+        _ => Err(status::NOT_SUPPORTED),
     }
 }
 
@@ -331,6 +410,70 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
         return chip_sku_from_bit_i(&info);
     }
     None
+}
+
+/// Size and data of the BIT `'i'` token that stock 580.178.04 uses. `_nv037435rm` goes over all tokens
+/// and stores the fields of each `'i'` token of version 0 to 2, so the last one counts, not the first.
+/// The size is 0 below version 2, where stock clears the fields that only version 2 has.
+fn prom_last_bit_info(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32)> {
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(rd32)?;
+    let mut last = None;
+    for i in 0..tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        if prom_u8(rd32, p) != b'i' {
+            continue;
+        }
+        let size = match prom_u8(rd32, p + 1) {
+            0 | 1 => 0,
+            2 => u32::from(prom_u16(rd32, p + 2)),
+            _ => continue,
+        };
+        last = Some((size, prom_bit_token_pointer(rd32, p, tok_sz)));
+    }
+    last
+}
+
+/// The answer of `0x2080a084` (`_nv058403rm`) for the board with this VBIOS: BIT `'i'` version 2
+/// byte 0x45, bit 4 (`_nv000268rm`: auto boost) in reply bytes 0 and 3, bit 5 (`_nv000208rm`) in
+/// bytes 1 and 2. A few boards have bit 4 clear, but stock sets the flag for them by project, SKU
+/// and VBIOS build number (`_nv050634rm` on GM107, `_nv050635rm` on GP102).
+///
+/// `arch` is `[architecture, implementation]`. Data that ends before byte 0x45 gives 0, as in stock.
+/// `None` when a read failed or there is no `'i'` token with data in the image.
+#[inline(never)]
+pub fn read_prom_boost_caps(arch: [u32; 2], prom: impl FnMut(u64) -> Option<u32>) -> Option<u32> {
+    const DATA_BYTES: u32 = 0x46;
+    // Stock's entries: chip, project and SKU, and the first build number that is too new.
+    const BOARDS: [([u32; 2], &[u8; 8], u32); 4] = [
+        ([0x110, 7], b"20120504", 0x2132_4934),
+        ([0x110, 7], b"20100500", 0x2132_4934),
+        ([0x110, 7], b"G2000500", 0x2133_3778),
+        ([0x130, 2], b"G6110000", 0x0144_1bef),
+    ];
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.reader(prom);
+    let caps = prom_last_bit_info(&mut rd32).and_then(|(size, info)| {
+        if size < DATA_BYTES {
+            return Some(0);
+        }
+        if info == 0 || info > PROM_BYTES - DATA_BYTES {
+            return None;
+        }
+        let flags = prom_u8(&mut rd32, info + 0x45);
+        let build = prom_u32(&mut rd32, info + 7);
+        let project = prom_u32(&mut rd32, info + 0x34);
+        let sku = prom_u32(&mut rd32, info + 0x38);
+        let listed = BOARDS.iter().any(|&(chip, name, too_new)| {
+            (chip[0], chip[1]) == (arch[0], arch[1])
+                && project == crate::le::idx::u32(name, 0)
+                && sku == crate::le::idx::u32(name, 4)
+                && build < too_new
+        });
+        let auto_boost = listed || flags & 0x10 != 0;
+        Some((u32::from(auto_boost) * 0x0100_0001) | (u32::from((flags >> 5) & 1) * 0x0001_0100))
+    });
+    drop(rd32);
+    status.finish(caps)
 }
 
 #[cfg(test)]
@@ -1331,24 +1474,30 @@ pub fn gpu_oem_board_info(params: &mut [u8]) -> NvStatus {
     status::NOT_SUPPORTED
 }
 
-/// 0x208001a4 `_nv057788rm` -> `_nv030456rm` (`NV2080_CTRL_CMD_GPU_GET_ID_INFO` /
-/// GPU part number, 16 bytes): `"1DB5-896-A1"`.
+/// 0x208001a4 `_nv057788rm` -> `_nv030456rm` (`NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS`, the GPU
+/// part number, 16 bytes) for a board whose chip SKU was not read: `"1DB5-896-A1"`.
 #[inline(never)]
-pub fn gpu_part_number(device_id: u16, params: &mut [u8]) -> NvStatus {
-    gpu_part_number_with_sku(device_id, *b"896\0", params)
+pub fn gpu_part_number(device_id: u16, revision: u32, params: &mut [u8]) -> NvStatus {
+    gpu_part_number_with_sku(device_id, *b"896\0", revision, params)
 }
 
-/// 0x208001a4 with the chip SKU given (`chipSku`, NUL-terminated), revision A1.
+/// 0x208001a4 with the chip SKU given (`chipSku`, NUL-terminated). `revision` is the major
+/// revision in bits 7:4 and the minor revision in bits 3:0 (`GpuFacts::part_revision`).
 #[inline(never)]
-pub fn gpu_part_number_with_sku(device_id: u16, chip_sku: [u8; 4], params: &mut [u8]) -> NvStatus {
+pub fn gpu_part_number_with_sku(
+    device_id: u16,
+    chip_sku: [u8; 4],
+    revision: u32,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
     put(params, 0x00, u32::from(device_id));
     params[0x04..0x08].copy_from_slice(&chip_sku);
-    put(params, 0x08, 0x0000_000a); // major rev A
-    put(params, 0x0c, 0x0000_0001); // minor rev 1
+    put(params, 0x08, revision >> 4 & 0xf); // major, 0xa prints as "A"
+    put(params, 0x0c, revision & 0xf); // minor
     status::OK
 }
 
@@ -1389,7 +1538,7 @@ pub fn gpu_inforom_image_version(params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x2080014b `_nv057819rm` -> `_nv037095rm` (`NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION`,
-/// 5 bytes: `[type0, type1, type2, major, minor]`).
+/// 5 bytes: `[type0, type1, type2, major, minor]`), for GPUs with GSP-RM.
 ///
 /// `pci_device_id` selects board-captured stock answers. GA104 (GeForce RTX 3070,
 /// `0x2484`) and TU104GL (Quadro RTX 4000, `0x1eb1`) were recorded against stock
@@ -1488,8 +1637,9 @@ pub fn gp100_inforom_image_version(
     status::OK
 }
 
-/// 0x2080014b `NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION` on a Tesla P100 PCIe 16 GB or GV100:
-/// the version in the object header in the flash file system. nvidia-smi's "OEM Object" is the
+/// 0x2080014b `NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION` on a GPU without GSP-RM: NOT_SUPPORTED
+/// when no flash file system was read, as stock answers without an InfoROM (`_nv057819rm`), else the
+/// version in the object header there. nvidia-smi's "OEM Object" is the
 /// OBD answer, "ECC Object" the ECC one. An object the InfoROM does not hold (stock prints
 /// "Power Management Object" N/A on these cards) answers `OBJECT_NOT_FOUND`, which
 /// nvidia-smi shows as N/A.
@@ -1501,8 +1651,11 @@ pub fn gp100_inforom_object_version(
     if params.len() < 5 {
         return status::INVALID_PARAM_STRUCT;
     }
+    let Some(inforom) = inforom else {
+        return status::NOT_SUPPORTED;
+    };
     let tag = [params[0], params[1], params[2]];
-    match inforom.and_then(|ir| ir.object_version(&tag)) {
+    match inforom.object_version(&tag) {
         Some((version, subversion)) => {
             params[3] = version;
             params[4] = subversion;
@@ -1512,15 +1665,18 @@ pub fn gp100_inforom_object_version(
     }
 }
 
-/// 0x20800133 (`NV2080_CTRL_CMD_GPU_QUERY_ECC_CONFIGURATION`, 8 bytes).
+/// 0x20800133 (`NV2080_CTRL_CMD_GPU_QUERY_ECC_CONFIGURATION`, 8 bytes) from what [`read_ecc_modes`] found.
 #[inline(never)]
-pub fn gpu_query_ecc_configuration(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
+pub fn gpu_query_ecc_configuration(modes: EccModes, params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let val = u32::from(ecc_enabled);
-    put(params, 0, val);
-    put(params, 4, val);
+    let (configured, default_on) = match modes {
+        Ok(modes) => modes,
+        Err(st) => return st,
+    };
+    put(params, 0, u32::from(configured));
+    put(params, 4, u32::from(default_on));
     status::OK
 }
 
@@ -1601,8 +1757,8 @@ pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStat
 #[inline(never)]
 pub fn ecc_detailed_error_counts_with_dram(
     ecc_enabled: bool,
-    per_fbpa_sbe: &[u16; 16],
-    per_fbpa_dbe: &[u16; 16],
+    per_fbpa_sbe: &[u64; 16],
+    per_fbpa_dbe: &[u64; 16],
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 56 {
@@ -1619,10 +1775,8 @@ pub fn ecc_detailed_error_counts_with_dram(
         let flags = if unit == 8 || unit == 9 { 0x1 } else { 0x3 };
         put(params, 0x10, flags);
         if unit == 9 && subloc == 0 && (loc as usize) < per_fbpa_sbe.len() {
-            let sbe = u32::from(per_fbpa_sbe[loc as usize]);
-            let dbe = u32::from(per_fbpa_dbe[loc as usize]);
-            put(params, 0x18, sbe);
-            put(params, 0x28, dbe);
+            crate::le::idx::put_u64(params, 0x18, per_fbpa_sbe[loc as usize]);
+            crate::le::idx::put_u64(params, 0x28, per_fbpa_dbe[loc as usize]);
         }
     }
     status::OK
@@ -1636,8 +1790,8 @@ pub fn ecc_detailed_error_counts_with_dram(
 #[inline(never)]
 pub fn fb_ecc_get_errors_with_dram(
     ecc_enabled: bool,
-    per_fbpa_sbe: &[u16; 16],
-    per_fbpa_dbe: &[u16; 16],
+    per_fbpa_sbe: &[u64; 16],
+    per_fbpa_dbe: &[u64; 16],
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 0x610 {
@@ -1654,8 +1808,8 @@ pub fn fb_ecc_get_errors_with_dram(
             let off = (5 + part * 6) * 16;
             if off + 16 <= params.len() {
                 // +0x00 = uncorrected (DBE), +0x08 = corrected (SBE).
-                put(params, off, u32::from(per_fbpa_dbe[part]));
-                put(params, off + 8, u32::from(per_fbpa_sbe[part]));
+                crate::le::idx::put_u64(params, off, per_fbpa_dbe[part]);
+                crate::le::idx::put_u64(params, off + 8, per_fbpa_sbe[part]);
             }
             part += 1;
         }
@@ -3377,9 +3531,10 @@ pub fn perf_current_clocks_throttle_reasons(params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x2080a081 `_nv058499rm` (`NV2080_CTRL_CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS`,
-/// 1872 bytes): GV100 throttle reason counters (all 0 us).
+/// 1872 bytes): the active reasons (`GpuFacts::clock_reasons`) and GV100 counters (all 0: stock
+/// divergence SD-136).
 #[inline(never)]
-pub fn perf_clocks_throttle_reasons_counters(params: &mut [u8]) -> NvStatus {
+pub fn perf_clocks_throttle_reasons_counters(active: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 1872 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -3392,6 +3547,7 @@ pub fn perf_clocks_throttle_reasons_counters(params: &mut [u8]) -> NvStatus {
     put(params, 0x0c, mask);
     put(params, 0x10, 0x1000_0000); // non-zero timestamp_lo
     put(params, 0x14, 0x0000_0001); // timestamp_hi
+    put(params, 0x4c, active);
     status::OK
 }
 
@@ -5145,6 +5301,33 @@ impl VbiosTeslaClocks {
         vpstates: [[0; 9]; 4],
         vpstate_selectors: [0; 6],
     };
+
+    /// Clears every field in place. A bulk assignment would become a `memset`, which the
+    /// kernel build cannot link; `black_box` keeps each store a scalar one.
+    pub fn clear(&mut self) {
+        self.read = core::hint::black_box(false);
+        for pstate in &mut self.pstates {
+            for domain in pstate {
+                for value in domain {
+                    *value = core::hint::black_box(0);
+                }
+            }
+        }
+        for value in &mut self.programming {
+            *value = core::hint::black_box(0);
+        }
+        for value in &mut self.fixed_mhz {
+            *value = core::hint::black_box(0);
+        }
+        for vpstate in &mut self.vpstates {
+            for value in vpstate {
+                *value = core::hint::black_box(0);
+            }
+        }
+        for value in &mut self.vpstate_selectors {
+            *value = core::hint::black_box(0);
+        }
+    }
 }
 
 /// Reads [`VbiosTeslaClocks`] into `out`, in place: the kernel build cannot link the `memcpy`
@@ -6362,6 +6545,112 @@ mod tests {
         let p = prom_with_token(b'B', 2, 0x8b, 0x00);
         assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), None);
         assert_eq!(read_prom_vbios_ecc_capable(|_| 0), None);
+    }
+
+    /// ECC is on with all six unit bits, bit 4 of `0x9a050c` and a VBIOS gate that is not closed (`0x3f100` and `0x111`
+    /// in stock's V100 trace [O]), and off only without any of the six and with a gate that is there and open.
+    #[test]
+    fn gv100_ecc_units_are_unknown_unless_every_read_agrees() {
+        let open = prom_with_token(b'i', 2, 0x44, 0x01);
+        let closed = prom_with_token(b'i', 2, 0x44, 0xfe);
+        let missing = prom_with_token(b'i', 1, 0x44, 0x01);
+        // All ones up to the BIT header, and as the word that holds the gate byte.
+        let (mut padded, mut blank, mut fault) = (open, open, open);
+        padded[..0x1b0].fill(0xff);
+        blank[0x440..0x444].fill(0xff);
+        // Data at 0x402: the gate is byte 1 of the word at 0x444, which is odd in this PRI error word.
+        fault[0x1c0] = 0x02;
+        fault[0x444..0x448].copy_from_slice(&0xbadf_1100u32.to_le_bytes());
+        let read = |readout: Option<u32>, control: Option<u32>, prom: &[u8], fail: Option<u64>| {
+            let mut asked = 0;
+            let units = read_gv100_ecc_units(false, |addr| match addr {
+                0x40_9660 => {
+                    asked += 1;
+                    readout
+                }
+                0x9a_050c => control,
+                _ => (fail != Some(addr)).then(|| prom_reader(prom)(addr)),
+            });
+            assert_eq!(asked, 1);
+            units
+        };
+        const ON: Option<u32> = Some(0x3_f100);
+        const OFF: Option<u32> = Some(0x100);
+        const CONTROL: Option<u32> = Some(0x111);
+        // `disable_ecc=1`: no register is read.
+        assert_eq!(read_gv100_ecc_units(true, |_| panic!()), None);
+        let proms = [&open, &padded, &missing, &closed, &blank, &fault];
+        let each = |readout| proms.map(|prom| read(readout, CONTROL, prom, None));
+        assert_eq!(
+            each(ON),
+            [Some(true), Some(true), Some(true), None, None, None]
+        );
+        assert_eq!(
+            each(OFF),
+            [Some(false), Some(false), None, None, None, None]
+        );
+        assert_eq!(read(Some(0), CONTROL, &open, None), Some(false));
+        for readout in [ON, OFF] {
+            assert_eq!(read(readout, CONTROL, &open, Some(PROM_BASE)), None);
+        }
+        // Bit 4 of `0x9a050c`, not bit 0, and only for "on".
+        assert_eq!(read(ON, Some(0x10), &open, None), Some(true));
+        for control in [Some(0x101), None, Some(u32::MAX), Some(0xbadf_1110)] {
+            assert_eq!(read(ON, control, &open, None), None, "{control:x?}");
+            assert_eq!(read(OFF, control, &open, None), Some(false));
+        }
+        assert_eq!(read(None, CONTROL, &open, None), None);
+        let mixed = (12..18).flat_map(|bit| [0x100 | 1 << bit, 0x3_f100 & !(1 << bit)]);
+        for readout in mixed.chain([u32::MAX, 0xbad0_0000, 0xbadf_0100]) {
+            let units = read(Some(readout), CONTROL, &open, None);
+            assert_eq!(units, None, "{readout:#x}");
+        }
+    }
+
+    /// `0x20800133` as in stock `_nv057868rm`: the configured mode from `EEN`, the default from bit 3 of byte 0x25 of
+    /// the `'i'` token that opened the ECC gate, NOT_SUPPORTED without a valid `EEN`, an open gate or a clean read.
+    #[test]
+    fn ecc_modes_come_from_een_and_the_vbios_default_bit() {
+        use crate::gpu::gp100_inforom::Gp100InfoRom;
+        const NONE: EccModes = Err(status::NOT_SUPPORTED);
+        let [mut on, mut invalid] = [Gp100InfoRom::EMPTY; 2];
+        (on.een_valid, on.een_on, invalid.een_on) = (true, Some(true), Some(true));
+        let modes = |ir, prom: &[u8]| read_ecc_modes(ir, |a| Some(prom_reader(prom)(a)));
+        let prom = |tokens: &[_], default: u8| {
+            let mut prom = prom_with_tokens(6, tokens);
+            prom[0x425] = default;
+            prom
+        };
+        const OPEN: (u8, u8, u16, u32) = (b'i', 2, 0x60, 0x400);
+        assert_eq!(modes(Some(&invalid), &prom(&[OPEN], 8)), NONE);
+        assert_eq!(modes(None, &prom(&[OPEN], 8)), NONE);
+        let closed = (b'i', 2, 0x60, 0x500); // the gate is open at 0x400 and closed at 0x500
+        let (least, short) = ((b'i', 2, 0x44, 0x400), |v, size| (b'i', v, size, 0x500));
+        for (tokens, want) in [
+            (&[short(2, 0x43), least][..], Ok((true, true))),
+            (&[closed, OPEN], Ok((true, true))),
+            (&[OPEN, short(3, 0x60)], Ok((true, true))),
+            (&[OPEN, closed], NONE),
+            (&[OPEN, short(2, 0x25)], NONE),
+            (&[(b'i', 2, 0x43, 0x400)], NONE),
+            (&[(b'i', 1, 0x60, 0x400)], NONE),
+            (&[], NONE),
+        ] {
+            assert_eq!(modes(Some(&on), &prom(tokens, 8)), want, "{tokens:x?}");
+        }
+        // A failed read, all ones or a PRI error word where one of the two bytes is, here 0x427 and 0x445.
+        let mut good = prom(&[(b'i', 2, 0x60, 0x402)], 0);
+        (good[0x427], good[0x445]) = (8, 1);
+        assert_eq!(modes(Some(&on), &good), Ok((true, true)));
+        for at in [0x424, 0x444] {
+            for word in [u32::MAX, 0xbadf_1100] {
+                let mut bad = good;
+                bad[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                assert_eq!(modes(Some(&on), &bad), NONE, "{at:#x} {word:#x}");
+            }
+            let failing = |a| (a != PROM_BASE + at as u64).then(|| prom_reader(&good)(a));
+            assert_eq!(read_ecc_modes(Some(&on), failing), NONE);
+        }
     }
 
     /// PROM with a BIT header at 0x1b0 and `tok_sz`-byte token entries
