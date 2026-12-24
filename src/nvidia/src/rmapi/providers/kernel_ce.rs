@@ -425,13 +425,7 @@ pub fn engines(stage: Stage, params: &mut [u8]) -> NvStatus {
 
 pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvStatus {
     let mut count = 0usize;
-    // By reference: iterating the table by value copies it with a memcpy call, which the
-    // kernel build of this crate does not link.
-    for (_, descriptor, valid, reported) in ENGINE_TABLE.iter() {
-        if !valid || !class_db::stage_records(arch, stage).any(|(_, engine)| engine == *descriptor)
-        {
-            continue;
-        }
+    for reported in engine_types(arch, stage) {
         let offset = 4 + 4 * count;
         if offset + 4 > params.len() {
             return status::INVALID_STATE;
@@ -440,6 +434,53 @@ pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvSt
         count += 1;
     }
     params[..4].copy_from_slice(&(count as u32).to_le_bytes());
+    status::OK
+}
+
+/// The engine types that 0x20800170 answers, in its order.
+pub fn engine_types(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = u32> + Clone {
+    // By reference: iterating the table by value copies it with a memcpy call, which the
+    // kernel build of this crate does not link.
+    ENGINE_TABLE
+        .iter()
+        .filter(move |(_, descriptor, valid, _)| {
+            *valid && class_db::stage_records(arch, stage).any(|(_, engine)| engine == *descriptor)
+        })
+        .map(|(_, _, _, reported)| *reported)
+}
+
+/// Longest list of 0x20800123: stock copies at most 1 MiB for an embedded pointer.
+pub const ENGINES_V1_MAX: u32 = 0x10_0000 / 4;
+
+/// 0x20800123 `NV2080_CTRL_CMD_GPU_GET_ENGINES` (`_nv057801rm`): a count and a pointer to a list.
+/// `types` are the engines of 0x20800170 and `nested` is the start of the list. Without a list
+/// it answers the count. With one it needs room for every engine, and writes no more than those.
+/// The parameter copy (`_nv026822rm`) refuses a count without a list, a list without a count and a
+/// list that is too long. A refusal changes nothing.
+pub fn engines_v1(
+    types: impl Iterator<Item = u32> + Clone,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> NvStatus {
+    use crate::le::idx::{put_u32, u32 as get_u32, u64 as get_u64};
+
+    let (count, list) = (get_u32(params, 0), get_u64(params, 8) != 0);
+    if list != (count != 0) || count > ENGINES_V1_MAX {
+        return status::INVALID_ARGUMENT;
+    }
+    let total = types.clone().count();
+    if list {
+        if (count as usize) < total {
+            return status::BUFFER_TOO_SMALL;
+        }
+        if nested.len() < 4 * total {
+            return status::INVALID_POINTER;
+        }
+        for (index, engine) in types.enumerate() {
+            put_u32(nested, 4 * index, engine);
+        }
+    }
+    put_u32(params, 0, total as u32);
     status::OK
 }
 

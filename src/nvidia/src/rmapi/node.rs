@@ -1200,11 +1200,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // NV2080_CTRL_CMD_GPU_GET_ENGINES: { u32 engineCount; u32 pad; NvP64 engineList; }
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 256 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 4 * count as usize,
-            });
+            // Only the words that the handler can write: an answer never has more engines than V2 has room for.
+            return (count != 0 && count <= kernel_ce::ENGINES_V1_MAX && list_ptr != 0).then(
+                || Nested {
+                    input: list_ptr,
+                    output: list_ptr,
+                    len: (4 * count as usize).min(kernel_ce::ENGINES_BYTES - 4),
+                },
+            );
         }
         if cmd == 0x2080_0124 && params.len() == 16 {
             // NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST: { u32 engineType; u32 numClasses; NvP64 classList; }

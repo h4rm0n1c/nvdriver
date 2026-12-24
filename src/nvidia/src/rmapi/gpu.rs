@@ -14837,7 +14837,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
-            CMD_ENGINES => {
+            CMD_ENGINES | ctrl_ext3::CMD_GPU_0123 => {
                 let stage = gpu.engine_stage();
                 let arch = gpu.arch();
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
@@ -14846,7 +14846,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::INVALID_DEVICE;
                 }
                 match stage {
-                    Some(stage) => kernel_ce::engines_for_arch(arch, stage, params),
+                    Some(stage) if method.id == CMD_ENGINES => {
+                        kernel_ce::engines_for_arch(arch, stage, params)
+                    }
+                    // Stock asks the V2 handler for the list.
+                    Some(stage) => {
+                        let types = kernel_ce::engine_types(arch, stage);
+                        kernel_ce::engines_v1(types, params, self.nested)
+                    }
                     // The copy-engine registers were never read from the GPU.
                     None => status::NOT_SUPPORTED,
                 }
