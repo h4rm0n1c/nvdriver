@@ -27,7 +27,8 @@ pub const fn admits_inforom(version: u8) -> bool {
 /// Reads the legacy DCB pointer and version through the caller's bounded image reader.
 ///
 /// A pointer below `0x40` (including zero) is refused as nvdriver's fail-closed choice;
-/// stock behavior for that malformed or absent pointer is not established. Reader errors
+/// stock behavior for that malformed or absent pointer is not established. A PRI-fault
+/// pointer or version word is refused too (stock divergence SD-97). Reader errors
 /// (including truncated images) propagate to the caller, which must fail closed.
 pub fn inforom_version<E>(
     read: &mut impl FnMut(u32, u32) -> Result<u32, E>,
