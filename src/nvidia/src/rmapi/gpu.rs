@@ -3275,6 +3275,16 @@ impl GpuFacts {
         let revision = (boot0 >> 4 & 0xf) << 4 | boot0 & 0xf;
         [architecture, implementation, revision]
     }
+    /// Revision in the GPU part number (`0x208001a4`): major in bits 7:4, minor in bits 3:0.
+    /// Stock 580.178.04 `_nv030823rm` takes it from PMC_BOOT_42 (bits 19:16 and 15:12) when the
+    /// adapter is initialised; PMC_BOOT_0 bits 7:0 hold the same value. A GSP-RM GPU keeps A1.
+    pub fn part_revision(&self) -> u32 {
+        if self.uses_gsp_rm() {
+            0xa1
+        } else {
+            self.arch()[2]
+        }
+    }
     /// GMMU format of the chip's architecture; an architecture `chip_arch` does not list
     /// answers as version 2, which is what this module assumed for every chip before.
     pub fn mmu_format(&self) -> MmuFormat {
@@ -13703,13 +13713,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::gpu_part_number_with_sku(
                     dev_id,
                     gpu.vbios_chip_sku,
+                    gpu.part_revision(),
                     params,
                 )
             }
             CMD_GPU_GET_PART_NUMBER => {
                 let dev_id = (gpu.pci_device_id >> 16) as u16;
                 let dev_id = if dev_id != 0 { dev_id } else { 0x1db5 };
-                crate::rmapi::nvml_ctrl::gpu_part_number(dev_id, params)
+                crate::rmapi::nvml_ctrl::gpu_part_number(dev_id, gpu.part_revision(), params)
             }
             CMD_FB_GET_OFFLINED_PAGES => {
                 // Stock answers this from the GPU's PBL list (`_nv057676rm`, reached through

@@ -4829,7 +4829,10 @@ fn nvml_complete_parity_controls() {
 
     // 8. Board / Part / InfoROM (0x208001a4 / 0x2080014b)
     let mut part = [0u8; 16];
-    assert_eq!(nvml_ctrl::gpu_part_number(0x1db5, &mut part), status::OK);
+    assert_eq!(
+        nvml_ctrl::gpu_part_number(0x1db5, 0xa1, &mut part),
+        status::OK
+    );
     assert_eq!(u32::from_le_bytes(part[0..4].try_into().unwrap()), 0x1db5);
     let dev_id = (0x1db5u32 << 16) | 0x10de;
     let mut objv = [b'E', b'C', b'C', 0, 0];
@@ -16469,6 +16472,46 @@ fn part_number_takes_the_chip_sku_from_the_vbios() {
         other.facts().vbios_chip_sku = *b"892\0";
         assert_eq!(part(&mut other), answer(pci >> 16, b"892\0"), "{pci:#x}");
     }
+}
+
+/// `0x208001a4`: the revision comes from the chip. Expected values are replies of stock
+/// 580.178.04 run offline on GM107, GP102 and GV100 with the chip id registers set to each
+/// revision [E]. A GTX 750 Ti under stock prints "1380-400-A2" [O]. The node of this test has
+/// not activated its GPU, so no engine runs.
+#[test]
+fn part_number_takes_the_revision_from_the_chip() {
+    let check = |boot0: u32, pci: u32, sku: [u8; 4], want: (u32, u32)| {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        sub.facts().vbios_chip_sku = sku;
+        let mut reply = std::vec![0xa5u8; 16];
+        assert_eq!(sub.control(CMD_GPU_GET_PART_NUMBER, &mut reply), 0);
+        let word = |at: usize| u32::from_le_bytes(reply[at..at + 4].try_into().unwrap());
+        assert_eq!(
+            (word(0), (word(8), word(12))),
+            (pci >> 16, want),
+            "{boot0:#x} {pci:#x}"
+        );
+    };
+    for sku in [*b"400\0", [0; 4]] {
+        for (chip, pci) in [
+            (0x1170_0000, 0x1380_10de),
+            (0x1320_0000, 0x1b38_10de),
+            (0x1400_0000, 0x1db5_10de),
+        ] {
+            check(chip | 0xa2, pci, sku, (0xa, 2));
+            check(chip | 0xa1, pci, sku, (0xa, 1));
+            check(chip | 0xb1, pci, sku, (0xb, 1));
+            check(chip | 0xa0, pci, sku, (0xa, 0));
+        }
+        // GPUs with GSP-RM keep A1.
+        check(0x1620_00a2, 0x1e09_10de, sku, (0xa, 1));
+    }
+    // Chip id not read: refused for the whole GPU, no revision is made up.
+    let mut unread = Gp100Subdevice::with_chip(0, 0x1380_10de);
+    assert_eq!(
+        unread.control(CMD_GPU_GET_PART_NUMBER, &mut std::vec![0; 16]),
+        status::NOT_SUPPORTED.0
+    );
 }
 
 /// `0x20808546` thermal thresholds on P106-090: stock 580.196.07 reports GPU Shutdown Temp
