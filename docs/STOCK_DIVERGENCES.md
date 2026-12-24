@@ -1798,7 +1798,7 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::has_power_governor`, comment `stock divergence SD-155`).
 - **Status:** open. Add a chip to `has_power_governor` when it gets a governor.
 
-### SD-160: a board without a power limit gets an empty power policy table
+### SD-163: a board without a power limit gets an empty power policy table
 
 - **Stock:** 580.178.04 lists each policy of a VBIOS power policy table in `0x2080a618`, also when the table names none
   of them (every index 0xff). With a GTX 1080 image (`86.04.17.00.F8`) the reply has type 0x30, mask 0x1 and one policy.

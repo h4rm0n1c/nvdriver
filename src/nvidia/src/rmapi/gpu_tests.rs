@@ -14473,7 +14473,7 @@ fn a_board_without_a_power_limit_reports_none() {
     }
 }
 
-/// Both reasons to refuse `nvidia-smi -pl`, no policy in the VBIOS (SD-160) and no governor (SD-155), on a
+/// Both reasons to refuse `nvidia-smi -pl`, no policy in the VBIOS (SD-163) and no governor (SD-155), on a
 /// GTX 1080. Each one is enough. The queries follow the VBIOS only, and a refused request changes nothing.
 #[test]
 fn a_board_without_a_policy_and_a_governor_refuses_a_power_limit() {

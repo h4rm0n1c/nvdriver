@@ -3908,7 +3908,7 @@ pub fn pmgr_pwr_policy_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> 
 /// The power policy controls on a board whose VBIOS names no limit, see
 /// [`try_read_prom_vbios_no_pwr_limit`]. `0x2080a618` has no policy and 0xff in each index, so
 /// NVML reports the limits as not supported. The limit controls find no policy at any index.
-/// stock divergence SD-160: stock's `0x2080a618` still lists the policies of a table without an index.
+/// stock divergence SD-163: stock's `0x2080a618` still lists the policies of a table without an index.
 #[inline(never)]
 pub fn pmgr_pwr_policy_without_limit(cmd: u32, params: &mut [u8]) -> NvStatus {
     use crate::rmapi::gpu as c;
