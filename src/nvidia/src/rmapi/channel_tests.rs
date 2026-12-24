@@ -8606,8 +8606,11 @@ fn a_delayed_graphics_channels_schedule_needs_the_context_binding() {
     assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
     world.engine.take();
     let refused = status::INVALID_STATE.0;
-    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), refused);
-    assert!(steps(&mut world).is_empty());
+    // The check comes before the answer of the other forms (SD-103).
+    for form in [[1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1], [0, 0, 0]] {
+        assert_eq!(channel_schedule(&mut world, CH1, form), refused, "{form:?}");
+        assert!(steps(&mut world).is_empty(), "{form:?}");
+    }
     bind_context(&mut world, CH1);
     assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
     assert_eq!(steps(&mut world), start_of(&world, CH1));
@@ -8757,6 +8760,25 @@ fn no_channel_schedule_starts_a_member_of_a_group_whose_recovery_is_unconfirmed(
         assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
         assert_eq!(steps(&mut world), start_of(&world, CH1), "{failing}");
     }
+}
+
+/// An ordinary channel can't join a group whose recovery is not confirmed. No engine step was tried
+/// for it, so its free does not stop the group and releases its instance at once.
+#[test]
+fn a_channel_that_is_refused_before_its_start_is_freed_without_engine_work() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    failing(&mut world, "unbind", recover);
+    world.engine.take();
+    // An unconfirmed stop would keep the record.
+    failing(&mut world, "preempt", |world| {
+        let joined = ChannelParams::workload(2, 0, 0);
+        let refused = world.channel(COPY_TSG, CH2, &joined);
+        assert_eq!(refused.0, status::BUSY_RETRY.0);
+    });
+    let log = world.engine.take();
+    assert!(log.iter().any(|line| line.starts_with("instance-free")));
+    world.engine.log = log;
+    assert_eq!(steps(&mut world), [""; 0]);
 }
 
 /// `_nv028267rm` leaves a channel with +0x3b0 set out of its disable direction too, so such a

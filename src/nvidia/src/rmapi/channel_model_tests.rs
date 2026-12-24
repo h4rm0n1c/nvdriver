@@ -12,7 +12,7 @@ use super::*;
 use crate::rmapi::channel::{
     Channel, ChannelRequest, Group, GroupRequest, IsolationId, Share, UserdFileOwner,
 };
-use crate::rmapi::slab::Slab;
+use crate::rmapi::slab::{DynVec, Slab};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
@@ -702,6 +702,7 @@ struct State {
     groups: Vec<Option<Group>>,
     shares: Vec<Option<Share>>,
     channels: Vec<Option<Channel>>,
+    roots: Vec<Option<Vec<(u64, bool)>>>,
     hw: Hw,
 }
 
@@ -832,6 +833,9 @@ impl Model {
             groups: self.table.groups.to_vec(),
             shares: self.table.shares.to_vec(),
             channels: self.table.channels.to_vec(),
+            roots: (self.table.roots.iter())
+                .map(|list| list.as_ref().map(|list| list.to_vec()))
+                .collect(),
             hw: self.gpu.hw,
         }
     }
@@ -839,6 +843,17 @@ impl Model {
         fill(&mut self.table.groups, &state.groups);
         fill(&mut self.table.shares, &state.shares);
         fill(&mut self.table.channels, &state.channels);
+        for index in 0..self.table.roots.len() {
+            self.table.roots.clear_slot(index);
+            if let Some(Some(saved)) = state.roots.get(index) {
+                let mut list = DynVec::new();
+                assert!(saved.iter().all(|root| list.try_push(*root)));
+                self.table.roots[index] = Some(list);
+            }
+        }
+        if let Some(free) = self.table.roots.iter().position(Option::is_none) {
+            self.table.roots.release_empty(free);
+        }
         self.table.unique = 0x100;
         // The order of creation is kept, and the numbers don't grow with the sequence.
         for index in 0..state.channels.len() {
@@ -864,6 +879,8 @@ impl Model {
         self.records()
             .find(|record| !record.retiring && record.handle == handle(member))
     }
+    /// Without the slots of `roots`: each list has the same content, and [`Self::check`] makes sure
+    /// that each channel has its own.
     fn key(&self) -> Key {
         let mut records = [None; RECORDS + 3];
         for (slot, channel) in records.iter_mut().zip(self.table.channels.iter()) {
@@ -1173,6 +1190,15 @@ impl Model {
         }
         if (hw.allocated | hw.in_use()) & !known != 0 {
             broken.get_or_insert(("a channel without a record is in use", String::new()));
+        }
+        let owned: Vec<_> = (self.table.channels.iter().flatten())
+            .map(|channel| channel.roots.expect("the space has a directory"))
+            .collect();
+        let shared = (1..owned.len()).any(|index| owned[..index].contains(&owned[index]));
+        let occupied = |slot: &usize| self.table.roots[*slot].is_some();
+        if shared || !owned.iter().all(occupied) || self.table.roots.count() != owned.len() {
+            let rule = "the page directory lists are not one for each channel";
+            broken.get_or_insert((rule, format!("slots {owned:?}")));
         }
         if let Some((rule, detail)) = broken {
             self.gpu.fail(rule, detail);

@@ -2020,7 +2020,7 @@ pub struct Channel {
     /// The address space object (0: default space of the device).
     pub space: u32,
     /// The page directories the channel was built with, as `(address, sysmem)` ([`Table::root_in_use`]).
-    roots: Option<usize>,
+    pub(super) roots: Option<usize>,
     pub notifier: Option<Notifier>,
     pending_xid: Option<XidNotification>,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
@@ -2080,7 +2080,9 @@ pub struct Channel {
     /// 0xa06f0103. While it is set, no engine work was tried for the channel, so the schedule at
     /// allocation, the group schedule, fault recovery and the `_nv028267rm` teardown ops on
     /// channel stop all leave the channel out. Only the channel's own schedule clears it, in
-    /// [`Table::schedule_members`] before the first engine step. It is never set again.
+    /// [`Table::schedule_members`] before the first engine step of that schedule, also when that
+    /// step is for another member. It is never set again. A channel that joins a scheduled group
+    /// without bit 6 has it until the first engine step of its start in [`Table::schedule_joined`].
     pub flag_3b0: bool,
     /// Handle of the RM-allocated 0xa06c group when the channel's parent was a Device
     /// (`bAllocatedByRm`); 0 when the caller supplied a group.
@@ -2232,7 +2234,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub unique: u32,
     runlist_fallbacks: [RunlistFallbackSlot; FALLBACK_GPU_SLOTS],
     retired_userds: DynVec<RetiredUserd, A>,
-    roots: Slab<DynVec<(u64, bool), A>, 0, A>,
+    pub(super) roots: Slab<DynVec<(u64, bool), A>, 0, A>,
     /// Instance blocks that nvidia-uvm holds through `nvUvmInterfaceRetainChannel`.
     uvm_pins: Slab<UvmPin, 0, A>,
     /// Retired channel instance blocks waiting for their last UVM retain to drop.
@@ -3414,7 +3416,8 @@ impl<A: RmAlloc> Table<A> {
             recovery_unconfirmed: false,
             enable_staged: false,
             enable_owed: false,
-            flag_3b0,
+            // A refusal of the start at once is before the first engine step too.
+            flag_3b0: flag_3b0 || group.in_use,
             rm_group,
             group_id: group.id,
             retire_pending: false,
@@ -3474,6 +3477,9 @@ impl<A: RmAlloc> Table<A> {
         else {
             return status::INVALID_STATE;
         };
+        if let Some(channel) = self.channel_mut(client, handle) {
+            channel.flag_3b0 = false;
+        }
         let result = engine.bind(channel.gpu, channel.id, word);
         if result != status::OK {
             return result;
