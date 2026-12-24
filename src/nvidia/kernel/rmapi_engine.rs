@@ -1066,8 +1066,9 @@ const TSG_PREEMPT_REG: u64 = 0x2634;
 /// a hung group must reach the caller's recovery soon. A teardown waits once or more per channel;
 /// the total has to stay under the hardware's context-switch timeout (0x2a0c, 4.19 s).
 const PREEMPT_LIMIT_US: u32 = 100_000;
-/// Default Maxwell group preempt limit, stock's 4 s (stock divergence SD-110). A Tesla M10 stops
-/// compute only when the running grid has ended, and a teardown releases the group's memory next.
+/// Default Maxwell and Pascal group preempt limit, stock's 4 s (stock divergence SD-110). A Tesla M10
+/// stops compute only when the running grid has ended, Pascal without CILP when its thread blocks
+/// have. A teardown releases the group's memory next.
 const MAXWELL_PREEMPT_LIMIT_US: u32 = 4_000_000;
 /// Limit for a group that has already used up [`MAXWELL_PREEMPT_LIMIT_US`]: a teardown waits about
 /// a dozen times for the same group, under the RM node lock.
@@ -6260,7 +6261,7 @@ impl LiveEngine {
             let st = self.gv100_wait_group_off(group & 0xfff, None);
             return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
-        if self.arch_mode.is_maxwell() {
+        if self.arch_mode.is_legacy_8b_runlist() {
             let st = self.maxwell_wait_preempt(group, None);
             return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
@@ -10999,7 +11000,7 @@ impl Engine for LiveEngine {
                 self.flush_bus();
                 return st;
             }
-            if self.arch_mode.is_maxwell() {
+            if self.arch_mode.is_legacy_8b_runlist() {
                 let st = self.maxwell_wait_preempt(group, timeout_us);
                 self.flush_bus();
                 return st;
@@ -16507,8 +16508,8 @@ mod tests {
         pool.clear_and_free();
     }
 
-    /// Maxwell stops compute only when the running grid has ended, so the first wait lasts up to
-    /// 4 s. A group that is still there then costs each further wait of its teardown 50 ms.
+    /// A running grid holds its group on Maxwell and Pascal, so the first wait lasts up to 4 s. A
+    /// group that is still there then costs each further wait of its teardown 50 ms.
     #[test]
     fn maxwell_preempt_waits_for_a_long_grid_but_only_once_for_a_hung_one() {
         let _host_time = HostTimeStopped::new();
@@ -16516,13 +16517,15 @@ mod tests {
         let mut pool = LiveEnginePool::new();
         let table = RmTable::new_in();
         activate_gv100(&mut pool, &mock, &table);
-        pool.engines[0].arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
         let pending = 0x0100_0000 | TSG_PREEMPT_PENDING;
         let ends_in = |ms: u64| {
             let end = crate::clock::LinuxClock.monotonic_ns() + ms * 1_000_000;
             mock.with(|m| m.busy_until.insert(TSG_PREEMPT_REG, (end, pending)));
         };
-        for checked in [false, true] {
+        let maxwell = EngineArchMode::Maxwell(ChipId::Gm107);
+        let pascal = EngineArchMode::Pascal(ChipId::Gp102);
+        for (mode, checked) in [(maxwell, false), (maxwell, true), (pascal, false), (pascal, true)] {
+            pool.engines[0].arch_mode = mode;
             let mut wait = |group: u32| {
                 waited_us(|| match checked {
                     false => pool.preempt_group(TSG_GPU, group, true, None),
