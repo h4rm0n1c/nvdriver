@@ -10993,7 +10993,11 @@ impl Engine for LiveEngine {
             self.flush_bus();
             return status::OK;
         }
-        self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
+        let sent = self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
+        // Without the request `0x2634` shows nothing pending, which would pass for a stopped group.
+        if sent.is_err() && self.arch_mode.is_pascal() {
+            return status::INVALID_STATE;
+        }
         if wait {
             if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
                 let st = self.gv100_wait_group_off(group & 0xfff, timeout_us);
@@ -16572,6 +16576,34 @@ mod tests {
         assert_eq!(st, status::TIMEOUT);
         assert!(us < 50_000, "{us}");
         assert!(pool.engines[0].preempt_overdue.iter().all(|&b| b == 0));
+        pool.clear_and_free();
+    }
+
+    /// A preempt request that did not reach a Pascal board is not reported as a stopped group, and
+    /// does not give a hung group its long wait back.
+    #[test]
+    fn pascal_preempt_reports_a_request_that_was_not_sent() {
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        for chip in [ChipId::Gp100, ChipId::Gp102, ChipId::Gp107] {
+            pool.engines[0].arch_mode = EngineArchMode::Pascal(chip);
+            pool.engines[0].preempt_overdue[0] = 1 << 6;
+            mock.with(|m| m.fail_reg_writes.push(TSG_PREEMPT_REG));
+            for wait in [true, false] {
+                assert_eq!(pool.preempt_group(TSG_GPU, 6, wait, None), status::INVALID_STATE);
+            }
+            assert_eq!(pool.engines[0].preempt_group_checked(TSG_GPU, 6), status::INVALID_STATE);
+            assert_eq!(pool.engines[0].preempt_overdue[0], 1 << 6);
+
+            mock.with(|m| m.fail_reg_writes.clear());
+            for wait in [false, true] {
+                assert_eq!(pool.preempt_group(TSG_GPU, 6, wait, None), status::OK);
+            }
+            assert_eq!(pool.engines[0].preempt_overdue[0], 0);
+        }
         pool.clear_and_free();
     }
 
