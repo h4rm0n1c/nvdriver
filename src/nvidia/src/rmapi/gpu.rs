@@ -2474,6 +2474,19 @@ impl GrFloorsweeping {
         }
     }
 
+    /// [`Self::from_registers`] for words read from the GPU: `None` when a word that it uses is a failed
+    /// read. The TPC words of GPCs that the chip does not have or that are fused off are not used
+    /// (stock divergence SD-159).
+    pub fn from_read(words: &[u32; 9]) -> Option<Self> {
+        let failed = |index: usize| crate::gpu::bar0_poll::is_pri_fault_word(words[index]);
+        let gpcs = (words[0] & 0x1f).min(6) as usize;
+        let tpc_word_failed = |gpc: usize| words[2] >> gpc & 1 == 0 && failed(3 + gpc);
+        if (0..3).any(failed) || (0..gpcs).any(tpc_word_failed) {
+            return None;
+        }
+        Some(Self::from_registers(words))
+    }
+
     /// TPC mask for a PHYSICAL GPC id, as the stock non-MIG path (`_nv041177rm`) reads it.
     /// `tpc_masks` is packed by logical index, so count the active GPCs below `phys`.
     /// A fused or out-of-range GPC gives 0.
@@ -3644,6 +3657,16 @@ impl GpuFacts {
             fallback.default_mw
         };
     }
+    /// The floorsweeping for the per-GPC controls `0x20801234`, `0x20801237` and `0x20800139`. Before
+    /// GSP-RM it is what the fuses say, or nothing. A GSP-RM GPU has no fuse words here and keeps the
+    /// fixed layout that it always answered.
+    fn gr_fs_or_gsp_layout(&self) -> Option<GrFloorsweeping> {
+        let layout = GrFloorsweeping {
+            gpc_mask: 0x3f,
+            tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
+        };
+        self.gr_fs.or(self.uses_gsp_rm().then_some(layout))
+    }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
         matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
@@ -3657,6 +3680,11 @@ impl GpuFacts {
     pub fn uses_gsp_rm(&self) -> bool {
         let [architecture, _, _] = self.arch();
         architecture >= 0x160
+    }
+    /// Whether the display fuse was read, and not with a word of a failed read.
+    pub fn display_fuse_read(&self) -> bool {
+        let failed = crate::gpu::bar0_poll::is_pri_fault_word;
+        self.display_fuse.is_some_and(|fuse| !failed(fuse.fuse))
     }
     /// Whether this GPU admits display RM objects (`0x0073`, `0xc370`, `0xc372`,
     /// NvDisplay channels) and display ContextDMA binding: true for GSP-RM GPUs and
@@ -15536,10 +15564,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if params.len() < 8 {
                     return NvStatus(0x3a);
                 }
-                let fs = gpu.gr_fs.unwrap_or(GrFloorsweeping {
-                    gpc_mask: 0x3f,
-                    tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
-                });
+                let Some(fs) = gpu.gr_fs_or_gsp_layout() else {
+                    return status::NOT_SUPPORTED;
+                };
                 let gpc_id = get(params, 0) as usize;
                 if gpc_id >= fs.gpc_mask.count_ones() as usize || gpc_id >= fs.tpc_masks.len() {
                     return status::INVALID_ARGUMENT;
@@ -15553,10 +15580,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if params.len() < 8 {
                     return NvStatus(0x3a);
                 }
-                let fs = gpu.gr_fs.unwrap_or(GrFloorsweeping {
-                    gpc_mask: 0x3f,
-                    tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
-                });
+                let Some(fs) = gpu.gr_fs_or_gsp_layout() else {
+                    return status::NOT_SUPPORTED;
+                };
                 let gpc_id = get(params, 0) as usize;
                 if gpc_id >= fs.gpc_mask.count_ones() as usize {
                     return status::INVALID_ARGUMENT;

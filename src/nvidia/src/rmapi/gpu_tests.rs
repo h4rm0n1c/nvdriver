@@ -2225,6 +2225,8 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     assert_eq!(aux_get[5], 0);
 
     // 17. Controls 0x20801234, 0x20801237, 0x20800139, 0x2080300c, 0x2080300e, 0x20803023, 0x2080303a (116 controls).
+    let fuses = GrFloorsweeping::from_registers(&[6, 7, 0, 0, 0, 0, 0, 1, 1]);
+    node.gpus.facts_mut(0xb300).unwrap().gr_fs = Some(fuses);
     let mut zc = std::vec![0u8; 8];
     assert_eq!(ctrl(&mut node, CMD_GR_ZCULL_MASK, &mut zc), 0);
     assert_eq!(word(&zc, 4), 0x7f);
@@ -3134,6 +3136,180 @@ fn p100_pcie_gr_topology_uses_fuse_status() {
     assert_eq!(topology.gpc_mask, 0x3d);
     assert_eq!(topology.tpc_mask_of_physical_gpc(1), 0);
     assert_eq!(topology.tpc_masks, [0x1e, 0x1d, 0x1b, 0x17, 0x0f, 0, 0, 0]);
+}
+
+/// A failed read (`0xbadxxxxx` or all ones) of an attach word gives no GPC, TPC, copy-engine or ECC state.
+/// The controls refuse, the next open reads again, and what a good read gave stays.
+mod failed_attach_reads {
+    use super::super::node::ATTACH_REGISTERS;
+    use super::*;
+
+    type Words = [u32; ATTACH_REGISTERS.len()];
+    const BAD: [u32; 3] = [u32::MAX, 0xbadf_1100, 0xbad0_0200];
+    const V100: (u32, u32) = (0x1400_00a1, 0x1db1_10de);
+    const V100_TPCS: [u32; 8] = [0x7f, 0x7f, 0x7f, 0x7e, 0x7f, 0x7e, 0, 0];
+    // Where the words of 0x22430, 0x21c1c, 0x21c38 and 0x9a050c are in the snapshot.
+    const GPCS: usize = 13;
+    const GPC_FUSE: usize = 15;
+    const TPC_FUSE: usize = 16;
+    const ECC: usize = 22;
+
+    /// First values of the stock BAR0 trace of a Tesla V100. Other words are not of interest here.
+    fn v100_words() -> Words {
+        for (at, register) in [
+            (GPCS, 0x2_2430),
+            (GPC_FUSE, 0x2_1c1c),
+            (TPC_FUSE, 0x2_1c38),
+            (ECC, 0x9a_050c),
+        ] {
+            assert_eq!(ATTACH_REGISTERS[at], register);
+        }
+        let mut words = [0; ATTACH_REGISTERS.len()];
+        words[..13].copy_from_slice(&[0xa, 1, 0, 1, 2, 3, 4, 4, 5, 5, 6, 7, 0xf]);
+        words[GPCS..ECC].copy_from_slice(&[6, 7, 0, 0, 0, 0, 1, 0, 1]);
+        words[ECC] = 0x111;
+        words[ECC + 1..ECC + 7].fill(0x890a_0003); // NVLink, all six links up
+        words
+    }
+
+    fn open((boot, pci): (u32, u32)) -> (Box<Node>, Call, [u32; 2]) {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot, pci);
+        node.gpus.facts_mut(0xb300).unwrap().gr_fs = None;
+        (node, call, [owner, subdevice])
+    }
+
+    fn facts(node: &Node) -> GpuFacts {
+        *node.gpus.facts(0xb300).unwrap()
+    }
+
+    /// The statuses of the controls that answer from the fuses. A refusal writes nothing.
+    fn ask(node: &mut Node, call: &Call, object: [u32; 2]) -> [u32; 4] {
+        [
+            (CMD_GR_ZCULL_MASK, 8),
+            (CMD_GR_PES_MASK, 8),
+            (CMD_GPU_GET_FERMI_ZCULL_INFO, 8),
+            (CMD_GR_TPC_MASK, 24),
+        ]
+        .map(|(cmd, size)| {
+            let mut params = [0u8; 24];
+            let engine = &mut super::super::channel::NoEngine;
+            let params = &mut params[..size];
+            let st = capability_control(node, engine, call, object, cmd, params, &mut []);
+            assert!(st == 0 || params.iter().all(|&b| b == 0), "{cmd:#x}");
+            st
+        })
+    }
+
+    #[test]
+    fn of_the_fuses_give_no_gpc_or_tpc() {
+        for (word, bad) in (GPCS..ECC).flat_map(|word| BAD.map(|bad| (word, bad))) {
+            let (mut node, call, object) = open(V100);
+            let mut words = v100_words();
+            words[word] = bad;
+            node.gpu_attach_registers(0, &words).unwrap();
+            assert_eq!(facts(&node).gr_fs, None, "word {word} = {bad:#x}");
+            let refused = [status::NOT_SUPPORTED.0; 4];
+            assert_eq!(ask(&mut node, &call, object), refused);
+            // The next open reads again, and a good read answers.
+            assert!(node.gpu_needs_attach_registers(0));
+            node.gpu_attach_registers(0, &v100_words()).unwrap();
+            assert_eq!(facts(&node).gr_fs.unwrap().tpc_masks, V100_TPCS);
+            assert!(!node.gpu_needs_attach_registers(0));
+            assert_eq!(ask(&mut node, &call, object), [0; 4]);
+        }
+    }
+
+    /// GPCs that are fused off, or that the chip does not have, may give anything.
+    #[test]
+    fn of_unused_gpcs_do_not_count() {
+        for (chip, count, tpcs, off) in [
+            ((0x1170_00a2, 0x1391_10de), 1, 5, 0), // GM107
+            ((0x1340_00a1, 0x1b80_10de), 4, 5, 1 << 2),
+            ((0x1370_00a1, 0x1c82_10de), 2, 3, 0),
+            (V100, 6, 7, 0b10_0001),
+        ] {
+            let (mut node, ..) = open(chip);
+            let mut words = [0xbadf_1100; ATTACH_REGISTERS.len()];
+            words[..13].copy_from_slice(&v100_words()[..13]);
+            words[GPCS..TPC_FUSE].copy_from_slice(&[count, tpcs, off]);
+            let used = |gpc: &u32| off >> gpc & 1 == 0;
+            for gpc in (0..count).filter(used) {
+                words[TPC_FUSE + gpc as usize] = 0;
+            }
+            // The highest GPC in use has all its TPCs fused off: ones in each bit of the field are valid.
+            let (first, last) = ((0..count).find(used), (0..count).rfind(used));
+            let (first, last) = (first.unwrap(), last.unwrap());
+            words[TPC_FUSE + last as usize] = (1 << tpcs) - 1;
+            node.gpu_attach_registers(0, &words).unwrap();
+            let fs = facts(&node).gr_fs.expect("no used word failed");
+            assert_eq!(fs.gpc_mask, ((1 << count) - 1) & !off, "{chip:x?}");
+            let expected = if first == last { 0 } else { (1 << tpcs) - 1 };
+            assert_eq!(fs.tpc_mask_of_physical_gpc(first), expected, "{chip:x?}");
+            assert_eq!(fs.tpc_mask_of_physical_gpc(last), 0);
+            assert!(!node.gpu_needs_attach_registers(0));
+        }
+    }
+
+    #[test]
+    fn of_copy_engines_are_read_again() {
+        for bad in BAD {
+            let (mut node, ..) = open(V100);
+            let mut words = v100_words();
+            words[4] = bad;
+            node.gpu_attach_registers(0, &words).unwrap();
+            assert_eq!(facts(&node).ce, CeState::Unknown, "{bad:#x}");
+            assert!(node.gpu_needs_attach_registers(0));
+            node.gpu_attach_registers(0, &v100_words()).unwrap();
+            assert!(matches!(facts(&node).ce, CeState::Loaded(_)));
+        }
+    }
+
+    #[test]
+    fn of_ecc_do_not_switch_it_on() {
+        for bad in BAD {
+            let (mut node, ..) = open(V100);
+            let mut words = v100_words();
+            words[ECC] = bad;
+            node.gpu_attach_registers(0, &words).unwrap();
+            assert!(!facts(&node).ecc_enabled, "{bad:#x}");
+        }
+    }
+
+    #[test]
+    fn take_nothing_away_from_an_earlier_read() {
+        for bad in BAD {
+            let (mut node, ..) = open(V100);
+            node.gpu_attach_registers(0, &v100_words()).unwrap();
+            let before = facts(&node);
+            assert_eq!(
+                (before.active_nvlink_mask, before.ecc_enabled),
+                (0x3f, true)
+            );
+            node.gpu_attach_registers(0, &[bad; ATTACH_REGISTERS.len()])
+                .unwrap();
+            let kept = facts(&node);
+            assert_eq!((kept.gr_fs, kept.ce), (before.gr_fs, before.ce));
+            assert_eq!(kept.display_fuse, before.display_fuse);
+            assert_eq!((kept.active_nvlink_mask, kept.ecc_enabled), (0x3f, true));
+        }
+    }
+
+    #[test]
+    fn of_a_lost_gpu_do_not_change_another_one() {
+        let (mut node, ..) = open(V100);
+        let mut lost = v100(1);
+        lost.card.gpu_id = 0xb400;
+        lost.facts = Some(GpuFacts::new(V100.0, V100.1, 0, 0xa1));
+        let minor = node.gpus.add(lost).unwrap() as u32;
+        node.gpu_open(minor).unwrap();
+        node.gpu_attach_registers(0, &v100_words()).unwrap();
+        node.gpu_attach_registers(minor, &[u32::MAX; ATTACH_REGISTERS.len()])
+            .unwrap();
+        assert_eq!(node.gpus.facts(0xb400).unwrap().gr_fs, None);
+        assert!(node.gpu_needs_attach_registers(minor));
+        assert_eq!(facts(&node).gr_fs.unwrap().tpc_masks, V100_TPCS);
+        assert!(!node.gpu_needs_attach_registers(0));
+    }
 }
 
 /// 0x20800123 GET_ENGINES (v1) through the RM control entry, with the list in a user buffer.
@@ -29577,6 +29753,14 @@ mod pr10_tests {
             status::NOT_SUPPORTED.0
         );
 
+        for minor in 0..5 {
+            let id = node.gpus.gpu_id_of_minor(minor).unwrap();
+            let facts = node.gpus.facts_mut(id).unwrap();
+            facts.gr_fs = Some(GrFloorsweeping::from_registers(&[
+                6, 7, 0, 0, 0, 0, 0, 1, 1,
+            ]));
+            facts.ce = CeState::Loaded(CeMapping::from_present_mask(0x1ff, 0));
+        }
         // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2) or cached
         // a PRI fault word (minor 4), while valid unfused (minor 0) and fused-off (minor 1) stay
         // cached without rereading.

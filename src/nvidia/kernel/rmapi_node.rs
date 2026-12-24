@@ -13143,6 +13143,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
             }
             words
         };
+        let gpus = &(&*node).gpus;
+        let facts = gpus.gpu_id_of_minor(minor).and_then(|id| gpus.facts(id));
+        let display_known = facts.is_some_and(|f| f.display_fuse_read());
         match (&mut *node).gpu_attach_registers(minor, &words) {
             Ok(()) => {
                 // The QEMU EDU fixture supplies the recorded GV100 static info alongside its
@@ -13160,8 +13163,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                 }
                 // If display is not fused off (NV_FUSE_STATUS_OPT_DISPLAY bit 0 == 0),
                 // configure live NVDisplay heads in modeset_ffi using the real `boot0`
-                // (not `words[0]`, which is `0x1373a0` JTAG).
-                if (words[1] & 1) == 0 {
+                // (not `words[0]`, which is `0x1373a0` JTAG). Once: a later read of failed words
+                // must not reset a display in use.
+                if !display_known && (words[1] & 1) == 0 {
                     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
                     {
                         let boot0 = (&*node)
