@@ -4534,10 +4534,18 @@ fn resolve_vpstate_mhz(clocks: Option<VbiosP0Clocks>) -> (u16, u16, u16, u16) {
     } else {
         c.boost_gpc_khz
     };
-    let boost_khz = c.boost_gpc_khz.max(base_khz);
+    // Stock gives each row its own clock, also a boost clock below the rated one. The decoder of
+    // table 2.0 raises it before this; Maxwell's table 1.0 comes here as the VBIOS has it.
+    let boost_khz = if c.boost_gpc_khz != 0 {
+        c.boost_gpc_khz
+    } else {
+        base_khz
+    };
     let base_mhz = khz_to_mhz_u16(base_khz, 1290);
-    let boost_mhz = khz_to_mhz_u16(boost_khz, 1530).max(base_mhz);
-    let max_mhz = khz_to_mhz_u16(gpc_max_khz, boost_mhz).max(boost_mhz);
+    let boost_mhz = khz_to_mhz_u16(boost_khz, 1530);
+    let max_mhz = khz_to_mhz_u16(gpc_max_khz, boost_mhz)
+        .max(boost_mhz)
+        .max(base_mhz);
     let mclk_mhz = khz_to_mhz_u16(mclk_khz, 877);
     (base_mhz, boost_mhz, max_mhz, mclk_mhz)
 }
@@ -8000,6 +8008,36 @@ mod tests {
                 Some(want)
             );
         }
+    }
+
+    /// A boost row below the rated row keeps its own clock. Stock, executed offline [E] on the image
+    /// of a GTX 750 Ti with 2400 MHz in the rated row, answers 2400000 kHz for that row and
+    /// 2169000 kHz for the boost row, in `0x2080a0a4` and in `0x2080a026`. With the two row numbers
+    /// exchanged instead, `0x2080a0a6` too gives each row its own clock.
+    #[test]
+    fn maxwell_boost_below_the_rated_clock_is_not_raised() {
+        let mut header = VPSTATE_V10_HEADER;
+        (header[15], header[17]) = (2, 1);
+        let rows = [
+            [0x0f, 0x00, 0x00, 0x00, 0x00, 0x79, 0x08],
+            [0x0f, 0x00, 0x00, 0x00, 0x00, 0xf7, 0x07],
+            [0x0f, 0x00, 0x00, 0x00, 0x00, 0x60, 0x09],
+        ];
+        let prom = prom_with_vpstate_v10(&header, &rows);
+        let clocks = read_prom_vbios_clocks(prom_reader(&prom));
+        let mhz = |p: &[u8], at: usize| u16::from_le_bytes([p[at], p[at + 1]]);
+        let mut info = [0u8; 67396];
+        assert_eq!(
+            perf_vpstates_info_with_clocks(clocks, &mut info),
+            status::OK
+        );
+        assert_eq!((mhz(&info, 0x52), mhz(&info, 0x15a)), (1200, 1084));
+        let mut control = [0u8; 34720];
+        assert_eq!(
+            perf_vpstates_control_with_clocks(clocks, &mut control),
+            status::OK
+        );
+        assert_eq!((mhz(&control, 0x2e), mhz(&control, 0xb6)), (1200, 1084));
     }
 
     /// Maxwell's Virtual P-state Table 1.0 supplies the 0x200 and 0x400 clocks on its own; the
