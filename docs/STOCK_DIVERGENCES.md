@@ -1058,11 +1058,13 @@ a new entry starts at SD-26.
 - **nvdriver:** in a group that runs, the plain form [1, 0, 0] starts the one delayed channel. In a group that is not
   in use, the call schedules the whole group. It also does so when the submission of a group schedule was not confirmed:
   that schedule is completed in the same submission, with the enable that a sibling still misses. The other forms start
-  nothing in a group that is in use, and get the answer of the group schedule (OK for a group that runs). While a fault
-  recovery of the group is not confirmed, the plain form also answers OK and starts nothing. A call that is refused or
-  starts nothing before the first engine step keeps the flag, because the flag also records that the channel's free has
-  no engine work to undo. A start that was tried clears it, also when the start fails, and the free then does the full
-  stop.
+  nothing in a group that is in use, and get the answer of the group schedule: INVALID_ARGUMENT for [1, 1, 1], also for a
+  group that runs, and OK for the rest. While a submission of the group is still to confirm, [1, 0, 1] submits the
+  group's runlist again, and the forms that submit nothing get NOT_SUPPORTED. While a fault recovery of the group is not
+  confirmed, no channel starts in it: the plain form and a group schedule answer OK and start nothing, and the
+  allocation of a channel that would start at once answers BUSY_RETRY. A call that is refused or starts nothing before
+  the first engine step keeps the flag, because the flag also records that the channel's free has no engine work to
+  undo. A start that was tried clears it, also when the start fails, and the free then does the full stop.
 - **Why:** the partial work of the skip forms was not traced. One group schedule at a time keeps one retry state.
 - **Stock's likely reason:** guess: bSkipSubmit and bSkipEnable let a client split one start into steps.
 - **Suspect it when:** a client that sets NVOS04 flags bit 6 uses a skip form and its channel does not run, a disable
