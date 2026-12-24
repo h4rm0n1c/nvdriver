@@ -7270,6 +7270,106 @@ fn group_free_keeps_method_buffers_while_a_retired_channel_may_reach_them() {
     assert!(world.engine.reused.is_empty());
 }
 
+/// A free whose preempt timed out keeps the instance. A later runlist without the channel does not
+/// show that the group left the GPU: the instance is freed only after a confirmed preempt.
+#[test]
+fn a_retired_channel_keeps_its_instance_until_a_preempt_is_confirmed() {
+    let mut world = f17_world();
+    const OTHER_TSG: u32 = 0x5c00_0040;
+    world.compute_group(OTHER_TSG, 0x5c00_0041);
+    let schedule = |world: &mut World| {
+        let result = world.control(OTHER_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        assert_eq!(result.0, 0);
+        let mut log = world.engine.take();
+        log.retain(|line| {
+            ["runlist-submit", "preempt", "unbind", "instance-free"]
+                .iter()
+                .any(|step| line.starts_with(step))
+        });
+        log
+    };
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    world.engine.take();
+    let log = schedule(&mut world);
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(log[0], "runlist-submit rl=0");
+    assert!(log[1].starts_with("preempt"), "{log:?}");
+
+    world.engine.fail = None;
+    let log = schedule(&mut world);
+    assert_eq!(log.len(), 4, "{log:?}");
+    assert_eq!(log[0], "runlist-submit rl=0");
+    assert!(log[1].starts_with("preempt"), "{log:?}");
+    assert!(log[2].starts_with("unbind"), "{log:?}");
+    assert!(log[3].starts_with("instance-free"), "{log:?}");
+}
+
+/// Retired channels are unbound while the members that still run are off. A failed disable or a
+/// failed unbind keeps both of them.
+#[test]
+fn retired_channels_are_unbound_before_their_group_runs_again() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    const CH2: u32 = 0x5c00_0028;
+    const OTHER_TSG: u32 = 0x5c00_0040;
+    world.compute_group(OTHER_TSG, 0x5c00_0041);
+    let ids: Vec<u32> = [CH0, CH1, CH2]
+        .iter()
+        .zip(0..)
+        .map(|(&handle, slot)| {
+            let params = ChannelParams::workload(slot, 0, SHARE);
+            assert_eq!(world.channel(TSG, handle, &params).0, 0);
+            let channels = &mut world.node.classes.channels;
+            assert!(channels.set_context_bound(world.client, handle, true));
+            channels.channel(world.client, handle).unwrap().id
+        })
+        .collect();
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let live = ids[2];
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(CH1), 0);
+    world.engine.take();
+
+    let schedule = |world: &mut World, fail: Option<(&'static str, NvStatus)>| {
+        world.engine.fail = fail;
+        world.control(OTHER_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        let log = world.engine.take();
+        let submit = log
+            .iter()
+            .position(|line| line.starts_with("runlist-submit"));
+        log[submit.expect("a submission")..].to_vec()
+    };
+    for step in ["preempt", "disable", "unbind"] {
+        let log = schedule(&mut world, Some((step, NvStatus(0x65))));
+        assert!(
+            !log.iter().any(|line| line.starts_with("instance-free")),
+            "{step}: {log:?}"
+        );
+        assert_eq!(
+            log.iter().any(|line| line.starts_with("unbind")),
+            step == "unbind",
+            "{step}: {log:?}"
+        );
+    }
+    let log = schedule(&mut world, None);
+    let at = |prefix: &str| {
+        let line = log.iter().position(|line| line.starts_with(prefix));
+        line.unwrap_or_else(|| panic!("no {prefix}: {log:?}"))
+    };
+    let (off, on) = (
+        format!("disable ch={live:x}"),
+        format!("enable ch={live:x}"),
+    );
+    assert!(at(&off) < at("preempt"), "{log:?}");
+    assert!(at("preempt") < at("unbind"), "{log:?}");
+    assert!(at(&format!("unbind ch={:x}", ids[0])) < at(&on), "{log:?}");
+    assert!(at(&format!("unbind ch={:x}", ids[1])) < at(&on), "{log:?}");
+    let count = |prefix: &str| log.iter().filter(|line| line.starts_with(prefix)).count();
+    assert_eq!(count("instance-free"), 2, "{log:?}");
+}
+
 // The engine takes a freed block back only if the arena handed it out and it is
 // not free already (a double free would give one block to two channels).
 #[test]

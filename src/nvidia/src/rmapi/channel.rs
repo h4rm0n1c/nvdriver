@@ -5535,6 +5535,73 @@ impl<A: RmAlloc> Table<A> {
         self.retired_userds.clear();
     }
 
+    /// Takes the retired channels of a group on `runlist` off the GPU: a preempt, then the unbinds.
+    /// Other members of the group can run. They are off until both are done, as in `stop_channel`,
+    /// so the group is not loaded again while a retired channel is bound.
+    fn stop_retired(
+        &mut self,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        runlist: u32,
+        group_id: u32,
+    ) -> bool {
+        let owner = self
+            .groups
+            .iter()
+            .flatten()
+            .find(|group| group.gpu == gpu && group.id == group_id)
+            .map(|group| (group.client, group.handle));
+        let members = || {
+            owner
+                .into_iter()
+                .flat_map(|(client, group)| self.members(client, group))
+                .take(MAX_GROUP_CHANNELS)
+        };
+        let retired = |ch: &Channel| {
+            ch.retire_pending
+                && ch.gpu == gpu
+                && ch.runlist == runlist
+                && ch.group_id == group_id
+                && ch.bound
+        };
+        let (mut stopped, _) = with_channels_disabled(
+            engine,
+            gpu,
+            members().map(|member| member.id),
+            core::iter::empty(),
+            |engine| engine.preempt_group(gpu, group_id, true, None),
+        );
+        if stopped == status::OK {
+            // After a failed unbind all of them stay bound for the next try: an unbind of a
+            // channel that is not bound changes nothing.
+            stopped = self
+                .channels
+                .iter()
+                .flatten()
+                .filter(|ch| retired(ch))
+                .fold(status::OK, |failure, ch| {
+                    group_status(engine.unbind(gpu, ch.id), failure)
+                });
+        }
+        let enabled = members()
+            .filter(|member| member.enabled)
+            .fold(status::OK, |failure, member| {
+                group_status(engine.enable(gpu, member.id), failure)
+            });
+        if let Some((client, group)) = owner {
+            self.owe_enables(engine, gpu, client, group, enabled);
+        }
+        if stopped != status::OK {
+            return false;
+        }
+        for ch in self.channels.iter_mut().flatten() {
+            if retired(ch) {
+                ch.bound = false;
+            }
+        }
+        true
+    }
+
     fn finalize_retired_on_runlist_with(
         &mut self,
         engine: &mut dyn Engine,
@@ -5542,6 +5609,8 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         runlist: u32,
     ) {
+        // The last group that was stopped here, and whether that succeeded.
+        let mut stopped: Option<(u32, bool)> = None;
         for idx in 0..self.channels.len() {
             let Some(ch) = self.channels[idx] else {
                 continue;
@@ -5552,15 +5621,16 @@ impl<A: RmAlloc> Table<A> {
                 if engine.group_on_gpu(gpu, ch.group_id) {
                     continue;
                 }
-                if ch.bound {
-                    if engine.unbind(ch.gpu, ch.id) != status::OK {
-                        // Keep the channel, its group_id, and its BAR2 method buffers
-                        // reserved until CCSR unbind succeeds.
-                        continue;
-                    }
-                    if let Some(slot) = self.channels[idx].as_mut() {
-                        slot.bound = false;
-                    }
+                // Not all chips have that status. The runlist no longer lists the channel, so a
+                // preempt that completes now takes it off the GPU for good. Without it, or without
+                // the unbind, the channel, its group id and its BAR2 method buffers stay reserved.
+                let off = match stopped {
+                    Some((group, off)) if group == ch.group_id => off,
+                    _ => self.stop_retired(engine, gpu, runlist, ch.group_id),
+                };
+                stopped = Some((ch.group_id, off));
+                if !off {
+                    continue;
                 }
                 self.free_channel_instance(engine, idx, &ch);
                 let gid = ch.group_id;
