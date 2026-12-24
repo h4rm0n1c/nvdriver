@@ -4501,7 +4501,9 @@ impl<A: RmAlloc> Table<A> {
             // flush were not read.
             return status::NOT_SUPPORTED;
         }
-        let target = target.filter(|_| !self.recovery_unconfirmed(&group));
+        if self.recovery_unconfirmed(&group) {
+            return status::OK;
+        }
         self.schedule_members(engine, client, handle, runlist, skip_enable, target)
     }
 
