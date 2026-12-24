@@ -106,6 +106,7 @@ pub const CMD_SCHEDULE: u32 = 0xa06c_0101;
 pub const CMD_SET_TIMESLICE: u32 = 0xa06c_0103;
 pub const CMD_PREEMPT: u32 = 0xa06c_0105;
 pub const CMD_CHANNEL_LIST: u32 = 0x80_170d;
+pub const CMD_SET_CHANNEL_PROPERTIES: u32 = 0x80_170f;
 pub const CMD_CLASS_ENGINE_ID: u32 = 0x906f_0101;
 pub const CMD_CHANNEL_SCHEDULE: u32 = 0xa06f_0103;
 pub const CMD_CHANNEL_BIND: u32 = 0xa06f_0104;
@@ -5543,6 +5544,113 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
+    }
+
+    /// 0x80170f `NV0080_CTRL_CMD_FIFO_SET_CHANNEL_PROPERTIES` (16 bytes: hChannel, property, value)
+    /// for the timeslice in the RAMFC of a channel: property 0 sets it in microseconds, at least
+    /// `minimum_us`, and property 2 disables it (`_nv019355rm`, which answers 1 and 3 with
+    /// NOT_SUPPORTED too). The properties 4, 5, 7 and 8 of stock are not implemented.
+    ///
+    /// Stock takes a scheduled channel off the hardware, writes the word and starts the channel
+    /// again (`_nv027720rm`). A stop that fails ends the request: nothing is written and the
+    /// channel stays off. This does the same with the channel disabled and its group preempted;
+    /// the channel stays bound and on the runlist. The other channels of the group run again in
+    /// any case. A runlist without a confirmed preempt answers NOT_SUPPORTED (stock divergence
+    /// SD-121).
+    pub fn set_channel_properties(
+        &mut self,
+        engine: &mut dyn Engine,
+        client: u32,
+        minimum_us: u64,
+        params: &[u8],
+    ) -> NvStatus {
+        if params.len() < 16 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let handle = word(params, 0);
+        let Some(channel) = self.channel_ref(client, handle) else {
+            return status::INVALID_CHANNEL;
+        };
+        let (gpu, instance) = (channel.gpu, channel.instance);
+        if channel.physical == 0
+            || channel.stop_began
+            || channel.recovery_unconfirmed
+            || !engine.present(gpu)
+        {
+            return status::INVALID_STATE;
+        }
+        let timeslice = match (word(params, 4), quad(params, 8)) {
+            (0, microseconds) if microseconds >= minimum_us => {
+                let (timeout, scale) = Self::encode_timeslice(microseconds);
+                1 << 28 | u32::from(scale) << 12 | u32::from(timeout)
+            }
+            (2, _) => 0,
+            _ => return status::NOT_SUPPORTED,
+        };
+        let write = move |engine: &mut dyn Engine| {
+            let mut result = engine.instance_begin(gpu, instance, Phase::Ramfc);
+            if result == status::OK {
+                let words = [(image::RAMFC_TIMESLICE_WORD, timeslice)];
+                result = engine.instance_write(gpu, instance, &words);
+                engine.instance_end(gpu, instance, Phase::Ramfc);
+            }
+            result
+        };
+        if !channel.bound
+            && !channel.enabled
+            && !channel.on_runlist
+            && channel.runlist_removal_state == 0
+        {
+            return write(engine);
+        }
+        let (id, group, group_id) = (channel.id, channel.group, channel.group_id);
+        let ran = channel.enabled;
+        if !engine.confirms_preempt(gpu, channel.runlist) {
+            return status::NOT_SUPPORTED;
+        }
+        // On its own first: the group is preempted also when a disable failed, and then the host
+        // could load this channel again during the write. So a failed disable of another channel does
+        // not stop the write, only its status is returned.
+        let disabled = engine.disable(gpu, id);
+        if disabled != status::OK {
+            // No stop began. The disable may have reached the GPU all the same.
+            if ran {
+                self.enable_after_stop(engine, client, handle);
+            }
+            return disabled;
+        }
+        if let Some(channel) = self.channel_mut(client, handle) {
+            channel.set_enabled(false);
+        }
+        let mut off = false;
+        let (written, enabled) = self.with_group_disabled(engine, client, group, |engine| {
+            let stopped = engine.preempt_group(gpu, group_id, true, None);
+            off = stopped == status::OK;
+            if off {
+                write(engine)
+            } else {
+                stopped
+            }
+        });
+        let mut result = group_status(written, enabled);
+        if off && ran {
+            result = group_status(result, self.enable_after_stop(engine, client, handle));
+        }
+        result
+    }
+
+    /// Enables one channel that a stop took off. A failure is owed ([`Self::retry_owed_enables`]).
+    fn enable_after_stop(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) -> NvStatus {
+        let Some(channel) = self.channel_mut(client, handle) else {
+            return status::INVALID_CHANNEL;
+        };
+        channel.set_enabled(true);
+        let result = engine.enable(channel.gpu, channel.id);
+        if result != status::OK {
+            channel.enable_owed = true;
+            engine.enable_owed(channel.gpu);
+        }
+        result
     }
 
     /// 0x80170d `NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST` (24 bytes: numChannels and two
