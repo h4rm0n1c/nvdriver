@@ -4997,7 +4997,7 @@ impl<A: RmAlloc> Table<A> {
             return self.schedule(engine, resolver, client, group_handle, params);
         }
         // In a group that runs the channel starts alone, as in stock. A group that does not run,
-        // or whose own schedule is not complete, is scheduled with it (stock divergence SD-100).
+        // or whose own schedule is not complete, is scheduled with it (stock divergence SD-103).
         let alone = group.in_use && group.schedule_pending != SchedulePending::Stage;
         if alone && self.recovery_unconfirmed(&group) {
             // The group schedule retires the freed channels that it can.
