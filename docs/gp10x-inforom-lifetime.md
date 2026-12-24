@@ -110,6 +110,7 @@ records after the worker is joined.
 GV100 (#2513) uses the same slot table and owner pair, but not the reuse rule. Its activation
 (`refresh_flash_inforom`) holds the node lock, drops the published reference, reads the flash again
 and publishes the new record. If there is no file system, or a read fails, it releases the slot.
+Only a failed read in the last step, for the `EEN` object (#2533), keeps the rest of the record.
 GPU removal releases the slot in the same way as for Pascal.
 
 ## Reach and validation limits
@@ -122,6 +123,6 @@ the RI mount on hardware, PBL hardware access, or a concurrent kernel control re
 claim that the private InfoROM read is outside the node lock is structural from the call placement
 and the reached helper lock-state test; no host test executes the production reads. A host test
 runs `run_without_node_lock` with a removal, a same-function replacement and an other-function
-replacement during the unlocked section. The GP106
-hardware comparison posted on the pull request (#1771) is from commit `2f8aaaaca`; no hardware
-run of this lifetime change exists.
+replacement during the unlocked section. Hardware runs posted on the pull request (#1771) cover the
+first `RI` mount, the unbind and the release of the slot on GP102, GP104 and GP106. The reuse of a
+slot by a second activation, the P100 scan and GV100 have no hardware run of this change.
