@@ -14286,6 +14286,23 @@ mod tests {
 
     unsafe extern "C" {
         fn fixture_clock_advance(ns: u64);
+        fn fixture_clock_stop_host_time(stop: bool);
+    }
+
+    /// While it lives, only the waits of the code under test move the test clock.
+    struct HostTimeStopped;
+    impl HostTimeStopped {
+        fn new() -> Self {
+            // SAFETY: host-test clock in `tests/kernel-unit/ffi.c`; the tests run on one thread.
+            unsafe { fixture_clock_stop_host_time(true) };
+            Self
+        }
+    }
+    impl Drop for HostTimeStopped {
+        fn drop(&mut self) {
+            // SAFETY: as in `new`.
+            unsafe { fixture_clock_stop_host_time(false) };
+        }
     }
 
     #[unsafe(no_mangle)]
@@ -16162,6 +16179,7 @@ mod tests {
     /// group that never leaves; all of it stays under the hardware's 4.19 s context-switch timeout.
     #[test]
     fn gv100_preempt_wait_ends_on_the_clock() {
+        let _host_time = HostTimeStopped::new();
         let mock = MockPraminGuard::install();
         let mut pool = LiveEnginePool::new();
         let table = RmTable::new_in();

@@ -2051,9 +2051,11 @@ pub struct Channel {
     pub runlist_removal_state: u8,
     /// True once `schedule` (or `schedule_joined`) has executed the enable/disable-ref step for
     /// this channel in the current scheduled lifetime (cleared on RC recovery or channel stop).
-    /// `enabled` without it: the enable after a stop of the group failed and is owed
-    /// ([`Table::retry_owed_enables`]).
     pub enable_staged: bool,
+    /// The enable after a stop of the group failed, so the channel is off although `enabled` says
+    /// it should run ([`Table::retry_owed_enables`]). Separate from `enable_staged`: the schedule
+    /// step was done, and a schedule retry must not do it again. Never set without `enabled`.
+    pub enable_owed: bool,
     /// Physical channel +0x3b0 (allocation flags bit 6): skips schedule-at-allocation
     /// and skips the `_nv028267rm` teardown ops on channel stop.
     pub flag_3b0: bool,
@@ -2066,6 +2068,14 @@ pub struct Channel {
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
+}
+
+impl Channel {
+    /// Records that the channel was switched on or off. Either way no enable is owed any more.
+    fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        self.enable_owed = false;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3364,6 +3374,7 @@ impl<A: RmAlloc> Table<A> {
             on_runlist: false,
             runlist_removal_state: 0,
             enable_staged: false,
+            enable_owed: false,
             flag_3b0,
             rm_group,
             group_id: group.id,
@@ -3420,7 +3431,7 @@ impl<A: RmAlloc> Table<A> {
         }
         if let Some(channel) = self.channel_mut(client, handle) {
             channel.bound = true;
-            channel.enabled = true;
+            channel.set_enabled(true);
             channel.on_runlist = true;
             channel.enable_staged = true;
         }
@@ -4462,7 +4473,7 @@ impl<A: RmAlloc> Table<A> {
                         bind_err = Some(result);
                         break;
                     }
-                    channel.enabled = true;
+                    channel.set_enabled(true);
                 }
                 channel.enable_staged = true;
             }
@@ -4541,7 +4552,7 @@ impl<A: RmAlloc> Table<A> {
             channel.on_runlist = get_bit(was_on_runlist, m);
             if !get_bit(was_enabled, m) && channel.enabled {
                 let _ = engine.disable(channel.gpu, channel.id);
-                channel.enabled = false;
+                channel.set_enabled(false);
             }
             if get_bit(did_dec_disable, m) {
                 channel.disables = channel.disables.saturating_add(1);
@@ -4785,8 +4796,9 @@ impl<A: RmAlloc> Table<A> {
         (stopped, enabled)
     }
 
-    /// Records the outcome of the enables after a stop of the group. After a failure the whole group
-    /// is owed: enabling a channel that is on changes nothing.
+    /// Records the outcome of the enables after a stop of the group: every member that should run was
+    /// tried, so a success leaves nothing owed. After a failure all of them are owed: enabling a
+    /// channel that is on changes nothing.
     fn owe_enables<E: Engine + ?Sized>(
         &mut self,
         engine: &mut E,
@@ -4795,17 +4807,17 @@ impl<A: RmAlloc> Table<A> {
         group: u32,
         enabled: NvStatus,
     ) {
-        if enabled == status::OK {
-            return;
+        let owed = enabled != status::OK;
+        if owed {
+            engine.enable_owed(gpu);
         }
-        engine.enable_owed(gpu);
         for member in self.channels.iter_mut().flatten() {
             if !member.retire_pending
                 && member.client == client
                 && member.group == group
                 && member.enabled
             {
-                member.enable_staged = false;
+                member.enable_owed = owed;
             }
         }
     }
@@ -4817,12 +4829,12 @@ impl<A: RmAlloc> Table<A> {
         let mut owed = false;
         for channel in self.channels.iter_mut().flatten() {
             if channel.enabled
-                && !channel.enable_staged
+                && channel.enable_owed
                 && !channel.retire_pending
                 && engine.present(channel.gpu)
             {
-                channel.enable_staged = engine.enable(channel.gpu, channel.id) == status::OK;
-                owed |= !channel.enable_staged;
+                channel.enable_owed = engine.enable(channel.gpu, channel.id) != status::OK;
+                owed |= channel.enable_owed;
             }
         }
         owed
@@ -5072,7 +5084,7 @@ impl<A: RmAlloc> Table<A> {
             if let Some(ch) = self.channels[idx].as_mut() {
                 if !ch.retire_pending && ch.client == client && ch.group == group_handle {
                     let chid = ch.id;
-                    ch.enabled = false;
+                    ch.set_enabled(false);
                     ch.enable_staged = false;
                     ch.disables = ch.disables.saturating_add(1);
                     if ch.on_runlist || ch.runlist_removal_state != 0 {
@@ -5438,7 +5450,7 @@ impl<A: RmAlloc> Table<A> {
         // The channel stays off, whatever the preempt does: no later enable of the group's members
         // may turn it on again.
         if let Some(ch) = self.channels[ch_index].as_mut() {
-            ch.enabled = false;
+            ch.set_enabled(false);
         }
         let (stopped, enabled) =
             self.with_group_disabled(engine, target_client, group_handle, |engine| {
@@ -5759,7 +5771,7 @@ impl<A: RmAlloc> Table<A> {
             // snapshot, the unbind; then the bus flush at its exit.
             disabled = group_status(engine.disable(gpu, id), disabled);
             if let Some(channel) = self.channels[index].as_mut() {
-                channel.enabled = false;
+                channel.set_enabled(false);
                 channel.enable_staged = false;
             }
             let mut preempt_confirmed = disabled == status::OK;
@@ -6156,7 +6168,7 @@ impl<A: RmAlloc> Table<A> {
         match self.channel_mut(client, channel) {
             Some(channel) => {
                 channel.context_bound = false;
-                channel.enabled = false;
+                channel.set_enabled(false);
                 true
             }
             None => false,
@@ -6498,6 +6510,7 @@ mod unit_tests {
                 on_runlist: false,
                 runlist_removal_state: 0,
                 enable_staged: false,
+                enable_owed: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -6826,6 +6839,7 @@ mod unit_tests {
             on_runlist: false,
             runlist_removal_state: 0,
             enable_staged: false,
+            enable_owed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7050,6 +7064,7 @@ mod unit_tests {
             on_runlist: false,
             runlist_removal_state: 0,
             enable_staged: false,
+            enable_owed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7281,6 +7296,7 @@ mod unit_tests {
                 on_runlist: true,
                 runlist_removal_state: 0,
                 enable_staged: true,
+                enable_owed: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -7527,6 +7543,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             enable_staged: true,
+            enable_owed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7606,6 +7623,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             enable_staged: true,
+            enable_owed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7953,6 +7971,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             enable_staged: true,
+            enable_owed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7997,6 +8016,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             enable_staged: true,
+            enable_owed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -8119,6 +8139,7 @@ mod unit_tests {
                     on_runlist: true,
                     runlist_removal_state: 0,
                     enable_staged: true,
+                    enable_owed: false,
                     context_bound: true,
                     rm_group: 0,
                     retire_pending: false,
@@ -8281,6 +8302,62 @@ mod unit_tests {
         );
         assert_eq!(eng.enables, 1);
         assert!(!table.channel(client, channel).unwrap().enabled);
+    }
+
+    /// A schedule whose submit timed out is retried for the members whose enable is not staged. An
+    /// enable that is owed after a stop of the group must not look like that: the retry would turn
+    /// on a member that UVM stopped in between, and take a second disable count from the others.
+    #[test]
+    fn an_owed_enable_does_not_let_a_schedule_retry_enable_a_stopped_channel() {
+        let (client, group) = (0xc1d0_0001u32, 0xa06c_0001u32);
+        let (stopped, sibling) = (0xc56f_0001u32, 0xc56f_0002u32);
+        let resolver = DummyResolver;
+        let enable_params = [1u8, 0, 0];
+        let mut wait = [0u8; 8];
+        wait[0] = 1;
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, stopped);
+        let member = *table.channels.iter().flatten().next().unwrap();
+        let slot = table.channels.alloc_slot().unwrap();
+        table.channels[slot] = Some(Channel {
+            handle: sibling,
+            id: 9,
+            cid: 9,
+            ..member
+        });
+        let mut eng = ScheduleRetryEngine::new(Some(NvStatus(0x65)));
+        assert_eq!(
+            table.schedule(&mut eng, &resolver, client, group, &enable_params),
+            NvStatus(0x65)
+        );
+        assert_eq!(eng.enables, 2);
+
+        // The enables after a preempt of the group fail for one member: the group is owed.
+        eng.fail_enable_channel = Some(member.id);
+        assert_eq!(
+            table.preempt(&mut eng, client, group, &wait),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng.enables_owed, 1);
+        assert!(table.mark_stopped(client, stopped));
+
+        eng.fail_enable_channel = None;
+        eng.fail_submit = None;
+        eng.enables = 0;
+        assert_eq!(
+            table.schedule(&mut eng, &resolver, client, group, &enable_params),
+            status::OK
+        );
+        assert_eq!(eng.enables, 0, "every member's schedule enable was done");
+        assert!(!table.channel(client, stopped).unwrap().enabled);
+
+        // The sibling is still owed its enable, once; the stopped channel is owed nothing.
+        assert!(!table.retry_owed_enables(&mut eng));
+        assert_eq!(eng.enables, 1);
+        assert!(table.channel(client, sibling).unwrap().enabled);
+        assert!(!table.channel(client, stopped).unwrap().enabled);
+        assert!(!table.retry_owed_enables(&mut eng));
+        assert_eq!(eng.enables, 1);
     }
 
     #[test]
