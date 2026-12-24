@@ -573,7 +573,7 @@ impl GpuTable {
     /// the other end of each on the GPUs that were linked to it. A link between two other GPUs
     /// stays. Stock's unload also marks the other end as disconnected (`_nv042086rm`) and sets the
     /// other GPU's link mask to this one to 0 (`_nv041934rm`). The link state then read as down is
-    /// stock divergence SD-175.
+    /// stock divergence SD-164.
     ///
     /// `active_nvlink_mask` only selects the copy engine caps. The stopped GV100 starts again with
     /// a CE map without NVLink, so its mask goes. The other GPUs keep theirs, because their CE map

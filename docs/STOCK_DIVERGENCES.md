@@ -2260,7 +2260,7 @@ a new entry starts at SD-26.
   `cleanup`), comments `stock divergence SD-135`.
 - **Status:** open. Nothing starts a fan session yet.
 
-### SD-175: a link of a GV100 whose peer has stopped is reported as down without reading its register
+### SD-164: a link of a GV100 whose peer has stopped is reported as down without reading its register
 
 - **Stock:** when a GPU is unloaded, `_nv042086rm` marks the other end of each of its links as disconnected. The next
   `0x20803002` on the other GPU then says that the link is not connected. The link state in the same answer still comes
@@ -2271,5 +2271,5 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: the control shows the link hardware as it is, for diagnosis.
 - **Suspect it when:** a tool shows a link as inactive here and in another state on stock after one GPU of a pair was
   unbound.
-- **Code:** `src/nvidia/src/rmapi/system.rs` (`GpuTable::drop_nvlinks_of`, comment `stock divergence SD-175`).
+- **Code:** `src/nvidia/src/rmapi/system.rs` (`GpuTable::drop_nvlinks_of`, comment `stock divergence SD-164`).
 - **Status:** open.
