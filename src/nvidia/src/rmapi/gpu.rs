@@ -3429,12 +3429,32 @@ impl GpuFacts {
         )?;
         (!profile.id.is_kepler()).then_some(profile)
     }
-    /// The voltage a GV100's settled rail PWM is set to, 0 (hwmon shows none) without one.
-    pub fn gv100_rail_pwm_uv(&self, rd: impl Fn(u64) -> u32) -> Option<u32> {
-        let scale = crate::gpu::pmu_volt::PwmVoltScale::STANDARD;
-        let settled = || scale.decode_sample(rd(0x2_0340), rd(0x2_0344)).settled();
-        self.is_gv100()
-            .then(|| settled().map_or(0, |pwm| pwm.rail_uv))
+    /// Stores the rail voltage: the one the PMU confirmed, else what the rail PWM is set to.
+    /// GV100 images have no table for `vbios_volt_pwm`, and its PWM needs none. A chip without a
+    /// PWM to read keeps its value.
+    ///
+    /// Without a settled PWM it stores 0, unknown, which leaves the voltage out of the hwmon
+    /// sample. Returns whether the PWM gave no valid setting at all; hwmon then has to drop its
+    /// older reading at once. While a new setting is only pending, the rail is still at the older
+    /// one, which may stay readable until it expires.
+    #[must_use]
+    pub fn update_live_volt_uv(&mut self, confirmed: Option<u32>, rd: impl Fn(u64) -> u32) -> bool {
+        use crate::gpu::pmu_volt::{PwmVoltScale, VidPwmSample};
+        let uv = if let Some(uv) = confirmed.filter(|uv| (500_000..=1_500_000).contains(uv)) {
+            Some(uv)
+        } else if let Some(vp) = self.vbios_volt_pwm {
+            vp.live_volt_uv(rd)
+        } else if self.is_gv100() {
+            match PwmVoltScale::STANDARD.decode_sample(rd(0x2_0340), rd(0x2_0344)) {
+                VidPwmSample::Settled(pwm) => Some(pwm.rail_uv),
+                VidPwmSample::Pending(_) => Some(0),
+                VidPwmSample::Invalid => None,
+            }
+        } else {
+            return false;
+        };
+        self.live_volt_uv = uv.unwrap_or(0);
+        uv.is_none()
     }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
@@ -14423,6 +14443,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
                 status::OK
+            }
+            // 0x20803050 `_nv057753rm`: the error counters of the links. 580 layout only.
+            ctrl_ext3::CMD_NVLINK_3050
+                if entry.kind == Kind::Subdevice
+                    && gpu.is_gv100()
+                    && params.len() == crate::rmapi::providers::nvlink::COUNTERS_PARAMS =>
+            {
+                let links = gpu.nvlink_links;
+                crate::rmapi::providers::nvlink::counters_gv100(
+                    |link| links.get(link).is_some_and(|l| l.active),
+                    |register| self.engine.read_bar0(entry.gpu_id, register),
+                    params,
+                )
             }
             // 0x20803001 `_nv057428rm` -> Subdevice+0x1d0 (`_nv057429rm` on PF_MONOLITHIC,
             // `_nv006046rm`) -> `_nv047202rm` [A]: no KernelNvlink child, no link masks.
