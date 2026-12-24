@@ -3444,7 +3444,12 @@ impl<A: RmAlloc> Table<A> {
             channel.on_runlist = true;
             channel.enable_staged = true;
         }
-        self.submit_runlist(engine, channel.gpu, channel.runlist)
+        let result = self.submit_runlist(engine, channel.gpu, channel.runlist);
+        if result != status::OK {
+            return result;
+        }
+        // A schedule fixes the runlist. An emptied group has none assigned.
+        self.set_runlist(client, handle, channel.runlist)
     }
 
     /// The memory image of a new channel, in the order of `_nv019368rm` (each step

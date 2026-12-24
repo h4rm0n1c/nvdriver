@@ -5003,6 +5003,43 @@ fn rules_of_the_physical_side() {
     );
 }
 
+/// An emptied group is still in use, but has no runlist assigned. A channel that joins it starts on
+/// the group's old runlist, and its free takes it off that one before the instance is freed.
+#[test]
+fn a_channel_that_joins_an_emptied_group_is_freed_from_its_runlist() {
+    let mut world = World::new();
+    let params = group_params(0, SPACE, 0xb);
+    assert_eq!(
+        world
+            .alloc(DEVICE, COPY_TSG, channel::CLASS_GROUP, &params)
+            .0,
+        0
+    );
+    let first = ChannelParams::workload(0, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH0, &first).0, 0);
+    let copy = 0xbu32.to_le_bytes();
+    let bound = world.control(CH0, channel::CMD_CHANNEL_BIND, &copy);
+    assert_eq!(bound.0, 0);
+    let schedule = |world: &mut World| world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0;
+    assert_eq!(schedule(&mut world), 0);
+    assert_eq!(world.free(CH0), 0);
+    world.engine.take();
+    let joined = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
+    assert_eq!(world.engine.take().last().unwrap(), "runlist-submit rl=2");
+
+    let client = world.client;
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(client, CH1, true));
+    assert_eq!(schedule(&mut world), 0);
+    world.engine.take();
+    assert_eq!(world.free(CH1), 0);
+    let mut log = world.engine.take();
+    log.retain(|line| line.starts_with("runlist-submit") || line.starts_with("instance-free"));
+    assert_eq!(log[0], "runlist-submit rl=2", "{log:?}");
+    assert!(log[1].starts_with("instance-free"), "{log:?}");
+}
+
 /// The sequence of the guest test (`tests/vm/rmapi_user_test.c`, slice 6 block): what the
 /// kernel node answers without an engine side, statuses in the same order.
 #[test]
