@@ -1551,7 +1551,7 @@ a new entry starts at SD-26.
   a query for SYSCLK or NVDCLK alone gets `NOT_SUPPORTED`, and a list gets 0 for them.
 - **Why:** NVML joins several clock tables by domain. nvdriver has them in stock's doubled domains only for GP100 and
   the Tesla P40. The status before the first read is our choice: it shows N/A in place of the clock of another chip.
-- **Stock's likely reason:** SYS2CLK drives the video engines on these chips.
+- **Stock's likely reason:** guess: SYS2CLK drives the video engines on these chips.
 - **Suspect it when:** a program asks `0x20809004` for NVDCLK itself, or the video clock in P0 is 12 or 13 MHz higher
   than under stock.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`video_clock_is_sys`, `CMD_CLK_GET_INFO_V2`).

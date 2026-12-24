@@ -30388,6 +30388,12 @@ fn pascal_video_clock_is_the_live_sys_clock() {
             Err(status::NOT_SUPPORTED.0),
             "{pci:#x}"
         );
+        // SYSCLK alone.
+        let mut sys = std::vec![0u8; 1544];
+        sys[4] = 1;
+        sys[12..16].copy_from_slice(&0x4u32.to_le_bytes());
+        let refused = sub.control(CMD_CLK_GET_INFO_V2, &mut sys);
+        assert_eq!(refused, status::NOT_SUPPORTED.0, "{pci:#x}");
         let mut list = std::vec![0u8; 1544];
         list[4] = 2;
         list[12..16].copy_from_slice(&0x4u32.to_le_bytes());
