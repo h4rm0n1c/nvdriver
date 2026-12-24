@@ -5443,6 +5443,56 @@ pub fn with_max_clocks(
     st
 }
 
+/// Whether the VBIOS of a GM107 board (`chip` as for [`read_prom_max_clocks`]) names no virtual
+/// P-state for NVML's "Max Customer Boost". In stock 580.178.04 this is byte 23 of the header of the
+/// Virtual P-state Table 1.0 (`_nv000272rm`): it needs a header of `0x18` bytes and must name a row
+/// with a P-state. The known GM107 images have a header of `0x17` bytes. `false` for another chip,
+/// another table or a failed read.
+#[inline(never)]
+pub fn read_prom_no_customer_boost(chip: [u32; 2], prom: impl FnMut(u64) -> Option<u32>) -> bool {
+    if chip != GM107 {
+        return false;
+    }
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.reader(prom);
+    let none = prom_no_customer_boost(&mut rd32);
+    drop(rd32);
+    status.finish(none) == Some(true)
+}
+
+fn prom_no_customer_boost(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+    let tables = prom_perf_tables(rd32, 0x3c)?;
+    let table = adjust_prom_ptr(
+        tables.vpstate_raw,
+        tables.image0_end,
+        tables.expansion_delta,
+    )?;
+    if table > PROM_BYTES - 0x18 {
+        return None;
+    }
+    let header = [0, 1, 2, 3, 4, 5, 23].map(|i| prom_u8(rd32, table + i));
+    let (rows, row) = match header {
+        [0x10, 0x17, 5, 2, 1, _, _] => return Some(true),
+        [0x10, 0x18, 5, 2, 1, rows, row] => (rows, row),
+        _ => return None,
+    };
+    let at = table + 0x18 + 7 * u32::from(row);
+    Some(row >= rows || at >= PROM_BYTES || !(1..=0x0f).contains(&prom_u8(rd32, at)))
+}
+
+/// `0x2080a0a4` without a virtual P-state for "Max Customer Boost": byte 0x3f, its entry number, is
+/// `0xff`. NVML then shows N/A.
+pub fn perf_vpstates_info_no_customer_boost(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
+    let st = perf_vpstates_info_with_clocks(clocks, params);
+    if st == status::OK {
+        params[0x3f] = 0xff;
+    }
+    st
+}
+
 /// All VBIOS clock decoders through one reader, for sources that cannot fail (BAR0).
 pub fn read_prom_vbios_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP0Clocks> {
     let clocks = read_prom_vbios_p0_clocks(&mut rd32);
@@ -8227,6 +8277,39 @@ mod tests {
         );
         assert_eq!(read_prom_max_clocks([0x120, 0], |_| panic!()), None);
         assert_eq!(read_prom_max_clocks(GM107, |_| None), None);
+    }
+
+    /// Header byte 23 of the Virtual P-state Table 1.0 names the row of "Max Customer Boost". Whether
+    /// there is one is that of stock's `0x2080a0a4` (byte 0x3f is not `0xff`), executed offline [E] for
+    /// the image of a GTX 750 Ti (`0x17` header) and copies with a `0x18` header.
+    #[test]
+    fn gm107_customer_boost_follows_the_vpstate_header() {
+        let read = |header: &[u8], chip| {
+            let mut row = [0x0f, 0, 0, 0, 0, 0xf7, 0x07];
+            let used = [row, row, row];
+            row[0] = 0xff;
+            let prom = prom_with_vpstate_v10(header, &[used[0], used[1], used[2], row]);
+            let mut rd = prom_reader(&prom);
+            read_prom_no_customer_boost(chip, |at| Some(rd(at)))
+        };
+        assert!(read(&VPSTATE_V10_HEADER, GM107));
+        for (row, none) in [
+            (0xff, true),
+            (1, false),
+            (2, false),
+            (3, true),
+            (0x20, true),
+        ] {
+            let mut header = vpstate_v10_header_0x18(16);
+            header[23] = row;
+            assert_eq!(read(&header, GM107), none, "{row:#x}");
+        }
+        // Another header, another chip and a failed read keep the old answer.
+        let mut header = VPSTATE_V10_HEADER;
+        header[1] = 0x16;
+        assert!(!read(&header, GM107));
+        assert!(!read(&VPSTATE_V10_HEADER, [0x110, 8]));
+        assert!(!read_prom_no_customer_boost(GM107, |_| None));
     }
 
     /// Maxwell's Virtual P-state Table 1.0 supplies the 0x200 and 0x400 clocks on its own; the

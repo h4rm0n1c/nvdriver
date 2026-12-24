@@ -2803,6 +2803,9 @@ pub struct GpuFacts {
     /// GM107: the maximum clocks (`nvml_ctrl::read_prom_max_clocks`), for the replies only. `None`
     /// elsewhere or when not read: the replies then keep the boost clock and a constant.
     pub vbios_max_clocks: Option<crate::rmapi::nvml_ctrl::MaxClocks>,
+    /// GM107: the VBIOS names no virtual P-state for NVML's "Max Customer Boost"
+    /// (`nvml_ctrl::read_prom_no_customer_boost`). `false` elsewhere or when not read.
+    pub vbios_no_customer_boost: bool,
     /// Live clock frequencies (kHz), GPU utilization (%), and board power (mW) refreshed at 1 Hz.
     pub live_gpc_khz: u32,
     pub live_xbar_khz: u32,
@@ -3184,6 +3187,7 @@ impl GpuFacts {
             vbios_chip_sku: [0; 4],
             vbios_boost_caps: None,
             vbios_max_clocks: None,
+            vbios_no_customer_boost: false,
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
             live_sys_khz: if Self::video_clock_is_sys(boot0, device_id) {
@@ -13981,6 +13985,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::perf_pstates_status_gp100(params)
+            }
+            CMD_PERF_VPSTATES_GET_INFO if gpu.vbios_no_customer_boost => {
+                use crate::rmapi::nvml_ctrl as nvml;
+                nvml::perf_vpstates_info_no_customer_boost(gpu.vbios_clocks, params)
             }
             CMD_PERF_VPSTATES_GET_INFO => {
                 crate::rmapi::nvml_ctrl::perf_vpstates_info_with_clocks(gpu.vbios_clocks, params)

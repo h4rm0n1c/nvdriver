@@ -5370,6 +5370,7 @@ unsafe fn read_vbios_facts(
         let mut acpi_chip_sku: Option<[u8; 4]> = None;
         let mut acpi_boost_caps = None;
         let mut acpi_max_clocks = None;
+        let mut acpi_no_customer_boost = false;
         let [arch, implementation, _] = facts.arch();
         // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
         let mut bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
@@ -5437,6 +5438,12 @@ unsafe fn read_vbios_facts(
                             [arch, implementation],
                             |addr| acpi_cache.read32_checked(addr, acpi_fetch),
                         );
+                        acpi_cache.clear_failed_page();
+                        acpi_no_customer_boost =
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_no_customer_boost(
+                                [arch, implementation],
+                                |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                            );
                         acpi_cache.clear_failed_page();
                     }
                     let acpi_clocks =
@@ -5631,6 +5638,11 @@ unsafe fn read_vbios_facts(
         facts.vbios_max_clocks = acpi_max_clocks.or_else(|| {
             nv_rs_core::rmapi::nvml_ctrl::read_prom_max_clocks([arch, implementation], try_rd)
         });
+        facts.vbios_no_customer_boost = acpi_no_customer_boost
+            || nv_rs_core::rmapi::nvml_ctrl::read_prom_no_customer_boost(
+                [arch, implementation],
+                try_rd,
+            );
         facts.vbios_pwr_limits_not_tgp = vbios_pwr.is_some_and(|policy| !policy.tgp);
         (bios, vbios_pwr.map(|policy| policy.limits))
     }
@@ -16089,6 +16101,9 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
     rom[0x1300..0x1307].copy_from_slice(&[0x10, 7, 8, 1, 5, 1, 0]);
     rom[0x1307..0x1314].copy_from_slice(&[0xe0, 1, 0, 0, 0, 0, 0, 0, 0x1b, 10, 0, 1, 76]);
     let max = Some((1_293_500, 1_164_150));
+    // A virtual P-state table with a header of 0x17 bytes: no "Max Customer Boost".
+    put_u32(&mut rom, 0x338, 0x1400);
+    rom[0x1400..0x1406].copy_from_slice(&[0x10, 0x17, 5, 2, 1, 1]);
     rom[0x1000] = 0x10;
     // P-state table 4.0 with one entry: P0, memory clock (domain 3) 2700 MHz.
     put_u32(&mut rom, 0x300, 0x1100);
@@ -16103,6 +16118,7 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
             read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None);
             nv_rs_test_rom_acpi_reset();
         }
+        assert_eq!(facts.vbios_no_customer_boost, boot0 == 0x1170_00a2);
         (
             facts.vbios_boost_caps,
             facts.vbios_max_clocks.map(|clocks| (clocks.gpc_khz, clocks.video_khz)),

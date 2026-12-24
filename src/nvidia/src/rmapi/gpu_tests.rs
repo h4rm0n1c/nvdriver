@@ -17707,6 +17707,26 @@ fn gm107_max_clocks_reach_the_nvml_replies() {
     }
 }
 
+/// `0x2080a0a4` names no virtual P-state for "Max Customer Boost" (byte 0x3f) when the VBIOS has
+/// none, as stock on a Tesla M10 and a Quadro K1200 [O]. The rest of the reply is as before.
+#[test]
+fn no_customer_boost_changes_one_byte() {
+    let mut gpu = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    let mut read = |none| {
+        gpu.facts().vbios_no_customer_boost = none;
+        let mut params = std::vec![0u8; 67396];
+        assert_eq!(
+            gpu.control(CMD_PERF_VPSTATES_GET_INFO, &mut params),
+            status::OK.0
+        );
+        params
+    };
+    let mut want = read(false);
+    assert_eq!(want[0x3f], 1);
+    want[0x3f] = 0xff;
+    assert!(read(true) == want);
+}
+
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
 /// Tesla products, which is what makes unmodified `libnvidia-ml` report the board's Product
 /// Brand instead of branding every GPU as Tesla.
