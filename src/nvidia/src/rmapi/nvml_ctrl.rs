@@ -5462,18 +5462,21 @@ pub fn with_max_clocks(
 /// Whether the VBIOS of a GM107 board (`chip` as for [`read_prom_max_clocks`]) names no virtual
 /// P-state for NVML's "Max Customer Boost". In stock 580.178.04 this is byte 23 of the header of the
 /// Virtual P-state Table 1.0 (`_nv000272rm`): it needs a header of `0x18` bytes and must name a row
-/// with a P-state. The known GM107 images have a header of `0x17` bytes. `false` for another chip,
+/// with a P-state. The known GM107 images have a header of `0x17` bytes. `None` for another chip,
 /// another table or a failed read.
 #[inline(never)]
-pub fn read_prom_no_customer_boost(chip: [u32; 2], prom: impl FnMut(u64) -> Option<u32>) -> bool {
+pub fn read_prom_no_customer_boost(
+    chip: [u32; 2],
+    prom: impl FnMut(u64) -> Option<u32>,
+) -> Option<bool> {
     if chip != GM107 {
-        return false;
+        return None;
     }
     let mut status = PromReadStatus::default();
     let mut rd32 = status.reader(prom);
     let none = prom_no_customer_boost(&mut rd32);
     drop(rd32);
-    status.finish(none) == Some(true)
+    status.finish(none)
 }
 
 fn prom_no_customer_boost(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
@@ -8311,7 +8314,7 @@ mod tests {
             let mut rd = prom_reader(&prom);
             read_prom_no_customer_boost(chip, |at| Some(rd(at)))
         };
-        assert!(read(&VPSTATE_V10_HEADER, GM107));
+        assert_eq!(read(&VPSTATE_V10_HEADER, GM107), Some(true));
         for (row, none) in [
             (0xff, true),
             (1, false),
@@ -8321,14 +8324,14 @@ mod tests {
         ] {
             let mut header = vpstate_v10_header_0x18(16);
             header[23] = row;
-            assert_eq!(read(&header, GM107), none, "{row:#x}");
+            assert_eq!(read(&header, GM107), Some(none), "{row:#x}");
         }
         // Another header, another chip and a failed read keep the old answer.
         let mut header = VPSTATE_V10_HEADER;
         header[1] = 0x16;
-        assert!(!read(&header, GM107));
-        assert!(!read(&VPSTATE_V10_HEADER, [0x110, 8]));
-        assert!(!read_prom_no_customer_boost(GM107, |_| None));
+        assert_eq!(read(&header, GM107), None);
+        assert_eq!(read(&VPSTATE_V10_HEADER, [0x110, 8]), None);
+        assert_eq!(read_prom_no_customer_boost(GM107, |_| None), None);
     }
 
     /// Maxwell's Virtual P-state Table 1.0 supplies the 0x200 and 0x400 clocks on its own; the
