@@ -5732,6 +5732,21 @@ impl<A: RmAlloc> Table<A> {
         self.retired_userds.clear();
     }
 
+    /// Preempts the group of a retired channel. The group can have other members that run: they are
+    /// off meanwhile, as in each preempt that waits.
+    fn preempt_retired(&mut self, engine: &mut dyn Engine, gpu: u32, group_id: u32) -> bool {
+        let (client, handle) = self
+            .groups
+            .iter()
+            .flatten()
+            .find(|group| group.gpu == gpu && group.id == group_id)
+            .map_or((0, 0), |group| (group.client, group.handle));
+        let (stopped, _) = self.with_group_disabled(engine, client, handle, |engine| {
+            engine.preempt_group(gpu, group_id, true, None)
+        });
+        stopped == status::OK
+    }
+
     fn finalize_retired_on_runlist_with(
         &mut self,
         engine: &mut dyn Engine,
@@ -5739,6 +5754,8 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         runlist: u32,
     ) {
+        // The last group that was preempted here, and whether it left the GPU.
+        let mut preempted: Option<(u32, bool)> = None;
         for idx in 0..self.channels.len() {
             let Some(ch) = self.channels[idx] else {
                 continue;
@@ -5747,6 +5764,16 @@ impl<A: RmAlloc> Table<A> {
                 // The stop may have timed out: the group can still save into the instance and
                 // the context until its own status says it left.
                 if engine.group_on_gpu(gpu, ch.group_id) {
+                    continue;
+                }
+                // Not all chips have that status. The runlist no longer lists the channel, so a
+                // preempt that completes now takes it off the GPU for good.
+                let left = match preempted {
+                    Some((group, left)) if group == ch.group_id => left,
+                    _ => self.preempt_retired(engine, gpu, ch.group_id),
+                };
+                preempted = Some((ch.group_id, left));
+                if !left {
                     continue;
                 }
                 if ch.bound {

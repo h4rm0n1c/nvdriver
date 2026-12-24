@@ -8654,8 +8654,10 @@ fn a_delayed_channel_waits_until_the_unrecovered_members_are_retired() {
         assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
         let log = steps(&mut world);
         assert!(log[0].starts_with("runlist-submit"), "{step}: {log:?}");
-        assert!(log[1].starts_with("unbind"), "{step}: {log:?}");
-        assert_eq!(log[2..], start_of(&world, CH1), "{step}");
+        assert!(log[1].starts_with("disable"), "{step}: {log:?}");
+        assert!(log[2].starts_with("preempt"), "{step}: {log:?}");
+        assert!(log[3].starts_with("unbind"), "{step}: {log:?}");
+        assert_eq!(log[4..], start_of(&world, CH1), "{step}");
     }
 }
 
@@ -8895,6 +8897,31 @@ fn a_group_schedule_checks_the_runlist_that_it_gives() {
     assert_ne!(record(&world, CH1).runlist, copy);
 }
 
+/// A free whose preempt timed out does not release the instance. The schedule of the next channel
+/// submits a runlist without the freed one, but the group can still be on the GPU: the instance
+/// stays until a preempt is confirmed.
+#[test]
+fn a_successors_schedule_keeps_the_instance_of_a_channel_whose_preempt_failed() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    let freed = format!("instance-free ch={:x}", world.id(CH0));
+    let unbind = format!("unbind ch={:x}", world.id(CH0));
+    failing(&mut world, "preempt", |world| {
+        assert_eq!(world.free(CH0), 0);
+        channel_schedule(world, CH1, [1, 0, 0]);
+        let log = world.engine.take();
+        assert!(log.iter().any(|line| line.starts_with("runlist-submit")));
+        assert!(!log.contains(&unbind), "{log:?}");
+        assert!(!log.iter().any(|line| line.starts_with(&freed)), "{log:?}");
+    });
+    // The next submission on the runlist finds the preempt confirmed.
+    assert_eq!(world.free(CH1), 0);
+    let log = world.engine.take();
+    let at = |step: &str| log.iter().rposition(|line| line.starts_with(step));
+    let preempt = log.iter().position(|line| line.starts_with("preempt"));
+    assert!(preempt.is_some() && preempt < at(&unbind), "{log:?}");
+    assert!(at(&unbind) < at(&freed), "{log:?}");
+}
+
 /// A group is on one runlist. While a freed member can still be on the old one, a delayed channel
 /// does not start on another. The schedule that can retire that member then starts it.
 #[test]
@@ -8917,6 +8944,8 @@ fn a_delayed_channel_waits_until_the_group_left_its_old_runlist() {
     assert_ne!(record(&world, CH1).runlist, copy);
     let log = steps(&mut world);
     assert_eq!(log[..1], retry);
-    assert_eq!(log[1], format!("unbind ch={freed:x}"));
-    assert_eq!(log[2..], start_of(&world, CH1));
+    assert_eq!(log[1], format!("disable ch={:x}", world.id(CH1)));
+    assert!(log[2].starts_with("preempt"), "{log:?}");
+    assert_eq!(log[3], format!("unbind ch={freed:x}"));
+    assert_eq!(log[4..], start_of(&world, CH1));
 }
