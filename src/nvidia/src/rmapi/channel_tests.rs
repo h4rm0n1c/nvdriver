@@ -59,6 +59,10 @@ pub(super) struct RecordingEngine {
     pub buffers: Vec<ContextBuffer>,
     /// The call with this name fails with the status.
     pub fail: Option<(&'static str, NvStatus)>,
+    /// The unbind of this channel fails.
+    fail_unbind: Option<u32>,
+    /// A preempt on this runlist confirms nothing.
+    unconfirmed_runlist: Option<u32>,
     pub scrub_rebuild_runlist: Option<u32>,
     pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
@@ -94,6 +98,8 @@ impl Default for RecordingEngine {
             words: BTreeMap::new(),
             buffers: Vec::new(),
             fail: None,
+            fail_unbind: None,
+            unconfirmed_runlist: None,
             scrub_rebuild_runlist: None,
             runlist_prefix: 0,
             timeslice: None,
@@ -317,6 +323,9 @@ impl Engine for RecordingEngine {
     }
     fn unbind(&mut self, _: u32, channel: u32) -> NvStatus {
         self.log.push(format!("unbind ch={channel:x}"));
+        if self.fail_unbind == Some(channel) {
+            return status::INVALID_STATE;
+        }
         self.result("unbind")
     }
     fn channel_status(&mut self, _: u32, channel: u32) -> u32 {
@@ -375,6 +384,9 @@ impl Engine for RecordingEngine {
             u8::from(wait)
         ));
         self.result("preempt")
+    }
+    fn confirms_preempt(&mut self, _: u32, runlist: u32) -> bool {
+        self.unconfirmed_runlist != Some(runlist)
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
@@ -7238,7 +7250,6 @@ fn group_free_keeps_method_buffers_while_a_retired_channel_may_reach_them() {
 #[test]
 fn a_retired_channel_keeps_its_instance_until_a_preempt_is_confirmed() {
     let mut world = f17_world();
-    const OTHER_TSG: u32 = 0x5c00_0040;
     world.compute_group(OTHER_TSG, 0x5c00_0041);
     let schedule = |world: &mut World| {
         let result = world.control(OTHER_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
@@ -7268,6 +7279,8 @@ fn a_retired_channel_keeps_its_instance_until_a_preempt_is_confirmed() {
     assert!(log[3].starts_with("instance-free"), "{log:?}");
 }
 
+const OTHER_TSG: u32 = 0x5c00_0040;
+
 /// Allocates a channel of a group that can be scheduled, and gives its hardware id.
 fn ready_member(world: &mut World, group: u32, share: u32, handle: u32, slot: u64) -> u32 {
     let params = ChannelParams::workload(slot, 0, share);
@@ -7277,27 +7290,13 @@ fn ready_member(world: &mut World, group: u32, share: u32, handle: u32, slot: u6
     channels.channel(world.client, handle).unwrap().id
 }
 
-/// Retired channels are unbound while the members that still run are off. A failed disable or a
-/// failed unbind keeps both of them.
+/// Retired channels are unbound while the members that still run are off. A failed disable, or
+/// unbinds that all fail, keep both of them.
 #[test]
 fn retired_channels_are_unbound_before_their_group_runs_again() {
     let mut world = World::new();
-    world.compute_group(TSG, SHARE);
-    const CH2: u32 = 0x5c00_0028;
-    const OTHER_TSG: u32 = 0x5c00_0040;
-    world.compute_group(OTHER_TSG, 0x5c00_0041);
-    let ids: Vec<u32> = [CH0, CH1, CH2]
-        .iter()
-        .zip(0..)
-        .map(|(&handle, slot)| ready_member(&mut world, TSG, SHARE, handle, slot))
-        .collect();
-    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let ids = two_retired_and_a_live_member(&mut world);
     let live = ids[2];
-    world.engine.fail = Some(("preempt", NvStatus(0x65)));
-    assert_eq!(world.free(CH0), 0);
-    assert_eq!(world.free(CH1), 0);
-    world.engine.take();
-
     let schedule = |world: &mut World, fail: Option<(&'static str, NvStatus)>| {
         world.engine.fail = fail;
         world.control(OTHER_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
@@ -7334,6 +7333,104 @@ fn retired_channels_are_unbound_before_their_group_runs_again() {
     assert!(at(&format!("unbind ch={:x}", ids[1])) < at(&on), "{log:?}");
     let count = |prefix: &str| log.iter().filter(|line| line.starts_with(prefix)).count();
     assert_eq!(count("instance-free"), 2, "{log:?}");
+}
+
+/// Two channels of `TSG` that are retired, one that still runs, and `OTHER_TSG` with no channel. Gives
+/// the hardware ids of the three.
+fn two_retired_and_a_live_member(world: &mut World) -> [u32; 3] {
+    world.compute_group(TSG, SHARE);
+    world.compute_group(OTHER_TSG, 0x5c00_0041);
+    let mut slot = 0;
+    let ids = [CH0, CH1, 0x5c00_0028].map(|handle| {
+        slot += 1;
+        ready_member(world, TSG, SHARE, handle, slot - 1)
+    });
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(CH1), 0);
+    world.engine.fail = None;
+    ids
+}
+
+/// A schedule of `OTHER_TSG`, and what it does to the channels after the runlist submission.
+fn cleanup_steps(world: &mut World) -> Vec<String> {
+    world.engine.take();
+    world.control(OTHER_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
+    let mut log = world.engine.take();
+    let submit = log
+        .iter()
+        .position(|line| line.starts_with("runlist-submit"));
+    log.drain(..=submit.expect("a submission"));
+    log.retain(|line| {
+        ["disable", "preempt", "unbind", "enable", "instance-free"]
+            .iter()
+            .any(|step| line.starts_with(step))
+    });
+    // The step and its channel or group, without the address and the wait.
+    log.iter()
+        .map(|line| line.split(' ').take(2).collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// A retired channel whose unbind fails does not keep the others of its group. It waits for the
+/// next submission, and the group is stopped one time in each pass.
+#[test]
+fn a_failed_unbind_keeps_only_its_own_retired_channel() {
+    for failing in [0, 1] {
+        let mut world = World::new();
+        let ids = two_retired_and_a_live_member(&mut world);
+        let (kept, freed, live) = (ids[failing], ids[1 - failing], ids[2]);
+        world.engine.fail_unbind = Some(kept);
+        assert_eq!(
+            cleanup_steps(&mut world),
+            [
+                format!("disable ch={live:x}"),
+                "preempt group=0".into(),
+                format!("unbind ch={:x}", ids[0]),
+                format!("unbind ch={:x}", ids[1]),
+                format!("enable ch={live:x}"),
+                format!("instance-free ch={freed:x}"),
+            ]
+        );
+        world.engine.fail_unbind = None;
+        assert_eq!(
+            cleanup_steps(&mut world),
+            [
+                format!("disable ch={live:x}"),
+                "preempt group=0".into(),
+                format!("unbind ch={kept:x}"),
+                format!("enable ch={live:x}"),
+                format!("instance-free ch={kept:x}"),
+            ]
+        );
+    }
+}
+
+/// Where a preempt confirms nothing, the cleanup leaves the group alone: the retired channels are
+/// unbound and released after the submission, and one whose unbind fails stays.
+#[test]
+fn a_runlist_without_a_confirmed_preempt_only_unbinds_its_retired_channels() {
+    let mut world = World::new();
+    let ids = two_retired_and_a_live_member(&mut world);
+    world.engine.unconfirmed_runlist = Some(0);
+    world.engine.fail_unbind = Some(ids[0]);
+    assert_eq!(
+        cleanup_steps(&mut world),
+        [
+            format!("unbind ch={:x}", ids[0]),
+            format!("unbind ch={:x}", ids[1]),
+            format!("instance-free ch={:x}", ids[1]),
+        ]
+    );
+    world.engine.fail_unbind = None;
+    assert_eq!(
+        cleanup_steps(&mut world),
+        [
+            format!("unbind ch={:x}", ids[0]),
+            format!("instance-free ch={:x}", ids[0]),
+        ]
+    );
 }
 
 /// The free of a channel also releases a retired channel of its group. The member that still runs
