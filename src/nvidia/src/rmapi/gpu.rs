@@ -3665,12 +3665,15 @@ impl GpuFacts {
         self.uses_gsp_rm() || self.display_fuse.is_some_and(|fuse| fuse.display_present())
     }
     /// Whether stock gives this board virtual heads in place of a display engine (`_nv030928rm`). It decides by a list of
-    /// PCI ids (`_nv030279rm`), here the GV100 part: Tesla V100 boards, but no TITAN V and no Quadro GV100.
+    /// PCI ids (`_nv030279rm`), here the GV100 part: Tesla V100 boards, but no TITAN V and no Quadro GV100. The display
+    /// fuse must say that there is no display engine; one that was not read, or reads as a fault, says nothing.
     fn has_virtual_heads(&self) -> bool {
         let device = self.pci_device_id >> 16;
         let subsystem = self.pci_subsystem_id >> 16;
         self.is_gv100()
-            && !self.allows_display_rm_objects()
+            && self.display_fuse.is_some_and(|fuse| {
+                !crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse) && fuse.fuse & 1 != 0
+            })
             && (matches!(device, 0x1db1 | 0x1db3..=0x1db6)
                 || (device, subsystem) == (0x1df6, 0x13d6))
     }

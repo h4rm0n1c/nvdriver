@@ -30246,8 +30246,8 @@ fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
             ask(0x2081_0110, &mut active),
         ];
         // another size is refused
-        assert_ne!(ask(0x2081_0111, &mut [0; 3]), 0);
-        assert_ne!(ask(0x2081_0110, &mut [0; 2]), 0);
+        let sizes = [ask(0x2081_0111, &mut [0; 3]), ask(0x2081_0110, &mut [0; 2])];
+        assert_eq!(sizes, [status::INVALID_ARGUMENT.0; 2]);
         (status, u32::from_le_bytes(attached), active[0])
     };
     const GV100: u32 = 0x1400_00a1;
@@ -30261,11 +30261,24 @@ fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
         (0x1db6, 0x124a),
         (0x1df6, 0x13d6),
     ] {
-        for fuse in [None, fused_off] {
-            assert_eq!(ask(GV100, id, subsystem, fuse), ([0, 0], 1, 0), "{id:#x}");
-        }
+        let answer = ask(GV100, id, subsystem, fused_off);
+        assert_eq!(answer, ([0, 0], 1, 0), "{id:#x}");
     }
     let refused = ([0x56, 0x56], 0xa5a5_a5a5, 0xa5);
+    // a fuse that was not read, or whose read failed, does not show that the display is off
+    for fuse in [
+        None,
+        Some(DisplayFuse {
+            jtag: 0,
+            fuse: u32::MAX,
+        }),
+        Some(DisplayFuse {
+            jtag: 0,
+            fuse: 0xbadf_1301,
+        }),
+    ] {
+        assert_eq!(ask(GV100, 0x1db5, 0x1249, fuse), refused, "{fuse:x?}");
+    }
     for (boot0, id, subsystem, fuse) in [
         (GV100, 0x1db0, 0, fused_off),
         (GV100, 0x1db2, 0, fused_off),
