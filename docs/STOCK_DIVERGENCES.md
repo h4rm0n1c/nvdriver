@@ -80,6 +80,7 @@ a new entry starts at SD-26.
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (SHA256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`) submits live `VOLT_SET_VOLTAGE` from `_nv060974rm` (`0x9c5fbc..0x9c5fef`) and the group SET from `_nv012207rm` (`0x941d00..0x941d62`, see SD-46) via synchronous queue-1 RPCs through `_nv052461rm`. The local upload path in `_nv060700rm` (`0x9d6cc0..0x9d6d9e`) dispatches device, rail and policy uploads without a combined outstanding-SET check or post-retirement PWM resample.
 - **nvdriver**: `runtime_pmu_volt_load` validates `VID0_PWM_0/1` before transport service. Admission checks unretired live `0x0e/0x02` SETs, unretired `VoltRailSet` commands and sticky same-session loss of voltage authority. A held mutation permits at most one nonblocking service pass. Successful acquisition after a held mutation requires a second valid register pair. The resulting period and floor-clamped boot voltage feed staging. Initial or fresh invalid PWM returns `(0x80, 0x80)`. Admission refusal keeps the first-rail diagnostic and performs no BAR2 staging writes or LPQ posts.
+  - **Strict replies:** a live voltage SET (`0x0e/0x02`) or reading (`0x0e/0x04`) counts only from a published reply that was copied to the caller in full and had a regular message frame (`pmu_exec_volt_rpc_strict`). Stock takes the status byte of any matched reply (`_nv052461rm` `0xa065ab`): a short reply leaves that byte as sent (`_nv052433rm` `0xa07828..0xa07858`), and a wrong frame number or checksum is only logged (`_nv013403rm` `0x573608..0x5736e1`, `0x5737b0..0x573818`). Symptom: the PMU VOLT log line shows `get=0x40` or `set=0x40`.
 - **Why**: Retiring a prior SET can change the live PWM while a retry is waiting. Early refusal protects both voltage mutation paths and prevents staging from using the earlier PWM sample.
 - **Stock's likely reason**: Stock may rely on outer perf/sequencer dependencies and PMU serialization. The cited local routines leave that ordering unresolved.
 - **Suspect it when**: A startup or unloaded restore retry returns `(0x63, 0x6300)` while a live SET is outstanding, or returns `(0x80, 0x80)` when a late reply retires the mutation but the fresh pair is invalid.
@@ -2069,6 +2070,23 @@ a new entry starts at SD-26.
   (runtime tick), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`perf_clocks_throttle_reasons_counters`).
 - **Status:** open.
 
+### SD-147: Maxwell answers a temperature limit only without the sensor offset
+
+- **Stock:** 580.178.04 `_nv016237rm` (control `0x20808546`) adds or takes off a sensor offset (thermal object
+  `+0x7044` or `+0x7320`) when byte `0x8` (add the offset) and byte `0x14` (the temperature has the offset) of the
+  request ask for it. On Maxwell the first value comes from the VBIOS thermal table or from `_nv059296rm`. A GTX 750 Ti
+  has 9 C: executed offline, event 6 gives 96 C without the offset and 105 C with it.
+- **nvdriver:** answers only a request with both bytes 0, and `NOT_SUPPORTED` for the others. An event register with 0 C
+  is also `NOT_SUPPORTED`; stock answers 0.
+- **Why:** nvdriver does not read this offset. Without it, the answer would be a wrong limit. 0 C is an event register
+  that nothing has set.
+- **Stock's likely reason:** the limits of some sensors are for the hottest place of the chip, and a client can ask for
+  the limit at the sensor or at that place.
+- **Suspect it when:** a client other than `nvidia-smi` finds no slowdown or shutdown limit on Maxwell, or a trace shows
+  `0x20808546` with byte `0x8` or byte `0x14` set.
+- **Code:** `src/nvidia/src/rmapi/maxwell_therm.rs` (`event_temperature`), comment `stock divergence SD-147`.
+- **Status:** open, until the offset is read from the VBIOS.
+
 ### SD-124: a kernel caller cannot send an engine or class list above 1 MiB
 - **Stock:** `embeddedParamCopyIn` (580.178.04, `embedded_param_copy.c`) returns first for a kernel caller, so the
   lists of `0x20800123` and `0x20800124` have no size limit there. A user caller gets `INVALID_ARGUMENT`.
@@ -2099,6 +2117,28 @@ a new entry starts at SD-26.
   under 620 userspace on the 580 firmware, or `0x9096_0102` succeeds where stock refuses it.
 - **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`zbc_table_size_reply_r620`),
   `src/nvidia/kernel/gsp_route.rs` (`r620_reply_on_580`).
+- **Status:** open.
+
+### SD-146: `vaRangeLo` of `0x801806` after a device's default space was set is GSP-RM's
+- **Stock:** CPU-RM answers `NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS` itself (no ROUTE_TO_PHYSICAL;
+  `deviceCtrlCmdDmaAdvSchedGetVaCaps_IMPL`, `dma.c:603`). With `hVASpace` 0 it describes the GPU group's global
+  space, or the device's own once it has one; the global space and a device-made one start at the 1 MiB reserved
+  base (`vaStart` 0), but a default set by `NV0080_CTRL_CMD_DMA_SET_DEFAULT_VASPACE` (`0x801812`, privileged) is a
+  0x90f1 object's space and starts at that object's `vaBase`.
+- **nvdriver:** on the GSP-RM route `vaRangeLo` for `hVASpace` 0 is 1 MiB, except on a device that has had a
+  `0x801812` that may have applied (GSP-RM accepted it, or its outcome was lost after the request was posted) and
+  on a duplicate of such a device made afterwards: there GSP-RM's answer stays. GSP-RM starts a space made without
+  a base at 64 MiB, so when the default was set from a 0x90f1 made without `vaBase` and without
+  `NV_VASPACE_ALLOCATION_FLAGS_ALLOW_ZERO_ADDRESS`, ours says 64 MiB where stock says 1 MiB (with that flag stock
+  starts the space at 0, `gpu_vaspace.c:1029`; GSP-RM's answer for that case is not established). A device that shares (`hClientShare`) another client's device whose default was set, and a duplicate
+  made before a set through its source (or the source after a set through the duplicate), is answered 1 MiB.
+- **Why:** the kernel side does not follow which 0x90f1 a `0x801812` names, share chains, or which mirrors are
+  duplicates of one device, on this route.
+- **Stock's likely reason:** not applicable (CPU-RM owns these objects).
+- **Suspect it when:** a kernel client (UVM) that sets a device default space sees a different `vaRangeLo` than
+  under stock, or allocates VA below 64 MiB on stock and not on ours.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`answer_cpu_rm_device_dma`, `mark_default_vaspace_set`,
+  `Mirror::default_vaspace_set`, `post_dup_object`).
 - **Status:** open.
 
 ### SD-132: only the fan policy's thermal channel comes from the ROM
