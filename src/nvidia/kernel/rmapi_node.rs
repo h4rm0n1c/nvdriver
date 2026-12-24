@@ -8656,6 +8656,7 @@ fn refresh_live_fb_geometry(facts: &mut GpuFacts, rd: &impl Fn(u64) -> u32) {
         facts.fb_geo = Some(geo);
         facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
     }
+    facts.l2_layout = nv_rs_core::rmapi::l2_layout::L2Layout::read(facts.arch()[0], rd);
 }
 
 /// #489: with `driver_version=auto` and a pre-GSP GPU (Maxwell, Pascal, Volta; PMC_BOOT_0
