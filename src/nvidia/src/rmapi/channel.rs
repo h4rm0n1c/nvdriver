@@ -3450,6 +3450,9 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, channel.group) else {
             return status::INVALID_STATE;
         };
+        if !self.left_old_runlist(engine, &group, channel.runlist) {
+            return status::BUSY_RETRY;
+        }
         // No channel starts in the group while a recovery of it is not confirmed. Freed members
         // are retired first: the allocation can be the only call that the client repeats.
         if self.recovery_unconfirmed(&group) {
@@ -3698,6 +3701,19 @@ impl<A: RmAlloc> Table<A> {
                     && channel.runlist != runlist
             })
             .map(|channel| channel.runlist)
+    }
+
+    /// A freed member whose removal was not confirmed can still be listed on the runlist that the
+    /// group had before it was emptied. The group must not be on two: this retires such members.
+    /// Returns whether none is left.
+    fn left_old_runlist(&mut self, engine: &mut dyn Engine, group: &Group, runlist: u32) -> bool {
+        while let Some(old) = self.retiring_runlist(group, runlist) {
+            self.reap_retired_channels(engine, group.gpu, old);
+            if self.retiring_runlist(group, runlist) == Some(old) {
+                return false;
+            }
+        }
+        true
     }
 
     /// `kfifoRunlistSetId_GM107`: fixes the runlist of a channel and, for the first
@@ -4512,6 +4528,9 @@ impl<A: RmAlloc> Table<A> {
             // flush were not read.
             return status::NOT_SUPPORTED;
         }
+        if !self.left_old_runlist(engine, &group, runlist) {
+            return status::BUSY_RETRY;
+        }
         if self.recovery_unconfirmed(&group) {
             return status::OK;
         }
@@ -5054,13 +5073,8 @@ impl<A: RmAlloc> Table<A> {
         if !alone {
             return self.schedule_group(engine, resolver, client, group_handle, params, target);
         }
-        // A freed member whose removal was not confirmed can still be listed on the runlist that
-        // the group had before it was emptied. The group must not be on two.
-        while let Some(old) = self.retiring_runlist(&group, runlist) {
-            self.reap_retired_channels(engine, group.gpu, old);
-            if self.retiring_runlist(&group, runlist) == Some(old) {
-                return status::BUSY_RETRY;
-            }
+        if !self.left_old_runlist(engine, &group, runlist) {
+            return status::BUSY_RETRY;
         }
         let result = self.set_runlist(client, handle, runlist);
         if result != status::OK {
