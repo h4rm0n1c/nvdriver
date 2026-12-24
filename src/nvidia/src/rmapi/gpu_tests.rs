@@ -13389,10 +13389,10 @@ fn gp100_pcie_16gb_short_name_matches_stock() {
     assert_eq!(short(0x1400_00a1, 0x1db5_10de), "GV100GL-A");
 }
 
-/// `0x20800111` on the GTX 850M (10de:1391): stock 580.196.11 answers "GM107-A" [O]. Another
-/// GM107 device id keeps "GM10x".
+/// `0x20800111` on the GTX 850M (10de:1391): stock 580.196.11 answers "GM107-A" [O], and stock
+/// 580.178.04 on the GTX 750 Ti (10de:1380) too [O]. Another GM107 device id keeps "GM10x".
 #[test]
-fn gtx_850m_short_name_matches_stock() {
+fn gm107_short_names_match_stock() {
     let short = |pci: u32| {
         let mut params = [0xaau8; 64];
         let facts = GpuFacts::new(0x1170_00a2, pci, 0x178d_1043, 0xa2);
@@ -13401,7 +13401,8 @@ fn gtx_850m_short_name_matches_stock() {
         String::from_utf8(params[..end].to_vec()).unwrap()
     };
     assert_eq!(short(0x1391_10de), "GM107-A");
-    assert_eq!(short(0x1380_10de), "GM10x");
+    assert_eq!(short(0x1380_10de), "GM107-A");
+    assert_eq!(short(0x1381_10de), "GM10x");
 }
 
 /// Product-table name resolution covers Ada (RTX 4070 Ti SUPER 0x2705, #533),
