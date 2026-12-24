@@ -51,8 +51,8 @@ pub fn time_ns(mut read: impl FnMut(u32) -> Option<u32>) -> Result<u64, NvStatus
 ///
 /// Clocks 1 and 2 fill as many samples as asked, clock 3 fills the first one whatever the number is.
 /// The others keep the bytes of the caller. Stock adds an offset to the GPU time, which is 0 on
-/// GM107 to GV100 (`_nv059593rm`). A lost GPU is an error. Without an active engine or a clean time
-/// the sample is 0 with OK (stock divergence SD-71): an error here stops NVML's device init.
+/// GM107 to GV100 (`_nv059593rm`). A sample that cannot be read is 0 with OK, also for a lost GPU
+/// (stock divergence SD-71): on an error here some NVML calls leave out the GPUs after this one.
 pub fn time_correlation(engine: &mut dyn Engine, gpu: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 264 {
         return status::INVALID_PARAM_STRUCT;
@@ -67,10 +67,7 @@ pub fn time_correlation(engine: &mut dyn Engine, gpu: u32, params: &mut [u8]) ->
         _ => return status::NOT_SUPPORTED,
     };
     for at in (0..samples).map(|index| 8 + 16 * index) {
-        let (cpu, time) = match time_sample(engine, gpu, clock) {
-            Err(GPU_IS_LOST) => return GPU_IS_LOST,
-            sample => sample.unwrap_or((0, 0)),
-        };
+        let (cpu, time) = time_sample(engine, gpu, clock).unwrap_or((0, 0));
         crate::le::idx::put_u64(params, at, cpu);
         crate::le::idx::put_u64(params, at + 8, time);
     }
@@ -80,23 +77,23 @@ pub fn time_correlation(engine: &mut dyn Engine, gpu: u32, params: &mut [u8]) ->
 /// One pair of CPU and GPU time. OS time is read once, before the GPU time. For the finer clocks
 /// the GPU time is read three times between four CPU times: the shortest gap counts, the first of
 /// equal ones, and its middle is the CPU time (`_nv059580rm` does the same for the TSC).
-fn time_sample(engine: &mut dyn Engine, gpu: u32, clock: u8) -> Result<(u64, u64), NvStatus> {
-    let mut before = engine.cpu_clock(clock).ok_or(status::NOT_SUPPORTED)?;
+fn time_sample(engine: &mut dyn Engine, gpu: u32, clock: u8) -> Option<(u64, u64)> {
+    let mut before = engine.cpu_clock(clock)?;
     if clock == 1 {
-        return Ok((before, engine.read_ptimer_checked(gpu)?));
+        return Some((before, engine.read_ptimer_checked(gpu).ok()?));
     }
     let (mut shortest, mut best) = (None, (0, 0));
     for _ in 0..3 {
-        let time = engine.read_ptimer_checked(gpu)?;
-        let after = engine.cpu_clock(clock).ok_or(status::NOT_SUPPORTED)?;
+        let time = engine.read_ptimer_checked(gpu).ok()?;
+        let after = engine.cpu_clock(clock)?;
         let gap = after.wrapping_sub(before);
         if shortest.is_none_or(|shortest| gap < shortest) {
             shortest = Some(gap);
-            best = (before.wrapping_add(after) >> 1, time);
+            best = (before.wrapping_add(gap >> 1), time);
         }
         before = after;
     }
-    Ok(best)
+    Some(best)
 }
 
 #[cfg(test)]

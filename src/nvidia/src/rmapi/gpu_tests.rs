@@ -4525,15 +4525,65 @@ fn time_correlation_pairs_the_cpu_and_gpu_time_like_stock() {
         // No such CPU clock. Then no engine, no clean GPU time and a lost GPU (SD-71).
         let zero = (0, std::vec![(0, 0)]);
         assert_eq!(ask(&mut sub, &mut engine, 2, 1), zero);
-        for (failure, answer) in [
-            (status::NOT_SUPPORTED, zero.clone()),
-            (status::INVALID_STATE, zero),
-            (GPU_IS_LOST, (GPU_IS_LOST.0, std::vec![])),
-        ] {
+        for failure in [status::NOT_SUPPORTED, status::INVALID_STATE, GPU_IS_LOST] {
             engine.ptimer_error = Some(failure);
             for clock in 1..=3 {
                 engine.clocks = [(clock, 1)].into();
-                assert_eq!(ask(&mut sub, &mut engine, clock, 1), answer);
+                assert_eq!(ask(&mut sub, &mut engine, clock, 1), zero);
+            }
+        }
+    }
+}
+
+/// NVML asks each GPU in turn for five samples of clock 1. `nvmlInit` and `nvmlDeviceGetCount` of
+/// 580.178.04 stop at the first GPU that gives an error, so a lost GPU answers OK with 0 (SD-71).
+#[test]
+fn a_lost_gpu_does_not_stop_the_time_correlation_of_the_next_gpu() {
+    use super::channel_tests::RecordingEngine;
+
+    for lost in 0..2 {
+        let mut node = shared_dir_node(2, false);
+        let who = caller(21, true, 3);
+        let client = root(&mut node, &who);
+        let mut engine = RecordingEngine::default();
+        engine.lost_gpu = Some(0xb300 + 0x100 * lost);
+        for gpu in 0..2 {
+            let mut block = device_block(client);
+            block[0] = gpu as u8;
+            let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+            assert_eq!(st, 0);
+            let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+            assert_eq!(st, 0);
+            let read = |i: u64| (1_766_580_000_000_000 + i, 0x1234_0000 + 0x20 * i);
+            engine.clocks = (0..5)
+                .flat_map(|i| [(1, read(i).0), (0, read(i).1)])
+                .filter(|&(clock, _)| gpu != lost || clock == 1)
+                .collect();
+            let mut params = [0; 264];
+            (params[0], params[1]) = (1, 5);
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let result = capability_control(
+                &mut node,
+                &mut engine,
+                &call,
+                [client, subdevice],
+                CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO,
+                &mut params,
+                &mut [],
+            );
+            assert_eq!(result, 0, "GPU {gpu}, lost {lost}");
+            assert!(engine.clocks.is_empty());
+            for i in 0..5 {
+                let at = 8 + 16 * i as usize;
+                let pair = (
+                    crate::le::idx::u64(&params, at),
+                    crate::le::idx::u64(&params, at + 8),
+                );
+                assert_eq!(pair, if gpu == lost { (0, 0) } else { read(i) });
             }
         }
     }
