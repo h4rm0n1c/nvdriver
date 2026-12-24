@@ -1101,6 +1101,33 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
 - **Status**: Open.
 
+## Graphics exceptions
+
+### SD-166: a TEX exception of Maxwell and Pascal is not reported, and its error register is not reset
+
+- **Stock:** 580.178.04 stops the channel with Xid 13 for bit 0 (TEX, `_nv032540rm`) and bit 3 (`_nv032522rm`) of
+  `TPC+0x508` on Maxwell and Pascal. It sets bit 30 of `TPC+0x224` or `TPC+0x48c`. GV100 has a stub for both.
+- **nvdriver:** both bits only name the TPC in the exception log. The channel goes on and neither register is reset,
+  although the start-up code of Pascal enables the TEX one. PE, MPC and the SM of the TPC are handled.
+- **Why:** not built yet.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a Pascal program waits for ever and the exception detail names a TPC without a warp ESR, or
+  graphics interrupts are masked as stuck after such an exception.
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`TPC_EX_UNITS`, comment `stock divergence SD-166`).
+- **Status:** open.
+
+### SD-167: an exception register that answers with a PRI fault word is not written back
+
+- **Stock:** 580.178.04 reads a graphics error register and writes the word back with bit 30 set, without a test for a
+  fault word (`_nv032471rm` and its handlers).
+- **nvdriver:** `rmw_hww_reset_bit30` writes nothing when the register reads all ones or `0xbad0xxxx` to `0xbadfxxxx`.
+- **Why:** the word is an error code of the bus. Written back, it sets unrelated bits. We also visit three PPCs of each
+  GPC with a PES error, and a GPC can have fewer.
+- **Stock's likely reason:** guess: it visits only units that exist and does not expect the read to fail.
+- **Suspect it when:** a graphics exception comes back at once and its error register read as a fault word before.
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`rmw_hww_reset_bit30`, comment `Stock divergence SD-167`).
+- **Status:** open.
+
 ## Timer
 
 ### SD-71: a GPU time that cannot be read is an error, except in the time correlation

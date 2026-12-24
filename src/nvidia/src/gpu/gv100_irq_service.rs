@@ -6,7 +6,7 @@
 //! cause an infinite IRQ storm: after servicing, `NV_PMC_INTR_0 & active_mask` is
 //! re-read; any bit still asserted is permanently masked out of `active_mask` and
 //! reported in `ServiceOutcome::stuck_mask` rather than re-enabled in `0x160`.
-use crate::gpu::registers::RegisterIo;
+use crate::gpu::{bar0_poll::is_pri_fault_word, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
 pub const PMC_INTR_0: u32 = 0x0000_0100;
@@ -114,6 +114,18 @@ const GP10X_SM_HWW_GLOBAL_ESR: u32 = 0x650;
 /// stock fails the channel (CUDA 719).
 const GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK: u32 = SM_HWW_GLOBAL_ESR_FATAL_MASK | (1 << 5);
 const BCAST_TPC_BASE: u32 = 0x0041_9800;
+/// `NV_PGRAPH_PRI_GPC0_GPCCS_GPC_EXCEPTION` (`GPC + 0x2c90`): the units of a GPC with an error.
+const GPC_EXCEPTION: u32 = 0x2c90;
+const GPC_EX_PES: u32 = 1 << 4;
+/// The GPC units whose error stops the channel: PROP (bit 0), ZCULL (1), SETUP (3) and PES (4).
+/// `_nv032471rm` marks each of them as an error whatever its ESR says. It reports nothing for the
+/// GCC (2), GPCCS (14) and GPC MMU (15) of a GPU up to Volta, nor for bit 5.
+const GPC_EX_UNITS: u32 = (1 << 0) | (1 << 1) | (1 << 3) | GPC_EX_PES;
+const TPC_EX_SM: u32 = 1 << 1;
+const TPC_EX_PE: u32 = 1 << 2;
+/// The TPC units (`TPC + 0x508`) that `_nv032471rm` treats the same: PE (bit 2) and MPC (4).
+/// TEX (0) and bit 3, which it reports on Maxwell and Pascal only, are stock divergence SD-166.
+const TPC_EX_UNITS: u32 = TPC_EX_PE | (1 << 4);
 const PMC_BOOT_0: u32 = 0;
 const PPWR_FALCON_IRQSTAT: u32 = 0x0010_a008;
 const PPWR_FALCON_IRQSCLR: u32 = 0x0010_a004;
@@ -208,7 +220,8 @@ pub struct PgraphExceptionSummary {
     /// Compact GPC/TPC detail when `PGRAPH_EX_GPC` was set:
     /// `(gpc << 28) | (tpc << 24) | ((g_esr & 0xff) << 16) | (lrf_st & 0xffff)` on Volta;
     /// `(gpc << 28) | (tpc << 24)` on GP10x (no SM ECC status is read there), of the first TPC
-    /// with fatal evidence, else of the first TPC with an exception.
+    /// with fatal evidence, else of the first TPC with an exception. An error of a GPC unit gives
+    /// `(gpc << 28) | 0x0f00_0000 | unit bits of GPC_EXCEPTION`: `0xf` names no TPC.
     pub gpc_detail: u32,
     /// SM `HWW_WARP_ESR` captured on a faulting TPC (non-zero error code in bits 15:0): the
     /// SM0/SM1 code `& 0xffff` on Volta, the whole register (`+0x648`) on GP10x, where it is the
@@ -225,10 +238,13 @@ pub struct PgraphExceptionSummary {
     /// Non-zero bitmask of SM SRAM units on a faulting TPC that reported uncorrectable ECC
     /// errors (`SM_ECC_UNIT_*`).
     pub sm_ecc_uncorrected: u32,
-    /// `true` when `gpc_detail` was populated from a TPC with `tpc_ex != 0`.
+    /// `true` when a unit of a GPC or TPC other than an SM has an error (`GPC_EX_UNITS`,
+    /// `TPC_EX_UNITS`).
+    pub unit_error: bool,
+    /// `true` when `gpc_detail` was populated from a TPC with `tpc_ex != 0` or a GPC unit.
     pub gpc_detail_valid: bool,
     /// `true` when `gpc_detail` came from a TPC carrying fatal evidence (uncorrectable SM ECC,
-    /// non-zero warp ESR, or fatal SM global ESR).
+    /// non-zero warp ESR, fatal SM global ESR, or a unit error) or from a GPC unit.
     pub gpc_detail_fatal: bool,
 }
 
@@ -278,8 +294,9 @@ impl PgraphExceptionSummary {
     /// Returns the fatal NVIDIA Xid code for this PGRAPH exception:
     /// - `Xid 48` (`DOUBLE_BIT_ECC`) when any TPC SM SRAM unit reported an uncorrectable ECC
     ///   error (LRF, L1_DATA, L1_TAG, CBU, ICACHE, or TPC SM ECC uncorrected summary bit 5);
-    /// - `Xid 13` (`GR_EXCEPTION`) for non-GPC unit HWW faults, SM warp exceptions, or fatal
-    ///   SM0/SM1 `HWW_GLOBAL_ESR` bits (`MULTIPLE_WARP_ERRORS | ERROR_IN_TRAP`);
+    /// - `Xid 13` (`GR_EXCEPTION`) for non-GPC unit HWW faults, errors of the units of a GPC or
+    ///   TPC, SM warp exceptions, or fatal SM0/SM1 `HWW_GLOBAL_ESR` bits (`MULTIPLE_WARP_ERRORS |
+    ///   ERROR_IN_TRAP`);
     /// - `None` for benign/correctable exceptions (e.g. corrected SM/GPC/FECS ECC SBEs).
     pub const fn fatal_xid_code(self) -> Option<u32> {
         if self.exception == u32::MAX {
@@ -288,6 +305,7 @@ impl PgraphExceptionSummary {
         if self.sm_ecc_uncorrected != 0 {
             Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
         } else if (self.exception & PGRAPH_EX_NON_GPC_HWW_MASK) != 0
+            || self.unit_error
             || (self.warp_esr & 0x0000_ffff) != 0
             || self.sm_global_esr_fatal != 0
         {
@@ -314,7 +332,8 @@ impl PgraphExceptionSummary {
 
 fn rmw_hww_reset_bit30(io: &mut impl RegisterIo, reg: u32) -> Result<(), NvStatus> {
     let v = io.read32(reg)?;
-    if v != u32::MAX {
+    // Stock divergence SD-167: a fault word is not the value of the register.
+    if !is_pri_fault_word(v) {
         io.write32(reg, v | PGRAPH_HWW_RESET_BIT30)?;
     }
     Ok(())
@@ -439,6 +458,9 @@ fn clear_pgraph_exceptions_impl(
     let gp10x = (eff & PGRAPH_EX_GPC) != 0
         && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0).unwrap_or(0), 0).is_gp10x();
 
+    // The GPCs with a PES error, and the TPCs of each GPC with a PE error.
+    let mut pes = 0u32;
+    let mut pe = [0u32; 6];
     if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
         let gpc_mask = read_required_snapshot_reg(io, PGRAPH_EXCEPTION1, strict_capture)?;
         if gpc_mask != 0 {
@@ -446,7 +468,29 @@ fn clear_pgraph_exceptions_impl(
             while rem != 0 {
                 let gpc = rem.trailing_zeros();
                 rem &= !(1u32 << gpc);
-                for tpc in 0..7u32 {
+                let strict_gpc = strict_capture && out.fatal_xid_code().is_none();
+                let gpc_reg = 0x0050_0000 + gpc * 0x8000 + GPC_EXCEPTION;
+                let gpc_ex = read_required_snapshot_reg(io, gpc_reg, strict_gpc)?;
+                // Stock looks at the units of the GPC before its TPCs.
+                if !is_pri_fault_word(gpc_ex) && (gpc_ex & GPC_EX_UNITS) != 0 {
+                    out.unit_error = true;
+                    pes |= u32::from((gpc_ex & GPC_EX_PES) != 0) << gpc;
+                    merge_gpc_detail_fields(
+                        &mut out.gpc_detail,
+                        &mut out.gpc_detail_valid,
+                        &mut out.gpc_detail_fatal,
+                        (gpc << 28) | 0x0f00_0000 | (gpc_ex & GPC_EX_UNITS),
+                        true,
+                    );
+                }
+                // The TPCs that the GPC names, as `_nv032471rm`. A TPC that this chip does not have
+                // answers with a fault word, whose bits are no errors.
+                let tpcs = if is_pri_fault_word(gpc_ex) {
+                    0x7f
+                } else {
+                    gpc_ex >> 16
+                };
+                for tpc in (0..7u32).filter(|tpc| (tpcs >> tpc) & 1 != 0) {
                     let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
                     // Once any fatal fault (non-GPC HWW, SM ECC DBE, warp ESR, or fatal
                     // SM global ESR) has already been captured, scanning later TPCs is
@@ -454,7 +498,27 @@ fn clear_pgraph_exceptions_impl(
                     // snapshot into CaptureFailed.
                     let strict_tpc = strict_capture && out.fatal_xid_code().is_none();
                     let tpc_ex = read_required_snapshot_reg(io, base + 0x508, strict_tpc)?;
-                    if tpc_ex != 0 && gp10x {
+                    let tpc_ex = if is_pri_fault_word(tpc_ex) { 0 } else { tpc_ex };
+                    let unit = (tpc_ex & TPC_EX_UNITS) != 0;
+                    // The SM registers count only if the TPC names its SM. Maxwell and GP100 have
+                    // other SM registers at Volta's ECC offsets (`+0x64c`: the global ESR mask).
+                    let sm = (tpc_ex & TPC_EX_SM) != 0;
+                    if unit || (tpc_ex != 0 && !sm) {
+                        out.unit_error |= unit;
+                        if (tpc_ex & TPC_EX_PE) != 0
+                            && let Some(tpcs) = pe.get_mut(gpc as usize)
+                        {
+                            *tpcs |= 1 << tpc;
+                        }
+                        merge_gpc_detail_fields(
+                            &mut out.gpc_detail,
+                            &mut out.gpc_detail_valid,
+                            &mut out.gpc_detail_fatal,
+                            (gpc << 28) | (tpc << 24),
+                            unit,
+                        );
+                    }
+                    if sm && gp10x {
                         let warp = read_required_snapshot_reg(
                             io,
                             base + GP10X_SM_HWW_WARP_ESR,
@@ -481,7 +545,7 @@ fn clear_pgraph_exceptions_impl(
                         }
                         out.sm_global_esr |= global;
                         out.sm_global_esr_fatal |= global & GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK;
-                    } else if tpc_ex != 0 {
+                    } else if sm {
                         let lrf_st = read_optional_snapshot_reg(io, base + 0x358);
                         let l1_data_st = read_optional_snapshot_reg(io, base + 0x36c);
                         let g_esr = read_optional_snapshot_reg(io, base + 0x614);
@@ -617,7 +681,7 @@ fn clear_pgraph_exceptions_impl(
             .map_err(PgraphClearPhaseError::CleanupFailed)?;
 
         // Broadcast TPC (`0x419800`): SM0/SM1 HWW warp & global ESRs + TPC SM global ESR
-        // (`_nv032293rm`) and TPC TEX/PE HWW ESR (`_nv032405rm`).
+        // (`_nv032293rm`) and TPC MPC HWW ESR (`+0x430`, `_nv032405rm`).
         const GP10X_SM: &[(u32, u32)] = &[
             (BCAST_TPC_BASE + GP10X_SM_HWW_WARP_ESR, 0),
             (BCAST_TPC_BASE + GP10X_SM_HWW_GLOBAL_ESR, u32::MAX),
@@ -639,6 +703,21 @@ fn clear_pgraph_exceptions_impl(
         // Broadcast GPC HWW ESRs (`_nv032269rm` / `gr_load_sequence::unit_enables`).
         for reg in [0x0041_8900u32, 0x0041_8824, 0x0041_9028, 0x0041_8420] {
             rmw_hww_reset_bit30(io, reg).map_err(PgraphClearPhaseError::CleanupFailed)?;
+        }
+
+        // The ESRs of each PES (`PPC + 0x38`, up to three in a GPC, `_nv032513rm`) and PE
+        // (`TPC + 0x84`) that raised an error; the writes above do not reach them.
+        for (gpc, tpcs) in (0u32..).zip(pe) {
+            let base = 0x0050_0000 + gpc * 0x8000;
+            let ppcs = if (pes >> gpc) & 1 != 0 { 3 } else { 0 };
+            for ppc in 0..ppcs {
+                rmw_hww_reset_bit30(io, base + 0x3038 + ppc * 0x200)
+                    .map_err(PgraphClearPhaseError::CleanupFailed)?;
+            }
+            for tpc in (0..7).filter(|tpc| (tpcs >> tpc) & 1 != 0) {
+                rmw_hww_reset_bit30(io, base + 0x4084 + tpc * 0x800)
+                    .map_err(PgraphClearPhaseError::CleanupFailed)?;
+            }
         }
     }
 
@@ -1475,6 +1554,31 @@ mod tests {
         }
     }
 
+    /// What a register answers. A TPC exists if the test has set a register of it, else its
+    /// registers answer `0xbadf1300`. A GPC exception word that is not set names the TPCs with an
+    /// exception.
+    fn answer(regs: &BTreeMap<u32, u32>, reg: u32) -> u32 {
+        if let Some(&value) = regs.get(&reg) {
+            return value;
+        }
+        if !(0x0050_0000..0x0053_0000).contains(&reg) {
+            return 0;
+        }
+        let gpc = reg & !0x7fff;
+        match reg & 0x7fff {
+            GPC_EXCEPTION => (0..7)
+                .filter(|tpc| {
+                    regs.get(&(gpc + 0x4508 + tpc * 0x800))
+                        .is_some_and(|&v| v != 0)
+                })
+                .fold(0, |named, tpc| named | (1 << (16 + tpc))),
+            0x4000..0x7800 if regs.range(reg & !0x7ff..=reg | 0x7ff).next().is_none() => {
+                0xbadf_1300
+            }
+            _ => 0,
+        }
+    }
+
     impl RegisterIo for FakeGpu {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             if offset == PMC_INTR_0 {
@@ -1487,7 +1591,7 @@ mod tests {
                 }
                 return Ok(pmc);
             }
-            Ok(self.get(offset))
+            Ok(answer(&self.regs, offset))
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
@@ -1918,6 +2022,104 @@ mod tests {
         gpu.set(0x0050_4d08, 2);
         let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
         assert_eq!(summary.gpc_detail, 0);
+    }
+
+    /// An exception of a unit other than an SM, in a GPC that has only its TPC 3. Stock ends the
+    /// channel for PROP, ZCULL, SETUP and PES of the GPC and for PE and MPC of a TPC. For the GCC,
+    /// the GPCCS, the GPC MMU and bit 5 it reports nothing on these GPUs.
+    #[test]
+    fn errors_of_gpc_and_tpc_units_stop_the_channel() {
+        use crate::gpu::rc_recovery::xid::{DOUBLE_BIT_ECC, GR_EXCEPTION};
+        const GPC2: u32 = 0x0051_0000;
+        const TPC3: u32 = GPC2 + 0x4000 + 3 * 0x800;
+        for boot0 in [0x1400_00a1, 0x1370_00a1, 0x1300_00a1, 0x1170_00a1] {
+            let sweep = |regs: &[(u32, u32)], force_all: bool| {
+                let mut gpu = FakeGpu::new();
+                gpu.set(PMC_BOOT_0, boot0);
+                gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+                gpu.set(PGRAPH_EXCEPTION1, 1 << 2);
+                gpu.set(FECS_CURRENT_CTX, 0x8000_0200);
+                for &(reg, value) in regs {
+                    gpu.set(reg, value);
+                }
+                let mut summary = PgraphExceptionSummary::default();
+                let result = clear_pgraph_exceptions_capturing(&mut gpu, force_all, &mut summary);
+                (result, summary, gpu)
+            };
+            let xid = |regs: &[(u32, u32)]| {
+                let (result, summary, _) = sweep(regs, false);
+                assert_eq!(result, Ok(()));
+                (summary.fatal_xid_code(), summary.gpc_detail)
+            };
+
+            for (bit, reported) in [
+                (0, true),
+                (1, true),
+                (2, false),
+                (3, true),
+                (4, true),
+                (5, false),
+                (14, false),
+                (15, false),
+            ] {
+                let expected = if reported {
+                    (Some(GR_EXCEPTION), 0x2f00_0000 | (1 << bit))
+                } else {
+                    (None, 0)
+                };
+                assert_eq!(xid(&[(GPC2 + 0x2c90, 1 << bit)]), expected, "bit {bit}");
+            }
+            for (bit, reported) in [(0, false), (1, false), (2, true), (3, false), (4, true)] {
+                // `+0x64c` before Volta: the report mask of the global ESR, not an ECC status.
+                let mask = if bit == 1 { 0 } else { 0x17f };
+                let regs = [(TPC3 + 0x508, 1 << bit), (TPC3 + 0x64c, mask)];
+                let expected = (reported.then_some(GR_EXCEPTION), 0x2300_0000);
+                assert_eq!(xid(&regs), expected, "TPC bit {bit}");
+            }
+
+            // A TPC that the GPC does not name does not count.
+            let regs = [(GPC2 + 0x2c90, 1 << 18), (TPC3 + 0x508, 1 << 2)];
+            assert_eq!(xid(&regs), (None, 0));
+
+            // A fault word is no error. All ones fails the capture before anything is written.
+            assert_eq!(xid(&[(GPC2 + 0x2c90, 0xbadf_101b)]), (None, 0));
+            assert_eq!(xid(&[(TPC3 + 0x508, 0xbadf_1014)]).0, None);
+            let (result, _, gpu) = sweep(&[(GPC2 + 0x2c90, u32::MAX)], true);
+            assert!(matches!(
+                result,
+                Err(PgraphClearPhaseError::CaptureFailed(_))
+            ));
+            assert_eq!(gpu.get(0x0041_9c30), 0);
+
+            // Only the ESRs of the PES and PE that raised the error are reset, and an absent PPC
+            // gets no write.
+            let pes = [
+                (GPC2 + 0x2c90, 1 << 4),
+                (GPC2 + 0x3038, 0x8000_0001),
+                (GPC2 + 0x3238, 0x8000_0000),
+                (GPC2 + 0x3438, 0xbadf_1300),
+                (TPC3 + 0x84, 0x8000_0002),
+            ];
+            let (_, _, gpu) = sweep(&pes, false);
+            assert_eq!(gpu.get(GPC2 + 0x3038), 0xc000_0001);
+            assert_eq!(gpu.get(GPC2 + 0x3238), 0xc000_0000);
+            assert_eq!(gpu.get(GPC2 + 0x3438), 0xbadf_1300);
+            assert_eq!(gpu.get(TPC3 + 0x84), 0x8000_0002);
+            let (_, _, gpu) = sweep(&[(TPC3 + 0x508, 1 << 2), (TPC3 + 0x84, 0x8000_0002)], false);
+            assert_eq!(gpu.get(TPC3 + 0x84), 0xc000_0002);
+            assert_eq!(gpu.get(TPC3 - 0x800 + 0x84), 0);
+        }
+
+        // On a V100, an SM ECC error next to a unit error is still an Xid 48.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1400_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1 << 2);
+        gpu.set(GPC2 + 0x2c90, (1 << 19) | 1);
+        gpu.set(TPC3 + 0x508, 2);
+        gpu.set(TPC3 + 0x358, 0x2020);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.fatal_xid_code(), Some(DOUBLE_BIT_ECC));
     }
 
     #[test]
@@ -3514,7 +3716,7 @@ mod tests {
         gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
         gpu.set(PGRAPH_EXCEPTION1, 1 << 0);
         let base = 0x0050_4000;
-        gpu.set(base + 0x508, 1);
+        gpu.set(base + 0x508, 2);
         gpu.set(base + 0x614, 0x0001);
         gpu.set(base + 0x734, 0x0004);
         gpu.set(base + 0x7b4, 0x1c00);
@@ -3553,11 +3755,7 @@ mod tests {
                         0
                     }),
                     PGRAPH_FIFO => Ok(1),
-                    _ => Ok(self
-                        .passes
-                        .get(self.idx)
-                        .and_then(|m| m.get(&offset).copied())
-                        .unwrap_or(0)),
+                    _ => Ok(self.passes.get(self.idx).map_or(0, |m| answer(m, offset))),
                 }
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
