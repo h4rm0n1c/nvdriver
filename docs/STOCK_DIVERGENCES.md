@@ -766,20 +766,27 @@ a new entry starts at SD-26.
 
 ## Timer
 
-### SD-71: a GPU time that cannot be read is an error, not OK
+### SD-71: a GPU time that cannot be read is an error, except in the time correlation
 
 - **Stock:** `subdeviceCtrlCmdTimerGetTime_IMPL` (580.178.04 `subdevice_ctrl_timer_kernel.c`, `0x20800403`) ignores the
   status of `tmrGetCurrentTime` and returns OK. The time is then ~0 for a lost GPU or a GPU in reset. When TIME_0 has
-  bad low bits three times, `tmrGetTimeEx_GM107` starts PTIMER again and the time is 0.
+  bad low bits three times, `tmrGetTimeEx_GM107` starts PTIMER again and the time is 0. The time correlation
+  (`0x20800406`, `_nv058659rm`) checks the GPU only for the OS time: a GPU that is lost gives `GPU_IS_LOST`. For the
+  TSC and the platform time it uses the register words as they are.
 - **nvdriver:** the control returns `GPU_IS_LOST` for a failed read, and `INVALID_STATE` for bad TIME_0 bits or a high
   word that does not settle in eight tries. A pre-GSP GPU without an active engine has no PTIMER access and gets
   `NOT_SUPPORTED`. The time is ~0 in each case. PTIMER is not started again. This applies to a pre-GSP GPU and to the
   default GSP path (`gsp_route.rs`). The older session path (`gsp_bringup::forward_escape`, for example with
-  `ga10x_gsp=0`) sends the control to GSP-RM.
-- **Why:** a caller cannot tell ~0 or 0 with OK from a time.
+  `ga10x_gsp=0`) sends the control to GSP-RM. On a pre-GSP GPU `0x20800406` returns `GPU_IS_LOST` for a lost GPU, for
+  each CPU clock. In the other cases, and for a CPU clock that the architecture does not have, it returns OK and the
+  sample is 0.
+- **Why:** a caller cannot tell ~0 or 0 with OK from a time. `0x20800406` is the exception, also for a timer that
+  gives no clean value: the timer setup of NVML runs from its device init, and an error there stops the loop over the
+  GPUs (580.178.04 `libnvidia-ml.so`, `cDmalDeviceInit`, disassembly).
 - **Stock's likely reason:** guess: the wrapper has always returned OK, and its callers do not check the time.
 - **Suspect it when:** a program that asks for the GPU time gets RM status `0xf` or `0x40`, or `0x56` on a pre-GSP GPU
-  that is not active.
+  that is not active; or `0x20800406` returns OK with a CPU and GPU time of 0, or returns `0xf` for the TSC or the
+  platform clock.
 - **Code:** `src/nvidia/src/rmapi/providers/tmr.rs`, `src/nvidia/src/rmapi/gpu.rs`, `src/nvidia/kernel/gsp_route.rs`.
 - **Status:** open.
 

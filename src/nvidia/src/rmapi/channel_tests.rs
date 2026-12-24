@@ -31,7 +31,14 @@ use crate::fifo::{self, RamfcParameters, RamfcServices, RunlistChannel};
 use crate::mmu::ramin::Aperture;
 use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
 extern crate std;
-use std::{boxed::Box, collections::BTreeMap, format, string::String, vec, vec::Vec};
+use std::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
+    format,
+    string::String,
+    vec,
+    vec::Vec,
+};
 
 #[path = "channel_model_tests.rs"]
 mod channel_model_tests;
@@ -57,6 +64,8 @@ pub(super) struct RecordingEngine {
     pub time: u64,
     /// When set, [`Engine::read_ptimer_checked`] fails with it instead of returning `time`.
     pub ptimer_error: Option<NvStatus>,
+    /// The next clock reads, in order: 0 and the PTIMER, or a CPU clock and its time.
+    pub clocks: VecDeque<(u8, u64)>,
     pub log: Vec<String>,
     /// Words of each instance block, by (address, offset).
     pub words: BTreeMap<(u64, u32), u32>,
@@ -99,6 +108,7 @@ impl Default for RecordingEngine {
             },
             time: 0x1122_3344_5566_7788,
             ptimer_error: None,
+            clocks: VecDeque::new(),
             log: Vec::new(),
             words: BTreeMap::new(),
             buffers: Vec::new(),
@@ -157,8 +167,16 @@ impl Engine for RecordingEngine {
     fn read_ptimer_checked(&mut self, _: u32) -> Result<u64, NvStatus> {
         match self.ptimer_error {
             Some(st) => Err(st),
-            None => Ok(self.time),
+            None => Ok(self.clocks.pop_front().map_or(self.time, |(clock, time)| {
+                assert_eq!(clock, 0, "a CPU clock is next");
+                time
+            })),
         }
+    }
+    fn cpu_clock(&mut self, clock: u8) -> Option<u64> {
+        let (next, time) = self.clocks.pop_front()?;
+        assert_eq!(clock, next);
+        Some(time)
     }
     fn map_default_sysmem(
         &mut self,
