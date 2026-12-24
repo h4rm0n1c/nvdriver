@@ -5397,10 +5397,12 @@ impl<A: RmAlloc> Table<A> {
                 if let Some(ch) = self.channels[idx].as_mut() {
                     if !ch.retire_pending && ch.client == client && ch.group == group_handle {
                         let chid = ch.id;
-                        if !ch.bound || engine.unbind(gpu, chid) == status::OK {
+                        // Not `bound`: EVICT_CTX clears it.
+                        if !ch.recovery_unconfirmed || engine.unbind(gpu, chid) == status::OK {
                             ch.bound = false;
                             ch.recovery_unconfirmed = false;
                         } else {
+                            ch.bound = true;
                             all_unbound = false;
                         }
                     }
