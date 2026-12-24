@@ -581,7 +581,10 @@ pub fn read_at_into(
 ) -> bool {
     out.clear();
     let mut prom = Prom::new(rd32);
-    if read_area_at(&mut prom, area, size, out).is_none() {
+    let read = prom
+        .validate_area(area, size)
+        .and_then(|(base, size)| read_objects(&mut prom, base, size, out));
+    if read.is_none() {
         out.clear();
         return false;
     }
@@ -596,16 +599,16 @@ fn read_area<F: FnMut(u64) -> Option<u32>>(
     out: &mut Gp100InfoRom,
 ) -> Option<()> {
     let (base, size) = prom.find_area()?;
-    read_area_at(prom, base, size, out)
+    read_objects(prom, base, size, out)
 }
 
-fn read_area_at<F: FnMut(u64) -> Option<u32>>(
+/// Reads the objects of an area whose header the caller has validated. The header is not read again.
+fn read_objects<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
     size: u32,
     out: &mut Gp100InfoRom,
 ) -> Option<()> {
-    prom.validate_area(base, size)?;
     out.found = true;
     out.area = base;
     out.area_size = size;
@@ -817,6 +820,36 @@ mod tests {
             &mut out,
         ));
         assert_eq!(out, Gp100InfoRom::EMPTY);
+    }
+
+    /// A scan uses the header that it validated: a second sample of it, which could fail alone, is
+    /// not a condition for the board data.
+    #[test]
+    fn a_scan_does_not_need_a_second_header_read() {
+        const AREA: usize = 0x2_0000;
+        let im = standard(AREA);
+        let expected = im.read();
+        assert!(expected.obd().is_some());
+        for word in [0, 4, 8] {
+            for second in [None, Some(0xbadf_5040)] {
+                let header = PROM_BASE + AREA as u64 + word;
+                let mut samples = 0;
+                let mut out = Gp100InfoRom::EMPTY;
+                let found = read_into(
+                    |addr| {
+                        samples += u32::from(addr == header);
+                        if addr == header && samples > 1 {
+                            second
+                        } else {
+                            im.dword(addr)
+                        }
+                    },
+                    &mut out,
+                );
+                assert!(found, "header word {word}, second sample {second:x?}");
+                assert_eq!(out, expected);
+            }
+        }
     }
 
     #[test]
