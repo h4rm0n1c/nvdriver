@@ -589,7 +589,7 @@ fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Optio
 /// Header byte 15 names the row of `0x200`, the rated clock: on a GTX 750 Ti (bytes 15/16/17 =
 /// 02 00 01, rows 0-2 = 2169, 2039, 2039 MHz) stock answers `0x2080a026` with 2039000 kHz for
 /// `0x200` and `0x800` and 2169000 kHz for `0x400` [E], and prints Applications Clocks 1019 MHz
-/// [O]. Byte 17 (`0x800`) is not read (stock divergence SD-157): in the 179 GM107 and GM108
+/// [O]. Byte 17 (`0x800`) is not read (stock divergence SD-157): in the 181 GM107 and GM108
 /// images looked at, it names a row with the same clock as byte 15.
 ///
 /// Header size: Maxwell ships `0x17` (older builds) and `0x18` (GM200 `84.00.45`/`84.00.4B`,
@@ -2463,6 +2463,10 @@ pub fn thermal_event_temp_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
+    if matches!(gpu.arch()[0], 0x110 | 0x120) {
+        let limits = gpu.maxwell_thermal_limits.as_ref();
+        return super::maxwell_therm::event_temperature(limits, params);
+    }
     if params.len() < 24 {
         return status::INVALID_PARAM_STRUCT;
     }
