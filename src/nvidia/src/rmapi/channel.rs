@@ -2605,11 +2605,16 @@ impl<A: RmAlloc> Table<A> {
             .find(|object| object.client == client && object.handle == handle)
             .copied()
     }
-    /// The MMU fault that stopped the group whose channel holds the engine object `(client, handle)`.
-    pub fn object_mmu_fault(&self, client: u32, handle: u32) -> Option<u32> {
-        let object = self.object(client, handle)?;
-        let group = self.channel_ref(client, object.channel)?.group;
-        self.group(client, group)?.mmu_fault
+    /// The group of the channel `(client, channel)`.
+    pub fn channel_group(&self, client: u32, channel: u32) -> Option<&Group> {
+        let handle = self.channel_ref(client, channel)?.group;
+        let mut groups = self.groups.iter().flatten();
+        groups.find(|group| group.client == client && group.handle == handle)
+    }
+    /// The live group with this `unique_id`.
+    pub fn group_by_unique_id(&self, id: u32) -> Option<&Group> {
+        let mut groups = self.groups.iter().flatten();
+        groups.find(|group| group.unique_id == id)
     }
     /// Member channels of a group, in the order they joined (`pChanList`).
     fn members(&self, client: u32, group: u32) -> impl Iterator<Item = &Channel> + '_ {

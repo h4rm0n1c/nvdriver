@@ -10200,37 +10200,50 @@ fn mmu_fault_of(world: &mut World, session: u32) -> [u32; 3] {
     [0x12c8, 0x12cc, 0x12d0].map(|at| word(&reply, at))
 }
 
+const COMPUTE: u32 = 0x5c00_0050;
+const SESSION: u32 = 0x5c00_0060;
+
+/// Opens a debugger session (class 0x83de) of `world.client` on a compute object of `app_client`.
+fn debug(world: &mut World, session: u32, app_client: u32, compute: u32) {
+    let mut params = [0u8; 12];
+    put(&mut params, 4, app_client);
+    put(&mut params, 8, compute);
+    assert_eq!(world.alloc(DEVICE, session, 0x83de, &params).0, 0);
+}
+
+/// A context as libcuda makes it: group, channel, compute object, and a debugger session on it.
+fn debugged_context(world: &mut World, session: u32, app_client: u32) {
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    let compute = channel::CLASS_COMPUTE;
+    assert_eq!(world.alloc(CH0, COMPUTE, compute, &[0; 16]).0, 0);
+    debug(world, session, app_client, COMPUTE);
+}
+
+/// A second client of another file, with a device of its own.
+fn second_client(world: &mut World) -> (u32, u64) {
+    let second = world.root(0x2000);
+    world.populate(second);
+    (second, 0x2000)
+}
+
 /// Stock keeps an MMU fault in the graphics context that raised it (`_nv041138rm`, `_nv041130rm`). A
 /// fault of one process must not show up in another process, nor in the next context of the same one.
 #[test]
 fn an_mmu_fault_is_reported_to_the_debugger_of_its_context_only() {
-    const COMPUTE: u32 = 0x5c00_0050;
-    const SESSION: u32 = 0x5c00_0060;
-    // A context as libcuda makes it: group, channel, compute object, and a debugger session on it.
-    fn context(world: &mut World, app_client: u32) {
-        world.compute_group(TSG, SHARE);
-        let params = ChannelParams::workload(0, NOTIFIER, SHARE);
-        assert_eq!(world.channel(TSG, CH0, &params).0, 0);
-        let compute = channel::CLASS_COMPUTE;
-        assert_eq!(world.alloc(CH0, COMPUTE, compute, &[0; 16]).0, 0);
-        let mut session = [0u8; 12];
-        put(&mut session, 4, app_client);
-        put(&mut session, 8, COMPUTE);
-        assert_eq!(world.alloc(DEVICE, SESSION, 0x83de, &session).0, 0);
-    }
     let mut world = World::new();
-    context(&mut world, 0);
-    let (first, first_owner) = (world.client, world.who.owner);
-    let second = world.root(0x2000);
-    world.populate(second);
-    (world.client, world.who.owner) = (second, 0x2000);
-    context(&mut world, second);
+    debugged_context(&mut world, SESSION, 0);
+    let first = (world.client, world.who.owner);
+    let second = second_client(&mut world);
+    (world.client, world.who.owner) = second;
+    debugged_context(&mut world, SESSION, second.0);
     assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
 
     recover(&mut world);
     let [info, valid, same] = mmu_fault_of(&mut world, SESSION);
     assert!(valid == 1 && info != 0 && info == same);
-    (world.client, world.who.owner) = (first, first_owner);
+    (world.client, world.who.owner) = first;
     assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
 
     // The fault ends with its context, also for a session that outlives it.
@@ -10239,6 +10252,68 @@ fn an_mmu_fault_is_reported_to_the_debugger_of_its_context_only() {
     assert_eq!(world.free(TSG), 0);
     assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
     assert_eq!(world.free(SESSION), 0);
-    context(&mut world, 0);
+    debugged_context(&mut world, SESSION, 0);
     assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+}
+
+/// A session of a client on a compute object of another client (`hAppClient`) reports the faults of
+/// that object's context, not those of the client's own context with the same handles.
+#[test]
+fn a_debugger_session_on_another_client_reports_the_faults_of_that_client() {
+    const OTHER: u32 = SESSION + 1;
+    let mut world = World::new();
+    debugged_context(&mut world, SESSION, 0);
+    let first = (world.client, world.who.owner);
+    let second = second_client(&mut world);
+    // The owner shares the debug right of its compute object with the second client (type 3).
+    let (server, right) = (&mut world.node.server, super::client::ACCESS_DEBUG);
+    let shared = server.share_resource(&world.who, first.0, COMPUTE, second.0, 3, 0, right);
+    assert_eq!(shared, status::OK);
+    (world.client, world.who.owner) = second;
+    debugged_context(&mut world, SESSION, 0);
+    debug(&mut world, OTHER, first.0, COMPUTE);
+
+    recover(&mut world);
+    assert_eq!(mmu_fault_of(&mut world, SESSION)[1], 1);
+    assert_eq!(mmu_fault_of(&mut world, OTHER), [0; 3]);
+    (world.client, world.who.owner) = first;
+    recover(&mut world);
+    (world.client, world.who.owner) = second;
+    assert_eq!(mmu_fault_of(&mut world, OTHER)[1], 1);
+}
+
+/// Stock ends a debugger session with its compute object (`dbgSessionRemoveDependency_IMPL`). A session
+/// that is still open must not report the faults of a later context that uses the same handles.
+#[test]
+fn a_debugger_session_does_not_follow_a_reused_handle() {
+    let mut world = World::new();
+    debugged_context(&mut world, SESSION, 0);
+    assert_eq!(world.free(TSG), 0);
+    debugged_context(&mut world, SESSION + 1, 0);
+    recover(&mut world);
+    assert_eq!(mmu_fault_of(&mut world, SESSION + 1)[1], 1);
+    assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+}
+
+/// nvdriver lets a client duplicate a compute object. A session on the duplicate reports the faults of
+/// the same context, until the duplicate is freed.
+#[test]
+fn a_debugger_session_on_a_duplicate_reports_the_faults_of_its_context() {
+    const COPY: u32 = COMPUTE + 1;
+    let mut world = World::new();
+    debugged_context(&mut world, SESSION, 0);
+    let (client, who) = (world.client, world.who);
+    let mut top = [0u8; 28];
+    for (at, value) in [client, CH0, COPY, client, COMPUTE].into_iter().enumerate() {
+        put(&mut top, at * 4, value);
+    }
+    let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &top, &[], &mut []);
+    assert_eq!((rc, word(&reply, 24)), (0, 0));
+    debug(&mut world, SESSION + 1, 0, COPY);
+    assert_eq!(mmu_fault_of(&mut world, SESSION + 1), [0; 3]);
+    recover(&mut world);
+    assert_eq!(mmu_fault_of(&mut world, SESSION + 1)[1], 1);
+    assert_eq!(world.free(COPY), 0);
+    assert_eq!(mmu_fault_of(&mut world, SESSION + 1), [0; 3]);
+    assert_eq!(mmu_fault_of(&mut world, SESSION)[1], 1);
 }
