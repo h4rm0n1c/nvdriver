@@ -8894,6 +8894,33 @@ fn a_group_schedule_checks_the_runlist_that_it_gives() {
     assert_ne!(record(&world, CH1).runlist, copy);
 }
 
+/// While the submission of a start is still to confirm, bSkipEnable alone submits the runlist
+/// again (SD-103). The forms without a submission are refused and change nothing.
+#[test]
+fn a_skip_enable_form_repeats_a_submission_that_timed_out() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    failing(&mut world, "runlist-submit", |world| {
+        assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0x65);
+    });
+    let [_, _, submit] = start_of(&world, CH1);
+    world.engine.take();
+    for (form, answer) in [
+        ([1, 1, 1], status::INVALID_ARGUMENT),
+        ([1, 1, 0], status::NOT_SUPPORTED),
+        ([0, 0, 0], status::NOT_SUPPORTED),
+    ] {
+        assert_eq!(channel_schedule(&mut world, CH1, form), answer.0);
+        assert!(steps(&mut world).is_empty(), "{form:?}");
+    }
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 1]), 0);
+    assert_eq!(steps(&mut world), [submit]);
+    // The group runs now.
+    let invalid = status::INVALID_ARGUMENT.0;
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 1, 1]), invalid);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 1]), 0);
+    assert!(steps(&mut world).is_empty());
+}
+
 /// The fence of a GR reset is for the runlist that the group gets. An emptied copy group still has
 /// its old runlist in the record, and its new graphics channel moves it to runlist 0.
 #[test]
