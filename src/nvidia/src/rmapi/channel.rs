@@ -2147,6 +2147,8 @@ pub struct Object {
     pub engine_descriptor: u32,
     /// The NV2080 engine type 0x906f0101 reports.
     pub engine: u32,
+    /// Names this object for as long as the driver is loaded: its handle can be used again.
+    pub serial: u64,
 }
 
 /// What UVM's `retain_channel` and `bind_channel_resources` read of a channel.
@@ -2266,6 +2268,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// OBJSYS+0x180 `currentChannelUniqueId`: pre-incremented for every channel (`cid`)
     /// and every group (`tsgUniqueId`).
     pub unique: u32,
+    /// The last [`Object::serial`] given out.
+    object_serial: u64,
     runlist_fallbacks: [RunlistFallbackSlot; FALLBACK_GPU_SLOTS],
     retired_userds: DynVec<RetiredUserd, A>,
     pub(super) roots: Slab<DynVec<(u64, bool), A>, 0, A>,
@@ -2407,6 +2411,7 @@ impl<A: RmAlloc> Table<A> {
             channels: Slab::new(),
             objects: Slab::new(),
             unique: 0,
+            object_serial: 0,
             runlist_fallbacks: [const { RunlistFallbackSlot::empty() }; FALLBACK_GPU_SLOTS],
             retired_userds: DynVec::new(),
             roots: Slab::new(),
@@ -2605,16 +2610,13 @@ impl<A: RmAlloc> Table<A> {
             .find(|object| object.client == client && object.handle == handle)
             .copied()
     }
-    /// The group of the channel `(client, channel)`.
-    pub fn channel_group(&self, client: u32, channel: u32) -> Option<&Group> {
-        let handle = self.channel_ref(client, channel)?.group;
+    /// The group of the engine object with this [`Object::serial`], `None` once that object is freed.
+    pub fn group_of_object(&self, serial: u64) -> Option<&Group> {
+        let mut objects = self.objects.iter().flatten();
+        let object = objects.find(|object| object.serial == serial)?;
+        let handle = self.channel_ref(object.client, object.channel)?.group;
         let mut groups = self.groups.iter().flatten();
-        groups.find(|group| group.client == client && group.handle == handle)
-    }
-    /// The live group with this `unique_id`.
-    pub fn group_by_unique_id(&self, id: u32) -> Option<&Group> {
-        let mut groups = self.groups.iter().flatten();
-        groups.find(|group| group.unique_id == id)
+        groups.find(|group| group.client == object.client && group.handle == handle)
     }
     /// Member channels of a group, in the order they joined (`pChanList`).
     fn members(&self, client: u32, group: u32) -> impl Iterator<Item = &Channel> + '_ {
@@ -3972,6 +3974,7 @@ impl<A: RmAlloc> Table<A> {
                 return result;
             }
         }
+        self.object_serial += 1;
         self.objects[slot_idx] = Some(Object {
             client: request.client,
             handle: request.handle,
@@ -3979,6 +3982,7 @@ impl<A: RmAlloc> Table<A> {
             class: request.class,
             engine_descriptor: descriptor,
             engine: engine_type,
+            serial: self.object_serial,
         });
         status::OK
     }

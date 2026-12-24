@@ -10283,7 +10283,8 @@ fn a_debugger_session_on_another_client_reports_the_faults_of_that_client() {
 }
 
 /// Stock ends a debugger session with its compute object (`dbgSessionRemoveDependency_IMPL`). A session
-/// that is still open must not report the faults of a later context that uses the same handles.
+/// that is still open must not report the faults of a later object that uses the same handle: neither
+/// in another group, nor in the same one.
 #[test]
 fn a_debugger_session_does_not_follow_a_reused_handle() {
     let mut world = World::new();
@@ -10293,27 +10294,39 @@ fn a_debugger_session_does_not_follow_a_reused_handle() {
     recover(&mut world);
     assert_eq!(mmu_fault_of(&mut world, SESSION + 1)[1], 1);
     assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+
+    assert_eq!(world.free(COMPUTE), 0);
+    assert_eq!(mmu_fault_of(&mut world, SESSION + 1), [0; 3]);
+    let compute = channel::CLASS_COMPUTE;
+    assert_eq!(world.alloc(CH0, COMPUTE, compute, &[0; 16]).0, 0);
+    debug(&mut world, SESSION + 2, 0, COMPUTE);
+    assert_eq!(mmu_fault_of(&mut world, SESSION + 2)[1], 1);
+    assert_eq!(mmu_fault_of(&mut world, SESSION + 1), [0; 3]);
 }
 
-/// nvdriver lets a client duplicate a compute object. A session on the duplicate reports the faults of
-/// the same context, until the duplicate is freed.
+/// Stock refuses a copy of a compute object and of a debugger session (`resCanCopy_IMPL`), also for a
+/// client that has the right to duplicate them. A copy would show it the faults of the context without
+/// the debug right.
 #[test]
-fn a_debugger_session_on_a_duplicate_reports_the_faults_of_its_context() {
-    const COPY: u32 = COMPUTE + 1;
+fn a_compute_object_and_its_debugger_session_cannot_be_duplicated() {
     let mut world = World::new();
     debugged_context(&mut world, SESSION, 0);
-    let (client, who) = (world.client, world.who);
-    let mut top = [0u8; 28];
-    for (at, value) in [client, CH0, COPY, client, COMPUTE].into_iter().enumerate() {
-        put(&mut top, at * 4, value);
+    let (first, second) = (world.client, second_client(&mut world));
+    let right = super::client::ACCESS_DUP_OBJECT;
+    for source in [COMPUTE, SESSION] {
+        let server = &mut world.node.server;
+        let shared = server.share_resource(&world.who, first, source, second.0, 3, 0, right);
+        assert_eq!(shared, status::OK);
     }
-    let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &top, &[], &mut []);
-    assert_eq!((rc, word(&reply, 24)), (0, 0));
-    debug(&mut world, SESSION + 1, 0, COPY);
-    assert_eq!(mmu_fault_of(&mut world, SESSION + 1), [0; 3]);
-    recover(&mut world);
-    assert_eq!(mmu_fault_of(&mut world, SESSION + 1)[1], 1);
-    assert_eq!(world.free(COPY), 0);
-    assert_eq!(mmu_fault_of(&mut world, SESSION + 1), [0; 3]);
-    assert_eq!(mmu_fault_of(&mut world, SESSION)[1], 1);
+    let mut who = world.who;
+    who.owner = second.1;
+    for source in [COMPUTE, SESSION] {
+        let mut top = [0u8; 28];
+        let words = [second.0, DEVICE, COMPUTE + 8, first, source];
+        for (at, value) in words.into_iter().enumerate() {
+            put(&mut top, at * 4, value);
+        }
+        let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &top, &[], &mut []);
+        assert_eq!((rc, word(&reply, 24)), (0, status::INVALID_ARGUMENT.0));
+    }
 }

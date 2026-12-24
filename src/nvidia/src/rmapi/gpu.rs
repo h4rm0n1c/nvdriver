@@ -6105,10 +6105,8 @@ pub struct Entry {
     /// Retrying page-table allocations in system memory changes placement only.
     pub default_va_geometry: bool,
     /// `0x2` (`NV01_CONTEXT_DMA`) byte offset and limit within the backing memory object. A debugger
-    /// session (0x83de) keeps its target in `dma_offset`: `hAppClient << 32 | hClass3dObject`.
+    /// session (0x83de) keeps the `channel::Object::serial` of its target in `dma_offset`, 0 for none.
     pub dma_offset: u64,
-    /// An engine object keeps the `unique_id` of its channel group in `dma_limit`, and a duplicate gets
-    /// it with the entry. A debugger session keeps a copy: the handles of its target can be used again.
     pub dma_limit: u64,
     /// Device default VA space root page directory (for split-VAS GSP-RM `hVASpace == 0`).
     pub default_pdb: Option<PageDir>,
@@ -8357,22 +8355,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     fn find_mut(&mut self, client: u32, handle: u32) -> Option<&mut Entry> {
         let slot = self.entry_slot(client, handle)?;
         self.entries[slot].as_mut()
-    }
-    /// `Group::unique_id` that the engine object `(client, handle)` was made with.
-    fn engine_object_group(&self, client: u32, handle: u32) -> Option<u64> {
-        let entry = self.find(client, handle)?;
-        (entry.kind == Kind::EngineObject).then_some(entry.dma_limit)
-    }
-    /// The channel group that a debugger session (0x83de) was opened on. `None` when its compute object
-    /// or the group is freed, also when another context uses the same handles: stock ends the session
-    /// with the object (`dbgSessionRemoveDependency_IMPL`).
-    pub fn debugged_group(&self, session: &Entry) -> Option<&channel::Group> {
-        let (client, handle) = ((session.dma_offset >> 32) as u32, session.dma_offset as u32);
-        let id = self.engine_object_group(client, handle)?;
-        if id != session.dma_limit {
-            return None;
-        }
-        self.channels.group_by_unique_id(id as u32)
     }
     /// The control cache's GPU attribute of an object.
     pub fn cache_instance(&self, client: u32, handle: u32) -> Option<u8> {
@@ -11507,8 +11489,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return result;
         }
         let result = self.child(object, Kind::EngineObject);
-        let classes = &mut *self.classes;
         if result != status::OK {
+            let classes = &mut *self.classes;
             let view = View {
                 entries: &classes.entries,
                 spaces: &classes.spaces,
@@ -11519,14 +11501,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             classes
                 .channels
                 .object_free(&mut *self.engine, &view, object.client, object.handle);
-            return result;
         }
-        let group = classes.channels.channel_group(object.client, object.parent);
-        let group = group.map_or(0, |group| u64::from(group.unique_id));
-        if let Some(entry) = classes.find_mut(object.client, object.handle) {
-            entry.dma_limit = group;
-        }
-        status::OK
+        result
     }
 
     /// 0x79 (and 0x05 after the fixup) under any object (`event::Table::construct`).
@@ -12403,14 +12379,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     0 => object.client,
                     app => app,
                 };
-                let target = crate::le::u32(params, 8);
-                let group = self.classes.engine_object_group(app, target).unwrap_or(0);
+                let target = self.classes.channels.object(app, crate::le::u32(params, 8));
                 let st = self.child(object, Kind::BinaryApi);
                 if st == status::OK
                     && let Some(entry) = self.classes.find_mut(object.client, object.handle)
                 {
-                    entry.dma_offset = u64::from(app) << 32 | u64::from(target);
-                    entry.dma_limit = group;
+                    entry.dma_offset = target.map_or(0, |target| target.serial);
                 }
                 st
             }
@@ -14174,8 +14148,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 clear(&mut params[8..0x12c8]);
                 // Stock keeps the MMU fault in the graphics context of the debugged object
-                // (`_nv041130rm`), so a fault of another context is not reported here.
-                let group = self.classes.debugged_group(&entry);
+                // (`_nv041130rm`), so a fault of another context is not reported here. It ends the
+                // session with that object (`dbgSessionRemoveDependency_IMPL`): no fault after that.
+                let group = self.classes.channels.group_of_object(entry.dma_offset);
                 let fault = group.and_then(|group| group.mmu_fault);
                 let info = fault.unwrap_or(0);
                 put(params, 0x12c8, info);
