@@ -8707,6 +8707,27 @@ fn a_channel_schedule_before_the_group_schedule_schedules_the_group() {
     }
 }
 
+/// The schedule of `CH1` in a group that is not in use fails at the first step for `CH0`. The client
+/// asked for the start of `CH1`, so the delay is over and the next group schedule starts it (SD-103).
+#[test]
+fn a_channel_schedule_that_fails_at_a_sibling_ends_the_delay() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    recover(&mut world);
+    failing(&mut world, "bind", |world| {
+        world.engine.take();
+        assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0x65);
+        let log = steps(world);
+        assert_eq!(log[0], format!("bind ch={:x}", world.id(CH0)));
+        let own = format!("bind ch={:x}", world.id(CH1));
+        assert!(!log.contains(&own), "{log:?}");
+    });
+    world.engine.take();
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), 0);
+    let [bind, ..] = start_of(&world, CH1);
+    let log = steps(&mut world);
+    assert!(log.contains(&bind), "{log:?}");
+}
+
 /// A scheduled group whose last channel is freed stays scheduled but has no assigned runlist.
 /// A new channel still joins it, and a delayed one still starts with its own schedule.
 #[test]
