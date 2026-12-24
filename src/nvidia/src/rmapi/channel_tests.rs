@@ -115,7 +115,7 @@ impl Default for RecordingEngine {
 impl RecordingEngine {
     fn result(&self, name: &str) -> NvStatus {
         match self.fail {
-            Some((failing, status)) if failing == name => status,
+            Some((failing, status)) if failing.split('|').any(|step| step == name) => status,
             _ => status::OK,
         }
     }
@@ -319,7 +319,12 @@ impl Engine for RecordingEngine {
         self.log.push(format!("idle ch={channel:x}"));
     }
     fn unbind(&mut self, _: u32, channel: u32) -> NvStatus {
-        self.log.push(format!("unbind ch={channel:x}"));
+        let step = format!("unbind ch={channel:x}");
+        let result = self.result(&step);
+        self.log.push(step);
+        if result != status::OK {
+            return result;
+        }
         self.result("unbind")
     }
     fn channel_status(&mut self, _: u32, channel: u32) -> u32 {
@@ -8793,4 +8798,123 @@ fn the_start_of_a_delayed_channel_retires_freed_channels() {
     let log = steps(&mut world);
     assert!(log.contains(&format!("unbind ch={freed:x}")), "{log:?}");
     assert_eq!(log[log.len() - 3..], start_of(&world, CH1));
+}
+
+/// The undo of a failed start that can't confirm its unbind leaves the channel in the hardware. A
+/// free that can't confirm it either keeps the instance, until a later schedule retires the channel.
+#[test]
+fn a_failed_start_whose_undo_is_unconfirmed_keeps_the_instance() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    let unbind = format!("unbind ch={:x}", world.id(CH1));
+    world.engine.fail = Some(("enable|unbind", NvStatus(0x66)));
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0x66);
+    world.engine.take();
+    assert_eq!(world.free(CH1), 0);
+    world.engine.fail = None;
+    let freed = |log: &[String]| log.iter().any(|line| line.starts_with("instance-free"));
+    let log = world.engine.take();
+    assert!(log.contains(&unbind) && !freed(&log), "{log:?}");
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), 0);
+    let log = world.engine.take();
+    assert!(log.contains(&unbind) && freed(&log), "{log:?}");
+}
+
+/// The retry of a start whose submission timed out binds and enables nothing, so a delayed member
+/// that can't be scheduled yet does not stop it.
+#[test]
+fn the_retry_of_a_start_does_not_check_the_other_delayed_channels() {
+    for retry in [CH2, CH0, TSG] {
+        let mut world = World::new();
+        world.compute_group(TSG, SHARE);
+        let workload = ChannelParams::workload(0, 0, SHARE);
+        assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+        bind_context(&mut world, CH0);
+        assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+        assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+        assert_eq!(world.channel(TSG, CH2, &delayed_params(2, SHARE)).0, 0);
+        bind_context(&mut world, CH2);
+        failing(&mut world, "runlist-submit", |world| {
+            assert_eq!(channel_schedule(world, CH2, [1, 0, 0]), 0x65);
+        });
+        world.engine.take();
+        let result = if retry == TSG {
+            world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0
+        } else {
+            channel_schedule(&mut world, retry, [1, 0, 0])
+        };
+        assert_eq!(result, 0, "{retry:x}");
+        let [_, _, submit] = start_of(&world, CH2);
+        assert_eq!(steps(&mut world), [submit], "{retry:x}");
+        let refused = status::INVALID_STATE.0;
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), refused);
+    }
+}
+
+/// A recovery that can't unbind one member confirms the others. The teardown of that member then
+/// ends the block for the delayed channel.
+#[test]
+fn a_recovery_only_blocks_for_the_member_that_it_could_not_unbind() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    let joined = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH2, &delayed_params(2, 0)).0, 0);
+    assert_eq!(world.id(CH0), 0);
+    failing(&mut world, "unbind ch=0", recover);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+    assert!(steps(&mut world).is_empty());
+    assert_eq!(world.free(CH0), 0);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH2));
+}
+
+/// The group schedule judges the runlist that it gives to a member, not the one that an emptied
+/// group left in the member's record.
+#[test]
+fn a_group_schedule_checks_the_runlist_that_it_gives() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    let copy = record(&world, CH0).runlist;
+    recover(&mut world);
+    assert_eq!(world.free(CH0), 0);
+    let joined = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
+    assert!(!record(&world, CH1).runlist_set);
+    world.engine.take();
+    assert_eq!(
+        group_schedule(&mut world, [1, 0, 0]),
+        status::INVALID_STATE.0
+    );
+    assert!(steps(&mut world).is_empty());
+    bind_context(&mut world, CH1);
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), 0);
+    assert_ne!(record(&world, CH1).runlist, copy);
+}
+
+/// A group is on one runlist. While a freed member can still be on the old one, a delayed channel
+/// does not start on another. The schedule that can retire that member then starts it.
+#[test]
+fn a_delayed_channel_waits_until_the_group_left_its_old_runlist() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    let (copy, freed) = (record(&world, CH0).runlist, world.id(CH0));
+    failing(&mut world, "runlist-submit", |world| {
+        assert_eq!(world.free(CH0), 0);
+        assert_eq!(world.channel(COPY_TSG, CH1, &delayed_params(1, 0)).0, 0);
+        bind_context(world, CH1);
+        world.engine.take();
+        let busy = status::BUSY_RETRY.0;
+        assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), busy);
+    });
+    let retry = [format!("runlist-submit rl={copy:x}")];
+    assert_eq!(steps(&mut world), retry);
+    assert!(record(&world, CH1).flag_3b0);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_ne!(record(&world, CH1).runlist, copy);
+    let log = steps(&mut world);
+    assert_eq!(log[..1], retry);
+    assert_eq!(log[1], format!("unbind ch={freed:x}"));
+    assert_eq!(log[2..], start_of(&world, CH1));
 }

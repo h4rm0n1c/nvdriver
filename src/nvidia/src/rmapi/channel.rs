@@ -3613,6 +3613,20 @@ impl<A: RmAlloc> Table<A> {
         })
     }
 
+    /// A runlist other than `runlist` that can still list a freed channel of the group.
+    fn retiring_runlist(&self, group: &Group, runlist: u32) -> Option<u32> {
+        self.channels
+            .iter()
+            .flatten()
+            .find(|channel| {
+                channel.retire_pending
+                    && channel.gpu == group.gpu
+                    && channel.group_id == group.id
+                    && channel.runlist != runlist
+            })
+            .map(|channel| channel.runlist)
+    }
+
     /// `kfifoRunlistSetId_GM107`: fixes the runlist of a channel and, for the first
     /// channel or an unassigned group, of its group.
     fn set_runlist(&mut self, client: u32, channel: u32, runlist: u32) -> NvStatus {
@@ -4377,17 +4391,24 @@ impl<A: RmAlloc> Table<A> {
         if group.runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
             return status::BUSY_RETRY;
         }
-        // kchannelIsSchedulable for every member, before anything else is done: a
-        // graphics channel in an externally owned space must be context-bound.
-        for channel in self.members(client, handle) {
-            let result = Self::schedulable(engine, resolver, channel, channel.runlist);
+        let Some(runlist) = self.schedule_runlist(engine, &group) else {
+            return status::INVALID_STATE;
+        };
+        // kchannelIsSchedulable for every member on the runlist that it gets, before anything
+        // else is done: a graphics channel in an externally owned space must be context-bound.
+        // A repeated submission starts no member, so it depends on none.
+        let submit_only = group.in_use && group.schedule_pending == SchedulePending::Submit;
+        for channel in self.members(client, handle).filter(|_| !submit_only) {
+            let runlist = if channel.runlist_set {
+                channel.runlist
+            } else {
+                runlist
+            };
+            let result = Self::schedulable(engine, resolver, channel, runlist);
             if result != status::OK {
                 return result;
             }
         }
-        let Some(runlist) = self.schedule_runlist(engine, &group) else {
-            return status::INVALID_STATE;
-        };
         if let Some(group) = self.group_mut(client, handle) {
             group.runlist = runlist;
         }
@@ -4608,8 +4629,8 @@ impl<A: RmAlloc> Table<A> {
             }
             channel.enable_staged = get_bit(was_enable_staged, m);
             if !get_bit(was_bound, m) && channel.bound {
-                let _ = engine.unbind(channel.gpu, channel.id);
-                channel.bound = false;
+                // Not confirmed: the channel stays bound, so its free keeps the instance.
+                channel.bound = engine.unbind(channel.gpu, channel.id) != status::OK;
             }
         }
         if let Some(group) = self.group_mut(client, handle) {
@@ -4891,6 +4912,14 @@ impl<A: RmAlloc> Table<A> {
         let target = Some(handle);
         if !alone {
             return self.schedule_group(engine, resolver, client, group_handle, params, target);
+        }
+        // A freed member whose removal was not confirmed can still be listed on the runlist that
+        // the group had before it was emptied. The group must not be on two.
+        while let Some(old) = self.retiring_runlist(&group, runlist) {
+            self.reap_retired_channels(engine, group.gpu, old);
+            if self.retiring_runlist(&group, runlist) == Some(old) {
+                return status::BUSY_RETRY;
+            }
         }
         let result = self.set_runlist(client, handle, runlist);
         if result != status::OK {
@@ -5237,6 +5266,7 @@ impl<A: RmAlloc> Table<A> {
                         let chid = ch.id;
                         if !ch.bound || engine.unbind(gpu, chid) == status::OK {
                             ch.bound = false;
+                            ch.recovery_unconfirmed = false;
                         } else {
                             all_unbound = false;
                         }
@@ -5251,14 +5281,6 @@ impl<A: RmAlloc> Table<A> {
             }
             group.schedule_pending = SchedulePending::None;
         }
-        if all_unbound {
-            for ch in self.channels.iter_mut().flatten() {
-                if !ch.retire_pending && ch.client == client && ch.group == group_handle {
-                    ch.recovery_unconfirmed = false;
-                }
-            }
-        }
-
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
         let xid = XidNotification {
             time: engine.timestamp(gpu),
