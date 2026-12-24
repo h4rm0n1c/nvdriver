@@ -1276,6 +1276,20 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/providers/nvdec_caps.rs` (comment `stock divergence SD-126`).
 - **Status:** open.
 
+### SD-135: GV100 encoder and decoder utilisation is one plain 1 s sample
+- **Stock:** `0x20802087` answers 0 % before its first sample. When the host reads the counters, it mixes each
+  new value of a video counter with the last one: `(new + 2 * last) / 3` (`_nv050960rm`). With PMU samples the
+  period is shorter (167 ms on a P40, run offline).
+- **nvdriver:** the busy share of the last second, not mixed, with the period 1 s. Before the first sample, and with
+  no engine running, `NOT_SUPPORTED`, so `nvidia-smi` prints N/A.
+- **Why:** 0 % would say that the engines were measured and were idle.
+- **Stock's likely reason:** guess: the mix keeps its clock policy steady; the same counters feed that policy.
+- **Suspect it when:** the encoder or decoder utilisation of a V100 moves faster than with stock, or is N/A in the
+  first moment after the driver starts.
+- **Code:** `src/nvidia/src/gpu/pmu_pmgr.rs` (`peek_video_idle_counters`), `src/nvidia/src/rmapi/nvml_ctrl.rs`
+  (`perf_video_engine_sample`).
+- **Status:** open.
+
 ### SD-66: a copied context DMA binds to the memory its handle names in the copy's client
 - **Stock:** a context DMA can be copied (`ctxdmaCanCopy`), and the copy constructor of `ctxdmaConstruct`
   (`src/nvidia/src/kernel/mem_mgr/context_dma.c`, `RS_IS_COPY_CTOR`) takes the source's Memory object and its
@@ -1574,6 +1588,20 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy`, `pwr_policy_gpio`, `visit_pmgr_gpio`).
 - **Status**: Open. The full class 0x29 payload matches all three ROM-matched stock captures.
 
+### SD-129: without GSP-RM the power source is AC until a client sets it
+- **Stock:** `0x2080205a` returns the state at `Perf+0x8e0ec`. The start of Perf (`_nv050970rm`) sets AC on a desktop GPU
+  and battery on a notebook GPU (`GPU+0x94c`). `0x2080205b` and power events of the board change it (`_nv050979rm`), and
+  each change sets the utilization thresholds and the allowed P-states again.
+- **nvdriver:** AC on every GPU without GSP-RM. `0x2080205b` changes the reply and nothing else, and the value stays when
+  the GPU stops and starts again. No power event reaches it.
+- **Why:** no notebook flag is read without GSP-RM, and only the GSP-RM route follows the ACPI power source.
+- **Stock's likely reason:** guess: a notebook GPU starts with the lower limits and gets the higher ones when the system
+  says that it is on AC.
+- **Suspect it when:** NVML says AC for a Maxwell, Pascal or Volta notebook GPU on battery, or clocks do not change when the
+  power cord is removed.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuProps::on_battery`, comment `stock divergence SD-129`).
+- **Status:** open.
+
 ## FIFO and PBDMA
 
 ### SD-80: a PBDMA count readback that is a PRI error addresses no PBDMA
@@ -1698,6 +1726,9 @@ a new entry starts at SD-26.
   0x56). With a known version it answers 0x56, and stock 0x25, for a size word from 1,537 to 32,768 when the flash
   holds that much, and for one from 1,426 to 1,536 when the last block reaches past byte 1,536. Above 32,768 both
   answer 0x56. A list with pages in a flat `ROM` directory is used first; stock reads none.
+  Every other GPU without GSP-RM answers `0x20801322` as GV100 does, except that a virtual GPU without a list answers
+  OK with 0 pages. For a Maxwell board an activation does not read the list from this file system (SD-128 names the
+  boards where it does), so it answers 0x56, also where stock finds a list.
 - **Why:** the scan needs no VBIOS walk and no register write, and the existing P100 answers stay as they are. The
   retired pages are read when the page allocator needs them, into a buffer larger than any known list (1,292 bytes).
   The rules for two copies and for overlapping blocks were written with the scan, not taken from stock. No flash image
@@ -1711,7 +1742,8 @@ a new entry starts at SD-26.
   another image's data, or shows N/A for the image version or a version for an object where stock reports an error, or
   the retired pages of a GV100 stay unknown until the next activation after one failed read, or with
   `runtime_engines=0`, or the retired pages differ from stock's on a flash where two current `PBL` blocks overlap
-  (likewise image version and board data with two current `IMG` or `OBD` blocks).
+  (likewise image version and board data with two current `IMG` or `OBD` blocks), or the retired pages of a Maxwell or
+  Pascal board are N/A where stock shows a number.
 - **Code:** `src/nvidia/src/gpu/gp100_inforom.rs` (`find_area`, `newer`, `pick_chunks_in_range`, `collect_versions`,
   `pick_chunk_covering`, `read_pbl_into`),
   `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`),
@@ -1843,16 +1875,26 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/gsp_route.rs` (`r620_reply_on_580`).
 - **Status:** open.
 
-### SD-135: GV100 encoder and decoder utilisation is one plain 1 s sample
-- **Stock:** `0x20802087` answers 0 % before its first sample. When the host reads the counters, it mixes each
-  new value of a video counter with the last one: `(new + 2 * last) / 3` (`_nv050960rm`). With PMU samples the
-  period is shorter (167 ms on a P40, run offline).
-- **nvdriver:** the busy share of the last second, not mixed, with the period 1 s. Before the first sample, and with
-  no engine running, `NOT_SUPPORTED`, so `nvidia-smi` prints N/A.
-- **Why:** 0 % would say that the engines were measured and were idle.
-- **Stock's likely reason:** guess: the mix keeps its clock policy steady; the same counters feed that policy.
-- **Suspect it when:** the encoder or decoder utilisation of a V100 moves faster than with stock, or is N/A in the
-  first moment after the driver starts.
-- **Code:** `src/nvidia/src/gpu/pmu_pmgr.rs` (`peek_video_idle_counters`), `src/nvidia/src/rmapi/nvml_ctrl.rs`
-  (`perf_video_engine_sample`).
+### SD-132: only the fan policy's thermal channel comes from the ROM
+
+- **Stock:** 580.178.04 sends the group (unit `0x14`, class `0x23`) once per open with every ROM channel. On two
+  Quadro GV100 that is 24 rows, mask `0x1f7c3fff`, tag byte 1 (`_nv000263rm` `0x2a4272`); a Tesla V100 ROM holds the
+  same 24 rows. `_nv000263rm` parses the rows, `_nv000261rm` applies the adjustment table, `_nv016161rm`
+  (`0xa779a7..0xa77a25`) sets the valid range, `_nv058885rm` (`0xa74148..0xa7419c`) and `_nv016153rm`
+  (`0xa77b49..0xa77b5c`) write them.
+- **nvdriver:** the group has 16 rows, mask `0xffff`, tag byte `0xff`. The row of the channel that the type-1 fan
+  policies name is stock's. The other 15 are a startup row: device 0, provider 0, no valid range, 125 C maximum. All
+  16 are startup rows if no policy names a channel, two policies name different ones, the channel is above 15 or not
+  on device 0, or the VBIOS is not available or not valid.
+- **Why:** channel 0 has to exist: the PMU's leakage equation names it (entry byte `+0x1d`, PMU `0x11cc4`, `0x19b6b`)
+  and halts if it is missing (`0x19b80`). Most other ROM rows belong to thermal devices that the driver does not send
+  yet. Slots 14 and 15, which stock leaves empty, stay filled as before.
+- **Leakage input:** with a type-1 fan policy on channel 0, the leakage equation reads stock's row: provider 5, clamped
+  to -40..150 C. Without one (Tesla V100) it still reads the startup row, provider 0 without a clamp, where stock reads
+  provider 5.
+- **Stock's likely reason:** not applicable: it sends all devices first.
+- **Suspect it when:** a fan does not follow the GPU temperature, PMU leakage power differs from stock, or it differs
+  between a card with a fan policy and one without.
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_therm_load`), `src/nvidia/src/gpu/gv100_pmu_tables.rs`
+  (`gv100_fan_policy_channel_row`), comments `stock divergence SD-132`.
 - **Status:** open.

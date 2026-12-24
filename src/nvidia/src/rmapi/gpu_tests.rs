@@ -9004,53 +9004,67 @@ fn fb_get_offlined_pages_answers_the_p40_pbl_capture() {
     assert_eq!(&reply[0x804..0x808], &[0u8; 4]);
 }
 
-/// A GV100 without a list answers why, as stock does, and only a list that was read and is empty
-/// gives `OK` with no pages. Each activation replaces the answer of the one before it.
+/// A GPU without GSP-RM and without a list answers why, as stock does, and only a list that was read
+/// and is empty gives `OK` with no pages. Each activation replaces the answer of the one before it.
+/// Stock 580.178.04, executed offline on GM107, GP102 and GV100: 0x56 without an InfoROM and for each
+/// failed version lookup, `OK` and 0 pages for an empty list, `OK` and 1 for a list with one page.
 #[test]
-fn fb_get_offlined_pages_on_gv100_tells_an_empty_list_from_none() {
+fn fb_get_offlined_pages_tells_an_empty_list_from_none() {
     use crate::gpu::vbios_devinit::PblEntries;
 
-    let reply_after = |statuses: &[u32]| {
-        let (st, reply) = subdevice_control_after(
-            0x1400_00a1,
-            0x1db5,
-            |node, gpu_id| {
-                for &status in statuses {
-                    let mut entries = PblEntries::new();
-                    entries.status = nv_rs_abi::NvStatus(status);
-                    node.gpus.set_pbl_entries(gpu_id, &entries);
-                }
-            },
-            0x2080_1322,
-            std::vec![0xcc; 0x808],
-        );
-        assert!(reply.iter().all(|&b| b == 0));
-        st
-    };
-    assert_eq!(reply_after(&[]), 0x56);
-    for status in [0, 0x25, 0x56] {
-        assert_eq!(reply_after(&[status]), status);
-        assert_eq!(reply_after(&[0, status]), status);
-        assert_eq!(reply_after(&[0x25, status]), status);
+    // GM107, GM204, GP100, GP102, GP107 and GV100.
+    for (boot0, device_id) in [
+        (0x1170_00a2, 0x1380),
+        (0x1240_00a1, 0x13c0),
+        (0x1300_00a1, 0x15f7),
+        (0x1320_00a1, 0x1b38),
+        (0x1370_00a1, 0x1c8c),
+        (0x1400_00a1, 0x1db5),
+    ] {
+        // Each activation leaves a status and a page count; the reply is the status and the count.
+        let reply_after = |activations: &[(u32, usize)]| {
+            let (st, reply) = subdevice_control_after(
+                boot0,
+                device_id,
+                |node, gpu_id| {
+                    for &(status, count) in activations {
+                        let mut entries = PblEntries::new();
+                        entries.status = nv_rs_abi::NvStatus(status);
+                        entries.count = count;
+                        node.gpus.set_pbl_entries(gpu_id, &entries);
+                    }
+                },
+                0x2080_1322,
+                std::vec![0xcc; 0x808],
+            );
+            let count = word(&reply, 0x800);
+            assert!(reply.iter().map(|&b| u32::from(b)).sum::<u32>() == count);
+            (st, count)
+        };
+        assert_eq!(reply_after(&[]), (0x56, 0), "{boot0:#x}");
+        assert_eq!(reply_after(&[(0, 1)]), (0, 1), "{boot0:#x}");
+        for status in [0, 0x25, 0x56] {
+            for before in [&[][..], &[(0, 0)], &[(0x25, 0)], &[(0, 1)]] {
+                let activations = [before, &[(status, 0)]].concat();
+                assert_eq!(
+                    reply_after(&activations),
+                    (status, 0),
+                    "{boot0:#x} {activations:x?}"
+                );
+            }
+        }
     }
 }
 
-/// Without PBL entries every other GPU, and a virtual GV100, keeps the zero reply, and a GSP-RM
-/// GPU keeps its route even if the local store holds entries.
+/// A virtual GPU without PBL entries keeps the zero reply, and a GSP-RM GPU keeps its route even if
+/// the local store holds entries.
 #[test]
-fn fb_get_offlined_pages_keeps_the_zero_reply_without_a_pbl_or_on_gsp() {
+fn fb_get_offlined_pages_keeps_the_zero_reply_on_virtual_and_gsp_gpus() {
     use crate::gpu::vbios_devinit::PblEntries;
 
-    // GP100, GP102, GM107 and a virtual GV100.
-    for (boot0, device_id, is_virtual) in [
-        (0x1300_00a1, 0x15f7, false),
-        (0x1320_00a1, 0x1b38, false),
-        (0x1170_00a2, 0x1380, false),
-        (0x1400_00a1, 0x1db5, true),
-    ] {
+    for (boot0, device_id) in [(0x1320_00a1, 0x1b38), (0x1400_00a1, 0x1db5)] {
         let params = std::vec![0xcc; 0x808];
-        let (st, reply) =
-            subdevice_control_on_gpu(boot0, device_id, is_virtual, 0x2080_1322, params);
+        let (st, reply) = subdevice_control_on_gpu(boot0, device_id, true, 0x2080_1322, params);
         assert_eq!(st, status::OK.0, "{boot0:#x}");
         assert!(reply.iter().all(|&b| b == 0));
     }
@@ -13751,6 +13765,60 @@ fn gr_info_matches_stock_gtx_850m() {
     assert_eq!(got, STOCK);
 }
 
+/// The GPU core count (index 0x1d, what `nvmlDeviceGetNumGpuCores` reads) and the tensor core count (0x23).
+/// GP102: 580.178.04 run offline with the registers of a Tesla P40. GM107: the GTX 850M above. The other rows follow
+/// from the TPC count, which stock multiplies by 128 on every one of these chips. Stock counts one SM in a TPC from
+/// GM107 to GP108 (`_nv033076rm`), GP100 too. The old code, 64 cores for each SM, fails on the rows of GM108, GM206,
+/// GP100, GP102 and GP107, with half the cores. GM107 and GV100 were right.
+#[test]
+fn gr_info_core_counts_follow_the_chip() {
+    #[rustfmt::skip]
+    const CHIPS: [(u32, u32, &[u32], [u32; 4]); 7] = [
+        // PMC_BOOT_0, PCI id, TPC mask of each GPC, [SMs, TPCs, GPU cores, tensor cores]
+        (0x1170_00a2, 0x1391_10de, &[0x1f], [5, 5, 640, 0]),
+        (0x1180_00a2, 0x1340_10de, &[0x07], [3, 3, 384, 0]),
+        (0x1260_00a1, 0x1401_10de, &[0x0f; 2], [8, 8, 1024, 0]),
+        (0x1300_00a1, 0x15f8_10de, &[0x1f, 0x1f, 0x1f, 0x1f, 0x0f, 0x0f], [28, 28, 3584, 0]),
+        (0x1320_00a1, 0x1b38_10de, &[0x1f; 6], [30, 30, 3840, 0]),
+        (0x1370_00a1, 0x1c82_10de, &[0x07; 2], [6, 6, 768, 0]),
+        (0x1400_00a1, 0x1db5_10de, &[0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f], [80, 40, 5120, 640]),
+    ];
+    let got = CHIPS.map(|(boot0, pci_id, masks, _)| {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot0, pci_id);
+        let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+        let facts = node.gpus.facts_mut(gpu).unwrap();
+        let mut tpc_masks = [0; 8];
+        tpc_masks[..masks.len()].copy_from_slice(masks);
+        facts.gr_fs = Some(GrFloorsweeping {
+            gpc_mask: (1 << masks.len()) - 1,
+            tpc_masks,
+        });
+        facts.gv100_gr_static_info_loaded = true;
+
+        let mut params = [0; 32];
+        params[0] = 4;
+        params[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mut entries = [0u8; 32];
+        for (i, index) in [8, 9, 0x1d, 0x23].into_iter().enumerate() {
+            entries[8 * i] = index;
+        }
+        let engine = &mut super::channel::NoEngine;
+        let handles = [owner, subdevice];
+        let rc = capability_control(
+            &mut node,
+            engine,
+            &call,
+            handles,
+            CMD_GR_INFO,
+            &mut params,
+            &mut entries,
+        );
+        assert_eq!(rc, 0, "{boot0:#x}");
+        [0, 1, 2, 3].map(|i| word(&entries, 8 * i + 4))
+    });
+    assert_eq!(got, CHIPS.map(|(.., expected)| expected));
+}
+
 #[test]
 fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
     use crate::rmapi::gpu::{
@@ -16011,6 +16079,37 @@ fn no_repair_is_pending_on_maxwell_pascal_and_volta() {
     assert_eq!(ask(&mut gsp, 2), refused);
 }
 
+/// Expected replies: stock 580.178.04 executed offline after its start of a GM107, a GP102 and a GV100.
+/// It answers AC (0), then what `0x2080205b` set; it refuses 2 with 0x1f and keeps the state.
+#[test]
+fn a_desktop_gpu_runs_on_ac_until_a_client_says_battery() {
+    use crate::rmapi::ctrl_ext6::{CMD_PERF20_205A as GET, CMD_PERF20_205B as SET};
+    let ask = |sub: &mut Gp100Subdevice| {
+        let mut params = std::vec![0xaau8; 4];
+        let rc = sub.control(GET, &mut params);
+        (rc, word(&params, 0))
+    };
+    for (boot0, pci) in [
+        (0x1170_00a2, 0x1380_10de),
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(ask(&mut sub), (0, 0), "{pci:#x}");
+        for (set, rc, state) in [(1u32, 0, 1), (2, 0x1f, 1), (0, 0, 0)] {
+            let mut params = set.to_le_bytes().to_vec();
+            assert_eq!(sub.control(SET, &mut params), rc, "{pci:#x} set {set}");
+            assert_eq!(ask(&mut sub), (0, state), "{pci:#x} after {set}");
+        }
+        let mut short = std::vec![0xaau8; 3];
+        assert_eq!(sub.control(GET, &mut short), status::INVALID_ARGUMENT.0);
+        assert_eq!(short, [0xaa; 3]);
+    }
+    // GA102: GSP-RM did not answer, and the kernel side has no answer of its own.
+    let mut gsp = Gp100Subdevice::with_chip(0x1720_00a1, 0x2204_10de);
+    assert_eq!(ask(&mut gsp), (status::NOT_SUPPORTED.0, 0xaaaa_aaaa));
+}
+
 /// Expected replies: stock 580.178.04 `_nv057669rm` executed offline for GM107, GP102 and GV100.
 /// Register words: stock register traces of a Tesla P40 and a Tesla V100. The P40 trace has no
 /// fuse words; 0 (nothing disabled) agrees with its 12 active LTCs (`0x12006c`).
@@ -16595,50 +16694,6 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
     }
 }
 
-/// `0x20802087`: status and reply for each engine type as stock 580.178.04 answers offline on
-/// GV100 (engine table filled, encoder 20 %, decoder 42 %). `nvidia-smi` of stock prints N/A for
-/// JPEG and OFA on a V100 [O].
-#[test]
-fn video_engine_utilisation_is_measured_or_refused() {
-    let ask = |sub: &mut Gp100Subdevice, engine: u32| {
-        let mut reply = std::vec![0xa5u8; 12];
-        reply[..4].copy_from_slice(&engine.to_le_bytes());
-        let status = sub.control(CMD_PERF_GET_ENGINE_UTILIZATION, &mut reply);
-        let word = |at: usize| u32::from_le_bytes(reply[at..at + 4].try_into().unwrap());
-        assert_eq!(word(0), engine);
-        (status, word(4), word(8))
-    };
-    const KEPT: u32 = 0xa5a5_a5a5;
-    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
-    v100.facts().live_gpu_util_pct = 99;
-    // No engine runs, then an engine before its first sample: refused, not 0 %.
-    for running in [false, true] {
-        v100.facts().gv100_gr_static_info_loaded = running;
-        assert_eq!(ask(&mut v100, 1), (0x56, KEPT, KEPT));
-        assert_eq!(ask(&mut v100, 2), (0x56, KEPT, KEPT));
-    }
-    v100.facts().live_video_util = crate::gpu::pmu_pmgr::VideoUtil {
-        encoder: Some(20),
-        decoder: Some(42),
-    };
-    assert_eq!(ask(&mut v100, 1), (0, 20, 1_000_000));
-    assert_eq!(ask(&mut v100, 2), (0, 42, 1_000_000));
-    // A stopped engine does not leave its last value.
-    v100.facts().gv100_gr_static_info_loaded = false;
-    assert_eq!(ask(&mut v100, 1), (0x56, KEPT, KEPT));
-
-    let mut p40 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b38_10de);
-    let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
-    for sub in [&mut v100, &mut p40, &mut gm107] {
-        for (engine, status) in [(0, 0x1f), (3, 0x56), (4, 0x56), (5, 0x1f), (u32::MAX, 0x1f)] {
-            assert_eq!(ask(sub, engine), (status, KEPT, KEPT), "{engine:#x}");
-        }
-    }
-    // Nothing can use the video engines of these GPUs under nvdriver.
-    assert_eq!(ask(&mut p40, 1), (0, 0, 166_667));
-    assert_eq!(ask(&mut gm107, 2), (0, 0, 166_667));
-}
-
 /// `0x2080a097` on GP100: nvidia-smi 580.178.04 asks a Tesla P100 for utilization.gpu as
 /// domain 0x1000 and utilization.memory as 0x10. Stock answers each with the percentage and
 /// two more words (40, 20 and 58, 29), and the tail `samplingPeriodUs` 167000, `bValid` 0
@@ -16681,6 +16736,50 @@ fn gp100_utilization_v2_answers_the_domains_nvidia_smi_asks() {
     assert_eq!(entry(&util, 4), (0x1000, 0, 0, 0));
     assert_eq!(entry(&util, 20), (0x10, 61, 0, 0));
     assert_eq!((word(&util, 0x488), word(&util, 0x48c)), (166_667, 1));
+}
+
+/// `0x20802087`: status and reply for each engine type as stock 580.178.04 answers offline on
+/// GV100 (engine table filled, encoder 20 %, decoder 42 %). `nvidia-smi` of stock prints N/A for
+/// JPEG and OFA on a V100 [O].
+#[test]
+fn video_engine_utilisation_is_measured_or_refused() {
+    let ask = |sub: &mut Gp100Subdevice, engine: u32| {
+        let mut reply = std::vec![0xa5u8; 12];
+        reply[..4].copy_from_slice(&engine.to_le_bytes());
+        let status = sub.control(CMD_PERF_GET_ENGINE_UTILIZATION, &mut reply);
+        let word = |at: usize| u32::from_le_bytes(reply[at..at + 4].try_into().unwrap());
+        assert_eq!(word(0), engine);
+        (status, word(4), word(8))
+    };
+    const KEPT: u32 = 0xa5a5_a5a5;
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    v100.facts().live_gpu_util_pct = 99;
+    // No engine runs, then an engine before its first sample: refused, not 0 %.
+    for running in [false, true] {
+        v100.facts().gv100_gr_static_info_loaded = running;
+        assert_eq!(ask(&mut v100, 1), (0x56, KEPT, KEPT));
+        assert_eq!(ask(&mut v100, 2), (0x56, KEPT, KEPT));
+    }
+    v100.facts().live_video_util = crate::gpu::pmu_pmgr::VideoUtil {
+        encoder: Some(20),
+        decoder: Some(42),
+    };
+    assert_eq!(ask(&mut v100, 1), (0, 20, 1_000_000));
+    assert_eq!(ask(&mut v100, 2), (0, 42, 1_000_000));
+    // A stopped engine does not leave its last value.
+    v100.facts().gv100_gr_static_info_loaded = false;
+    assert_eq!(ask(&mut v100, 1), (0x56, KEPT, KEPT));
+
+    let mut p40 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b38_10de);
+    let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    for sub in [&mut v100, &mut p40, &mut gm107] {
+        for (engine, status) in [(0, 0x1f), (3, 0x56), (4, 0x56), (5, 0x1f), (u32::MAX, 0x1f)] {
+            assert_eq!(ask(sub, engine), (status, KEPT, KEPT), "{engine:#x}");
+        }
+    }
+    // Nothing can use the video engines of these GPUs under nvdriver.
+    assert_eq!(ask(&mut p40, 1), (0, 0, 166_667));
+    assert_eq!(ask(&mut gm107, 2), (0, 0, 166_667));
 }
 
 /// GP100's doubled clock domains: stock 580.178.04 maps a Tesla P100's graphics clock to

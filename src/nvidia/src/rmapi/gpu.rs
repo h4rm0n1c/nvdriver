@@ -2937,6 +2937,8 @@ pub struct GpuProps {
     pub byte_1e38: bool,
     /// Per-device CUDA limit refcount (`0x801909` `_nv022243rm` `device+0x198`).
     pub cuda_limit_refs: u32,
+    /// The last `powerState` a client set (`0x2080205b`) was battery. AC until then: stock divergence SD-129.
+    pub on_battery: bool,
     /// `perf+0x881c8`: active clocking / power-mizer boost refcount (`0x2080a005`/`0x2080a006`).
     pub perf_boost_count: u32,
     /// `_nv029075rm+0x16c[0..3]`: resource lock counts (`0x20808163`/`0x20808164`).
@@ -2991,6 +2993,7 @@ impl GpuProps {
             sw_state_persistence: false,
             byte_1e38: false,
             cuda_limit_refs: 0,
+            on_battery: false,
             perf_boost_count: 0,
             resource_locks: [0; 3],
             unlock_nvenc_sessions: true,
@@ -5370,8 +5373,11 @@ fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -
             0x18 | 0x1a | 0x35 => 0x1,
             0x1b | 0x25 => 0x10,
             0x1c | 0x1e => 0x3,
-            0x1d => sm_count * 64,
+            // GPU_CORE_COUNT, `_nv032881rm` / `_nv032882rm`: the same rule on every chip.
+            0x1d => tpc_count * 128,
             0x20 | 0x28 | 0x2b | 0x2d => 0x2,
+            // TENSOR_CORE_COUNT, `_nv033141rm`: none on Maxwell and Pascal.
+            0x23 if matches!(arch[0], 0x110 | 0x120 | 0x130) => 0,
             0x23 => sm_count * 8,
             0x2c | 0x2e => 0x40,
             0x34 => 0xf,
@@ -13739,20 +13745,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // Stock answers this from the GPU's PBL list (`_nv057676rm`, reached through
                 // the method table); GSP-RM GPUs keep their GSP route.
                 let gsp = gpu.uses_gsp_rm();
-                let physical_gv100 = gpu.is_gv100() && !gpu.props.is_virtual;
+                let is_virtual = gpu.props.is_virtual;
                 if !gsp {
                     if let Some(entries) = self.gpus.pbl_entries(entry.gpu_id) {
                         return fb_get_offlined_pages(entries, params);
                     }
                 }
                 clear(params);
-                // Stock returns why there is no list. Only the GV100 reader was checked against
-                // stock, so other GPUs keep the zero reply with `OK`. Before the first activation
-                // the status is `PblEntries::NOT_READ` (stock divergence SD-104).
-                if physical_gv100 {
-                    return self.gpus.pbl_status(entry.gpu_id);
+                // Stock returns why there is no list, on every chip. Before the first activation, and
+                // on a board whose list nvdriver does not read, the status is `PblEntries::NOT_READ`
+                // (stock divergence SD-104).
+                if gsp || is_virtual {
+                    return status::OK;
                 }
-                status::OK
+                self.gpus.pbl_status(entry.gpu_id)
             }
             CMD_NVLINK_GET_PLATFORM_INFO => {
                 clear(params);
@@ -14972,6 +14978,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     // The copy-engine registers were never read from the GPU.
                     None => status::NOT_SUPPORTED,
                 }
+            }
+            // With GSP-RM, stock sends this control to it and returns its status.
+            ctrl_ext6::CMD_PERF20_205A if gpu.uses_gsp_rm() => status::NOT_SUPPORTED,
+            ctrl_ext6::CMD_PERF20_205A => ctrl_ext6::perf_205a(params, gpu.props.on_battery),
+            ctrl_ext6::CMD_PERF20_205B if !gpu.uses_gsp_rm() => {
+                let status =
+                    ctrl_ext6::dispatch(method.id, params).unwrap_or(status::NOT_SUPPORTED);
+                if status == status::OK {
+                    gpu.props.on_battery = get(params, 0) == 1;
+                }
+                status
             }
             // `_nv057670rm`: LTC mask and count, slice mask and count of partition `params[0]`.
             ctrl_ext6::CMD_FB_1328
