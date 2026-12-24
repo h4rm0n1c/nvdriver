@@ -63,7 +63,9 @@ pub fn counters_gv100(
     if mask & REFUSED != 0 {
         return status::NOT_SUPPORTED;
     }
-    let mut values = [[0u16; (CRC_FLIT - LANE_CRC + 1) as usize]; GV100_MAX_LINKS];
+    // `black_box` hides the zero: a plain zero fill becomes a `memset` call, which the kernel object must not make.
+    let zero = core::hint::black_box(0u16);
+    let mut values = [[zero; (CRC_FLIT - LANE_CRC + 1) as usize]; GV100_MAX_LINKS];
     for (link, values) in values.iter_mut().enumerate() {
         if links & (1 << link) == 0 {
             continue;
@@ -75,8 +77,9 @@ pub fn counters_gv100(
             return status;
         }
     }
-    for (link, values) in values.into_iter().enumerate() {
-        for (bit, value) in (LANE_CRC..).zip(values) {
+    // By reference: iterating the table by value copies it with a `memcpy` call.
+    for (link, values) in values.iter().enumerate() {
+        for (bit, &value) in (LANE_CRC..).zip(values) {
             if links & (1 << link) != 0 && mask & (1 << bit) != 0 {
                 let at = LINKS + link * LINK_STRIDE + bit as usize * 16 + 8;
                 crate::le::idx::put_u64(params, at, value.into());
