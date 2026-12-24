@@ -5302,6 +5302,147 @@ pub fn with_vpstate_v10_clocks(
     Some(merged)
 }
 
+/// Highest P0 clocks (kHz) of a GM107 board, read from its VBIOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxClocks {
+    pub gpc_khz: u32,
+    pub video_khz: u32,
+}
+
+/// Architecture and implementation of GM107, the only chip whose [`MaxClocks`] are read.
+const GM107: [u32; 2] = [0x110, 7];
+
+/// Reads [`MaxClocks`] the way stock 580.178.04 finds them for `0x2080a06b` on a GTX 750 Ti [E]:
+/// the P0 row of the BOOST table 1.1 (BIT `'P'` + 0x30) limits the graphics clock, and the last P0
+/// step of the CSTEP table 1.0 (+ 0x34) not above that limit is the maximum. The video maximum is a
+/// percentage of it, cut at the limit in the SYS part of the same BOOST row.
+///
+/// Stock can also raise the SYS limits to the SYS clock of the P-state table; that is not done here
+/// (stock divergence SD-157).
+///
+/// `chip` is `[architecture, implementation]`. `None` for another chip, when a read failed, and
+/// for tables that do not have the form of the GM107 images looked at. The two clocks come together
+/// or not at all.
+#[inline(never)]
+pub fn read_prom_max_clocks(
+    chip: [u32; 2],
+    prom: impl FnMut(u64) -> Option<u32>,
+) -> Option<MaxClocks> {
+    if chip != GM107 {
+        return None;
+    }
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.reader(prom);
+    let clocks = prom_max_clocks(&mut rd32);
+    drop(rd32);
+    status.finish(clocks)
+}
+
+fn prom_max_clocks(rd32: &mut impl FnMut(u64) -> u32) -> Option<MaxClocks> {
+    // Without a long enough 'P' token every pointer is 0, and the next read refuses that.
+    let tables = prom_perf_tables(rd32, 0x3c)?;
+    let (image0_end, delta) = (tables.image0_end, tables.expansion_delta);
+    // Some images (four of GM108) have a P0 row in BOOST but no P0 in the P-state table.
+    prom_pstate40_p0_mclk_khz(rd32, tables.perf_table_raw, image0_end, delta)?;
+    let mut table = |slot: u32| {
+        let raw = prom_u32(rd32, tables.perf_token_ptr + slot);
+        let ptr = adjust_prom_ptr(raw, image0_end, delta)?;
+        (ptr <= PROM_BYTES - 6).then(|| (ptr, [0, 1, 2, 3, 4, 5].map(|i| prom_u8(rd32, ptr + i))))
+    };
+    // Version, header size and row sizes must be the known ones; the counts are bytes, so no sum
+    // below can overflow.
+    let (boost, [0x11, 6, 6, 6, parts, rows]) = table(0x30)? else {
+        return None;
+    };
+    let (cstep, [0x10, 7, 8, ranges, 5, steps]) = table(0x34)? else {
+        return None;
+    };
+    let (parts, rows) = (u32::from(parts), u32::from(rows));
+    let (ranges, steps) = (u32::from(ranges), u32::from(steps));
+    let first_step = cstep + 7 + 8 * ranges;
+    if boost + 6 + rows * (6 + 6 * parts) > PROM_BYTES || first_step + 5 * steps > PROM_BYTES {
+        return None;
+    }
+
+    let row = prom_p0_gpc_row(rd32, boost + 6, 6 + 6 * parts, rows)?;
+    let (min, limit) = (prom_u16(rd32, row + 2), prom_u16(rd32, row + 4));
+    let range = prom_p0_gpc_row(rd32, cstep + 7, 8, ranges)?;
+    let (first, last) = (prom_u8(rd32, range + 2), prom_u8(rd32, range + 3));
+    if u32::from(last) >= steps {
+        return None;
+    }
+    let mut max = 0;
+    for step in first..=last {
+        let at = first_step + 5 * u32::from(step);
+        let mhz = prom_u16(rd32, at);
+        if mhz <= max {
+            return None;
+        }
+        if mhz > limit {
+            // Stock takes the step before only when this byte is 0, else it calculates a clock.
+            if max < limit && prom_u8(rd32, at + 2) != 0 {
+                return None;
+            }
+            break;
+        }
+        max = mhz;
+    }
+
+    // The part with selector 4 is SYS2CLK, the clock that NVML shows as the video clock.
+    let mut sys = (0..parts)
+        .map(|i| row + 6 + 6 * i)
+        .filter(|&part| prom_u8(rd32, part) == 4);
+    let (Some(part), None) = (sys.next(), sys.next()) else {
+        return None;
+    };
+    let percent = u32::from(prom_u8(rd32, part + 1));
+    let sys_min = u32::from(prom_u16(rd32, part + 2)) * 1000;
+    let sys_limit = u32::from(prom_u16(rd32, part + 4)) * 1000;
+    let sys_max = (u32::from(max) * 10 * percent).min(sys_limit);
+    // The tables hold twice the clock that NVML shows.
+    let (gpc_khz, video_khz) = (u32::from(max) * 500, sys_max / 2);
+    let valid = max >= min
+        && (1..=100).contains(&percent)
+        && sys_max >= sys_min
+        && [gpc_khz, video_khz]
+            .iter()
+            .all(|khz| VBIOS_GPC_KHZ_RANGE.contains(khz));
+    valid.then_some(MaxClocks { gpc_khz, video_khz })
+}
+
+/// The only one of `count` BOOST or CSTEP rows for the graphics clock (domain 0) in P0 (`0xf`).
+fn prom_p0_gpc_row(
+    rd32: &mut impl FnMut(u64) -> u32,
+    first: u32,
+    stride: u32,
+    count: u32,
+) -> Option<u32> {
+    let mut rows = (0..count)
+        .map(|i| first + i * stride)
+        .filter(|&row| prom_u16(rd32, row) & 0x3ff == 0xf << 5);
+    let row = rows.next()?;
+    rows.next().is_none().then_some(row)
+}
+
+/// Puts the maximum clocks into the P0 block at `gpc_base` of an answered `0x2080a0a7` or
+/// `0x2080a0a8`: the graphics and the video row.
+pub fn with_max_clocks(
+    st: NvStatus,
+    clocks: Option<MaxClocks>,
+    gpc_base: usize,
+    params: &mut [u8],
+) -> NvStatus {
+    if st == status::OK
+        && let Some(clocks) = clocks
+    {
+        for (row, khz) in [(0, clocks.gpc_khz), (0x8c, clocks.video_khz)] {
+            put(params, gpc_base + row + 8, khz);
+            put(params, gpc_base + row + 12, khz);
+        }
+    }
+    st
+}
+
 /// All VBIOS clock decoders through one reader, for sources that cannot fail (BAR0).
 pub fn read_prom_vbios_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP0Clocks> {
     let clocks = read_prom_vbios_p0_clocks(&mut rd32);
@@ -7981,6 +8122,111 @@ mod tests {
                 Some(want)
             );
         }
+    }
+
+    /// The answer of `read_prom_max_clocks` in 2x kHz, as stock's `0x2080a06b`. BOOST at 0x600 has the
+    /// P8 and the P0 row of a GTX 750 Ti (VBIOS 82.07.32.00.50). CSTEP at 0x700 has a step that is not
+    /// for P0, then `steps`: three for P0 and one after them. `change` replaces words.
+    fn max_clocks_2x(steps: [u16; 4], change: &[(usize, u16)]) -> Option<(u32, u32)> {
+        let mut prom = [0u8; 0x800];
+        prom[..0x600].copy_from_slice(&prom_with_pstate40(0x40, 9, &[(7, 405), (15, 2700)]));
+        (prom[0x331], prom[0x335]) = (0x06, 0x07);
+        prom[0x600..0x606].copy_from_slice(&[0x11, 6, 6, 6, 2, 2]);
+        prom[0x700..0x70b].copy_from_slice(&[0x10, 7, 8, 1, 5, 5, 0, 0xe0, 1, 1, 3]);
+        let mut words = std::vec![(0x70f, 540)];
+        words.extend((0..4).map(|i| (0x714 + 5 * i, steps[i])));
+        // Domain and P-state, minimum, maximum; then the parts SYS (4) and XBAR (1): percentage,
+        // minimum, maximum.
+        for (at, pstate, max) in [(0x606, 7, 810), (0x618, 15, 2613)] {
+            let (sys, xbar) = (90 << 8 | 4, 92 << 8 | 1);
+            let row = [pstate << 5, 270, max, sys, 1080, 2613, xbar, 1080, 2613];
+            words.extend((0..9).map(|i| (at + 2 * i, row[i])));
+        }
+        for (at, word) in words.iter().chain(change) {
+            prom[*at..at + 2].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut rd = prom_reader(&prom);
+        let clocks = read_prom_max_clocks(GM107, |at| Some(rd(at)));
+        clocks.map(|c| (c.gpc_khz * 2, c.video_khz * 2))
+    }
+
+    const GTX_750_TI_STEPS: [u16; 4] = [2535, 2561, 2587, 2700];
+    const LIMIT: usize = 0x61c;
+    const SYS_PART: usize = 0x61e;
+
+    /// Expected values: what stock 580.178.04 gives [E]. Both clocks are from its `0x2080a06b`, for
+    /// the VBIOS of the GTX 750 Ti and with one value changed. The others are from `_nv050946rm`.
+    #[test]
+    fn gm107_max_clocks_are_those_of_stock() {
+        let ti = GTX_750_TI_STEPS;
+        for (steps, change, expected) in [
+            (ti, (LIMIT, 2613), (2_587_000, 2_328_300)),
+            (
+                [2457, 2483, 2509, 2535],
+                (LIMIT, 2500),
+                (2_483_000, 2_234_700),
+            ),
+            (ti, (SYS_PART, 80 << 8 | 4), (2_587_000, 2_069_600)),
+            (ti, (SYS_PART + 4, 2000), (2_587_000, 2_000_000)),
+        ] {
+            assert_eq!(max_clocks_2x(steps, &[change]), Some(expected));
+        }
+        // Then a last step of 2600, and a Gigabyte GTX 750 Ti, a GTX 850M and a Quadro M2000M.
+        for (steps, limit, expected) in [
+            (ti, 2586, 2_561_000),
+            ([2535, 2561, 2600, 2700], 2613, 2_600_000),
+            ([2561, 2587, 2613, 2700], 2640, 2_613_000),
+            ([2117, 2143, 2169, 2195], 2169, 2_169_000),
+            ([2221, 2248, 2274, 2300], 2613, 2_274_000),
+        ] {
+            let clocks = max_clocks_2x(steps, &[(LIMIT, limit)]);
+            assert_eq!(clocks.map(|(gpc, _)| gpc), Some(expected));
+        }
+    }
+
+    /// Tables that are not in the known form give neither clock.
+    #[test]
+    fn gm107_max_clocks_refuse_other_tables() {
+        for (what, at, word) in [
+            ("no BOOST table", 0x330, 0),
+            ("no CSTEP table", 0x334, 0),
+            ("BOOST outside the VBIOS", 0x332, 0x10),
+            ("BOOST version", 0x600, 0x0610),
+            ("CSTEP version", 0x700, 0x0711),
+            ("no P0 row in BOOST", 0x618, 10 << 5),
+            ("two P0 rows in BOOST", 0x606, 15 << 5),
+            ("P0 row of another domain", 0x618, 15 << 5 | 1),
+            ("no P0 range in CSTEP", 0x707, 7 << 5),
+            ("no P0 in the P-state table", 0x406 + 37, 10),
+            ("range past the last step", 0x709, 5 << 8 | 1),
+            ("empty range", 0x709, 1 << 8 | 3),
+            ("steps not in order", 0x714 + 5 * 2, 2561),
+            ("limit below the first step", LIMIT, 2500),
+            ("minimum above the maximum", 0x61a, 2600),
+            ("no SYS part", SYS_PART, 90 << 8 | 16),
+            ("two SYS parts", SYS_PART + 6, 92 << 8 | 4),
+            ("SYS percentage 0", SYS_PART, 4),
+            ("SYS percentage 101", SYS_PART, 101 << 8 | 4),
+            ("SYS minimum above the result", SYS_PART + 2, 2400),
+        ] {
+            assert_eq!(
+                max_clocks_2x(GTX_750_TI_STEPS, &[(at, word)]),
+                None,
+                "{what}"
+            );
+        }
+        // A step that does not mean "take the one before" counts only when the limit is inside it.
+        let step = (0x714 + 5 * 2 + 2, 1 << 8 | 26);
+        assert_eq!(
+            max_clocks_2x(GTX_750_TI_STEPS, &[step]),
+            Some((2_587_000, 2_328_300))
+        );
+        assert_eq!(
+            max_clocks_2x(GTX_750_TI_STEPS, &[step, (LIMIT, 2586)]),
+            None
+        );
+        assert_eq!(read_prom_max_clocks([0x120, 0], |_| panic!()), None);
+        assert_eq!(read_prom_max_clocks(GM107, |_| None), None);
     }
 
     /// Maxwell's Virtual P-state Table 1.0 supplies the 0x200 and 0x400 clocks on its own; the

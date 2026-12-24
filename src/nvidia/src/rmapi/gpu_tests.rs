@@ -17676,6 +17676,37 @@ fn boost_caps_come_from_the_vbios() {
     }
 }
 
+/// The maximum clocks of a GTX 750 Ti, half of stock's 2587000 and 2328300 kHz, reach both P-state
+/// replies at the graphics and the video maximum and nothing else.
+#[test]
+fn gm107_max_clocks_reach_the_nvml_replies() {
+    use crate::rmapi::nvml_ctrl::MaxClocks;
+    let mut gpu = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    let (gpc_khz, video_khz) = (1_293_500, 1_164_150);
+    for (cmd, size, gpc, video) in [
+        (CMD_PERF_PSTATES_GET_INFO, 14988, 0x5a8, 0x634),
+        (CMD_PERF_PSTATES_GET_STATUS, 19724, 0x758, 0x7e4),
+    ] {
+        let mut read = |clocks| {
+            gpu.facts().vbios_max_clocks = clocks;
+            let mut params = std::vec![0u8; size];
+            assert_eq!(gpu.control(cmd, &mut params), status::OK.0);
+            params
+        };
+        let mut want = read(None);
+        assert_eq!(word(&want, video), 1_372_000);
+        for (at, khz) in [
+            (gpc, gpc_khz),
+            (gpc + 4, gpc_khz),
+            (video, video_khz),
+            (video + 4, video_khz),
+        ] {
+            want[at..at + 4].copy_from_slice(&u32::to_le_bytes(khz));
+        }
+        assert!(read(Some(MaxClocks { gpc_khz, video_khz })) == want);
+    }
+}
+
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
 /// Tesla products, which is what makes unmodified `libnvidia-ml` report the board's Product
 /// Brand instead of branding every GPU as Tesla.
