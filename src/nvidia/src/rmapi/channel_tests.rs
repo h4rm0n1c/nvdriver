@@ -8914,6 +8914,33 @@ fn a_group_that_moves_to_the_graphics_runlist_waits_for_the_gr_reset() {
     assert_eq!(record(&world, CH1).runlist, 0);
 }
 
+/// The start of `CH1` failed and its undo could not unbind it: no runlist lists it, but it is bound.
+/// A recovery that can't unbind it either keeps `CH2` off until its teardown is confirmed.
+#[test]
+fn a_member_that_is_only_bound_blocks_the_group_after_a_recovery() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    assert_eq!(world.channel(COPY_TSG, CH2, &delayed_params(2, 0)).0, 0);
+    failing(&mut world, "enable|unbind", |world| {
+        assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0x65);
+    });
+    let left = record(&world, CH1);
+    assert!(left.bound && !left.on_runlist);
+    failing(&mut world, "unbind", |world| {
+        recover(world);
+        assert_eq!(world.free(CH0), 0);
+    });
+    // The teardown of `CH0` alone does not end the block.
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+    let start = start_of(&world, CH2);
+    let log = steps(&mut world);
+    assert!(!log.contains(&start[0]), "{log:?}");
+    assert_eq!(world.free(CH1), 0);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start);
+}
+
 /// A free whose preempt timed out does not release the instance. The schedule of the next channel
 /// submits a runlist without the freed one, but the group can still be on the GPU: the instance
 /// stays until a preempt is confirmed.

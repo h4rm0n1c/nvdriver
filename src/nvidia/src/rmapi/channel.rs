@@ -5294,24 +5294,24 @@ impl<A: RmAlloc> Table<A> {
                     && !ch.flag_3b0
                 {
                     let chid = ch.id;
-                    ch.set_enabled(false);
                     ch.enable_staged = false;
                     ch.disables = ch.disables.saturating_add(1);
                     if ch.on_runlist || ch.runlist_removal_state != 0 {
                         needs_runlist_removal = true;
                     }
-                    if ch.on_runlist
+                    let failed = engine.disable(gpu, chid) != status::OK;
+                    // Until the end of this recovery says otherwise. A member that is off and in
+                    // none of these states (its start was undone) is not in the hardware.
+                    ch.recovery_unconfirmed = failed
+                        || ch.on_runlist
                         || ch.runlist_removal_state != 0
-                        || (ch.stop_began && ch.physical != 0)
-                    {
-                        // Until the end of this recovery says otherwise. A member that is in
-                        // none of these states (its start failed) is not in the hardware.
-                        ch.recovery_unconfirmed = true;
-                    }
+                        || ch.bound
+                        || (ch.stop_began && ch.physical != 0);
                     if ch.bound {
                         had_bound = true;
                     }
-                    disabled &= engine.disable(gpu, chid) == status::OK;
+                    disabled &= !failed;
+                    ch.set_enabled(false);
                 }
             }
         }
