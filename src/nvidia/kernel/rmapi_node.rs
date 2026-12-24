@@ -16338,9 +16338,17 @@ fn acpi_rated_and_boost_clocks_do_not_cost_each_other() {
             ("no rated row in `_ROM`", 0x500, 0xff, 2, &prom, [1010, 1100]),
         ] {
             let acpi = image(VERSION, vpstate, 0x700, rated, boost);
-            let (got, ..) = read(gsp, &acpi[..0x1000], 0, prom);
+            let (got, others, _) = read(gsp, &acpi[..0x1000], 0, prom);
             assert_eq!(got, (Some([want[0], want[1], 2700]), Some(38_500)), "{what}, gsp {gsp}");
+            // This `_ROM` has no table of the maximum clocks, and may lack the clock table's header.
+            let from_prom = !prom.is_empty();
+            let want = [from_prom, from_prom || what != "header"].map(|found| found && !gsp);
+            assert_eq!(others, want, "{what}, gsp {gsp}");
         }
+
+        // The usual board: the PROM window has the version, so `_ROM` is not read.
+        let (got, others, calls) = read(gsp, &none, 0, &image(VERSION, 0x500, 0x700, 3, 4));
+        assert_eq!((got.0, others, calls), (Some([1000, 1100, 2700]), [!gsp; 2], 0));
 
         // The power policy is on the page of the clock tables. Whichever read of `_ROM` fails: the
         // rated clock, the maximum clocks and "no Max Customer Boost" are lost only with one of the
