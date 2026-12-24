@@ -3393,7 +3393,7 @@ impl GpuFacts {
             2 if gv100 => channel::MAX_GROUP_CHANNELS as u32,
             2 => 32,
             // Subcontexts in one group. GV100 (`_nv040326rm`) reads 0x404030 bits 11:0, 0x40 on
-            // the traced V100; `_nv040325rm` is GM107 and GM108, `_nv040327rm` GM200 to GP108.
+            // the traced V100, because `_nv005792rm` sets KernelFifo+0x44d there; `_nv040325rm` is GM107 and GM108, `_nv040327rm` GM200 to GP108.
             3 | 10 if gv100 => channel::MAX_SUBCONTEXTS,
             3 | 10 if self.arch()[0] == 0x110 => 1,
             3 | 10 => 2,
