@@ -253,7 +253,7 @@ fn write_class_list(
         if let Some(list) = list.as_deref_mut() {
             let offset = count as usize * 4;
             if count < capacity && offset + 4 <= list.len() {
-                list[offset..offset + 4].copy_from_slice(&class.to_le_bytes());
+                crate::le::idx::put_u32(list, offset, class);
             } else {
                 overflow = true;
             }
