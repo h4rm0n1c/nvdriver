@@ -3319,6 +3319,18 @@ fn engine_class_list_matches_stock_on_gm107_and_gp102() {
             (status, word(&params, 4), list)
         };
 
+        // The parameter copy refuses a count without a list, a list without a count and a list above
+        // 1 MiB. Stock on a Tesla P40 answers the first two like this (#2565).
+        let refused = [(64, 0), (0, LIST), (0x4_0001, LIST)].map(|(capacity, pointer)| {
+            let (status, count, list) = query(1, capacity, pointer);
+            (status, count, list.len())
+        });
+        assert_eq!(
+            refused,
+            [(0x1f, 64, 0), (0x1f, 0, 0), (0x1f, 0x4_0001, 0)],
+            "{boot:#x}"
+        );
+
         let mut present = Vec::new();
         for &(engine, classes) in stock {
             let at = std::format!("{boot:#x} engine type {engine:#x}");
@@ -3328,8 +3340,14 @@ fn engine_class_list_matches_stock_on_gm107_and_gp102() {
                 .iter()
                 .all(|&word| word == 0xa5a5_a5a5));
             list.truncate(count as usize);
-            assert_eq!(query(engine, 64, 0), (0, count, Vec::new()), "{at}");
-            assert_eq!(query(engine, count, LIST), (0, count, list.clone()), "{at}");
+            assert_eq!(query(engine, 0, 0), (0, count, Vec::new()), "{at}");
+            if count != 0 {
+                assert_eq!(query(engine, count, LIST), (0, count, list.clone()), "{at}");
+            }
+            // The longest list that the parameter copy takes.
+            let (status, words, longest) = query(engine, 0x4_0000, LIST);
+            assert_eq!((status, words, longest.len()), (0, count, 0x4_0000), "{at}");
+            assert_eq!(longest[..count as usize], list, "{at}");
             if count > 1 {
                 // 0x3a: the count word stays, the list holds what fits.
                 let short = query(engine, 1, LIST);
@@ -3344,7 +3362,9 @@ fn engine_class_list_matches_stock_on_gm107_and_gp102() {
         }
         // Reserved type numbers and numbers past the last one.
         for engine in [0, 0x1e, 0x21, 0x24, 0x25, 0x54, u32::MAX] {
-            assert_eq!(query(engine, 8, 0), (0x1f, 8, Vec::new()), "{engine:#x}");
+            assert_eq!(query(engine, 0, 0), (0x1f, 0, Vec::new()), "{engine:#x}");
+            let untouched = std::vec![0xa5a5_a5a5; 8];
+            assert_eq!(query(engine, 8, LIST), (0x1f, 8, untouched), "{engine:#x}");
         }
         // The engine list of the same GPU names the same engines.
         let mut engines = [0u8; kernel_ce::ENGINES_BYTES];
