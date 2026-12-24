@@ -5138,6 +5138,11 @@ fn gpu_get_engines_v1_gsp(
     params: &mut [u8],
     nested: &mut [u8],
 ) -> Option<i32> {
+    let refused = nv_rs_core::rmapi::providers::kernel_ce::engines_v1_request(params);
+    if refused != nv_rs_core::rmapi::status::OK {
+        wr(top, 28, refused.0);
+        return Some(0);
+    }
     let v2 = scratch(340);
     let r = gpu_engines_v2_cached(g, client, object, v2);
     if r != Ok(0) {
@@ -17173,6 +17178,15 @@ mod tests {
         crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
             ga10x::with_test_control_gpu(GPU, gsp, || {
                 let g = ga10x::get(GPU).unwrap();
+                // A bad request is refused without asking GSP-RM: the engines are not cached yet,
+                // and this test has no kernel call to ask for them.
+                for (count, list) in [(5, 0), (0, 0x1000), (0x4_0001, 0x1000)] {
+                    let (mut top, mut params) = ([0u8; 32], [0u8; 16]);
+                    wr(&mut params, 0, count);
+                    wr(&mut params, 8, list);
+                    let sent = gpu_get_engines_v1_gsp(g, 2, 3, &mut top, &mut params, &mut []);
+                    assert_eq!((sent, rd(&top, 28), rd(&params, 0)), (Some(0), 0x1f, count));
+                }
                 let mut v2 = [0u8; 340];
                 wr(&mut v2, 0, ENGINES.len() as u32);
                 for (i, engine) in ENGINES.into_iter().enumerate() {

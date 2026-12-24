@@ -3033,7 +3033,7 @@ fn get_engines_v1_copies_the_engine_list_of_v2() {
         assert_eq!(word(&v2, 0), real, "{boot0:#x}");
         assert_eq!(words(&v2[4..4 + 4 * engines.len()]), engines, "{boot0:#x}");
 
-        // What a program sees: status, count and its own list of `count` words, at most 300.
+        // What a program sees: status, count and its own list of `count` words.
         let mut v1 = |count: u32, list: u64| {
             let mut top = [0; 32];
             top[8..12].copy_from_slice(&CMD_GPU_0123.to_le_bytes());
@@ -3041,10 +3041,12 @@ fn get_engines_v1_copies_the_engine_list_of_v2() {
             params[..4].copy_from_slice(&count.to_le_bytes());
             params[8..].copy_from_slice(&list.to_le_bytes());
             let plan = Node::nested_plan(&top, &params);
-            let mut user = std::vec![0xa5; 4 * count.min(300) as usize];
+            let mut user = std::vec![0xa5; 4 * count.min(0x4_0000) as usize];
             let mut nested = Vec::new();
             if let Some(plan) = plan {
                 assert_eq!((plan.input, plan.output), (list, list));
+                // Stock copies all of it, so it refuses a list whose end is not mapped.
+                assert_eq!(plan.len, user.len(), "{boot0:#x} list of {count}");
                 nested.extend_from_slice(&user[..plan.len]);
             }
             let status = control(CMD_GPU_0123, &mut params, &mut nested);
@@ -3070,7 +3072,7 @@ fn get_engines_v1_copies_the_engine_list_of_v2() {
             );
             assert!(user.iter().all(|&engine| engine == 0xa5a5_a5a5));
         }
-        for count in [real, real + 1, 64, 65, 257, 0x4_0000] {
+        for count in [real, real + 1, 64, 65, 85, 257, 0x4_0000] {
             let (st, copied, user) = v1(count, LIST);
             assert_eq!((st, copied), (0, real), "{boot0:#x} list of {count}");
             assert_eq!(
@@ -3081,6 +3083,58 @@ fn get_engines_v1_copies_the_engine_list_of_v2() {
             let rest = &user[engines.len()..];
             assert!(rest.iter().all(|&engine| engine == 0xa5a5_a5a5));
         }
+    }
+}
+
+/// A GV100 whose copy-engine registers were not read has no engine list. GET_ENGINES v1 still
+/// refuses a bad request as stock does: there the parameter copy comes before the handler.
+#[test]
+fn get_engines_v1_refuses_a_bad_request_when_the_engines_are_not_known() {
+    use super::{channel::NoEngine, ctrl_ext3::CMD_GPU_0123};
+
+    let mut node = Box::new(Node::new());
+    let gpu = v100(0);
+    let gpu_id = gpu.card.gpu_id;
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let facts = node.gpus.facts_mut(gpu_id).unwrap();
+    facts.swept = true;
+    facts.ce = CeState::Invalidated;
+    assert_eq!(facts.engine_stage(), None);
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, parent) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, object) = alloc(&mut node, &who, parent, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut control = |cmd, params: &mut [u8], nested: &mut [u8]| {
+        let handles = [client, object];
+        let engine = &mut NoEngine;
+        capability_control(&mut node, engine, &call, handles, cmd, params, nested)
+    };
+    let (unknown, refused) = (status::NOT_SUPPORTED.0, status::INVALID_ARGUMENT.0);
+    let mut v2 = std::vec![0; kernel_ce::ENGINES_BYTES];
+    assert_eq!(control(CMD_ENGINES, &mut v2, &mut []), unknown);
+    for (count, list, expected) in [
+        (0u32, 0u64, unknown),
+        (64, 0x1000, unknown),
+        (5, 0, refused),
+        (0, 0x1000, refused),
+        (0x4_0001, 0x1000, refused),
+    ] {
+        let mut params = [0; 16];
+        params[..4].copy_from_slice(&count.to_le_bytes());
+        params[8..].copy_from_slice(&list.to_le_bytes());
+        let before = params;
+        let mut nested = std::vec![0xa5; 4 * 64];
+        let st = control(CMD_GPU_0123, &mut params, &mut nested);
+        assert_eq!((st, params), (expected, before), "{count} {list:#x}");
+        assert!(nested.iter().all(|&byte| byte == 0xa5));
     }
 }
 

@@ -14845,6 +14845,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
                 }
+                if method.id == ctrl_ext3::CMD_GPU_0123 {
+                    let refused = kernel_ce::engines_v1_request(params);
+                    if refused != status::OK {
+                        return refused;
+                    }
+                }
                 match stage {
                     Some(stage) if method.id == CMD_ENGINES => {
                         kernel_ce::engines_for_arch(arch, stage, params)
