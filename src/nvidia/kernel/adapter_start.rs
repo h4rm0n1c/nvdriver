@@ -2045,6 +2045,8 @@ const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 /// and logged on the first-open refusal (low/high 32-bit halves; 0/0 = refused).
 const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
 const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
+/// `0x100ce0` on a legacy board that is refused because no memory size was measured.
+const NOTE_LEGACY_NO_VRAM: u32 = 0x4c47_0020;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -2810,18 +2812,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // initial hardware quiescence. The configured vram_limit_mb clamp is
     // applied after admission, so a probed board with a small administrative
     // limit stays admitted and is clamped, never rejected.
-    let probed = probed_vram_bytes.is_some();
-    // Tesla M60 / P40 are gated like GP100 (no synthetic 16 GiB admission without a physical probe).
     let pci_device = lease.device()?;
     let vram_bytes = match nv_rs_core::mmu::vram::legacy_runtime_capacity(
         profile.id,
         pci_device,
-        probed,
-        probed_vram_bytes.unwrap_or(0),
+        probed_vram_bytes,
         effective_vram_limit_mb(pci),
+        runtime,
     ) {
-        Some(bytes) => bytes,
-        None => {
+        // `None` only in diagnostic bring-up (`runtime_engines=0`), which publishes no memory.
+        Ok(size) => size,
+        Err(errno) => {
             // No NEW obligation exists yet, but a retained HBM baseline from
             // an earlier session still belongs to this board: attempt its
             // restore so repeated failed opens cannot leave it dangling.
@@ -2833,7 +2834,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
-            return Err(-5);
+            let raw = guard
+                .read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE)
+                .unwrap_or(u32::MAX);
+            // SAFETY: `pci` is the live token of `lease`, the text is static and NUL-terminated, and
+            // the option is a read-only module parameter.
+            unsafe {
+                let what = nv_rs_core::mmu::vram::no_vram_size_log(
+                    profile.id,
+                    pci_device,
+                    nv_rs_pascal_cold_post_unverified(),
+                );
+                nv_rs_bringup_note(pci, NOTE_LEGACY_NO_VRAM, raw);
+                nv_rs_legacy_fw_log(pci, what.as_ptr(), errno);
+            }
+            return Err(errno);
         }
     };
     // USERD-BAR1 eligibility keeps the base semantics for every legacy chip
@@ -3010,6 +3025,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
+        let vram_bytes = vram_bytes.ok_or(-5)?;
         unsafe extern "C" {
             fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
             fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
