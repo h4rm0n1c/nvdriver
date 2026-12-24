@@ -3219,6 +3219,45 @@ mod failed_attach_reads {
         }
     }
 
+    /// The GPU has a class list after a failed first read of the display fuse too, without the display classes.
+    #[test]
+    fn of_the_display_fuse_leave_a_class_list() {
+        for bad in BAD {
+            let (mut node, ..) = open(V100);
+            let mut words = v100_words();
+            words[1] = bad;
+            node.gpu_attach_registers(0, &words).unwrap();
+            let read = facts(&node);
+            let display = super::super::providers::class_db::ENGINE_KERNEL_DISPLAY;
+            assert!(read.class_stage().unwrap().removed(display), "{bad:#x}");
+            assert!(node.gpu_needs_attach_registers(0));
+        }
+    }
+
+    /// The VGX fuse is used on Maxwell and Pascal only: a GP104 with a set fuse keeps it.
+    #[test]
+    fn of_the_vgx_fuse_do_not_clear_it() {
+        let (mut node, ..) = open((0x1340_00a1, 0x1bb3_10de));
+        let fuse = super::super::node::ATTACH_VGX_FUSE;
+        let mut words = [0; ATTACH_REGISTERS.len()];
+        for word in [1, BAD[0], BAD[1], BAD[2]] {
+            words[fuse] = word;
+            node.gpu_attach_registers(0, &words).unwrap();
+            assert!(facts(&node).is_vgx, "{word:#x}");
+        }
+        words[fuse] = 0;
+        node.gpu_attach_registers(0, &words).unwrap();
+        assert!(!facts(&node).is_vgx);
+    }
+
+    /// A GPU with GSP-RM never reads these words, and keeps the answers that it had.
+    #[test]
+    fn do_not_concern_a_gpu_with_gsp_rm() {
+        let (mut node, call, object) = open((0x1620_00a1, 0x1e04_10de));
+        assert_eq!(facts(&node).gr_fs, None);
+        assert_eq!(ask(&mut node, &call, object)[..3], [0; 3]);
+    }
+
     /// GPCs that are fused off, or that the chip does not have, may give anything.
     #[test]
     fn of_unused_gpcs_do_not_count() {

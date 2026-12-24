@@ -7080,7 +7080,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // `refresh_invalidated_ce` reads the map again when the topology change is complete.
             _ if facts.ce == CeState::Invalidated => facts.ce,
             Some(mapping) => CeState::Loaded(mapping),
-            None if facts.ce == CeState::NotLoaded => CeState::Unknown,
+            None if facts.ce == CeState::NotLoaded => CeState::Unknown, // `gpu_open` did this before
             None => facts.ce,
         };
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
