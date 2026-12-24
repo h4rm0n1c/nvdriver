@@ -664,8 +664,9 @@ pub struct HwUtil {
 }
 
 /// Reads the video counters against counter 0, without a reset. As in stock (`_nv014883rm`) the
-/// encoder value is the mean of the NVENC engines. An engine without its mask is left out, so
-/// counters that were never started, or lost their setup, give no value.
+/// encoder value is the mean of the NVENC engines. An engine with mask 0 (absent, see
+/// [`init_video_idle_counters`]) is left out. If the reading of another one fails, there is no
+/// encoder value: the mean of the rest would look like a full measurement.
 pub fn peek_video_idle_counters<R: RegisterIo>(regs: &mut R) -> VideoUtil {
     let total = match regs.read32(PMU_IDLE_COUNT_BASE) {
         Ok(raw) if !is_bad_read(raw) => (raw & PMU_IDLE_COUNT_MASK) / 100,
@@ -674,25 +675,35 @@ pub fn peek_video_idle_counters<R: RegisterIo>(regs: &mut R) -> VideoUtil {
     if total == 0 {
         return VideoUtil::default();
     }
-    let mut busy = |engine: usize| {
+    // `Ok(None)`: the GPU does not have the engine. `Err`: its reading failed.
+    let mut busy = |engine: usize| -> Result<Option<u32>, ()> {
         let (counter, mask) = VIDEO_IDLE[engine];
         let at = counter * PMU_IDLE_STRIDE;
-        if regs.read32(PMU_IDLE_MASK_BASE + at) != Ok(mask) {
-            return None;
+        match regs.read32(PMU_IDLE_MASK_BASE + at) {
+            Ok(0) => return Ok(None),
+            Ok(word) if word == mask => {}
+            _ => return Err(()),
         }
-        let raw = regs.read32(PMU_IDLE_COUNT_BASE + at).ok()?;
-        (!is_bad_read(raw)).then(|| ((raw & PMU_IDLE_COUNT_MASK) / total).min(100))
+        match regs.read32(PMU_IDLE_COUNT_BASE + at) {
+            Ok(raw) if !is_bad_read(raw) => {
+                Ok(Some(((raw & PMU_IDLE_COUNT_MASK) / total).min(100)))
+            }
+            _ => Err(()),
+        }
     };
-    let decoder = busy(0);
-    let (mut sum, mut engines) = (0, 0);
-    for engine in 1..VIDEO_IDLE.len() {
-        if let Some(pct) = busy(engine) {
-            sum += pct;
-            engines += 1;
+    let decoder = busy(0).unwrap_or(None);
+    let mut mean = || {
+        let (mut sum, mut engines) = (0, 0);
+        for engine in 1..VIDEO_IDLE.len() {
+            if let Some(pct) = busy(engine)? {
+                sum += pct;
+                engines += 1;
+            }
         }
-    }
+        Ok::<_, ()>((engines != 0).then(|| sum / engines))
+    };
     VideoUtil {
-        encoder: (engines != 0).then(|| sum / engines),
+        encoder: mean().unwrap_or(None),
         decoder,
     }
 }
@@ -986,6 +997,15 @@ mod tests {
         let mut one = regs();
         init_video_idle_counters(&mut one, [false, true, false, false]);
         assert_eq!(sample(&mut one, [5, 60, 0, 0]), (None, Some(60)));
+        // One failed NVENC reading (count or mask): no encoder value, not the mean of the others.
+        for at in [
+            0x10_a568, 0x10_a558, 0x10_a578, 0x10_a564, 0x10_a554, 0x10_a574,
+        ] {
+            let good = started.map.insert(at, 0xbadf_1100).unwrap();
+            let video = peek_video_idle_counters(&mut started);
+            assert_eq!((video.decoder, video.encoder), (Some(7), None), "{at:#x}");
+            started.map.insert(at, good);
+        }
         // No setup, no elapsed time or a failed read: no value.
         assert_eq!(sample(&mut regs(), [5; 4]), (None, None));
         started.map.insert(0x10_a538, 0xbadf_1100);
