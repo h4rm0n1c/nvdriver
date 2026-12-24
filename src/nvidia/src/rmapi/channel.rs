@@ -4445,12 +4445,12 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, handle) else {
             return status::INVALID_OBJECT;
         };
-        if group.runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
-            return status::BUSY_RETRY;
-        }
         let Some(runlist) = self.schedule_runlist(engine, &group) else {
             return status::INVALID_STATE;
         };
+        if runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
+            return status::BUSY_RETRY;
+        }
         // kchannelIsSchedulable for every member on the runlist that it gets, before anything
         // else is done: a graphics channel in an externally owned space must be context-bound.
         // A repeated submission starts no member, so it depends on none.

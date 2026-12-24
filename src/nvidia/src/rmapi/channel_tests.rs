@@ -8897,6 +8897,29 @@ fn a_group_schedule_checks_the_runlist_that_it_gives() {
     assert_ne!(record(&world, CH1).runlist, copy);
 }
 
+/// The fence of a GR reset is for the runlist that the group gets. An emptied copy group still has
+/// its old runlist in the record, and its new graphics channel moves it to runlist 0.
+#[test]
+fn a_group_that_moves_to_the_graphics_runlist_waits_for_the_gr_reset() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    recover(&mut world);
+    assert_eq!(world.free(CH0), 0);
+    world.engine.gr_reset = true;
+    let joined = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
+    bind_context(&mut world, CH1);
+    world.engine.take();
+    let busy = status::BUSY_RETRY.0;
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), busy);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), busy);
+    assert!(steps(&mut world).is_empty());
+    world.engine.gr_reset = false;
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+    assert_eq!(record(&world, CH1).runlist, 0);
+}
+
 /// A free whose preempt timed out does not release the instance. The schedule of the next channel
 /// submits a runlist without the freed one, but the group can still be on the GPU: the instance
 /// stays until a preempt is confirmed.
