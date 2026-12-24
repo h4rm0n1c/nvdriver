@@ -3478,7 +3478,7 @@ pub fn thermal_event_stats(params: &mut [u8]) -> NvStatus {
 
 /// 0x20802087 `_nv058428rm` -> `_nv014883rm` (`NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE`,
 /// 12 bytes) on a GPU without GSP-RM: engine type, busy percentage, sampling period.
-/// stock divergence SD-153: no value before the first sample, and a period of 1 s.
+/// stock divergence SD-156: no value before the first sample, and a period of 1 s.
 #[inline(never)]
 pub fn perf_video_engine_sample(gpu: &crate::rmapi::gpu::GpuFacts, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {

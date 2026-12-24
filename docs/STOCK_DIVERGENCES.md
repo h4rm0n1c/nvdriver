@@ -1383,7 +1383,7 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/providers/nvdec_caps.rs` (comment `stock divergence SD-126`).
 - **Status:** open.
 
-### SD-153: GV100 encoder and decoder utilisation is one plain 1 s sample
+### SD-156: GV100 encoder and decoder utilisation is one plain 1 s sample
 - **Stock:** `0x20802087` answers 0 % before its first sample. When the host reads the counters, it mixes each
   new value of a video counter with the last one: `(new + 2 * last) / 3` (`_nv050960rm`). With PMU samples the
   period is shorter (167 ms on a P40, run offline).
