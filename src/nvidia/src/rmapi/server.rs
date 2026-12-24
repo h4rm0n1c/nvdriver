@@ -2971,7 +2971,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             {
                 return status;
             }
-            // No MIG here: only the GSP routes have it, and they let a MIG monitor client through.
+            // No MIG here: a MIG monitor client is let through only on a GSP-RM route that knows that MIG is on.
             if crate::rmapi::providers::kernel_rc::is_error_info_control(request.cmd)
                 && !caller.is_kernel()
                 && !caller.admin

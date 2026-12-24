@@ -14984,6 +14984,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
+            // On a GPU with GSP-RM the list is GSP-RM's. A read that gets here was not sent to it, so the list is
+            // not known: an error, never an empty list.
+            CMD_RC_GET_ERROR_COUNT | CMD_RC_GET_ERROR_V2 if gpu.uses_gsp_rm() => {
+                status::INVALID_STATE
+            }
             // `_nv058613rm` (4 bytes): `errorCount`, the number of RC errors RM has in its error list.
             // nvdriver prints an Xid and keeps no such list, so it answers 0, as stock does before the
             // first error (stock divergence SD-118).

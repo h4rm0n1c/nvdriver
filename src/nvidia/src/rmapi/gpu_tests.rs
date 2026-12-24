@@ -26828,9 +26828,15 @@ mod pr10_tests {
             0
         );
         assert!(node.classes.client_has_smc_monitor(cl_user));
-        // the monitor capability lets a user read the RC error list
-        assert!(!node.refuses_rc_error_info(false, cl_user, 0x2080_2205));
-        assert!(node.refuses_rc_error_info(false, cl_user ^ 1, 0x2080_2205));
+        // with MIG on, the monitor capability lets a user read the RC error list
+        assert!(!node.refuses_rc_error_info(false, cl_user, 0x2080_2205, || true));
+        assert!(node.refuses_rc_error_info(false, cl_user, 0x2080_2205, || false));
+        assert!(node.refuses_rc_error_info(false, cl_user ^ 1, 0x2080_2205, || true));
+        // the legacy GSP-RM route does not know the MIG state
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+        top[8..12].copy_from_slice(&0x2080_2205u32.to_le_bytes());
+        assert!(!node.gsp_forward_allowed(&user, 0x2a, &top));
         assert!(!node.classes.client_has_smc_config(cl_user));
         assert_eq!(os.acquired_caps.len(), 1);
         assert_eq!(os.acquired_caps[0].0, memory::CAP_MINOR_MIG_MONITOR);

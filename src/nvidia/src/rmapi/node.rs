@@ -567,6 +567,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             caller.admin || caller.is_kernel(),
                             word(top, 0),
                             word(top, 8),
+                            // not known on this route
+                            || false,
                         ))
             }
             0x34 => {
@@ -580,11 +582,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// Whether stock refuses `cmd` to this caller before it asks GSP-RM: a read of the RC error list
-    /// (`kernel_rc::is_error_info_control`) by neither an administrator nor a client with the MIG monitor capability.
-    pub fn refuses_rc_error_info(&self, admin: bool, client: u32, cmd: u32) -> bool {
+    /// (`kernel_rc::is_error_info_control`) by neither an administrator nor, with MIG on, a client with the MIG
+    /// monitor capability. `mig_on` is asked only for such a client.
+    pub fn refuses_rc_error_info(
+        &self,
+        admin: bool,
+        client: u32,
+        cmd: u32,
+        mig_on: impl FnOnce() -> bool,
+    ) -> bool {
         crate::rmapi::providers::kernel_rc::is_error_info_control(cmd)
             && !admin
-            && !self.classes.client_has_smc_monitor(client)
+            && !(self.classes.client_has_smc_monitor(client) && mig_on())
     }
 
     /// The UVM bridge for stock `nvidia-uvm.ko` names an RM object by handle only: stock passes no control file
@@ -9338,7 +9347,8 @@ mod version_negotiation_tests {
         assert!(node.server.resource_meta(client, dev).is_some());
         assert!(node.server.resource_meta(client, sub).is_some());
 
-        // The RC error count is for administrators, also on an object known only from the GSP-RM session.
+        // The RC error list is for administrators, also on an object known only from the GSP-RM session. When the
+        // request did not get to GSP-RM, nobody read the list: an administrator gets an error, not an empty list.
         let mut count = [0xaau8; 4];
         assert_eq!(
             run_wd_ctrl(&mut node, caller, sub, CMD_RC_GET_ERROR_COUNT, &mut count),
@@ -9357,9 +9367,14 @@ mod version_negotiation_tests {
         };
         assert_eq!(
             run_wd_ctrl(&mut node, admin, sub, CMD_RC_GET_ERROR_COUNT, &mut count),
-            status::OK.0
+            status::INVALID_STATE.0
         );
-        assert_eq!(count, [0; 4]);
+        assert_eq!(count, [0xaa; 4]);
+        assert_eq!(
+            run_wd_ctrl(&mut node, admin, sub, CMD_RC_GET_ERROR_V2, &mut record),
+            status::INVALID_STATE.0
+        );
+        assert!(record.iter().all(|b| *b == 0xaa));
 
         assert_eq!(
             run_wd_ctrl(&mut node, caller, sub, CMD_RC_DISABLE_WATCHDOG, &mut []),
