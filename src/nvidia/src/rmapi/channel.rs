@@ -4695,8 +4695,10 @@ impl<A: RmAlloc> Table<A> {
             .take(touched)
         {
             channel.on_runlist = get_bit(was_on_runlist, m);
-            if !get_bit(was_enabled, m) && channel.enabled {
-                let _ = engine.disable(channel.gpu, channel.id);
+            if !get_bit(was_enabled, m)
+                && channel.enabled
+                && engine.disable(channel.gpu, channel.id) == status::OK
+            {
                 channel.set_enabled(false);
             }
             if get_bit(did_dec_disable, m) {
