@@ -2614,7 +2614,7 @@ fn video_engine_present(records: &[EngineRecord], descriptor: u32) -> bool {
         .any(|record| record.descriptor() == descriptor)
 }
 
-/// Order of `pmu_pmgr::VIDEO_IDLE_MASKS`.
+/// Order of `pmu_pmgr::VIDEO_IDLE`.
 #[cfg(not(nv_rs_edu_guest))]
 fn idle_counted_video_engines(records: &[EngineRecord]) -> [bool; 4] {
     const NVENC: u32 = nv_rs_core::rmapi::channel::ENGDESC_NVENC;

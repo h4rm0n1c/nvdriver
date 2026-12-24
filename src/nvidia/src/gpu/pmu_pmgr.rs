@@ -80,11 +80,11 @@ pub const IDLE_MASK_2_GR: u32 = 0x0000_0007;
 /// counter has bit 7 only. This counter also gates HBM PLL writes, so bit 29 stays.
 pub const IDLE_MASK_FB: u32 = 0x2000_0080;
 
-/// Masks of idle counters 3 to 6: NVDEC, NVENC0, NVENC1, NVENC2. Stock's GV100 masks for these
-/// engines (`_nv050376rm`, `_nv050454rm`; which engine has which mask: `_nv050822rm`), and a V100
-/// trace of stock has the same four on counters 0, 6, 5 and 7.
-pub const VIDEO_IDLE_MASKS: [u32; 4] = [0x20, 0x2_0000, 0x40_0000, 0x8000];
-const VIDEO_IDLE_FIRST: u32 = 3;
+/// Idle counter and mask of NVDEC, NVENC0, NVENC1 and NVENC2. The masks and the NVENC counters are
+/// stock's for GV100 (`_nv050376rm`, `_nv050454rm`; which engine has which: `_nv050822rm`), and a
+/// V100 trace of stock has the same. Stock has NVDEC on counter 0, which is the total here, so it is
+/// on 3. Counter 4 is not used: stock has the FB alone on it.
+pub const VIDEO_IDLE: [(u32, u32); 4] = [(3, 0x20), (6, 0x2_0000), (5, 0x40_0000), (7, 0x8000)];
 /// Time between two samples of the idle counters, in microseconds.
 pub const IDLE_SAMPLE_PERIOD_US: u32 = 1_000_000;
 
@@ -632,14 +632,13 @@ pub fn init_hw_idle_counters<R: RegisterIo>(regs: &mut R) {
     );
 }
 
-/// Starts the idle counters of the video engines that this GPU has (`VIDEO_IDLE_MASKS` order).
+/// Starts the idle counters of the video engines that this GPU has (`VIDEO_IDLE` order).
 ///
 /// Stock writes a second and a third mask word only for its compute counter, and on GV100 that is
 /// counter 3 (`0x10aa4c`, `0x10a84c`). Here counter 3 is NVDEC. The words are cleared, so that
 /// values that stock left there cannot add copy engine work to a video counter.
 pub fn init_video_idle_counters<R: RegisterIo>(regs: &mut R, present: [bool; 4]) {
-    for (i, (mask, present)) in (VIDEO_IDLE_FIRST..).zip(VIDEO_IDLE_MASKS.into_iter().zip(present))
-    {
+    for ((i, mask), present) in VIDEO_IDLE.into_iter().zip(present) {
         let at = i * PMU_IDLE_STRIDE;
         let _ = regs.write32(PMU_IDLE_MASK_BASE + at, if present { mask } else { 0 });
         let _ = regs.write32(PMU_IDLE_MASK_1_BASE + i * PMU_IDLE_MASK_1_STRIDE, 0);
@@ -676,8 +675,9 @@ pub fn peek_video_idle_counters<R: RegisterIo>(regs: &mut R) -> VideoUtil {
         return VideoUtil::default();
     }
     let mut busy = |engine: usize| {
-        let at = (VIDEO_IDLE_FIRST + engine as u32) * PMU_IDLE_STRIDE;
-        if regs.read32(PMU_IDLE_MASK_BASE + at) != Ok(VIDEO_IDLE_MASKS[engine]) {
+        let (counter, mask) = VIDEO_IDLE[engine];
+        let at = counter * PMU_IDLE_STRIDE;
+        if regs.read32(PMU_IDLE_MASK_BASE + at) != Ok(mask) {
             return None;
         }
         let raw = regs.read32(PMU_IDLE_COUNT_BASE + at).ok()?;
@@ -685,7 +685,7 @@ pub fn peek_video_idle_counters<R: RegisterIo>(regs: &mut R) -> VideoUtil {
     };
     let decoder = busy(0);
     let (mut sum, mut engines) = (0, 0);
-    for engine in 1..VIDEO_IDLE_MASKS.len() {
+    for engine in 1..VIDEO_IDLE.len() {
         if let Some(pct) = busy(engine) {
             sum += pct;
             engines += 1;
@@ -753,7 +753,7 @@ pub fn peek_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSample
 /// Resets GV100 hardware PMU idle counters 0 (total), 1 (GR), 2 (FB) and the video counters for
 /// the next 1 Hz window.
 pub fn reset_hw_idle_counters<R: RegisterIo>(regs: &mut R) {
-    for i in 0..VIDEO_IDLE_FIRST + VIDEO_IDLE_MASKS.len() as u32 {
+    for i in (0..3).chain(VIDEO_IDLE.map(|(counter, _)| counter)) {
         let _ = regs.write32(
             PMU_IDLE_COUNT_BASE + i * PMU_IDLE_STRIDE,
             PMU_IDLE_COUNT_RESET,
@@ -912,7 +912,7 @@ mod tests {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             let i = match offset {
                 PMU_IDLE_COUNT_BASE => return Ok(1_000_000),
-                0x10_a518 | 0x10_a528 | 0x10_a538 | 0x10_a548 | 0x10_a558 | 0x10_a568 => {
+                0x10_a518 | 0x10_a528 | 0x10_a538 | 0x10_a558 | 0x10_a568 | 0x10_a578 => {
                     (offset - PMU_IDLE_COUNT_BASE) / 0x10
                 }
                 _ => return Ok(*self.map.get(&offset).unwrap_or(&0)),
@@ -953,16 +953,18 @@ mod tests {
         init_video_idle_counters(&mut started, [true; 4]);
         for (at, mask) in [
             (0x10_a534, 0x20),
-            (0x10_a544, 0x2_0000),
+            (0x10_a564, 0x2_0000),
             (0x10_a554, 0x40_0000),
-            (0x10_a564, 0x8000),
+            (0x10_a574, 0x8000),
         ] {
             assert_eq!(started.map[&at], mask);
             assert_eq!(started.map[&(at + 8)] & 3, 2, "counts while busy");
         }
+        let fb_alone = 0x10_a544..0x10_a550;
+        assert_eq!(started.map.range(fb_alone.clone()).count(), 0);
         let sample = |regs: &mut MockRegs, pct: [u32; 4]| {
             regs.map.insert(0x10_a508, 1_000_000);
-            for (at, pct) in [0x10_a538, 0x10_a548, 0x10_a558, 0x10_a568].iter().zip(pct) {
+            for (at, pct) in [0x10_a538, 0x10_a568, 0x10_a558, 0x10_a578].iter().zip(pct) {
                 regs.map.insert(*at, pct * 10_000);
             }
             let video = peek_video_idle_counters(regs);
@@ -989,18 +991,19 @@ mod tests {
         started.map.insert(0x10_a538, 0xbadf_1100);
         assert_eq!(peek_video_idle_counters(&mut started).decoder, None);
         reset_hw_idle_counters(&mut started);
-        for at in [0x10_a538, 0x10_a548, 0x10_a558, 0x10_a568] {
+        for at in [0x10_a538, 0x10_a558, 0x10_a568, 0x10_a578] {
             assert_eq!(started.map[&at], 0x8000_0000);
         }
+        assert_eq!(started.map.range(fb_alone).count(), 0);
         assert_eq!(peek_video_idle_counters(&mut started), VideoUtil::default());
     }
 
     #[test]
     fn mask_words_that_stock_left_do_not_count_as_video_work() {
-        // Stock's compute counter 3 in a V100 trace, and the same words on counters 4 to 6.
-        let left = [(0x10_aa4c, 0x10_a84c), (0x10_aa54, 0x10_a850)]
+        // Stock's compute counter 3 in a V100 trace, and the same words on counters 5 to 7.
+        let left = [(0x10_aa4c, 0x10_a84c), (0x10_aa5c, 0x10_a854)]
             .into_iter()
-            .chain([(0x10_aa5c, 0x10_a854), (0x10_aa64, 0x10_a858)]);
+            .chain([(0x10_aa64, 0x10_a858), (0x10_aa6c, 0x10_a85c)]);
         let mut regs = MaskedBusyRegs {
             map: left.flat_map(|(a, b)| [(a, 0x70_0000), (b, 7)]).collect(),
             // Only copy engines are busy.
