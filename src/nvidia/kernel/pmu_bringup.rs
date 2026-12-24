@@ -2614,14 +2614,6 @@ fn video_engine_present(records: &[EngineRecord], descriptor: u32) -> bool {
         .any(|record| record.descriptor() == descriptor)
 }
 
-/// Order of `pmu_pmgr::VIDEO_IDLE`.
-#[cfg(not(nv_rs_edu_guest))]
-fn idle_counted_video_engines(records: &[EngineRecord]) -> [bool; 4] {
-    const NVENC: u32 = nv_rs_core::rmapi::channel::ENGDESC_NVENC;
-    [flcn::NVDEC_ENGINE, NVENC, NVENC | 1, NVENC | 2]
-        .map(|descriptor| video_engine_present(records, descriptor))
-}
-
 #[cfg(not(nv_rs_edu_guest))]
 fn runtime_video_mask(records: &[EngineRecord], skip_nvdec: bool) -> u32 {
     use nv_rs_core::gpu::video_falcon::VideoEngine;
@@ -2636,6 +2628,14 @@ fn runtime_video_mask(records: &[EngineRecord], skip_nvdec: bool) -> u32 {
     .filter(|&(_, engine)| !skip_nvdec || engine != VideoEngine::Nvdec0)
     .filter(|(descriptor, _)| video_engine_present(records, *descriptor))
     .fold(VideoEngine::Sec2.bit(), |mask, (_, engine)| mask | engine.bit())
+}
+
+/// Order of `pmu_pmgr::VIDEO_IDLE`.
+#[cfg(not(nv_rs_edu_guest))]
+fn idle_counted_video_engines(records: &[EngineRecord]) -> [bool; 4] {
+    const NVENC: u32 = nv_rs_core::rmapi::channel::ENGDESC_NVENC;
+    [flcn::NVDEC_ENGINE, NVENC, NVENC | 1, NVENC | 2]
+        .map(|descriptor| video_engine_present(records, descriptor))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
