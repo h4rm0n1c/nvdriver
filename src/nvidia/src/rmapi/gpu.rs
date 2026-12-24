@@ -5431,6 +5431,18 @@ pub const fn gr_arch_sm_params(arch: [u32; 3]) -> (u32, u32) {
     }
 }
 
+/// The number of SMs, on the chips whose SM errors the interrupt keeps (`gpu::sm_errors`).
+fn debugger_sm_count(gpu: &GpuFacts) -> Option<u32> {
+    let arch = gpu.arch();
+    if !matches!((arch[0], arch[1]), (0x140, 0) | (0x130, 1..)) {
+        return None;
+    }
+    let fs = gpu.gr_fs.as_ref()?;
+    let gpcs = fs.tpc_masks.iter().take(fs.gpc_mask.count_ones() as usize);
+    let tpcs: u32 = gpcs.map(|mask| mask.count_ones()).sum();
+    Some(tpcs * gr_arch_sm_params(arch).0)
+}
+
 pub fn gr_info(fs: &GrFloorsweeping, params: &[u8], nested: &mut [u8]) -> NvStatus {
     gr_info_for_arch([0x140, 0, 0], fs, params, nested)
 }
@@ -8447,6 +8459,27 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     fn find_mut(&mut self, client: u32, handle: u32) -> Option<&mut Entry> {
         let slot = self.entry_slot(client, handle)?;
         self.entries[slot].as_mut()
+    }
+    /// The group (client, handle) that a debugger session was opened on, and the one whose SM errors
+    /// its request is about: that of the channel `target` of the same client, or with 0 its own.
+    /// `None` once the session's compute object is freed. `_nv000099rm` accepts only a channel.
+    fn debug_groups(
+        &self,
+        session: &Entry,
+        target: u32,
+    ) -> Result<Option<[(u32, u32); 2]>, NvStatus> {
+        let Some(own) = self.channels.group_of_object(session.dma_offset) else {
+            return Ok(None);
+        };
+        let own = (own.client, own.handle);
+        if target == 0 {
+            return Ok(Some([own; 2]));
+        }
+        match self.channels.channel_ref(own.0, target) {
+            Some(channel) => Ok(Some([own, (own.0, channel.group)])),
+            None if self.find(own.0, target).is_some() => Err(status::INVALID_CHANNEL),
+            None => Err(status::OBJECT_NOT_FOUND),
+        }
     }
     /// The control cache's GPU attribute of an object.
     pub fn cache_instance(&self, client: u32, handle: u32) -> Option<u8> {
@@ -14376,6 +14409,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::OK;
                 }
                 clear(&mut params[8..0x12c8]);
+                if let Some(sm_count) = debugger_sm_count(gpu) {
+                    let first = get(params, 0x12d4);
+                    let last = first.wrapping_add(num_sms - 1);
+                    if last >= sm_count {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    let groups = match self.classes.debug_groups(&entry, get(params, 0)) {
+                        Ok(groups) => groups,
+                        Err(status) => return status,
+                    };
+                    let channels = &self.classes.channels;
+                    let errors = groups.map(|[_, target]| channels.sm_errors(target));
+                    for (sm, words) in errors.into_iter().flatten() {
+                        if (first..=last).contains(&sm) {
+                            let at = 8 + (sm - first) as usize * 0x30;
+                            for (i, &word) in words.iter().enumerate() {
+                                put(params, at + i * 4, word);
+                            }
+                        }
+                    }
+                }
                 // Stock keeps the MMU fault in the graphics context of the debugged object
                 // (`_nv041130rm`), so a fault of another context is not reported here. It ends the
                 // session with that object (`dbgSessionRemoveDependency_IMPL`): no fault after that.
@@ -14386,6 +14440,26 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 0x12cc, u32::from(fault.is_some()));
                 put(params, 0x12d0, info);
                 status::OK
+            }
+            // 0x83de0310 `_nv042281rm` -> `_nv056711rm`: DEBUG_CLEAR_ALL_SM_ERROR_STATES (8 bytes).
+            // Stock clears the registers too: here the recovery has done that.
+            ctrl_ext8::CMD_DBG_0310 if debugger_sm_count(gpu).is_some() && params.len() >= 8 => {
+                let num_sms = get(params, 4);
+                if num_sms == 0 {
+                    return status::OK;
+                }
+                if debugger_sm_count(gpu) < Some(num_sms) {
+                    return status::INVALID_ARGUMENT;
+                }
+                match self.classes.debug_groups(&entry, get(params, 0)) {
+                    Ok(Some([session, target])) => {
+                        let channels = &mut self.classes.channels;
+                        channels.clear_errors(session, target, num_sms);
+                        status::OK
+                    }
+                    Ok(None) => status::OK,
+                    Err(status) => status,
+                }
             }
             CMD_GPU_ECC_STATUS => {
                 clear(params);
