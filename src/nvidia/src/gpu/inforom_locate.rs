@@ -120,7 +120,8 @@ impl Gates {
 /// Whether `NV_PMC_BOOT_1` alone shows that `gpu+0x898` holds on GM107..GV100.
 /// `_nv031028rm` can set `gpu[0x4de2]` (which makes the gate false) only when bits
 /// 17:16 are 1; it then reads a VF register (`0x8f020`, or `0xf020`) that this module
-/// does not model, so the answer is false there: the gate may be closed.
+/// does not model, so the answer is false there: the gate may be closed
+/// (stock divergence SD-97).
 pub const fn boot1_admits_vbios_path(boot1: u32) -> bool {
     (boot1 >> 16) & 3 != 1
 }
@@ -132,7 +133,8 @@ pub const fn boot1_admits_vbios_path(boot1: u32) -> bool {
 ///   the reads.
 /// - A PRI-fault or all-ones `NV_PMC_BOOT_1` also refuses. Stock only logs a `0xbad`
 ///   read, but this module derives the `gpu+0x898` gate from `NV_PMC_BOOT_1`
-///   ([`boot1_admits_vbios_path`]) and has no valid input then. This is stricter than stock.
+///   ([`boot1_admits_vbios_path`]) and has no valid input then. This is stricter than stock
+///   (stock divergence SD-97).
 /// - The DCB-version branch into stock SPI setup is a separate check
 ///   ([`crate::gpu::rom_dcb::inforom_version`]). Later SPI flag/device construction
 ///   failures are not modelled; stock locates once in OBJINFOROM PreInitLocked
@@ -169,7 +171,8 @@ impl Location {
 
     /// [`Self::flash_offset`] with the prefix from a live read of BAR0 `0xe208`. A bus-loss
     /// or PRI-fault word is not an offset, and its low bits can pass the alignment check,
-    /// so it is refused first. Stock does not classify the word (`_nv051772rm`).
+    /// so it is refused first. Stock does not classify the word (`_nv051772rm`,
+    /// stock divergence SD-97).
     pub fn flash_offset_on_card(&self, ifr_offset_register: u32) -> Result<u32, NvStatus> {
         if crate::gpu::bar0_poll::is_pri_fault_word(ifr_offset_register) {
             return Err(MISALIGNED);
