@@ -15760,14 +15760,16 @@ fn ltc_info_for_fbp_matches_stock_on_maxwell_pascal_and_volta() {
         assert_eq!(ask(&mut sub, 0), not_read, "{boot0:#x}");
         let architecture = sub.facts().arch()[0];
         let read = |fuse_fbp: u32, fuse_ltc_fbp1: u32| {
-            L2Layout::read(architecture, |offset| match offset {
-                0x2_2438 => fbps,
-                0x2_2450 => 2,
-                0x2_1d38 => fuse_fbp,
-                0x2_1d74 => fuse_ltc_fbp1,
-                0x2_1d70..=0x2_1d8c => 0,
-                0x17_e480 => cbc_param,
-                _ => panic!("{offset:#x}"),
+            L2Layout::read(architecture, |offset| {
+                Some(match offset {
+                    0x2_2438 => fbps,
+                    0x2_2450 => 2,
+                    0x2_1d38 => fuse_fbp,
+                    0x2_1d74 => fuse_ltc_fbp1,
+                    0x2_1d70..=0x2_1d8c => 0,
+                    0x17_e480 => cbc_param,
+                    _ => panic!("{offset:#x}"),
+                })
             })
         };
         sub.facts().l2_layout = read(0, 0);
@@ -15793,19 +15795,59 @@ fn ltc_info_for_fbp_matches_stock_on_maxwell_pascal_and_volta() {
     // partition 0 is disabled. 0x17e480 was not read there: 2 slices per LTC are set by hand.
     // The expected masks follow the stock code, which was not executed for this chip.
     let mut gm204 = Gp100Subdevice::with_chip(0x1240_20a1, 0x13c2_10de);
-    gm204.facts().l2_layout = L2Layout::read(0x120, |offset| match offset {
-        0x2_2438 => 4,
-        0x2_2450 => 2,
-        0x2_1d70 => 1,
-        0x2_1d38 | 0x2_1d74..=0x2_1d7c => 0,
-        0x17_e480 => 2 << 28,
-        _ => panic!("{offset:#x}"),
+    gm204.facts().l2_layout = L2Layout::read(0x120, |offset| {
+        Some(match offset {
+            0x2_2438 => 4,
+            0x2_2450 => 2,
+            0x2_1d70 => 1,
+            0x2_1d38 | 0x2_1d74..=0x2_1d7c => 0,
+            0x17_e480 => 2 << 28,
+            _ => panic!("{offset:#x}"),
+        })
     });
     assert_eq!(ask(&mut gm204, 0), (0, [2, 1, 0xf, 4]));
     for fbp in 1..4 {
         assert_eq!(ask(&mut gm204, fbp), (0, [3, 2, 0xf, 4]), "GM204 {fbp}");
     }
     assert_eq!(ask(&mut gm204, 4), (0, [0; 4]));
+}
+
+/// A PCI read that fails must not count as a fuse word of 0, which means that nothing is disabled.
+#[test]
+fn l2_layout_needs_every_read() {
+    use crate::rmapi::l2_layout::L2Layout;
+    for (architecture, fbps, cbc_param, slices) in [
+        (0x120, 4, 2 << 28, 0xf),
+        (0x130, 6, 0x221b_0118, 0xf),
+        (0x140, 8, 0x401c_0062, 0xff),
+    ] {
+        let read = |failed: Option<u64>| {
+            L2Layout::read(architecture, |offset| {
+                (Some(offset) != failed).then_some(match offset {
+                    0x2_2438 => fbps,
+                    0x2_2450 => 2,
+                    0x17_e480 => cbc_param,
+                    _ => 0,
+                })
+            })
+        };
+        // All fuse words are 0: every partition is complete.
+        let layout = read(None).unwrap();
+        for fbp in 0..fbps as u8 {
+            assert_eq!(
+                layout.partition(fbp),
+                [3, slices],
+                "{architecture:#x} {fbp}"
+            );
+        }
+        let fuses = (0..u64::from(fbps)).map(|fbp| 0x2_1d70 + 4 * fbp);
+        for offset in [0x2_2438, 0x2_2450, 0x17_e480, 0x2_1d38]
+            .into_iter()
+            .chain(fuses)
+        {
+            assert_eq!(read(Some(offset)), None, "{architecture:#x} {offset:#x}");
+        }
+    }
 }
 
 #[test]

@@ -18,13 +18,14 @@ pub struct L2Layout {
 }
 
 impl L2Layout {
-    /// Reads the layout after devinit. `None` when a register does not answer or its value is not
-    /// possible, and on the other chips: GM107 and GM108 (`0x110`) need no register.
-    pub fn read(architecture: u32, rd: impl Fn(u64) -> u32) -> Option<Self> {
+    /// Reads the layout after devinit. `None` when one read fails (`try_rd` gives `None`), when a
+    /// register does not answer or its value is not possible, and on the other chips: GM107 and
+    /// GM108 (`0x110`) need no register. A fuse word of 0 is valid: nothing is disabled.
+    pub fn read(architecture: u32, try_rd: impl Fn(u64) -> Option<u32>) -> Option<Self> {
         if !matches!(architecture, 0x120 | 0x130 | 0x140) {
             return None;
         }
-        let rd = |offset| Some(rd(offset)).filter(|v| v >> 20 != 0xbad && *v != u32::MAX);
+        let rd = |offset| try_rd(offset).filter(|v| v >> 20 != 0xbad && *v != u32::MAX);
         let fbps = rd(NUM_FBPS)? & 0x1f;
         let ltcs = rd(NUM_LTC_PER_FBP)? & 0x1f;
         let slices = (rd(CBC_PARAM)? >> 28) * ltcs;

@@ -1564,8 +1564,8 @@ a new entry starts at SD-26.
   mask 0 from the chip's largest partition count on (GPU slot `0x420`: 8 on GP100 and GV100, 6 on GP102 and GP104; not
   established for GP106 to GP108). Below that count, and on GM20x for every number, it uses the fuse word
   `0x21d70 + 4 * partition`, also when the board has no such partition.
-- **nvdriver:** reads the registers once, at activation. Before that, or when one does not answer, GM20x, Pascal and
-  Volta get NOT_SUPPORTED. From the board's own partition count (`0x22438`) on, both masks are 0.
+- **nvdriver:** reads the registers once, at activation. Before that, or when a read fails or gives no answer, GM20x,
+  Pascal and Volta get NOT_SUPPORTED. From the board's own partition count (`0x22438`) on, both masks are 0.
 - **Why:** the control has no register access, and the fuse word of a partition that does not exist is no layout.
 - **Stock's likely reason:** guess: its clients ask only for the partitions that exist.
 - **Suspect it when:** a client gets NOT_SUPPORTED from `0x20801328` on a GPU that is not activated, or a trace shows an
