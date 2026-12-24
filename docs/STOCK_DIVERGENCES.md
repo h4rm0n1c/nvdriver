@@ -777,9 +777,12 @@ a new entry starts at SD-26.
   word that does not settle in eight tries. A pre-GSP GPU without an active engine has no PTIMER access and gets
   `NOT_SUPPORTED`. The time is ~0 in each case. PTIMER is not started again. This applies to a pre-GSP GPU and to the
   default GSP path (`gsp_route.rs`). The older session path (`gsp_bringup::forward_escape`, for example with
-  `ga10x_gsp=0`) sends the control to GSP-RM. On a pre-GSP GPU `0x20800406` returns `GPU_IS_LOST` for a lost GPU, for
-  each CPU clock. In the other cases, and for a CPU clock that the architecture does not have, it returns OK and the
-  sample is 0.
+  `ga10x_gsp=0`) sends the control to GSP-RM.
+  On a pre-GSP GPU, `0x20800406` returns OK with paired CPU and GPU times. Clocks 1 and 2 take the requested number
+  of samples. With a count of 0 they read neither clock and return OK even if the GPU is lost. Clock 3 takes one
+  sample for any valid count, including 0. For all three clocks, a GPU timer read that reports `GPU_IS_LOST` stops
+  the request with that status. If the CPU clock is unavailable, the engine is inactive or the GPU timer cannot
+  provide a stable value, the driver writes `(0, 0)` for that sample and continues.
 - **Why:** a caller cannot tell ~0 or 0 with OK from a time. `0x20800406` is the exception, also for a timer that
   gives no clean value: the timer setup of NVML runs from its device init, and an error there stops the loop over the
   GPUs (580.178.04 `libnvidia-ml.so`, `cDmalDeviceInit`, disassembly).
