@@ -3277,7 +3277,8 @@ impl GpuFacts {
     }
     /// Revision in the GPU part number (`0x208001a4`): major in bits 7:4, minor in bits 3:0.
     /// Stock 580.178.04 `_nv030823rm` takes it from PMC_BOOT_42 (bits 19:16 and 15:12) when the
-    /// adapter is initialised; PMC_BOOT_0 bits 7:0 hold the same value. A GSP-RM GPU keeps A1.
+    /// adapter is initialised; here it is PMC_BOOT_0 bits 7:0 (stock divergence SD-133). A GSP-RM GPU
+    /// keeps A1.
     pub fn part_revision(&self) -> u32 {
         if self.uses_gsp_rm() {
             0xa1
