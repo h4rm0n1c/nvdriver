@@ -579,6 +579,12 @@ pub trait Engine {
         timeout_us: Option<u32>,
     ) -> NvStatus;
 
+    /// Whether a waited [`Self::preempt_group`] on this runlist shows that the group left the GPU.
+    /// `false` where the hardware preempt is not used: its OK is then no confirmation.
+    fn confirms_preempt(&mut self, _gpu: u32, _runlist: u32) -> bool {
+        true
+    }
+
     /// Whether the GPU may still have `group` loaded or be saving it, so nothing it uses can be
     /// released. `true` when that can't be read. Asked for groups whose preempt was not confirmed.
     fn group_on_gpu(&mut self, _gpu: u32, _group: u32) -> bool {
@@ -5791,10 +5797,27 @@ impl<A: RmAlloc> Table<A> {
         self.retired_userds.clear();
     }
 
+    /// Unbinds the retired channels of a group on `runlist`. One whose unbind fails stays bound for
+    /// the next try.
+    fn unbind_retired(&mut self, engine: &mut dyn Engine, gpu: u32, runlist: u32, group_id: u32) {
+        for ch in self.channels.iter_mut().flatten() {
+            if ch.retire_pending
+                && ch.gpu == gpu
+                && ch.runlist == runlist
+                && ch.group_id == group_id
+                && ch.bound
+            {
+                ch.bound = engine.unbind(gpu, ch.id) != status::OK;
+            }
+        }
+    }
+
     /// Takes the retired channels of a group on `runlist` off the GPU: a preempt, then the unbinds.
     /// Other members of the group can run. They are off until both are done, as in `stop_channel`,
-    /// so the group is not loaded again while a retired channel is bound. With `keep_off` they stay
-    /// off: the caller is in the stop of another channel of the group, and enables them at its end.
+    /// so the group is not loaded again before the unbinds. With `keep_off` they stay off: the
+    /// caller is in the stop of another channel of the group, and enables them at its end.
+    ///
+    /// Returns whether the channels that are not bound now can be released.
     fn stop_retired(
         &mut self,
         engine: &mut dyn Engine,
@@ -5803,6 +5826,12 @@ impl<A: RmAlloc> Table<A> {
         group_id: u32,
         keep_off: bool,
     ) -> bool {
+        // A preempt that confirms nothing here only disturbs the runlist: the unbinds are all there
+        // is to do.
+        if !engine.confirms_preempt(gpu, runlist) {
+            self.unbind_retired(engine, gpu, runlist, group_id);
+            return true;
+        }
         let owner = self
             .groups
             .iter()
@@ -5815,14 +5844,7 @@ impl<A: RmAlloc> Table<A> {
                 .flat_map(|(client, group)| self.members(client, group))
                 .take(MAX_GROUP_CHANNELS)
         };
-        let retired = |ch: &Channel| {
-            ch.retire_pending
-                && ch.gpu == gpu
-                && ch.runlist == runlist
-                && ch.group_id == group_id
-                && ch.bound
-        };
-        let (mut stopped, _) = with_channels_disabled(
+        let (stopped, _) = with_channels_disabled(
             engine,
             gpu,
             members().map(|member| member.id),
@@ -5830,34 +5852,19 @@ impl<A: RmAlloc> Table<A> {
             |engine| engine.preempt_group(gpu, group_id, true, None),
         );
         if stopped == status::OK {
-            // After a failed unbind all of them stay bound for the next try: an unbind of a
-            // channel that is not bound changes nothing.
-            stopped = self
-                .channels
-                .iter()
-                .flatten()
-                .filter(|ch| retired(ch))
-                .fold(status::OK, |failure, ch| {
-                    group_status(engine.unbind(gpu, ch.id), failure)
-                });
+            self.unbind_retired(engine, gpu, runlist, group_id);
         }
         if let Some((client, group)) = owner.filter(|_| !keep_off) {
-            let enabled = members()
+            let enabled = self
+                .members(client, group)
+                .take(MAX_GROUP_CHANNELS)
                 .filter(|member| member.enabled)
                 .fold(status::OK, |failure, member| {
                     group_status(engine.enable(gpu, member.id), failure)
                 });
             self.owe_enables(engine, gpu, client, group, enabled);
         }
-        if stopped != status::OK {
-            return false;
-        }
-        for ch in self.channels.iter_mut().flatten() {
-            if retired(ch) {
-                ch.bound = false;
-            }
-        }
-        true
+        stopped == status::OK
     }
 
     /// `stopping` is the hardware group that the caller holds stopped and enables again itself.
@@ -5870,33 +5877,35 @@ impl<A: RmAlloc> Table<A> {
         stopping: Option<u32>,
     ) {
         let retired = |ch: &Channel| ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist;
-        for first in 0..self.channels.len() {
-            let Some(gid) = self.channels[first]
-                .as_ref()
-                .filter(|ch| retired(ch))
-                .map(|ch| ch.group_id)
-            else {
-                continue;
-            };
-            // Each group is stopped one time here, for all its retired channels. One that is still
-            // in the table before this one means that the group was tried.
-            let of_group = |ch: &Channel| retired(ch) && ch.group_id == gid;
-            if self.channels.iter().take(first).flatten().any(of_group) {
-                continue;
-            }
+        // Each group is stopped one time here, for all its retired channels: the groups are visited
+        // in ascending order, so one that keeps a channel is not visited again.
+        let mut last = None;
+        while let Some(gid) = self
+            .channels
+            .iter()
+            .flatten()
+            .filter(|ch| retired(ch))
+            .map(|ch| ch.group_id)
+            .filter(|&gid| last.is_none_or(|last| gid > last))
+            .min()
+        {
+            last = Some(gid);
             // The stop may have timed out: the group can still save into the instance and
             // the context until its own status says it left.
             if engine.group_on_gpu(gpu, gid) {
                 continue;
             }
             // Not all chips have that status. The runlist no longer lists the channels, so a
-            // preempt that completes now takes them off the GPU for good. Without it, or without
-            // the unbind, the channels, the group id and its BAR2 method buffers stay reserved.
+            // preempt that completes now takes them off the GPU for good. Without it the channels,
+            // the group id and its BAR2 method buffers stay reserved. The same applies to a channel
+            // that is still bound.
             if !self.stop_retired(engine, gpu, runlist, gid, stopping == Some(gid)) {
                 continue;
             }
-            for idx in first..self.channels.len() {
-                let Some(ch) = self.channels[idx].filter(of_group) else {
+            for idx in 0..self.channels.len() {
+                let Some(ch) =
+                    self.channels[idx].filter(|ch| retired(ch) && ch.group_id == gid && !ch.bound)
+                else {
                     continue;
                 };
                 self.free_channel_instance(engine, idx, &ch);
