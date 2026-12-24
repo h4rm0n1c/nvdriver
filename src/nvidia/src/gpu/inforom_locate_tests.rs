@@ -465,6 +465,23 @@ fn pascal_mount_refuses_when_stock_e208_offset_is_misaligned() {
     assert_eq!(location.flash_offset(ifr_prefix(0xa01)), Ok(0x3a000));
 }
 
+#[test]
+fn a_faulted_e208_read_is_not_an_image_offset() {
+    let location = Location {
+        record: 0x38000,
+        offset: 0x39e00,
+        size: 0x8000,
+    };
+    // The low bits of this fault word complete the offset to a 4 KiB boundary.
+    assert_eq!(
+        location.flash_offset(ifr_prefix(0xbad0_0200)),
+        Ok(0xd3_a000)
+    );
+    assert_eq!(location.flash_offset_on_card(0xbad0_0200), Err(MISALIGNED));
+    assert_eq!(location.flash_offset_on_card(u32::MAX), Err(MISALIGNED));
+    assert_eq!(location.flash_offset_on_card(0x201), Ok(0x3a000));
+}
+
 /// The oracle's gate cases, one gate closed at a time: the walk gates stop before any
 /// BAR0 read, the device gates after the walk and before `0xe208`.
 #[test]

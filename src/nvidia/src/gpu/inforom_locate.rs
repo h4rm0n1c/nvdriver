@@ -164,6 +164,16 @@ impl Location {
         }
         Ok(flash)
     }
+
+    /// [`Self::flash_offset`] with the prefix from a live read of BAR0 `0xe208`. A bus-loss
+    /// or PRI-fault word is not an offset, and its low bits can pass the alignment check,
+    /// so it is refused first. Stock does not classify the word (`_nv051772rm`).
+    pub fn flash_offset_on_card(&self, ifr_offset_register: u32) -> Result<u32, NvStatus> {
+        if crate::gpu::bar0_poll::is_pri_fault_word(ifr_offset_register) {
+            return Err(MISALIGNED);
+        }
+        self.flash_offset(ifr_prefix(ifr_offset_register))
+    }
 }
 
 /// The image's flash offset from a BAR0 `0xe208` value, as `_nv051772rm` takes it.

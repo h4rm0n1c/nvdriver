@@ -4180,10 +4180,7 @@ unsafe fn mount_ri_block_fs(
     let Ok(e208) = regs.read32(nv_rs_core::gpu::inforom_locate::IFR_OFFSET_REGISTER) else {
         return false;
     };
-    if location
-        .flash_offset(nv_rs_core::gpu::inforom_locate::ifr_prefix(e208))
-        .is_err()
-    {
+    if location.flash_offset_on_card(e208).is_err() {
         return false;
     }
     let rd32 = |addr: u64| regs.read32(addr as u32).ok();
