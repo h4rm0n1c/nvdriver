@@ -4356,9 +4356,6 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, handle) else {
             return status::INVALID_OBJECT;
         };
-        if group.runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
-            return status::BUSY_RETRY;
-        }
         // kchannelIsSchedulable for every member, before anything else is done: a
         // graphics channel in an externally owned space must be context-bound.
         for channel in self.members(client, handle) {
@@ -4386,6 +4383,9 @@ impl<A: RmAlloc> Table<A> {
                 None => return status::INVALID_STATE,
             },
         };
+        if runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
+            return status::BUSY_RETRY;
+        }
         if let Some(group) = self.group_mut(client, handle) {
             group.runlist = runlist;
         }
