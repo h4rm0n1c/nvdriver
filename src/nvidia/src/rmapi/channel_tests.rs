@@ -65,6 +65,8 @@ pub(super) struct RecordingEngine {
     pub fail: Option<(&'static str, NvStatus)>,
     /// The unbind of this channel fails.
     fail_unbind: Option<u32>,
+    /// The disable of this channel fails.
+    fail_disable: Option<u32>,
     /// A preempt on this runlist confirms nothing.
     unconfirmed_runlist: Option<u32>,
     pub gr_reset: bool,
@@ -104,6 +106,7 @@ impl Default for RecordingEngine {
             buffers: Vec::new(),
             fail: None,
             fail_unbind: None,
+            fail_disable: None,
             unconfirmed_runlist: None,
             gr_reset: false,
             scrub_rebuild_runlist: None,
@@ -268,6 +271,20 @@ impl Engine for RecordingEngine {
         }
         self.result("write")
     }
+    fn instance_write_checked(
+        &mut self,
+        gpu: u32,
+        instance: Instance,
+        offset: u32,
+        value: u32,
+    ) -> NvStatus {
+        let before = self.word(instance.address, offset);
+        let result = self.instance_write(gpu, instance, &[(offset, value)]);
+        if let (true, Some(before)) = (result != status::OK, before) {
+            self.words.insert((instance.address, offset), before);
+        }
+        result
+    }
     fn instance_modify(
         &mut self,
         _: u32,
@@ -322,6 +339,9 @@ impl Engine for RecordingEngine {
     }
     fn disable(&mut self, _: u32, channel: u32) -> NvStatus {
         self.log.push(format!("disable ch={channel:x}"));
+        if self.fail_disable == Some(channel) {
+            return status::INVALID_STATE;
+        }
         self.result("disable")
     }
     fn channel_idle(&mut self, _: u32, channel: u32) {
@@ -8779,8 +8799,8 @@ fn channel_properties_stop_a_scheduled_channel_for_the_write() {
         format!("end {instance:x} Ramfc"),
     ];
     let start = [
-        format!("enable ch={second:x}"),
         format!("enable ch={first:x}"),
+        format!("enable ch={second:x}"),
     ];
     let steps = [&stop[..], &write, &start].concat();
     assert_eq!(
@@ -8800,8 +8820,24 @@ fn channel_properties_stop_a_scheduled_channel_for_the_write() {
     );
     assert!(record(&world, CH0).enabled && record(&world, CH1).enabled);
 
-    // A channel that was off before stays off. The other one still runs again.
+    // A write that did not arrive: the error, the old word, and both channels run again.
+    world.engine.fail = Some(("write", status::INVALID_STATE));
+    let steps = [&stop[..], &write, &start].concat();
+    let failed = set_timeslice_word(&mut world, 2000);
+    assert_eq!(failed, (0x40, 0x1000_30fa, steps));
+    assert!(record(&world, CH0).enabled && record(&world, CH1).enabled);
+
+    // The disable of the other channel fails. This channel is off and the preempt is confirmed, so
+    // the word is written. The client gets the error, and both channels run again.
     world.engine.fail = None;
+    world.engine.fail_disable = Some(second);
+    let (status, word, steps) = set_timeslice_word(&mut world, 60);
+    assert_eq!((status, word), (0x40, 0x1000_003c));
+    assert!(steps.ends_with(&start));
+    assert!(record(&world, CH0).enabled && record(&world, CH1).enabled);
+    world.engine.fail_disable = None;
+
+    // A channel that was off before stays off. The other one still runs again.
     let channels = &mut world.node.classes.channels;
     let channel = channels.channels.iter_mut().flatten();
     for channel in channel.filter(|channel| channel.handle == CH0) {
@@ -8809,23 +8845,71 @@ fn channel_properties_stop_a_scheduled_channel_for_the_write() {
     }
     let (status, word, steps) = set_timeslice_word(&mut world, 1024);
     assert_eq!((status, word), (0, 0x1000_3080));
-    assert!(steps.contains(&start[0]) && !steps.contains(&start[1]));
+    assert!(steps.contains(&start[1]) && !steps.contains(&start[0]));
     assert!(!record(&world, CH0).enabled);
+}
+
+/// The submission of the group's schedule failed after its channels were enabled, so the next
+/// schedule enables none of them again. A timeslice request in between, whose preempt fails, must
+/// leave all of them on: else that schedule answers OK for a channel that is off.
+#[test]
+fn channel_properties_leave_a_pending_schedule_complete() {
+    let on = |steps: &[String], id: u32| {
+        let last = steps
+            .iter()
+            .rev()
+            .find(|step| step.ends_with(&format!("able ch={id:x}")));
+        last.is_none_or(|step| step.starts_with("enable"))
+    };
+    for (failing, answer) in [(None, 0), (Some(("preempt", NvStatus(0x65))), 0x65)] {
+        let mut world = World::new();
+        world.compute_group(TSG, SHARE);
+        for (n, handle) in [CH0, CH1].into_iter().enumerate() {
+            let params = ChannelParams::workload(n as u64, NOTIFIER, SHARE);
+            assert_eq!(world.channel(TSG, handle, &params).0, 0);
+            bind_context(&mut world, handle);
+        }
+        let ids = [CH0, CH1].map(|handle| world.id(handle));
+        world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+        assert_eq!(
+            world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+            0x65
+        );
+        assert!(ids.iter().all(|&id| on(&world.engine.log, id)));
+
+        world.engine.fail = failing;
+        let (status, word, mut steps) = set_timeslice_word(&mut world, 2000);
+        let expected = if answer == 0 {
+            0x1000_30fa
+        } else {
+            0x1000_3080
+        };
+        assert_eq!((status, word), (answer, expected));
+
+        world.engine.fail = None;
+        assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+        steps.extend(world.engine.take());
+        assert!(steps.iter().any(|step| step.starts_with("runlist-submit")));
+        for (handle, id) in [CH0, CH1].into_iter().zip(ids) {
+            assert!(on(&steps, id), "{answer:#x} {id}: {steps:?}");
+            assert!(record(&world, handle).enabled);
+        }
+    }
 }
 
 /// Nothing is written while the host can still have the channel.
 #[test]
 fn channel_properties_write_nothing_without_a_confirmed_stop() {
     const DEFAULT: u32 = 0x1000_3080;
-    // The preempt fails: like stock, the channel stays off. The other channel runs again.
+    // The preempt fails: both channels run again, as before the request.
     let mut world = running_pair();
     let start = [CH0, CH1].map(|handle| format!("enable ch={:x}", world.id(handle)));
     world.engine.fail = Some(("preempt", NvStatus(0x65)));
     let (status, word, steps) = set_timeslice_word(&mut world, 2000);
     assert_eq!((status, word), (0x65, DEFAULT));
-    assert!(!steps.contains(&start[0]) && steps.contains(&start[1]));
+    assert!(steps.ends_with(&start));
     let (channel, other) = (record(&world, CH0), record(&world, CH1));
-    assert!(!channel.enabled && !channel.enable_owed && other.enabled);
+    assert!(channel.enabled && !channel.enable_owed && other.enabled);
     world.engine.fail = None;
     assert_eq!(world.free(CH0), 0);
     assert!(record(&world, CH1).enabled);
