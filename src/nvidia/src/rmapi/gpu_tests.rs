@@ -2621,9 +2621,11 @@ fn gpu_info_compression_backing_copy_type_follows_the_gpu_and_memory_manager() {
 /// `OBJFUSE+0x118` + `0x21000` (`_nv029047rm`) to `0x21358`/`0x21344` for all GP100
 /// (`_nv029003rm`), `0x21348`/`0x21344` for GP102/GP104/GP106 (`_nv029004rm`),
 /// GP107/GP108 (`_nv029005rm`), and GV100 (`_nv029006rm`), and leaves Maxwell GM10x/GM20x
-/// (`_nv029001rm`/`_nv029002rm`) without `0xff00008e`/`0xff00008f`.
+/// (`_nv029001rm`/`_nv029002rm`) without `0xff00008e`/`0xff00008f`. Executed offline, stock answers
+/// 0x56 for each of the two indices on GM107, and leaves the entry alone. A GTX 750 Ti under stock
+/// shows "GPU PDI: N/A".
 #[test]
-fn gp100_pdi_comes_from_the_fuse_words_other_chips_unchanged() {
+fn gpu_pdi_comes_from_the_fuse_words_or_is_not_supported() {
     // Made-up fuse words.
     assert_eq!(
         gp100_pdi_from_fuses(0x89ab_cdef, 0x0000_4567),
@@ -2636,14 +2638,25 @@ fn gp100_pdi_comes_from_the_fuse_words_other_chips_unchanged() {
         gp100_pdi_from_fuses(0x89ab_cdef, 0x0001_4567),
         Some(0x0001_4567_89ab_cdef)
     );
+    // The status and the PDI, first as NVML asks for it (0x23 and 0x24 in one list), then alone.
     let info = |sub: &mut Gp100Subdevice| {
-        let mut params = std::vec![0u8; 564];
-        params[0..4].copy_from_slice(&2u32.to_le_bytes());
-        params[4..8].copy_from_slice(&0x23u32.to_le_bytes());
-        params[12..16].copy_from_slice(&0x24u32.to_le_bytes());
-        assert_eq!(sub.control(0x2080_0102, &mut params), status::OK.0);
-        params
+        let mut query = |indices: &[u32]| {
+            let mut params = std::vec![0u8; 564];
+            params[0..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+            for (entry, index) in params[4..].as_chunks_mut::<8>().0.iter_mut().zip(indices) {
+                entry[..4].copy_from_slice(&index.to_le_bytes());
+            }
+            let st = sub.control(0x2080_0102, &mut params);
+            (st, word(&params, 8), word(&params, 16))
+        };
+        let (st, low, high) = query(&[0x23, 0x24]);
+        assert_eq!(query(&[0x23]), (st, low, 0));
+        assert_eq!(query(&[0x24]), (st, high, 0));
+        // An entry before a refused one keeps its value (0x37 is 1 on stock too).
+        assert_eq!(query(&[0x37, 0x24]), (st, 1, high));
+        (st, low, high)
     };
+    const NONE: (u32, u32, u32) = (0x56, 0, 0);
     let uuid = [
         0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 1, 2, 3, 4, 5, 6, 7, 8,
     ];
@@ -2654,13 +2667,12 @@ fn gp100_pdi_comes_from_the_fuse_words_other_chips_unchanged() {
             Some((0x2_1344, 0x2_1358))
         );
         gp100.facts().uuid = uuid;
-        let before = info(&mut gp100);
-        assert_eq!((word(&before, 8), word(&before, 16)), (0x7654_3210, 0xba98));
+        // Not read yet, read, and a failed read after it.
+        assert_eq!(info(&mut gp100), NONE);
         gp100.facts().gp100_pdi = Some(0x4567_89ab_cdef);
-        let after = info(&mut gp100);
-        assert_eq!((word(&after, 8), word(&after, 16)), (0x89ab_cdef, 0x4567));
+        assert_eq!(info(&mut gp100), (0, 0x89ab_cdef, 0x4567));
         gp100.facts().gp100_pdi = None;
-        assert_eq!(info(&mut gp100), before);
+        assert_eq!(info(&mut gp100), NONE);
     }
     // GP102 reads the GP102 table's words (0x21344, 0x21348). The value is the PDI a
     // Tesla P40 prints on stock; the split into words is derived from it, not read.
@@ -2687,27 +2699,32 @@ fn gp100_pdi_comes_from_the_fuse_words_other_chips_unchanged() {
             "boot0 {boot0:#x} pci {pci:#x}"
         );
         gpu.facts().uuid = uuid;
+        assert_eq!(info(&mut gpu), NONE, "boot0 {boot0:#x}");
         gpu.facts().gp100_pdi = Some(0x59ab_9b0d_ace3);
-        let read = info(&mut gpu);
-        assert_eq!((word(&read, 8), word(&read, 16)), (0x9b0d_ace3, 0x59ab));
+        assert_eq!(info(&mut gpu), (0, 0x9b0d_ace3, 0x59ab));
     }
-    // Maxwell GM107/GM108 (_nv029001rm), GM200/GM204/GM206 (_nv029002rm), and Turing+
-    // have no 0x21000 PDI fuse table entry here and keep their UUID-derived bytes.
-    for (boot0, pci) in [
-        (0x1170_00a1, 0x139b_10de),
-        (0x1180_00a1, 0x1341_10de),
-        (0x1200_00a1, 0x17c8_10de),
-        (0x1240_00a1, 0x13c0_10de),
-        (0x1260_00a1, 0x1401_10de),
-        (0x1620_00a1, 0x1e04_10de),
+    // Maxwell GM107/GM108 (_nv029001rm) and GM200/GM204/GM206 (_nv029002rm) have no PDI fuse
+    // words. Not compared with stock: Turing and later, and virtual GPUs, keep the UUID bytes.
+    const UUID: (u32, u32, u32) = (0, 0x7654_3210, 0xba98);
+    for (boot0, pci, expected) in [
+        (0x1170_00a1, 0x139b_10de, NONE),
+        (0x1180_00a1, 0x1341_10de, NONE),
+        (0x1200_00a1, 0x17c8_10de, NONE),
+        (0x1240_00a1, 0x13c0_10de, NONE),
+        (0x1260_00a1, 0x1401_10de, NONE),
+        (0x1620_00a1, 0x1e04_10de, UUID),
     ] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         assert_eq!(super::gpu::pdi_fuse_offsets(other.facts()), None);
         other.facts().uuid = uuid;
-        let before = info(&mut other);
+        assert_eq!(info(&mut other), expected, "boot0 {boot0:#x}");
         other.facts().gp100_pdi = Some(0x4567_89ab_cdef);
-        assert_eq!(info(&mut other), before, "boot0 {boot0:#x}");
+        assert_eq!(info(&mut other), expected, "boot0 {boot0:#x}");
     }
+    let mut vgpu = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    vgpu.facts().uuid = uuid;
+    vgpu.facts().props.is_virtual = true;
+    assert_eq!(info(&mut vgpu), UUID);
 }
 
 #[test]
@@ -8923,6 +8940,33 @@ fn populate_inforom_from_prom_feeds_oem_board_info_control() {
     assert_eq!(&oem_prom[0x44..0x51], b"699-2G503-020");
 }
 
+/// `0x2080a081` has the active clock event reasons at `+0x4c`, where NVML 580.178.04 reads them
+/// (`0xd9a70`): bit 0 for SW Power Cap, bit 1 for SW Thermal Slowdown. A stock recording of a Tesla
+/// P100 (dcr000, #1169) has bit 0 there.
+#[test]
+fn clock_event_reasons_are_those_of_the_runtime_worker() {
+    use crate::gpu::thermal_power::{CLOCK_REASON_SW_POWER_CAP, CLOCK_REASON_SW_THERMAL};
+    assert_eq!((CLOCK_REASON_SW_POWER_CAP, CLOCK_REASON_SW_THERMAL), (1, 2));
+    let reply = |reasons| {
+        let mut params = std::vec![0u8; 1872];
+        params[0xc] = 0x3f;
+        subdevice_control_with(
+            0x1400_00a1,
+            0x1db5,
+            |facts| facts.clock_reasons = reasons,
+            CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS,
+            params,
+        )
+    };
+    let (st, idle) = reply(0);
+    assert_eq!((st, word(&idle, 0xc), word(&idle, 0x4c)), (0, 0x3f, 0));
+    for reasons in 1..4 {
+        let mut expected = idle.clone();
+        expected[0x4c] = reasons as u8;
+        assert_eq!(reply(reasons), (0, expected));
+    }
+}
+
 /// `0x2080_1322` (`FB_GET_OFFLINED_PAGES`) answers with the PBL entries the activation
 /// parsed, in stock `_nv057676rm`'s layout. The expected bytes are the stock Tesla P40
 /// capture of 580.196.11 (spamferkel, PR #1771 comment 7834856768), rendered there as the
@@ -13906,6 +13950,44 @@ fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
     );
 }
 
+/// The unit limits that the GL and Vulkan libraries read: GPCs (index 0x14), TPCs in a GPC (0x17) and SMs in a TPC (0x20).
+/// Pascal: the unit tables in stock 580.178.04. GM107: the GTX 850M above. The old code gives the GV100 row for every
+/// Pascal chip, so all six Pascal rows fail on it.
+#[test]
+fn gr_info_unit_limits_follow_the_chip() {
+    use crate::rmapi::gpu::gr_info_for_arch;
+
+    const CHIPS: [([u32; 3], [u32; 3]); 8] = [
+        ([0x110, 7, 0xa2], [1, 5, 1]),
+        ([0x130, 0, 0xa1], [6, 5, 1]),
+        ([0x130, 2, 0xa1], [6, 5, 1]),
+        ([0x130, 4, 0xa1], [6, 5, 1]),
+        ([0x130, 6, 0xa1], [6, 5, 1]),
+        ([0x130, 7, 0xa1], [2, 3, 1]),
+        ([0x130, 8, 0xa1], [2, 3, 1]),
+        ([0x140, 0, 0xa1], [6, 7, 2]),
+    ];
+    let fs = GrFloorsweeping {
+        gpc_mask: 0x1,
+        tpc_masks: [0x1, 0, 0, 0, 0, 0, 0, 0],
+    };
+    let got = CHIPS.map(|(arch, _)| {
+        let mut params = [0u8; 16];
+        params[0] = 3;
+        params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut nested = [0u8; 24];
+        for (i, index) in [0x14, 0x17, 0x20].into_iter().enumerate() {
+            nested[8 * i] = index;
+        }
+        assert_eq!(
+            gr_info_for_arch(arch, &fs, &params, &mut nested),
+            status::OK
+        );
+        [0, 1, 2].map(|i| word(&nested, 8 * i + 4))
+    });
+    assert_eq!(got, CHIPS.map(|(_, expected)| expected));
+}
+
 #[test]
 fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
     let gv11b = GpuFacts::new(0x15b0_00a2, 0x15b0_10de, 0x15b0_10de, 0xa2);
@@ -17283,6 +17365,128 @@ fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
     );
 }
 
+/// `0x2080a084`: bytes 0 and 3 are the auto boost flag of the board's VBIOS, or 1 for a board that
+/// stock lists. Stock 580.178.04 answers 0 on a Tesla M10 and `0x01000001` on a Quadro K1200 [O]. The
+/// project, SKU, build and flag byte of each row are those of a VBIOS image, except where noted.
+#[test]
+fn boost_caps_come_from_the_vbios() {
+    use crate::rmapi::nvml_ctrl::read_prom_boost_caps;
+    // BIT `'i'` version 2 data at 0x200: build number at 7, project at 0x34, SKU at 0x38.
+    let image = |build: u32, board: &[u8; 8], flags: u8| {
+        let mut rom = std::vec![0u8; 0x1000];
+        rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+        rom[0x108..0x10b].copy_from_slice(&[12, 6, 1]);
+        rom[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x46, 0, 0x00, 0x02]);
+        rom[0x207..0x20b].copy_from_slice(&build.to_le_bytes());
+        rom[0x234..0x23c].copy_from_slice(board);
+        rom[0x245] = flags;
+        rom
+    };
+    let read = |chip: u32, rom: &[u8], unreadable: Option<u64>| {
+        read_prom_boost_caps([chip & 0x1f0, chip & 0xf], |addr| {
+            let off = (addr - 0x30_0000) as usize;
+            let word = rom.get(off..off + 4)?;
+            (unreadable != Some(addr)).then(|| u32::from_le_bytes(word.try_into().unwrap()))
+        })
+    };
+    const AUTO: u32 = 0x0100_0001;
+    for (name, chip, build, board, flags, expected) in [
+        ("GTX 750 Ti", 0x117, 0x010f_3015, b"20100050", 0x00, 0),
+        ("Quadro K2200", 0x117, 0x011c_05f3, b"20100500", 0x00, AUTO),
+        (
+            "project 2012, no image",
+            0x117,
+            0x011c_05f3,
+            b"20120504",
+            0x00,
+            AUTO,
+        ),
+        (
+            "project G200, no image",
+            0x117,
+            0x011c_05f3,
+            b"G2000500",
+            0x00,
+            AUTO,
+        ),
+        ("GTX 1080 Ti", 0x132, 0x0149_5fdb, b"G6110050", 0x02, 0),
+        ("Tesla P40", 0x132, 0x0144_c7c2, b"G6100200", 0x12, AUTO),
+        (
+            "TITAN X (Pascal)",
+            0x132,
+            0x013f_5fb1,
+            b"G6110000",
+            0x02,
+            AUTO,
+        ),
+        (
+            "the same, too new",
+            0x132,
+            0x0144_1bef,
+            b"G6110000",
+            0x02,
+            0,
+        ),
+        (
+            "the same on GP104",
+            0x134,
+            0x013f_5fb1,
+            b"G6110000",
+            0x02,
+            0,
+        ),
+        (
+            "K2200's board on GM204",
+            0x124,
+            0x011c_05f3,
+            b"20100500",
+            0x00,
+            0,
+        ),
+        ("bit 5, no image", 0x136, 0, b"G4100010", 0x20, 0x0001_0100),
+    ] {
+        let rom = image(build, board, flags);
+        assert_eq!(read(chip, &rom, None), Some(expected), "{name}");
+        // A failed read of the BIT header, the flag byte or the build number gives no answer.
+        for addr in [0x30_0100, 0x30_0244, 0x30_0208] {
+            assert_eq!(read(chip, &rom, Some(addr)), None, "{name} {addr:#x}");
+        }
+    }
+    // A second 'i' token with its own data. The replies are those of stock `_nv037435rm`, `_nv000268rm`
+    // and `_nv000208rm`, run offline on a GTX 750 Ti image with this token added [E]: the last token of
+    // version 0 to 2 counts, and one without byte 0x45 clears the flags.
+    for (first, version, size, flags, expected) in [
+        (0x10, 2, 0x46, 0x00, 0),
+        (0x00, 2, 0x46, 0x10, AUTO),
+        (0x10, 2, 0x45, 0x10, 0),
+        (0x10, 1, 0x46, 0x10, 0),
+        (0x10, 0, 0x46, 0x10, 0),
+        (0x10, 3, 0x46, 0x00, AUTO),
+        (0x00, 3, 0x46, 0x10, 0),
+    ] {
+        let mut rom = image(0x010f_3015, b"20100050", first);
+        rom[0x10a] = 2;
+        rom[0x112..0x118].copy_from_slice(&[b'i', version, size, 0, 0x00, 0x03]);
+        rom.copy_within(0x200..0x245, 0x300);
+        rom[0x345] = flags;
+        let name = (first, version, size, flags);
+        assert_eq!(read(0x117, &rom, None), Some(expected), "{name:x?}");
+    }
+    let mut rom = image(0x0144_c7c2, b"G6100200", 0x12);
+    rom[0x110..0x112].fill(0);
+    assert_eq!(read(0x132, &rom, None), None, "no data");
+    assert_eq!(read(0x132, &[0xff; 0x1000], None), None, "no VBIOS");
+
+    let mut gtx = Gp100Subdevice::with_chip(0x1360_00a1, 0x1c03_10de);
+    // Before an activation, or without VBIOS data, the answer is that of a board with the flag.
+    for (caps, expected) in [(None, AUTO), (Some(0), 0), (Some(AUTO), AUTO)] {
+        gtx.facts().vbios_boost_caps = caps;
+        let mut params = std::vec![0xcc; 4];
+        assert_eq!(gtx.control(CMD_PERF_GET_CAPS, &mut params), status::OK.0);
+        assert_eq!(word(&params, 0), expected);
+    }
+}
+
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
 /// Tesla products, which is what makes unmodified `libnvidia-ml` report the board's Product
 /// Brand instead of branding every GPU as Tesla.
@@ -17303,7 +17507,7 @@ fn gpu_info_v2_tesla_capability_follows_product_brand() {
         query[4..8].copy_from_slice(&0x11u32.to_le_bytes());
         assert_eq!(
             super::gpu::gpu_info_v2_for_gpu(
-                0,
+                Some(0),
                 false,
                 Some(&facts.props),
                 facts.is_tesla_brand(),
