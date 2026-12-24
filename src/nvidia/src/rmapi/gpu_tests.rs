@@ -2808,6 +2808,78 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
         alloc(&mut node, client, client, 0x5004, CLASS_P2P, &mut rev).0,
         status::NOT_SUPPORTED.0
     );
+
+    // A peer whose chip has no P2P mailbox is refused the same way; a GM200 has one.
+    node.gpus.force_p2p = crate::rmapi::client::FORCE_P2P_DEFAULT;
+    for (boot0, expected) in [
+        (0x1170_00a2, status::NOT_SUPPORTED.0), // GM107
+        (0x1200_00a1, 0),                       // GM200
+    ] {
+        node.gpus.facts_mut(gpu1_id).unwrap().boot0 = boot0;
+        assert_eq!(
+            alloc(&mut node, client, client, 0x5005, CLASS_P2P, &mut rev).0,
+            expected,
+            "boot0={boot0:#x}"
+        );
+    }
+}
+
+#[test]
+fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
+    use crate::rmapi::client::{p2p_caps_matrix, p2p_get_caps_v2, INVALID_ID};
+    const IDS: [u32; 2] = [0x0500, 0x0600];
+    const GM107: u32 = 0x1170_00a2;
+    const GM108: u32 = 0x1180_00a2;
+    const GM200: u32 = 0x1200_00a1;
+    const GP104: u32 = 0x1340_00a1;
+    const GP107: u32 = 0x1370_00a1;
+    const GP108: u32 = 0x1380_00a1;
+    const GV100: u32 = 0x1400_00a1;
+    // (caps, first peer id) from 0x127, and the pair's caps from the matrix control.
+    let answers = |boots: [u32; 2], nvlink: bool| {
+        let mut node = Box::new(Node::new());
+        for (i, boot0) in boots.into_iter().enumerate() {
+            let mut gpu = v100(i as u32);
+            gpu.card.gpu_id = IDS[i];
+            let mut facts = GpuFacts::new(boot0, 0x13bd_10de, 0x10de, 0xa2);
+            facts.nvlink_links[0].active = nvlink;
+            facts.nvlink_links[0].remote_gpu_id = IDS[1 - i];
+            gpu.facts = Some(facts);
+            node.gpus.add(gpu).unwrap();
+            node.gpu_open(i as u32).unwrap();
+        }
+        let mut caps = [0u8; 8348];
+        caps[0..4].copy_from_slice(&IDS[0].to_le_bytes());
+        caps[4..8].copy_from_slice(&IDS[1].to_le_bytes());
+        caps[0x80..0x84].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(p2p_get_caps_v2(&node.gpus, &mut caps), status::OK);
+        let mut matrix = [0u8; 1352];
+        matrix[0..4].copy_from_slice(&2u32.to_le_bytes());
+        matrix[8..12].copy_from_slice(&IDS[0].to_le_bytes());
+        matrix[12..16].copy_from_slice(&IDS[1].to_le_bytes());
+        assert_eq!(p2p_caps_matrix(&node.gpus, &mut matrix), status::OK);
+        (
+            word(&caps, 0x84),
+            word(&caps, 0x9c + 4),
+            word(&matrix, 72 + 4),
+        )
+    };
+    // One chip without a mailbox is enough to refuse the pair, on either side.
+    for chip in [GM107, GM108, GP107, GP108] {
+        for boots in [[chip, chip], [chip, GV100], [GV100, chip], [chip, GM200]] {
+            assert_eq!(answers(boots, false), (0, INVALID_ID, 0), "{boots:x?}");
+        }
+    }
+    // Chips that have one are answered as before, and so is an NVLink pair.
+    for boots in [
+        [GM200, GM200],
+        [GP104, GP104],
+        [GV100, GV100],
+        [GM200, GP104],
+    ] {
+        assert_eq!(answers(boots, false), (0x47, 0, 0x47), "{boots:x?}");
+    }
+    assert_eq!(answers([GV100, GV100], true), (0x1b, 0, 0x1b));
 }
 
 #[test]
@@ -3231,6 +3303,155 @@ fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
             "PCI {pci:#x}, PCE {pce:x?}"
         );
         assert_eq!(facts.active_nvlink_mask, u32::from(link == 3));
+    }
+}
+
+/// Stock 580.178.04 `_nv057795rm`, its list functions executed offline on a GM107 and a GP102
+/// GPU object after the load stage. Types 0x40 and up name the copy engines a second time.
+#[test]
+fn engine_class_list_matches_stock_on_gm107_and_gp102() {
+    use super::{channel::NoEngine, ctrl_ext3::CMD_GPU_0124};
+    const BAD: u32 = 0xbadf_1000;
+    const LIST: u64 = 0x2000;
+
+    type Lists = &'static [(u32, &'static [u32])];
+    // The NVDEC and NVENC classes of GP102 and types 0x22, 0x26 and 0x27 of GM107 are left out:
+    // there `class_db` itself (0x800292 too) does not hold the stock classes.
+    let gm107: Lists = &[
+        (0x1, &[0x902d, 0xa140, 0xb097, 0xb0c0]),
+        (0x2, &[]),
+        (0x9, &[0xb0b5]),
+        (0xa, &[]),
+        (0xb, &[0xb0b5]),
+        (0x13, &[0xa0b0]),
+        (0x1b, &[0xc0b7]),
+        (0x1c, &[]),
+        (0x29, &[0x85b6]),
+        (0x40, &[0xb0b5]),
+        (0x41, &[]),
+        (0x42, &[0xb0b5]),
+    ];
+    let gp102: Lists = &[
+        (0x1, &[0x902d, 0xa140, 0xb069, 0xc197, 0xc1c0]),
+        (0x2, &[]),
+        (0x9, &[0xc0b5, 0xc1b5]),
+        (0xa, &[0xc0b5, 0xc1b5]),
+        (0xb, &[0xc0b5, 0xc1b5]),
+        (0xc, &[0xc0b5, 0xc1b5]),
+        (0xd, &[]),
+        (0x1d, &[]),
+        (0x22, &[0x9072, 0x9074, 0xc076, 0x40, 0x7d, 0x5080]),
+        (0x26, &[0xb6b9, 0x95a1]),
+        (0x27, &[0x9067, 0xa06c, 0xc06f]),
+        (0x29, &[0x85b6]),
+        (0x40, &[0xc0b5, 0xc1b5]),
+        (0x41, &[0xc0b5, 0xc1b5]),
+        (0x42, &[0xc0b5, 0xc1b5]),
+        (0x43, &[0xc0b5, 0xc1b5]),
+        (0x44, &[]),
+    ];
+    let p40_ce = [2, 3, 0xf, 0xf, BAD, BAD, BAD, BAD, BAD];
+    for (boot, pci, pce, grce, stock) in [
+        (0x1170_00a2, 0x1391, [BAD; 9], [BAD; 2], gm107),
+        (
+            0x1320_00a1,
+            0x1b38,
+            p40_ce,
+            [(1 << 30) | 2, (1 << 30) | 3],
+            gp102,
+        ),
+    ] {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = pci;
+        gpu.facts = Some(GpuFacts::new(
+            boot,
+            u32::from(pci) << 16 | 0x10de,
+            0x10de,
+            boot as u8,
+        ));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut values = [BAD; super::node::ATTACH_REGISTERS.len()];
+        values[0] = 0xa;
+        values[1] = 1;
+        values[2..11].copy_from_slice(&pce);
+        values[11..13].copy_from_slice(&grce);
+        node.gpu_attach_registers(0, &values).unwrap();
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut control = |cmd, params: &mut [u8], nested: &mut [u8]| {
+            let handles = [client, subdevice];
+            capability_control(
+                &mut node,
+                &mut NoEngine,
+                &call,
+                handles,
+                cmd,
+                params,
+                nested,
+            )
+        };
+        // Status, count word and list for one engine type, capacity and list pointer. The list
+        // buffer is the one the adapter would plan for these parameters.
+        let mut query = |engine: u32, capacity: u32, pointer: u64| {
+            let mut params = [0u8; 16];
+            params[..4].copy_from_slice(&engine.to_le_bytes());
+            params[4..8].copy_from_slice(&capacity.to_le_bytes());
+            params[8..].copy_from_slice(&pointer.to_le_bytes());
+            let mut top = [0u8; 32];
+            top[8..12].copy_from_slice(&CMD_GPU_0124.to_le_bytes());
+            let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+            let mut nested = std::vec![0xa5u8; len];
+            let status = control(CMD_GPU_0124, &mut params, &mut nested);
+            let list: Vec<u32> = (0..len / 4).map(|index| word(&nested, 4 * index)).collect();
+            (status, word(&params, 4), list)
+        };
+
+        let mut present = Vec::new();
+        for &(engine, classes) in stock {
+            let at = std::format!("{boot:#x} engine type {engine:#x}");
+            let (status, count, mut list) = query(engine, 64, LIST);
+            assert_eq!(status, 0, "{at}");
+            assert!(list[count as usize..]
+                .iter()
+                .all(|&word| word == 0xa5a5_a5a5));
+            list.truncate(count as usize);
+            assert_eq!(query(engine, 64, 0), (0, count, Vec::new()), "{at}");
+            assert_eq!(query(engine, count, LIST), (0, count, list.clone()), "{at}");
+            if count > 1 {
+                // 0x3a: the count word stays, the list holds what fits.
+                let short = query(engine, 1, LIST);
+                assert_eq!(short, (0x3a, 1, std::vec![list[0]]), "{at}");
+            }
+            // `class_db` also gives graphics the Volta class 0xc365 on these chips.
+            list.retain(|&class| class != 0xc365);
+            assert_eq!(list, classes, "{at}");
+            if count != 0 && engine < 0x27 {
+                present.push(engine);
+            }
+        }
+        // Reserved type numbers and numbers past the last one.
+        for engine in [0, 0x1e, 0x21, 0x24, 0x25, 0x54, u32::MAX] {
+            assert_eq!(query(engine, 8, 0), (0x1f, 8, Vec::new()), "{engine:#x}");
+        }
+        // The engine list of the same GPU names the same engines.
+        let mut engines = [0u8; kernel_ce::ENGINES_BYTES];
+        assert_eq!(control(CMD_ENGINES, &mut engines, &mut []), 0);
+        let listed: Vec<u32> = (1..=word(&engines, 0) as usize)
+            .map(|index| word(&engines, 4 * index))
+            .filter(|engine| stock.iter().any(|(tested, _)| tested == engine))
+            .collect();
+        assert_eq!(present, listed, "{boot:#x}");
     }
 }
 
