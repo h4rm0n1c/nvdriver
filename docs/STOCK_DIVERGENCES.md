@@ -151,6 +151,16 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/kernel/gsp_route.rs` (`write_rc_notifiers`, comment `stock divergence SD-32`), `src/nvidia/kernel/ga10x_gsp.rs` (`keep_rc_notify`, `RcXidHold`).
 - **Status**: Open.
 
+### SD-118 — The RC error list stays empty on a GPU without GSP-RM
+
+- **Stock**: 580.178.04 keeps one list of RC errors and GPU dumps for the whole system (`_nv029075rm+0x228`: count at `+0x70`, list at `+0x78`). `NV2080_CTRL_CMD_RC_GET_ERROR_COUNT` (`0x20802205`, `_nv058613rm`) returns the count and `NV2080_CTRL_CMD_RC_GET_ERROR_V2` (`0x20802213`, `_nv058614rm`) one record. On a GPU with GSP-RM both are sent to GSP-RM.
+- **nvdriver**: Prints the Xid and keeps no record. Without GSP-RM the count is always 0, and every record is absent (`outputRecordSize` 0): stock's answers before the first error. With GSP-RM both go to GSP-RM, as in stock, but a client with the MIG monitor capability may read them also while MIG is off: this check does not know the MIG state.
+- **Why**: A record is an NVIDIA crash dump message (`RmPrbErrorInfo_V2`), which nvdriver does not build. A count above 0 without a readable record would be worse for a client than 0.
+- **Stock's likely reason**: Guess: the list is for NVIDIA's bug report tools.
+- **Suspect it when**: The kernel log has an Xid of a channel error, and a tool that reads these two controls reports no error.
+- **Code**: `src/nvidia/src/rmapi/gpu.rs` (`CMD_RC_GET_ERROR_COUNT`, comment `stock divergence SD-118`).
+- **Status**: Open.
+
 ---
 
 ## Clocks and P0 Restore

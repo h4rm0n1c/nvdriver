@@ -622,6 +622,12 @@ fn gsp_forwarding_needs_the_callers_own_client() {
         ..CALLER
     };
     assert!(!node.gsp_forward_allowed(&admin, 0x2a, &control(theirs)));
+    // Stock's CPU-RM asks GSP-RM for its RC error list only for an administrator.
+    for cmd in [0x2080_2205, 0x2080_2213] {
+        let top = escape_top(&[mine, 0xcaf0_0001, cmd, 0, 0, 0, 0, 0]);
+        assert!(!node.gsp_forward_allowed(&CALLER, 0x2a, &top));
+        assert!(node.gsp_forward_allowed(&admin, 0x2a, &top));
+    }
     for escape in [0x29, 0x2b, 0x57] {
         let top = escape_top(&[theirs, theirs, 0x1000, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert!(!node.gsp_forward_allowed(&CALLER, escape, &top));
