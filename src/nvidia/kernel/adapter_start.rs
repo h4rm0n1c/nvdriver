@@ -2823,17 +2823,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // `None` only in diagnostic bring-up (`runtime_engines=0`), which publishes no memory.
         Ok(size) => size,
         Err(errno) => {
-            // No NEW obligation exists yet, but a retained HBM baseline from
-            // an earlier session still belongs to this board: attempt its
-            // restore so repeated failed opens cannot leave it dangling.
-            // Tuning and initialization stay refused.
-            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-                if let Some(pending) = lease.gp100_hbm_baseline() {
-                    if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
-                        lease.clear_gp100_hbm_baseline();
-                    }
-                }
-            }
+            // No NEW obligation exists yet, but a retained HBM or GDDR5X
+            // baseline from an earlier session still belongs to this board:
+            // attempt its restore so repeated failed opens cannot leave it
+            // dangling. Tuning and initialization stay refused.
+            restore_retained_memory_baselines(lease, pci, &mut guard);
             let raw = guard
                 .read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE)
                 .unwrap_or(u32::MAX);
@@ -3007,16 +3001,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let main_ctx_size = match init_res {
         Ok(sz) => sz,
         Err(err) => {
-            if let Some(base) = lease.gp100_hbm_baseline() {
-                if restore_gp100_hbm_baseline(pci, &mut guard, base) {
-                    lease.clear_gp100_hbm_baseline();
-                }
-            }
-            if let Some(snap) = load_retained_gddr5x_baseline(pci) {
-                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
-                    clear_retained_gddr5x_baseline(pci);
-                }
-            }
+            restore_retained_memory_baselines(lease, pci, &mut guard);
             return Err(err);
         }
     };
@@ -3227,6 +3212,26 @@ enum Gp100HbmTuneOutcome {
     FailedUnverified {
         baseline: nv_rs_core::gpu::hbm_clock::HbmCoeff,
     },
+}
+
+/// Best-effort restore of the memory clock (GP100) and the GDDR5X timings that an earlier session
+/// left changed, for a start that ends here. A baseline is dropped only after a verified restore.
+#[inline(never)]
+fn restore_retained_memory_baselines(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) {
+    if let Some(base) = lease.gp100_hbm_baseline() {
+        if restore_gp100_hbm_baseline(pci, guard, base) {
+            lease.clear_gp100_hbm_baseline();
+        }
+    }
+    if let Some(snap) = load_retained_gddr5x_baseline(pci) {
+        if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap).is_ok() {
+            clear_retained_gddr5x_baseline(pci);
+        }
+    }
 }
 
 #[inline(never)]

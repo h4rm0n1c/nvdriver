@@ -797,6 +797,24 @@ fn the_diagnostic_mode_goes_on_without_a_size_except_on_the_gated_boards() {
     assert_eq!(measured, Ok(Some(4096 << 20)));
 }
 
+/// `adapter_start.rs` is not built for host tests: check in its source that a refused start first
+/// restores the memory clock and the timings that an earlier session changed.
+#[test]
+fn a_refused_start_restores_the_retained_memory_settings() {
+    let code = include_str!("../../kernel/adapter_start.rs");
+    let part = |from: &str, to: &str| {
+        let rest = &code[code.find(from).unwrap()..];
+        &rest[..rest.find(to).unwrap()]
+    };
+    let refusal = part("vram::legacy_runtime_capacity(", "return Err(errno);");
+    assert!(refusal
+        .contains("            restore_retained_memory_baselines(lease, pci, &mut guard);\n"));
+    let restore = part("\nfn restore_retained_memory_baselines(", "\n}\n");
+    for kind in ["gp100_hbm_baseline()", "load_retained_gddr5x_baseline(pci)"] {
+        assert!(restore.contains(kind), "{kind}");
+    }
+}
+
 #[test]
 fn the_refusal_names_the_cold_post_option_only_where_it_can_help() {
     use crate::gpu::legacy_hal::chip::ChipId::*;
