@@ -10,6 +10,13 @@ use core::ptr;
 
 unsafe extern "C" {
     fn nv_rs_ri_inforom() -> bool;
+    fn nv_rs_pci_bdf(
+        pci: *mut core::ffi::c_void,
+        domain: *mut u16,
+        bus: *mut u8,
+        dev: *mut u8,
+        function: *mut u8,
+    ) -> bool;
 }
 
 /// Descriptor storage for the RI locator walk, reused under the RM API lock.
@@ -493,6 +500,131 @@ pub(super) unsafe fn run_without_node_lock(
         return Err(-19);
     }
     Ok(guard)
+}
+
+/// What the InfoROM read of a Pascal activation needs from its facts row, copied before the node
+/// lock is released.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+pub(super) struct LegacyInfoRomSeed {
+    architecture: u32,
+    implementation: u32,
+    pci_device_id: u32,
+    probe_boot0: u32,
+    is_p100: bool,
+    function: u8,
+}
+
+/// First InfoROM step of a pre-GSP activation, under the node lock: takes the seed for
+/// [`read_legacy_inforom`] and reads the Tesla P40 clock tables. `None` for a Maxwell GPU, and when
+/// `pci` does not give the PCI function of `gpu_id`.
+///
+/// # Safety
+/// The caller holds the RM API lock and the RMAPI node lock, `facts` is the live row of `gpu_id`
+/// and `pci` is its live PCI device.
+#[cfg(not(nv_rs_edu_guest))]
+pub(super) unsafe fn seed_legacy_inforom(
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    gpu_id: u32,
+    pci: *mut core::ffi::c_void,
+    try_rd: impl FnMut(u64) -> Option<u32>,
+) -> Option<LegacyInfoRomSeed> {
+    let [arch, _, _] = facts.arch();
+    let [architecture, implementation, _] = facts.arch();
+    let pci_device_id = facts.pci_device_id;
+    let probe_boot0 = facts.boot0;
+    let is_p100 = facts.is_gp100() && pci_device_id >> 16 == 0x15f8;
+    let function = gp100_inforom_seed_function(arch, gpu_id, || {
+        let mut domain = 0u16;
+        let mut bus = 0u8;
+        let mut dev = 0u8;
+        let mut function = 0u8;
+        // SAFETY: `pci` is live for the caller and the outputs are locals of this closure.
+        unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut function) }.then_some((
+            (u32::from(domain) << 16) | (u32::from(bus) << 8) | u32::from(dev),
+            function,
+        ))
+    });
+    // The P40 clock tables share this registration's InfoROM slot: both are claimed
+    // under the same (gpu id, PCI function) owner. A failed read claims no slot.
+    // SAFETY: the caller holds both locks and `facts` is the live row of `gpu_id`.
+    unsafe { activate_tesla_clocks(facts, gpu_id, function, try_rd) };
+    function.map(|function| LegacyInfoRomSeed {
+        architecture,
+        implementation,
+        pci_device_id,
+        probe_boot0,
+        is_p100,
+        function,
+    })
+}
+
+/// Second InfoROM step of a pre-GSP activation: releases the node lock, reads and publishes the
+/// InfoROM of a seeded GPU, and takes the lock again. The result is that of
+/// [`run_without_node_lock`], also without a seed.
+///
+/// The private read is long and must not hold the node lock: it runs under the RM
+/// API lock only, and `activate_gp100_inforom` takes the node lock itself around the
+/// cached-slot lookup and the publication. Holding the guard here would take it twice.
+///
+/// # Safety
+/// As for [`run_without_node_lock`]; the caller also holds the RM API lock, and `pci` is the live
+/// PCI device of `gpu_id`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(super) unsafe fn read_legacy_inforom(
+    node_guard: RmapiNodeLockGuard,
+    node: *mut Node,
+    gpu_id: u32,
+    pci: *mut core::ffi::c_void,
+    seed: Option<LegacyInfoRomSeed>,
+    try_rd: impl Fn(u64) -> Option<u32> + Copy,
+) -> Result<RmapiNodeLockGuard, i32> {
+    // SAFETY: the caller passes the held guard and the live node, and keeps no reference into it.
+    // It holds the RM API lock during the read, so `node` and `pci` stay live until the worker join.
+    unsafe {
+        run_without_node_lock(node_guard, node, gpu_id, || {
+            let Some(LegacyInfoRomSeed {
+                architecture,
+                implementation,
+                pci_device_id,
+                probe_boot0,
+                is_p100,
+                function,
+            }) = seed
+            else {
+                return;
+            };
+            // Only the private InfoROM read is outside the node lock. The production slot
+            // helper rechecks the facts row and PCI function before publishing its copy.
+            activate_gp100_inforom(
+                node,
+                gpu_id,
+                function,
+                is_p100,
+                || {
+                    use nv_rs_core::gpu::registers::RegisterIo;
+                    let mut regs = PciPromRegs { pci };
+                    matches!(regs.read32(nv_rs_core::gpu::inforom_locate::PMC_BOOT_0), Ok(now)
+                        if !nv_rs_core::gpu::inforom_locate::gpu_lost(now, probe_boot0))
+                },
+                |ir| {
+                    // The scan finds the area that the board's `RI` record locates (#1454); the `RI`
+                    // path has no run on this board, so the established P100 scan stays.
+                    nv_rs_core::gpu::gp100_inforom::read_into(try_rd, ir)
+                },
+                |ir| {
+                    mount_ri_block_fs(
+                        architecture,
+                        implementation,
+                        pci_device_id,
+                        probe_boot0,
+                        pci,
+                        ir,
+                    )
+                },
+            );
+        })
+    }
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]

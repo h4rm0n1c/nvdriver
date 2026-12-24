@@ -65,7 +65,8 @@ two activation paths that call them are in `src/nvidia/kernel/rmapi_node.rs`.
 `activate_legacy_runtime` in `src/nvidia/kernel/rmapi_node.rs` is called by the legacy worker
 in `adapter_start.rs`. The worker holds `nv_rs_rm_api_lock`. It also holds the RMAPI node lock
 for the facts, the PROM and ACPI reads, and the PBL step (#2388). Only the private InfoROM read
-runs without the node lock: the worker releases the lock before it and takes it again after it.
+runs without the node lock: the worker releases the lock before it and takes it again after it
+(`read_legacy_inforom`, with the values that `seed_legacy_inforom` copied under the lock).
 PCI removal can delete the facts row in that interval. `run_without_node_lock` therefore compares
 the registration generation (`GpuTable::instance_gen`) before and after it. If the row is gone, or
 is another registration with the same GPU ID, the worker ends the activation with `-ENODEV`. It
