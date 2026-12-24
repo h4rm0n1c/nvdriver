@@ -101,10 +101,15 @@ activation keeps both records. A clock read that fails publishes no reference an
 slot it just claimed unless the slot already holds this card's InfoROM; removal releases both
 records after the worker is joined.
 
+GV100 (#2513) uses the same slot table and owner pair, but not the reuse rule. Its activation
+(`refresh_flash_inforom`) holds the node lock, drops the published reference, reads the flash again
+and publishes the new record. If there is no file system, or a read fails, it releases the slot.
+GPU removal releases the slot in the same way as for Pascal.
+
 ## Reach and validation limits
 
 The Rust branch is the shared `arch == 0x130` path, covering GP10x and the existing P100
-magic scan. It does not widen support to GV100, Maxwell, NVGI nonzero-base images or another
+magic scan. It does not add the `RI` mount to GV100, Maxwell, NVGI nonzero-base images or another
 family. Host tests exercise the slot decision with injected readers, including a synthetic P100
 PROM image; they do not execute `activate_legacy_runtime`, real PCI BAR reads, PROM/ACPI reads,
 the RI mount on hardware, PBL hardware access, or a concurrent kernel control reader. Thus the
