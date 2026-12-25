@@ -17,8 +17,8 @@ use crate::gpu::gv100_p0_boost::{
 };
 use crate::gpu::pmu_clk_groups::ClkTables;
 use crate::gpu::pmu_volt::{
-    required_volt_uv_for_ndiv, target_volt_uv_for_ndiv, MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV,
-    VOLT_STEP_UV,
+    rail_may_go_first, required_volt_uv_for_ndiv, target_volt_uv_for_ndiv, MAX_SAFE_VOLT_UV,
+    MIN_SAFE_VOLT_UV, VOLT_STEP_UV,
 };
 
 /// Added to the curve. Stock lowers a clock in hardware when the rail droops; a clock of this driver is fixed
@@ -139,8 +139,8 @@ pub struct CardTick {
     pub lock: GpcClockLock,
     /// The clock to run, 0 for none.
     pub ndiv: u16,
-    /// The rail is below what the card needs for the clock that runs, for example because somebody asks for that
-    /// clock only now.
+    /// The rail is not known, or below what the card needs for the clock that runs, for example because somebody
+    /// asks for that clock only now.
     pub raise: bool,
 }
 
@@ -233,7 +233,7 @@ impl CardRequest {
         CardTick {
             lock,
             ndiv,
-            raise: ndiv != 0 && applied.1.is_some_and(|uv| self.volt_uv(applied.0) > uv),
+            raise: ndiv != 0 && self.volt_uv(applied.0) > applied.1.unwrap_or(0),
         }
     }
 
@@ -282,6 +282,18 @@ impl CardRequest {
     pub fn step_uv(&self, ndiv: u16, base_uv: u32, max_uv: u32) -> Option<u32> {
         let floor = base_uv.min(max_uv).max(self.volt_uv(ndiv));
         required_volt_uv_for_ndiv(ndiv, floor, max_uv)
+    }
+
+    /// Whether a retune to `ndiv` sets the rail before the clock. `applied` is the clock and the rail that are set,
+    /// `running` the clock that runs, which the thermal guard can hold lower.
+    pub fn retune_sets_rail(
+        &self,
+        ndiv: u16,
+        applied: (u16, Option<u32>),
+        running: Option<u16>,
+    ) -> bool {
+        rail_may_go_first(applied.1, ndiv, running.unwrap_or(applied.0))
+            && (ndiv > applied.0 || self.volt_uv(ndiv) > applied.1.unwrap_or(0))
     }
 
     /// Whether the rail may go down to `drop_uv` while `ndiv` runs.

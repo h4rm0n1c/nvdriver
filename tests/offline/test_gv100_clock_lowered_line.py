@@ -53,13 +53,22 @@ class CardRailWiring(unittest.TestCase):
             "tick, one read": "card.update(parameter, base, range, vmax, applied)",
             "same clock": "if raise && volt_raised && p0_state.pmu_volt_loaded { // The next retune raises the rail, also "
                           "for the same clock. p0_state.boost_dirty = true; }",
-            "retune": "&& (ndiv > tick_aux.applied_gpc_ndiv || card_volt_uv(parts_ptr, ndiv) > "
-                      "tick_aux.live_volt_uv.unwrap_or(0))",
+            "same clock, pace of the PMU requests": "tick.raise &= applied.1.is_some() || pacing.due(",
+            "retune": "card.retune_sets_rail( ndiv, (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv), "
+                      "p0_state.restore.map(|st| st.cur_gpc_ndiv), ) }) { let ok = runtime_pmu_volt_ensure_for_ndiv(",
+            "wake that had no answer": "if pmu_volt::rail_may_go_first( tick_aux.live_volt_uv, full_ndiv, "
+                                       "running, ) && runtime_pmu_volt_ensure_for_ndiv(",
+            "idle above 555 MHz, clock first": ".is_none_or(|cur_v| p0_idle_v.max(card_uv) > cur_v) && "
+                                               "pmu_volt::rail_may_go_first( tick_aux.live_volt_uv, capped_ndiv, "
+                                               "idle_state_copy.map_or(0, |st| st.cur_gpc_ndiv), ) { idle_volt_up_ok =",
+            "wake, clock first": "&& pmu_volt::rail_may_go_first( tick_aux.live_volt_uv, wake_ndiv, "
+                                 "idle_state_copy.map_or(0, |st| st.cur_gpc_ndiv), ) { wake_volt_ok =",
             "retune, PMU that takes no voltage": "if p0_state.pmu_volt_loaded { 0 } else { card_volt_uv(parts_ptr, "
                                                  "immediate_req_gpc) },",
             "raise": "let floor = base_floor.max(card_volt_uv(parts_ptr, target_ndiv));",
             "wake": "wake_ndiv, card_volt_uv(parts_ptr, wake_ndiv), )",
-            "idle above 555 MHz": ".max(card_volt_uv(parts_ptr, capped_ndiv)) .min(vbios_vmax);",
+            "idle above 555 MHz": "let card_uv = card_volt_uv(parts_ptr, capped_ndiv);",
+            "idle above 555 MHz, floor": ".max(card_uv) .min(vbios_vmax);",
             "thermal guard": "card.thermal_ndiv(eff_max, st.cur_gpc_ndiv, tick_aux.live_volt_uv)",
             "power limit, up": "eff_pl_gpc, card_volt_uv(parts_ptr, eff_pl_gpc), )",
             "power limit, down": "card.step_uv(eff_pl_gpc, base_uv, vbios_vmax)",

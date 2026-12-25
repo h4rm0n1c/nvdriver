@@ -2316,6 +2316,10 @@ a new entry starts at SD-26.
   (`v100_pmu_volt=0`, a failed load, a halt), the driver can't set this rail; clocks are then limited by the boot
   rail as before, also for a request. Only the GPC clock is looked at. XBAR, SYS and NVD can need a higher rail; the
   driver does not check that.
+- **A voltage command without an answer:** the rail is then not known. A lower clock is set first, and only then the
+  rail (`rail_may_go_first`). A clock above 1290 MHz goes down to 1290 MHz or less in one of the next 1 Hz ticks. For
+  a clock that somebody asked for, the driver asks the PMU again after 1, 2, 4, 8, 16 and then every 32 seconds, and
+  sets the rail when it answers. Until then a clock up to 1290 MHz can run with a rail below the curve.
 - **The fuse:** a value that can't be read, a blank one or another fuse version (VFIELD 8) gives the default of the
   VBIOS, the slowest die. Whether stock compares the version for equality is not known. Tables of another shape give
   no curve, and an explicit clock then has the voltage of `target_volt_uv_for_ndiv` as before.
@@ -2326,7 +2330,9 @@ a new entry starts at SD-26.
   droop is needed.
 - **Suspect it when:** a V100 with an explicit clock uses more power than before or reaches less than was asked for.
   The PMU power log has the speed fuse with what the curve asks for at 1290 and 1530 MHz (stage 24). A line
-  `GV100 GPC clock lowered` has the clock or the range asked for, the clock used and the limit. The parameter files
+  `GV100 GPC clock lowered` has the clock or the range asked for, the clock used and the limit. With a fixed
+  `v100_p0_volt_uv` below what a start parameter needs, the line `GV100 P0 GPC NDIV request capped` can name 1290 MHz,
+  and the clock then goes up to what that voltage allows. The parameter files
   give back what was written; `nvidia-smi --query-gpu=clocks.gr` and hwmon `gpc_clock_mhz` show the clock that is set.
 - **Code:** `src/nvidia/src/gpu/gv100_card_rail.rs`, `src/nvidia/kernel/pmu_bringup.rs` (`card_rail_tick`), comments
   `stock divergence SD-176`.
