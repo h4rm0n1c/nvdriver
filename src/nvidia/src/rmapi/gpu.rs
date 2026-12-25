@@ -5801,7 +5801,7 @@ fn gv100_tpcs(fs: &GrFloorsweeping) -> impl Iterator<Item = (usize, u32)> + '_ {
 }
 
 /// 0x2080121b on GV100: the SM ids as `program_cwd_floorsweep` writes them to the TPCs, two SMs per
-/// TPC. `localTpcId` is the TPC's register index, `0..n-1` in its GPC. Stock divergence SD-149: stock
+/// TPC. `localTpcId` is the TPC's register index, `0..n-1` in its GPC. Stock divergence SD-178: stock
 /// numbers the SMs in another order, and gives a `virtualTpcId`, which is 0 here.
 #[inline(never)]
 pub fn gr_global_sm_order_gv100(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
@@ -5895,7 +5895,7 @@ pub fn gr_global_sm_order_pascal(
 /// the first two words of each entry of 0x2080121b. The reply has 240 pairs of words (512 from R615), then
 /// the SM count and the route. Stock leaves the pairs after the last SM, and answers INVALID_STATE while the
 /// order is not known. So does this, also for GM20x and for a Pascal without PES masks, where 0x2080121b still
-/// answers a round-robin order. GV100 has this driver's own order (stock divergence SD-149).
+/// answers a round-robin order. GV100 has this driver's own order (stock divergence SD-178).
 #[inline(never)]
 pub fn gr_sm_to_gpc_tpc(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     let pairs = match params.len() {

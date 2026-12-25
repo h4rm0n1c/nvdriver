@@ -2302,7 +2302,7 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/gv100_clock_steps.rs`, `CMD_PERF_E0_E0A6` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.
 
-### SD-149: the SMs of a GV100 are not numbered in stock's order
+### SD-178: the SMs of a GV100 are not numbered in stock's order
 
 - **Stock:** 580.178.04 `_nv033220rm` takes for each SM id the TPC that keeps the load between the GPCs and the PES
   units even. On a Tesla V100 with 40 TPCs it writes `0x40201000` to `0x405b60` and `0x12` to `0x504e08`
@@ -2317,7 +2317,7 @@ a new entry starts at SD-26.
   than the GPU is slower than with stock.
 - **Code:** `src/nvidia/src/gpu/gr_golden.rs` (`cwd_sm_order`, `program_cwd_floorsweep`),
   `src/nvidia/src/rmapi/gpu.rs` (`gr_global_sm_order_gv100`,
-  `gr_sm_to_gpc_tpc`), comments `stock divergence SD-149`.
+  `gr_sm_to_gpc_tpc`), comments `stock divergence SD-178`.
 - **Status:** open. The effect on speed was not measured.
 
 ### SD-151: the PMU table walk checks only the rows of the application it looks for

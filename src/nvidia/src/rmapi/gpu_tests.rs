@@ -31502,7 +31502,7 @@ fn gv100_global_sm_order_is_the_one_in_the_registers() {
 
 /// 0x2080120f: GPC and TPC of each SM. GM107: replies of 580.178.04 run offline. GTX 1080 Ti: the order
 /// of the tables that stock programmed on the card. Tesla P100: the first two words of each entry of
-/// stock's 0x2080121b on the card. GV100: the order in which this driver numbers the SMs (SD-149),
+/// stock's 0x2080121b on the card. GV100: the order in which this driver numbers the SMs (SD-178),
 /// which `gv100_global_sm_order_is_the_one_in_the_registers` checks.
 #[test]
 fn sm_to_gpc_tpc_mapping_is_the_sm_order() {
