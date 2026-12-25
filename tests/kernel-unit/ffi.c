@@ -231,7 +231,29 @@ u64 fixture_ga10x_error_code(void)
 bool nv_rs_ga10x_gsp_enabled(void) { return true; }
 bool nv_rs_ga10x_events_enabled(void) { return false; }
 bool nv_rs_uvm_kchan_enabled(void) { return false; }
+static pthread_mutex_t uvm_kchan_lock = PTHREAD_MUTEX_INITIALIZER;
+void nv_rs_uvm_kchan_lock(void)
+{
+    if (pthread_mutex_lock(&uvm_kchan_lock))
+        abort();
+}
+void nv_rs_uvm_kchan_unlock(void)
+{
+    if (pthread_mutex_unlock(&uvm_kchan_lock))
+        abort();
+}
 u32 nv_rs_uvm_r620_faults_param(void) { return 0; }
+static pthread_mutex_t uvm_r620_fault_lock = PTHREAD_MUTEX_INITIALIZER;
+void nv_rs_uvm_r620_fault_lock(void)
+{
+    if (pthread_mutex_lock(&uvm_r620_fault_lock))
+        abort();
+}
+void nv_rs_uvm_r620_fault_unlock(void)
+{
+    if (pthread_mutex_unlock(&uvm_r620_fault_lock))
+        abort();
+}
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 /* Copies a recorded line out and forgets it. */
@@ -339,6 +361,7 @@ u32 nv_rs_rmapi_os_kernel_write(u32, u64 token, u64 offset, const uint8_t *bytes
 static _Thread_local u32 test_pci_gpu_id = UINT32_MAX;
 void nv_rs_test_pci_gpu_id_set(u32 gpu_id) { test_pci_gpu_id = gpu_id; }
 u32 nv_rs_pci_gpu_id(void *) { return test_pci_gpu_id; }
+void nv_rs_rmapi_revoke_runtime_userd(u32, bool) {}
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
@@ -366,6 +389,7 @@ static _Thread_local struct {
     u32 last_bytes;
     void *last_pci;
     u32 fail_once; /* the next read at this offset fails; 0: none */
+    u32 fail_call; /* the read with this number fails, the first is 1; 0: none */
 } test_rom_acpi = {
     .status = 0x56, /* NV_ERR_NOT_SUPPORTED */
 };
@@ -382,11 +406,17 @@ void nv_rs_test_rom_acpi_set(int rc, u32 status, uint8_t fill)
     test_rom_acpi.last_bytes = 0;
     test_rom_acpi.last_pci = NULL;
     test_rom_acpi.fail_once = 0;
+    test_rom_acpi.fail_call = 0;
 }
 
 void nv_rs_test_rom_acpi_fail_once(u32 offset)
 {
     test_rom_acpi.fail_once = offset;
+}
+
+void nv_rs_test_rom_acpi_fail_call(u32 call)
+{
+    test_rom_acpi.fail_call = call;
 }
 
 void nv_rs_test_rom_acpi_set_image(const uint8_t *image, size_t image_len)
@@ -435,6 +465,10 @@ int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *destination, u32
         return test_rom_acpi.rc;
     if (offset && offset == test_rom_acpi.fail_once) {
         test_rom_acpi.fail_once = 0;
+        *nv_status = 0xffff; /* NV_ERR_GENERIC */
+        return 0;
+    }
+    if (test_rom_acpi.calls == test_rom_acpi.fail_call) {
         *nv_status = 0xffff; /* NV_ERR_GENERIC */
         return 0;
     }
@@ -914,7 +948,21 @@ int nv_rs_pci_bar1_wc_read_block(void *pci, u64 rel_off, u64 *vals, u32 count)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_words, void *, u64, const u32 *, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_read64, void *, u64, u64 *)
+/* The BAR1 window read (`drain_bar1_wc`): reads zero, or fails with the code `fixture_bar1_read_fails` set. */
+static int bar1_read_rc;
+void fixture_bar1_read_fails(int rc)
+{
+    bar1_read_rc = rc;
+}
+int nv_rs_pci_bar1_wc_read64(void *pci, u64 offset, u64 *value)
+{
+    (void)pci;
+    (void)offset;
+    if (bar1_read_rc)
+        return bar1_read_rc;
+    *value = 0;
+    return 0;
+}
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64_batch, void *, u64, const u64 *, u32)
@@ -927,6 +975,16 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 64u
 static bool gsp_regs_on;
+/* A PCI handle of the DMA fixture that reaches these registers too; access through any other one aborts. */
+static void *gsp_regs_pci;
+/* One failing register read (`fixture_gsp_read_fails_once`): the next read of that offset returns the code. */
+static u64 gsp_read_fail_offset;
+static int gsp_read_fail_rc;
+void fixture_gsp_read_fails_once(u64 offset, int rc)
+{
+    gsp_read_fail_offset = offset;
+    gsp_read_fail_rc = rc;
+}
 static bool tlb_inv_stuck;
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
@@ -936,7 +994,14 @@ void fixture_gsp_regs(bool on)
     gsp_regs_on = on;
     tlb_inv_stuck = false;
     gsp_reg_count = 0;
+    gsp_regs_pci = NULL;
 }
+void fixture_gsp_regs_of(void *pci) { gsp_regs_pci = pci; }
+static bool gsp_regs_refuse(void *pci) { return pci && pci != gsp_regs_pci; }
+struct nv_rs_pci;
+bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
+/* As nv_rs_pci_irq_access of the adapter, which reaches no register of a removed GPU. */
+static bool gsp_regs_removed(void *pci) { return pci && nv_rs_pci_is_removed(pci); }
 void fixture_tlb_invalidate_stuck(bool stuck)
 {
     tlb_inv_stuck = stuck;
@@ -946,6 +1011,15 @@ void fixture_tlb_invalidate_stuck(bool stuck)
                 gsp_reg_values[i] &= ~(1u << 31);
         }
     }
+}
+/* Whether the register at `offset` was read or written since the window was last switched on. */
+bool fixture_gsp_reg_touched(u64 offset);
+bool fixture_gsp_reg_touched(u64 offset)
+{
+    for (unsigned i = 0; i < gsp_reg_count; i++)
+        if (gsp_reg_offsets[i] == offset)
+            return true;
+    return false;
 }
 static u32 *gsp_reg(u64 offset)
 {
@@ -971,9 +1045,16 @@ int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
-    if (pci || !gsp_regs_on) {
+    if (gsp_regs_refuse(pci) || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
+    }
+    if (gsp_regs_removed(pci))
+        return -ENODEV;
+    if (gsp_read_fail_rc && offset == gsp_read_fail_offset) {
+        int rc = gsp_read_fail_rc;
+        gsp_read_fail_rc = 0;
+        return rc;
     }
     *value = *gsp_reg(offset);
     return 0;
@@ -989,8 +1070,10 @@ void nv_rs_pci_mmu_invalidate_unlock(void *pci)
 }
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
-    if (pci)
+    if (gsp_regs_refuse(pci))
         abort();
+    if (gsp_regs_removed(pci))
+        return -ENODEV;
     if (gsp_regs_on) {
         if (offset == 0x00070000u)
             value = 0;
@@ -1086,6 +1169,26 @@ bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_res
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
 /* managed mmap: identity DMA; chunk allocation with an injectable failure after half of one chunk */
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu) { (void)gpu_id; return (uintptr_t)cpu; }
+static _Thread_local u32 test_uvm_cached_dma_prefix_cap;
+void nv_rs_test_uvm_cached_dma_prefix_cap(u32 cap) { test_uvm_cached_dma_prefix_cap = cap; }
+int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count)
+{
+    if (!cpu_pages || !count || count > 32 || !first_dma)
+        return -1;
+    u32 limit = (test_uvm_cached_dma_prefix_cap && test_uvm_cached_dma_prefix_cap < count)
+                    ? test_uvm_cached_dma_prefix_cap
+                    : count;
+    for (u32 i = 0; i < limit; i++) {
+        if (!cpu_pages[i])
+            return -1;
+        u64 off = (u64)i * 4096ULL;
+        if (first_dma > (~(u64)0) - off)
+            return -1;
+        if (nv_rs_uvm_cpu_to_dma(gpu_id, cpu_pages[i]) != first_dma + off)
+            return -1;
+    }
+    return (int)limit;
+}
 static u32 test_uvm_inserted_pages;
 static int test_uvm_insert_page_rc;
 static u64 test_uvm_eager_budget = 16ULL * 1024 * 1024;
