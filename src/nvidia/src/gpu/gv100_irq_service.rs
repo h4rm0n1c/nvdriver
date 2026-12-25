@@ -317,8 +317,9 @@ impl PgraphExceptionSummary {
 
     /// Decodes the 4 KiB-aligned faulting channel instance-block address from
     /// `NV_PGRAPH_PRI_FECS_CURRENT_CTX` (`bit 31 = VALID`, `bits 27:0 = inst_ptr >> 12`).
+    /// A PRI fault word has bit 31 set, but names no context.
     pub const fn faulting_inst_ptr(self) -> Option<u64> {
-        if self.current_ctx == u32::MAX || (self.current_ctx & 0x8000_0000) == 0 {
+        if is_pri_fault_word(self.current_ctx) || (self.current_ctx & 0x8000_0000) == 0 {
             return None;
         }
         let ptr = self.current_ctx & 0x0fff_ffff;
@@ -476,9 +477,7 @@ fn clear_pgraph_exceptions_impl(
     // The context whose SM errors are kept for its debugger. On Maxwell and GP100 the loop below
     // reads the offsets of a GV100, which are wrong there.
     let sm_owner = if gp10x || boot.boot0_arch == 0x140 {
-        out.faulting_inst_ptr()
-            .filter(|_| !crate::gpu::bar0_poll::is_pri_fault_word(out.current_ctx))
-            .map(|instance| (instance, stamp))
+        out.faulting_inst_ptr().map(|instance| (instance, stamp))
     } else {
         None
     };
@@ -486,6 +485,9 @@ fn clear_pgraph_exceptions_impl(
     // The GPCs with a PES error, and the TPCs of each GPC with a PE error.
     let mut pes = 0u32;
     let mut pe = [0u32; 6];
+    // A GPC whose exception word can't be read. The capture then fails, but only after the scan and
+    // only without a fatal error: an SM error of this or another GPC can still be readable.
+    let mut lost = None;
     if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
         let gpc_mask = read_required_snapshot_reg(io, PGRAPH_EXCEPTION1, strict_capture)?;
         if gpc_mask != 0 {
@@ -493,9 +495,12 @@ fn clear_pgraph_exceptions_impl(
             while rem != 0 {
                 let gpc = rem.trailing_zeros();
                 rem &= !(1u32 << gpc);
-                let strict_gpc = strict_capture && out.fatal_xid_code().is_none();
                 let gpc_reg = 0x0050_0000 + gpc * 0x8000 + GPC_EXCEPTION;
-                let gpc_ex = read_required_snapshot_reg(io, gpc_reg, strict_gpc)?;
+                let gpc_read = io.read32(gpc_reg);
+                let gpc_ex = gpc_read.unwrap_or(u32::MAX);
+                if gpc_ex == u32::MAX && strict_capture && lost.is_none() {
+                    lost = Some(gpc_read.err().unwrap_or(NvStatus(0x0000_0065)));
+                }
                 // Stock looks at the units of the GPC before its TPCs.
                 if !is_pri_fault_word(gpc_ex) && (gpc_ex & GPC_EX_UNITS) != 0 {
                     out.unit_error = true;
@@ -521,7 +526,8 @@ fn clear_pgraph_exceptions_impl(
                     // SM global ESR) has already been captured, scanning later TPCs is
                     // purely optional refinement and must never turn a usable fatal
                     // snapshot into CaptureFailed.
-                    let strict_tpc = strict_capture && out.fatal_xid_code().is_none();
+                    let strict_tpc =
+                        strict_capture && lost.is_none() && out.fatal_xid_code().is_none();
                     let tpc_ex = read_required_snapshot_reg(io, base + 0x508, strict_tpc)?;
                     let tpc_ex = if is_pri_fault_word(tpc_ex) { 0 } else { tpc_ex };
                     let unit = (tpc_ex & TPC_EX_UNITS) != 0;
@@ -544,10 +550,12 @@ fn clear_pgraph_exceptions_impl(
                         );
                     }
                     if sm && gp10x {
+                        // A PE or MPC error of this TPC is fatal evidence too.
+                        let strict_warp = strict_tpc && out.fatal_xid_code().is_none();
                         let warp = read_required_snapshot_reg(
                             io,
                             base + GP10X_SM_HWW_WARP_ESR,
-                            strict_tpc,
+                            strict_warp,
                         )?;
                         let global = read_optional_snapshot_reg(io, base + GP10X_SM_HWW_GLOBAL_ESR);
                         // After an MMU fault the SM can answer with a PRI error (`0xbadf1300`).
@@ -622,7 +630,7 @@ fn clear_pgraph_exceptions_impl(
                         }
                         // Re-evaluate after uncorrectable SM ECC capture so same-TPC warp
                         // reads also stay tolerant once fatal Xid 48 evidence is present.
-                        let strict_warp = strict_capture && out.fatal_xid_code().is_none();
+                        let strict_warp = strict_tpc && out.fatal_xid_code().is_none();
                         let sm0_warp = read_required_snapshot_reg(io, base + 0x730, strict_warp)?;
                         let sm1_warp = read_required_snapshot_reg(io, base + 0x7b0, strict_warp)?;
                         let w0 = sm0_warp & 0x0000_ffff;
@@ -663,6 +671,12 @@ fn clear_pgraph_exceptions_impl(
                 }
             }
         }
+    }
+
+    if let Some(status) = lost
+        && out.fatal_xid_code().is_none()
+    {
+        return Err(PgraphClearPhaseError::CaptureFailed(status));
     }
 
     // Non-GPC PGRAPH HWW ESRs (`_nv032271rm` + `_nv032267rm`, bit 30 = RESET).
@@ -2123,6 +2137,39 @@ mod tests {
                 Err(PgraphClearPhaseError::CaptureFailed(_))
             ));
             assert_eq!(gpu.get(0x0041_9c30), 0);
+
+            // It fails no capture that has a fatal error: one of an SM of that GPC, or an earlier
+            // one, next to which the TPCs of the GPC are still read.
+            let gp10x = boot0 == 0x1370_00a1;
+            let sm_error = if gp10x {
+                (TPC3 + GP10X_SM_HWW_WARP_ESR, 0xe)
+            } else {
+                (TPC3 + 0x730, 0xe)
+            };
+            // The lost word can be the one of another GPC, and a TPC before it can be lost too.
+            let lost: [&[(u32, u32)]; 4] = [
+                &[(GPC2 + 0x2c90, u32::MAX)],
+                &[
+                    (GPC2 + 0x2c90, u32::MAX),
+                    (PGRAPH_EXCEPTION, PGRAPH_EX_GPC | PGRAPH_EX_FE),
+                ],
+                &[(GPC2 + 0x2c90, u32::MAX), (GPC2 + 0x4508, u32::MAX)],
+                &[(GPC2 - 0x8000 + 0x2c90, u32::MAX), (PGRAPH_EXCEPTION1, 6)],
+            ];
+            for lost in lost {
+                let regs = [lost, &[(TPC3 + 0x508, 2), sm_error]].concat();
+                let (result, summary, _) = sweep(&regs, false);
+                assert_eq!((result, summary.warp_esr), (Ok(()), 0xe), "{lost:x?}");
+            }
+            // Nor does an SM that can't be read, next to a PE error of the same TPC.
+            let regs = [(TPC3 + 0x508, 6), (sm_error.0, u32::MAX)];
+            assert_eq!(xid(&regs).0, Some(GR_EXCEPTION));
+
+            // A fault word in place of the context names no channel.
+            let regs = [(GPC2 + 0x2c90, 1), (FECS_CURRENT_CTX, 0xbadf_5040)];
+            let (_, summary, _) = sweep(&regs, false);
+            assert_eq!(summary.fatal_xid_code(), Some(GR_EXCEPTION));
+            assert_eq!(summary.faulting_inst_ptr(), None);
 
             // Only the ESRs of the PES and PE that raised the error are reset, and an absent PPC
             // gets no write.

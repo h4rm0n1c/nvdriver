@@ -1171,7 +1171,9 @@ a new entry starts at SD-26.
 - **Stock:** 580.178.04 stops the channel with Xid 13 for bit 0 (TEX, `_nv032540rm`) and bit 3 (`_nv032522rm`) of
   `TPC+0x508` on Maxwell and Pascal. It sets bit 30 of `TPC+0x224` or `TPC+0x48c`. GV100 has a stub for both.
 - **nvdriver:** both bits only name the TPC in the exception log. The channel goes on and neither register is reset,
-  although the start-up code of Pascal enables the TEX one. PE, MPC and the SM of the TPC are handled.
+  although the start-up code of Pascal enables the TEX one. PE and MPC are handled on all these chips, the SM on GP102 to
+  GP108 and GV100. On Maxwell and GP100 the SM is still read with the register offsets of GV100, which are wrong there:
+  its Xid can be wrong.
 - **Why:** not built yet.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** a Pascal program waits for ever and the exception detail names a TPC without a warp ESR, or
