@@ -10752,10 +10752,10 @@ pub(crate) unsafe fn query_gpu_hw_facts(
         let facts = node.gpus.facts_mut(gpu_id)?;
         let boot0 = facts.boot0;
         #[cfg(not(nv_rs_edu_guest))]
-        let opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse)
+        let opt_display_fuse = u32::from(facts.display_ruled_out())
             | crate::ga10x::get(gpu_id).map_or(0, |g| u32::from(g.display_fused_off()));
         #[cfg(nv_rs_edu_guest)]
-        let opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse);
+        let opt_display_fuse = u32::from(facts.display_ruled_out());
         let (bar0, bar0_size, bar1, bar1_size) = match facts.bars {
             Some(b) => (b.bar0, b.bar0_size, b.bar1, b.bar1_size),
             None => (0, 0, 0, 0),

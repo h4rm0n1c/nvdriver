@@ -3209,6 +3209,9 @@ mod failed_attach_reads {
             words[word] = bad;
             node.gpu_attach_registers(0, &words).unwrap();
             assert_eq!(facts(&node).gr_fs, None, "word {word} = {bad:#x}");
+            // The GPC mask needs only its own two words.
+            let gpcs = (word != GPCS && word != GPC_FUSE).then_some(0x3f);
+            assert_eq!(facts(&node).gpc_mask, gpcs, "word {word} = {bad:#x}");
             let refused = [status::NOT_SUPPORTED.0; 4];
             assert_eq!(ask(&mut node, &call, object), refused);
             // The next open reads again, and a good read answers.
@@ -3231,6 +3234,7 @@ mod failed_attach_reads {
             let read = facts(&node);
             let display = super::super::providers::class_db::ENGINE_KERNEL_DISPLAY;
             assert!(read.class_stage().unwrap().removed(display), "{bad:#x}");
+            assert!(read.display_ruled_out(), "{bad:#x}");
             assert!(node.gpu_needs_attach_registers(0));
         }
     }
@@ -33708,7 +33712,7 @@ fn tesla_clocks_need_the_gpc_mask() {
         ] {
             let mut sub = tesla_subdevice(ids.0, ids.1, &rom);
             // As at the first open: a failed read keeps what an earlier good read gave.
-            (sub.facts().gr_fs, sub.facts().gpc_mask_read) = (None, false);
+            sub.facts().gpc_mask = None;
             tesla_attach(&mut sub, count, disabled);
             assert!(sub.facts().vbios_tesla_clocks.unwrap().read);
             assert_eq!(
@@ -33719,8 +33723,14 @@ fn tesla_clocks_need_the_gpc_mask() {
             );
         }
         let mut sub = tesla_subdevice(ids.0, ids.1, &rom);
-        sub.facts().gr_fs = None;
+        sub.facts().gpc_mask = None;
         assert_eq!(tesla_clock_replies(&mut sub), without, "{:#x}", ids.1);
+        // The TPC words have no part in it: without them the replies are those of a good read.
+        let mut sub = tesla_subdevice(ids.0, ids.1, &rom);
+        let with = tesla_clock_replies(&mut sub);
+        assert_ne!(with, without);
+        sub.facts().gr_fs = None;
+        assert_eq!(tesla_clock_replies(&mut sub), with, "{:#x}", ids.1);
         // A disabled GPC that was read shows in the reply.
         let mut sub = tesla_subdevice(ids.0, ids.1, &rom);
         tesla_attach(&mut sub, gpcs, 2);

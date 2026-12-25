@@ -7070,7 +7070,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut fs_words = [0u32; 9];
         fs_words.copy_from_slice(&values[13..22]);
         facts.gr_fs = crate::rmapi::gpu::GrFloorsweeping::from_read(&fs_words).or(facts.gr_fs);
-        facts.gpc_mask_read |= !failed(fs_words[0]) && !failed(fs_words[2]);
+        let gpc_mask = crate::rmapi::gpu::GrFloorsweeping::read_gpc_mask(fs_words[0], fs_words[2]);
+        facts.gpc_mask = gpc_mask.or(facts.gpc_mask);
         if !failed(values[22]) {
             facts.ecc_enabled = values[22] & 1 != 0;
         }
