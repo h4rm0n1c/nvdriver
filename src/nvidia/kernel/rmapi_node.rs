@@ -5759,6 +5759,11 @@ unsafe fn read_vbios_facts(
         } else {
             None
         };
+        facts.vbios_nvenc_flags = if facts.is_gv100() {
+            nv_rs_core::rmapi::nvml_ctrl::read_prom_nvenc_flags(try_rd)
+        } else {
+            None
+        };
         facts.vbios_max_clocks = acpi_max_clocks.or_else(|| {
             nv_rs_core::rmapi::nvml_ctrl::read_prom_max_clocks([arch, implementation], try_rd)
         });
@@ -16511,6 +16516,31 @@ fn read_vbios_facts_imports_chip_sku_from_acpi_rom_fallback() {
         facts.vbios_chip_sku, *b"1E3\0",
         "a chip SKU readable only from the ACPI `_ROM` image must be imported"
     );
+}
+
+/// The VBIOS part of a GV100's `MSENC_GET_CAPS_V2` comes from BIT 'B' in the PROM window.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_takes_the_nvenc_flags_of_gv100() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    let mut prom = [0u8; 0x1000];
+    prom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x01");
+    prom_token(&mut prom, 0x10c, b'B', 2, 0x25, 0x200);
+    prom[0x10b] = prom[0x100..0x10b].iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte));
+    put_u32(&mut prom, 0x20c, 0x4112);
+    let try_rd = |addr: u64| {
+        let at = addr.checked_sub(0x30_0000)? as usize;
+        Some(u32::from_le_bytes(prom.get(at..at + 4)?.try_into().unwrap()))
+    };
+    for (boot0, expected) in [(0x1400_00a1, Some(0x4112)), (0x1320_00a1, None)] {
+        let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, 0x1db5_10de, 0, 0xa1);
+        // SAFETY: no PCI handle is used.
+        unsafe {
+            let rd = |addr| try_rd(addr).unwrap_or(0);
+            read_vbios_facts(ptr::null_mut(), &mut facts, rd, try_rd, false, None, None);
+        }
+        assert_eq!(facts.vbios_nvenc_flags, expected, "{boot0:#x}");
+    }
 }
 
 /// The auto boost flag of `0x2080a084` comes from the ACPI `_ROM` image when that one gave the

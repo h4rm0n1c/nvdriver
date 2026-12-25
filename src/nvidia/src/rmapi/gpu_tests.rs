@@ -3070,8 +3070,8 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
             .map(|index| node.gpu_attach_register(0, index))
             .collect();
         for (index, &register) in read.iter().enumerate() {
-            // Only GV100 has the Titan fuse.
-            if index == ATTACH_REGISTERS.len() - 1 && boot != 0x1400_00a1 {
+            // Only GV100 has the Titan fuse and the NVENC words.
+            if index >= ATTACH_REGISTERS.len() - 3 && boot != 0x1400_00a1 {
                 assert_eq!(register, None);
                 continue;
             }
@@ -34464,4 +34464,107 @@ fn failed_control_params_stay_untouched_like_stock() {
     // GV100 keeps the extended batch's NOT_SUPPORTED, after clearing the reply.
     assert_eq!(word(&top, 28), status::NOT_SUPPORTED.0);
     assert!(!Node::params_copy_out(rm_control, &top));
+}
+
+/// `NV0080_CTRL_CMD_GPU_GET_VGX_CAPS` (1 byte) is bit 0 of fuse 0x21510. Expected bytes: stock
+/// 580.178.04 run offline on GV100 (`_nv030821rm`, then the control) with the register at 0 and 1.
+/// The GP102 reads the same register; GP100 device 0x15f0 is clear in stock's getter.
+#[test]
+fn vgx_caps_give_the_branding_fuse() {
+    use super::node::{ATTACH_REGISTERS, ATTACH_VGX_FUSE};
+
+    for (boot, pci, fuse, expected) in [
+        (0x1400_00a1, 0x1db5_10de, 1, 1),
+        (0x1400_00a1, 0x1db5_10de, 0, 0),
+        (0x1400_00a1, 0x1db5_10de, 0xbadf_5040, 0),
+        (0x1320_00a1, 0x1b38_10de, 1, 1),
+        (0x1300_00a1, 0x15f0_10de, 1, 0),
+    ] {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot, pci);
+        let mut values = [0u32; ATTACH_REGISTERS.len()];
+        values[ATTACH_VGX_FUSE] = fuse;
+        node.gpu_attach_registers(0, &values).unwrap();
+        let mut params = [0xeeu8];
+        assert_eq!(
+            capability_control(
+                &mut node,
+                &mut super::channel::NoEngine,
+                &call,
+                [owner, device],
+                CMD_GPU_GET_BYTE_541D,
+                &mut params,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        assert_eq!(params, [expected], "{boot:#x} {pci:#x} {fuse:#x}");
+    }
+}
+
+/// `NV0080_CTRL_CMD_MSENC_GET_CAPS_V2` (12 bytes) of a GV100. Expected bytes: stock 580.178.04
+/// run offline (`_nv037435rm` on a VBIOS with these BIT 'B' flags, `_nv046437rm`, then the control)
+/// with these values of 0x21610 and 0x22408.
+#[test]
+fn nvenc_caps_v2_of_gv100_come_from_the_fuse_the_strap_and_the_vbios() {
+    use super::node::{ATTACH_NVENC, ATTACH_REGISTERS};
+
+    let ask = |fuse: u32, strap: u32, flags: Option<u32>| {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
+        let mut values = [0u32; ATTACH_REGISTERS.len()];
+        values[ATTACH_NVENC] = fuse;
+        values[ATTACH_NVENC + 1] = strap;
+        node.gpu_attach_registers(0, &values).unwrap();
+        let prom = flags.map(|flags| {
+            let mut rom = std::vec![0u8; 0x1000];
+            rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x01");
+            rom[0x10c..0x112].copy_from_slice(&[b'B', 2, 0x25, 0, 0, 2]);
+            rom[0x20c..0x210].copy_from_slice(&flags.to_le_bytes());
+            rom
+        });
+        node.gpus.facts_mut(0xb300).unwrap().vbios_nvenc_flags = prom.and_then(|rom| {
+            crate::rmapi::nvml_ctrl::read_prom_nvenc_flags(|addr| {
+                let at = addr.checked_sub(0x30_0000)? as usize;
+                Some(u32::from_le_bytes(rom.get(at..at + 4)?.try_into().unwrap()))
+            })
+        });
+        let mut params = [0xeeu8; 12];
+        let rc = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [owner, device],
+            super::ctrl_ext5::CMD_DEV_GR1B_1B02,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(params[5..], [0xee; 7]);
+        (rc, <[u8; 5]>::try_from(&params[..5]).unwrap())
+    };
+
+    for (fuse, strap, flags, expected) in [
+        (0, 0, 0, [0, 0, 0, 0, 0]),
+        (1, 0, 0, [0, 1, 0, 0, 0]),
+        (0, 0x2000_0000, 0, [0, 0, 0, 1, 0]),
+        (0, 0x8000_0000, 0, [0, 0, 1, 0, 0]),
+        (0, 0x5000_0000, 0, [0, 0, 0, 0, 0]),
+        (1, 0xf000_0000, 0, [0, 1, 1, 1, 0]),
+        (0, 0, 0x0112, [0, 0, 0, 1, 0]),
+        (0, 0, 0x0118, [0, 0, 1, 0, 0]),
+        (0, 0, 0x4110, [0, 0, 0, 0, 1]),
+        // Flags count only with bits 8..10 and bits 4..7 both non-zero.
+        (0, 0, 0x0012, [0, 0, 0, 0, 0]),
+        (0, 0, 0x0102, [0, 0, 0, 0, 0]),
+    ] {
+        let answer = ask(fuse, strap, Some(flags));
+        assert_eq!(
+            answer,
+            (status::OK.0, expected),
+            "{fuse} {strap:#x} {flags:#x}"
+        );
+    }
+    // Refused, with nothing written, while an input is not read.
+    let refused = (status::NOT_SUPPORTED.0, [0xee; 5]);
+    assert_eq!(ask(0, 0, None), refused);
+    assert_eq!(ask(0xbadf_5040, 0, Some(0)), refused);
+    assert_eq!(ask(0, 0xbadf_5040, Some(0)), refused);
 }
