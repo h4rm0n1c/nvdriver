@@ -920,12 +920,19 @@ fn vpstate_v20_has_distinct_cuda_max(
 /// `_ROM` cache never let an unreadable optional Factory OC pointer/page discard valid
 /// baseline P0 clocks, Maxwell VPSTATE 1.0 ratings, or ECC capability reads.
 #[inline(never)]
-pub fn read_prom_vbios_factory_oc(
-    mut rd32: impl FnMut(u64) -> u32,
-) -> Option<VbiosFactoryOcOverlay> {
+pub fn read_prom_vbios_factory_oc(rd32: impl FnMut(u64) -> u32) -> Option<VbiosFactoryOcOverlay> {
+    prom_factory_oc(rd32).flatten()
+}
+
+/// [`read_prom_vbios_factory_oc`] that tells its two `None` apart. `Some(None)`: the ROM has no
+/// table, or every entry of its table is unused (flag 0 or 1, value 0; the Tesla P4, P40 and
+/// P100 images are like this). `None`: the answer is not known, for example because a table is
+/// there and this decoder cannot use it.
+#[inline(never)]
+fn prom_factory_oc(mut rd32: impl FnMut(u64) -> u32) -> Option<Option<VbiosFactoryOcOverlay>> {
     let tables = prom_perf_tables(&mut rd32, 0x9c)?;
     if tables.perf_token_size < 0x9c {
-        return None;
+        return Some(None);
     }
     // Only P-state 5.0 boards use BIT 'P'+0x98 Factory OC v1.0; reject Maxwell P-state 4.0
     // before touching +0x98 so an ACPI-only Maxwell ROM never fetches an unused page.
@@ -936,9 +943,12 @@ pub fn read_prom_vbios_factory_oc(
     )
     .is_some_and(|pptr| prom_u8(&mut rd32, pptr) == 0x50);
     if !pstate50 {
-        return None;
+        return Some(None);
     }
     let factory_oc_raw = prom_u32(&mut rd32, tables.perf_token_ptr + 0x98);
+    if factory_oc_raw == 0 {
+        return Some(None);
+    }
     let optr = adjust_prom_ptr(factory_oc_raw, tables.image0_end, tables.expansion_delta)?;
     // Validate the version byte before reading the rest of the 6-byte header so an
     // unsupported table straddling a page boundary cannot trigger an unnecessary page fetch.
@@ -964,6 +974,17 @@ pub fn read_prom_vbios_factory_oc(
     let s2_bytes = s2_cnt.checked_mul(s2_esz)?;
     if s2_start.checked_add(s2_bytes)? > PROM_BYTES {
         return None;
+    }
+    let unused = [(s1_start, s1_cnt, s1_esz), (s2_start, s2_cnt, s2_esz)]
+        .into_iter()
+        .all(|(start, count, size)| {
+            (0..count).all(|i| {
+                let at = start + i * size;
+                prom_u8(&mut rd32, at) <= 1 && prom_u32(&mut rd32, at + 1) == 0
+            })
+        });
+    if unused {
+        return Some(None);
     }
 
     let (cptr, gpc_idx, gpc_div2, mclk_idx) = prom_clocks_domain_map(
@@ -1042,7 +1063,7 @@ pub fn read_prom_vbios_factory_oc(
             gpc_div2,
         );
     }
-    Some(out)
+    Some(Some(out))
 }
 
 /// Applies validated `BIT 'P'` `+0x98` Factory OC overrides onto decoded P0/VPSTATE clocks;
@@ -5391,8 +5412,9 @@ impl VbiosTeslaClocks {
 /// Reads [`VbiosTeslaClocks`] into `out`, in place: the kernel build cannot link the `memcpy`
 /// that returning a record of this size takes. `out.read` stays clear for any table layout other
 /// than the one the two captured boards have, for an unusable value, for a failed read (`None` or
-/// a priv error word), and for a board with a factory OC override (the stock captures have none,
-/// so how it enters these replies is unknown).
+/// a priv error word), and for a board with a factory OC override or a factory OC table that this
+/// driver cannot decode (the stock captures have no override, so how one enters these replies is
+/// unknown).
 #[inline(never)]
 pub fn read_prom_vbios_tesla_clocks(
     mut try_rd32: impl FnMut(u64) -> Option<u32>,
@@ -5410,7 +5432,7 @@ pub fn read_prom_vbios_tesla_clocks(
     };
     // `None` below is a rejected table.
     let mut fill = || -> Option<()> {
-        if read_prom_vbios_factory_oc(&mut rd32).is_some() {
+        if prom_factory_oc(&mut rd32) != Some(None) {
             return None;
         }
         let tables = prom_perf_tables(&mut rd32, 4)?;

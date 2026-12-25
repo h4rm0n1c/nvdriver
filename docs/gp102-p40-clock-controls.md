@@ -39,7 +39,7 @@ in another give "Not Found" or a wrong clock. This was seen on a GTX 1060 with a
 | | row +0x1c: first and last clock programming entry (the name is `[I]`) | Clock Domains table, entry bytes 1 and 2 | `[D]` equal to `[O]` A |
 | | rows NVDCLK and PWRCLK +0x10: 600 and 540 MHz | Clock Domains table, entry bytes 3 and 4 | `[D]` equal to `[O]` A |
 | | 0x38: mask of active GPCs, 0x3f on the P40 and 0x0f on the P4 | registers `0x22430` and `0x21c1c`, read at first open | `[R]` `_nv020497rm`, `_nv018499rm`; equal to `[O]` A, B, C |
-| | row +0x18 in seven rows: mask of voltage rails, 1 on the P40 and 3 on the P4 | voltage rail table: entry count, and header byte 4 (0: one rail, 1: two) | `[R]` `_nv012596rm`, `_nv000915rm`, `_nv060958rm`; equal to `[O]` A, B, C |
+| | row +0x18 in seven rows: mask of voltage rails, 1 on the P40 and 3 on the P4 | voltage rail table: min(entry count, header byte 4 + 1) rails; header byte 4 is 0 or 1 | `[R]` `_nv012596rm`, `_nv000915rm`, `_nv060958rm`; equal to `[O]` A, B, C |
 | | the other header and row words | constant | `[O]` A, B |
 | `0x2080a060` | `27 101 10e00 4 29d010 0 1010` | constant; `29d010` is the programmable mask | `[O]` A |
 | `0x2080a0a7` | minimum, maximum, nominal per domain in P8 and P0 | P-state table 5.0 | `[D]` equal to `[O]` A |
@@ -77,10 +77,10 @@ The method was checked on the P40 with its own trace and VBIOS: `0x20809001`, `0
 
 The replies change only when the board is `10de:1b38` on GP102 or `10de:1bb3` on GP104, the four tables have the layout
 described here, every VBIOS read succeeded, registers `0x22430` and `0x21c1c` gave a mask with at least one GPC and no
-fault word, the existing VBIOS clock decode has a result, no factory overclock entry is present (the captured boards
-have none), and the clocks that `0x2080a026` uses agree with the virtual P-state rows. Otherwise all ten controls keep
-their present replies. `0x2080a097` changes with them, because NVML asks it for the domain that
-`0x20809064` names.
+fault word, the existing VBIOS clock decode has a result, the factory overclock table (BIT 'P' +0x98) is absent or all
+its entries are unused (as in the P40 and P4 images), and the clocks that `0x2080a026` uses agree with the virtual
+P-state rows. Otherwise all ten controls keep their present replies. `0x2080a097` changes with them, because NVML asks
+it for the domain that `0x20809064` names.
 
 ## Known differences from stock
 

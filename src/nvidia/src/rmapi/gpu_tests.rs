@@ -32423,6 +32423,7 @@ impl TeslaRom {
     const VPSTATES: usize = 0x600;
     const RAILS: usize = 0xb00;
     const PERF_TOKEN: usize = 0x300;
+    const FACTORY_OC: usize = 0xa00;
 
     fn prom(&self) -> Vec<u8> {
         let mut rom = std::vec![0u8; 0x1000];
@@ -32441,6 +32442,9 @@ impl TeslaRom {
         le32(&mut rom, Self::PERF_TOKEN + 0x38, Self::VPSTATES);
         le32(&mut rom, Self::PERF_TOKEN + 0x68, Self::RAILS);
         rom[Self::RAILS..Self::RAILS + 5].copy_from_slice(&self.rails);
+        // The factory OC table of the P40 and P4: two entries in each section, all of them zero.
+        le32(&mut rom, Self::PERF_TOKEN + 0x98, Self::FACTORY_OC);
+        rom[Self::FACTORY_OC..Self::FACTORY_OC + 6].copy_from_slice(&[0x10, 6, 5, 2, 5, 2]);
 
         rom[Self::CLOCKS..Self::CLOCKS + 7].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xe8, 3]);
         for (i, usage) in [1u8, 2, 1, 2, 2, 0, 0, 1, 2].into_iter().enumerate() {
@@ -32870,12 +32874,41 @@ fn tesla_clock_controls_switch_together_or_not_at_all() {
         assert!(!read(&bad), "{at:#x}");
     }
     // A factory OC override (BIT 'P' +0x98, one section-2 base target of 3164 MHz GPC2CLK).
-    let mut factory = rom.clone();
-    factory[TeslaRom::PERF_TOKEN + 0x98..TeslaRom::PERF_TOKEN + 0x9c]
-        .copy_from_slice(&0x0a00u32.to_le_bytes());
-    factory[0xa00..0xa0b].copy_from_slice(&[0x10, 6, 5, 0, 5, 1, 1, 0xe0, 0x47, 0x30, 0]);
+    let table = TeslaRom::FACTORY_OC;
+    let pointer = TeslaRom::PERF_TOKEN + 0x98;
+    let patched = |at: usize, bytes: &[u8]| {
+        let mut rom = rom.clone();
+        rom[at..at + bytes.len()].copy_from_slice(bytes);
+        rom
+    };
+    let factory = patched(table, &[0x10, 6, 5, 0, 5, 1, 1, 0xe0, 0x47, 0x30, 0]);
     assert!(super::nvml_ctrl::read_prom_vbios_factory_oc(tesla_prom_reader(&factory)).is_some());
     assert!(!read(&factory));
+
+    // No table, no sections, or a declared delta of zero: nothing overrides the clocks.
+    for (at, bytes) in [
+        (pointer, &[0u8; 4][..]),
+        (table + 3, &[0, 5, 0]),
+        (table + 6, &[1]),
+    ] {
+        assert!(read(&patched(at, bytes)), "{at:#x} {bytes:?}");
+    }
+    // A table that is there but not understood: a pointer past the PROM, another version, a
+    // short header or entry, an unknown entry flag, a GPC delta (not decoded), and a section-2
+    // target outside the clock range.
+    for (at, bytes) in [
+        (pointer, &0x0100_0000u32.to_le_bytes()[..]),
+        (table, &[0x11]),
+        (table + 1, &[5]),
+        (table + 4, &[4]),
+        (table + 6, &[2]),
+        (table + 6, &[1, 0xa0, 0x86, 0x01, 0]),
+        (table + 16, &[1, 1, 0, 0, 0]),
+    ] {
+        let bad = patched(at, bytes);
+        assert!(super::nvml_ctrl::read_prom_vbios_factory_oc(tesla_prom_reader(&bad)).is_none());
+        assert!(!read(&bad), "{at:#x} {bytes:?}");
+    }
 }
 
 /// `0x20809019` gives the mask of active GPCs. Without that mask all replies stay those of a board
