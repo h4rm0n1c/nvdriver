@@ -6772,8 +6772,8 @@ fn pmu_power_read_has_no_time(io: &mut PmuIo<'_, '_>) -> bool {
 /// sequence completed.
 ///
 /// A reply timeout that only the deadline of the tick caused (`RuntimeP0State::tick_budget`: less than the time of
-/// one PMU command was left) keeps polling on. Any other failed read (including a reply timeout) turns polling off for the rest of the
-/// session and is logged once (stage 8: status, CPUCTL), so the tick never keeps
+/// one PMU command was left) keeps polling on. Any other failed read (including a reply timeout) turns polling off
+/// for the rest of the session and is logged once (stage 8: status, CPUCTL), so the tick never keeps
 /// issuing commands to a PMU that stopped answering. The governor then falls back
 /// to its no-sensor behaviour. The transport itself cancels the timed-out sequence
 /// (`_nv028625rm`) and stays usable for later RPCs; a timed-out request may still
