@@ -2083,8 +2083,8 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: with a clock that follows the rail, no margin for the worst temperature or for
   droop is needed.
 - **Suspect it when:** a V100 with an explicit clock uses more power than before or reaches less than was asked for.
-  The PMU power log has the speed fuse with what the curve asks for at 1290 and 1530 MHz (stage 24), and each
-  refused clock (stage 25).
+  The PMU power log has the speed fuse with what the curve asks for at 1290 and 1530 MHz (stage 24). A line
+  `GV100 GPC clock lowered` has the clock asked for, the clock used and the limit.
 - **Code:** `src/nvidia/src/gpu/gv100_card_rail.rs`, `src/nvidia/kernel/pmu_bringup.rs` (`card_rail_request`), comments
   `stock divergence SD-176`.
 - **Status:** open. Not run on a card yet.

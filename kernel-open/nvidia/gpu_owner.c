@@ -758,6 +758,15 @@ void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_n
             req_ndiv, req_khz / 1000, (req_khz % 1000) / 100,
             applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100);
 }
+void nv_rs_p0_gpc_volt_limit_log(u32 gpu_id, u32 asked_khz, u32 used_khz, u32 highest_khz, u32 limit_uv)
+{
+    pr_info("nvidia_rs: GV100 GPC clock lowered gpu=0x%08x: %u.%u MHz asked for, %u.%u MHz used; this card needs more than the limit of %u.%02u mV for the clock asked for, the highest clock within the limit is %u.%u MHz\n",
+            gpu_id,
+            asked_khz / 1000, (asked_khz % 1000) / 100,
+            used_khz / 1000, (used_khz % 1000) / 100,
+            limit_uv / 1000, (limit_uv % 1000) / 10,
+            highest_khz / 1000, (highest_khz % 1000) / 100);
+}
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
                           u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after)
 {

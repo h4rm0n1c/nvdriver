@@ -234,7 +234,8 @@ fn without_a_request_no_clock_and_no_voltage_changes() {
                 let mut request = self::request(speed);
                 // Also after a request that ended.
                 request.update(204, GpcClockLock::UNLOCKED, max_uv);
-                assert_eq!(request.update(parameter, lock, max_uv), (lock, None));
+                assert_eq!(request.update(parameter, lock, max_uv), lock);
+                assert_eq!(request.take_lowered(), None);
                 for ndiv in 0..=MAX_SAFE_GPC_NDIV {
                     assert_eq!(request.volt_uv(ndiv), 0);
                     for uv in [0, 750_000, 900_000] {
@@ -246,10 +247,8 @@ fn without_a_request_no_clock_and_no_voltage_changes() {
     }
     // A card whose tables are not known keeps today's clock and voltage for a request too.
     let mut unknown = CardRequest::NONE;
-    assert_eq!(
-        unknown.update(204, lock(190, 204), 950_000),
-        (lock(190, 204), None)
-    );
+    assert_eq!(unknown.update(204, lock(190, 204), 950_000), lock(190, 204));
+    assert_eq!(unknown.take_lowered(), None);
     assert_eq!(
         unknown.startup((204, 900_000), lock(0, 0), 650_000),
         (204, 900_000)
@@ -258,20 +257,19 @@ fn without_a_request_no_clock_and_no_voltage_changes() {
 
 #[test]
 fn a_request_gets_the_rail_of_the_card_or_a_clock_that_it_can_run() {
-    let unlocked = GpcClockLock::UNLOCKED;
     let start = |speed: u32, parameter: u16, today_uv: u32| {
         let mut request = self::request(speed);
-        let (lock, refusal) = request.update(parameter.into(), unlocked, MAX_SAFE_VOLT_UV);
+        let lock = request.update(parameter.into(), GpcClockLock::UNLOCKED, MAX_SAFE_VOLT_UV);
         (
             request.startup((parameter, today_uv), lock, MIN_SAFE_VOLT_UV),
-            refusal,
+            request.take_lowered(),
         )
     };
     // Never below the line that every card has (`target_volt_uv_for_ndiv`), which wins for the fast die.
     let line = target_volt_uv_for_ndiv;
-    let refused_190 = Some((190, 181, u32::MAX));
+    let lowered_190 = Some((190, 181));
     assert_eq!(start(1700, 172, 0), ((172, 912_500 + 43_750), None));
-    assert_eq!(start(1700, 190, line(190)), ((181, 1_043_750), refused_190));
+    assert_eq!(start(1700, 190, line(190)), ((181, 1_043_750), lowered_190));
     assert_eq!(start(1949, 190, line(190)), ((190, 868_750 + 43_750), None));
     assert_eq!(
         start(2200, 172, 0),
@@ -280,25 +278,56 @@ fn a_request_gets_the_rail_of_the_card_or_a_clock_that_it_can_run() {
     assert!(line(160) > 693_750 + 43_750);
     assert_eq!(start(2200, 160, 0), ((160, line(160)), None));
     assert_eq!(start(2200, 204, line(204)), ((204, 900_000 + 43_750), None));
+    // The line lowers the clock too: 900 mV at NDIV 204.
+    assert_eq!(card(2200).max_ndiv(line(204) + 43_750), 204);
+    let mut fast = CardRail::BLANK;
+    fast.reach = [u8::MAX; POINTS];
+    assert_eq!(fast.max_ndiv(line(204)), 204);
+    assert_eq!(fast.max_ndiv(line(204) - 1), 203);
+}
 
-    // The same for `-lgc`: the refusal is reported once, and again after another request.
+/// `nvidia-smi`, NVML and hwmon show the clock of register `0x132a58` (`update_live_telemetry`). After a start with
+/// a parameter, and after live requests, that is the clock that runs. A lowered request is reported once.
+#[test]
+fn the_clock_that_is_read_back_is_the_one_that_runs() {
+    use crate::gpu::gv100_p0_boost::{
+        boost_gv100_p0, tests::MockGv100, LockedGpcRange, P0BoostStatus,
+        AUTO_OPEN_LOOP_MAX_GPC_NDIV,
+    };
+    const GV100: u32 = 0x1400_00a1;
+    let mut gpu = MockGv100::new(GV100);
     let mut request = self::request(1700);
-    assert_eq!(
-        request.update(AUTO, lock(190, 204), MAX_SAFE_VOLT_UV),
-        (lock(181, 181), refused_190)
-    );
-    assert_eq!(
-        request.update(AUTO, lock(190, 204), MAX_SAFE_VOLT_UV),
-        (lock(181, 181), None)
-    );
-    assert_eq!(
-        request.update(AUTO, lock(160, 170), MAX_SAFE_VOLT_UV),
-        (lock(160, 170), None)
-    );
-    assert_eq!(request.volt_uv(160), 843_750 + 43_750);
-    assert_eq!(
-        request.update(190, unlocked, MAX_SAFE_VOLT_UV),
-        (lock(0, 181), refused_190)
-    );
-    assert_eq!(lock(0, 181).clamp_active_ndiv(190), 181);
+    for (parameter, lgc_mhz, runs_khz, lowered) in [
+        (190, None, 1_357_500, Some((190, 181))),
+        (190, None, 1_357_500, None),
+        (AUTO, None, 1_290_000, None),
+        (AUTO, Some(1530), 1_357_500, Some((204, 181))),
+        (AUTO, Some(1530), 1_357_500, None),
+        (AUTO, Some(1425), 1_357_500, Some((190, 181))),
+        (AUTO, None, 1_290_000, None), // -rgc
+        (AUTO, Some(1425), 1_357_500, Some((190, 181))),
+        (AUTO, Some(1350), 1_350_000, None),
+    ] {
+        let khz = lgc_mhz.map(|mhz: u32| mhz * 1000);
+        let range = LockedGpcRange {
+            min_khz: khz,
+            max_khz: khz,
+        };
+        let lock = request.update(parameter, range.to_ndiv_lock(), MAX_SAFE_VOLT_UV);
+        let base = match parameter {
+            AUTO => AUTO_OPEN_LOOP_MAX_GPC_NDIV,
+            explicit => explicit as u16,
+        };
+        let ndiv = lock.clamp_active_ndiv(base);
+        let P0BoostStatus::Boosted { .. } = boost_gv100_p0(&mut gpu, ndiv, |_| {}) else {
+            panic!("{parameter} {lgc_mhz:?}");
+        };
+        let shown = crate::gpu::nafll_clock::decode_nafll_khz(GV100, gpu.regs[&0x13_2a58]);
+        assert_eq!(shown, Some(runs_khz), "{parameter} {lgc_mhz:?}");
+        // The boot-voltage notice names what was asked for as well, not the lowered target.
+        let asked = lgc_mhz.map_or(base, |mhz| (2 * mhz / 15) as u16);
+        assert_eq!(request.asked_for(ndiv), asked);
+        assert_eq!(request.asked_for(100), 100);
+        assert_eq!(request.take_lowered(), lowered, "{parameter} {lgc_mhz:?}");
+    }
 }

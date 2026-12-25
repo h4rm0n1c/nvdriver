@@ -104,11 +104,12 @@ impl CardRail {
             .map_or(u32::MAX, |uv| uv + FIXED_CLOCK_MARGIN_UV)
     }
 
-    /// The highest GPC NDIV that this card may run with a rail of at most `max_uv`.
+    /// The highest GPC NDIV that this card may run with a rail of at most `max_uv`, by its curve and by the line
+    /// that every card has.
     fn max_ndiv(&self, max_uv: u32) -> u16 {
         (MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV)
             .rev()
-            .find(|&ndiv| self.volt_uv(ndiv) <= max_uv)
+            .find(|&ndiv| self.volt_uv(ndiv).max(target_volt_uv_for_ndiv(ndiv)) <= max_uv)
             .unwrap_or(MIN_SAFE_GPC_NDIV)
     }
 }
@@ -117,15 +118,20 @@ impl CardRail {
 #[derive(Clone, Copy, Debug)]
 pub struct CardRequest {
     card: Option<CardRail>,
-    asked: bool,
-    refused: u16,
+    /// The NDIV that somebody asked for, 0 for none.
+    asked: u16,
+    /// The highest NDIV that the card can run for a request, set by [`Self::update`].
+    highest: u16,
+    /// The last `asked` that [`Self::take_lowered`] returned.
+    reported: u16,
 }
 
 impl CardRequest {
     pub const NONE: Self = Self {
         card: None,
-        asked: false,
-        refused: 0,
+        asked: 0,
+        highest: 0,
+        reported: 0,
     };
 
     /// Reads the card's curve as [`CardRail::read`] does. `None` if this driver can't use it.
@@ -141,16 +147,10 @@ impl CardRequest {
     }
 
     /// Takes the present request: `parameter` is `v100_p0_gpc_ndiv` or its map entry, `lock` is
-    /// `nvidia-smi -lgc`. Returns `lock` with the clocks that this card can run at `max_uv` or less, and an NDIV
-    /// that is newly refused, with the one that replaces it and the rail that it would need.
+    /// `nvidia-smi -lgc`. Returns `lock` with the clocks that this card can run at `max_uv` or less.
     ///
     /// The automatic parameter with a minimum of `lock` at or below the boot clock asks for nothing.
-    pub fn update(
-        &mut self,
-        parameter: u32,
-        lock: GpcClockLock,
-        max_uv: u32,
-    ) -> (GpcClockLock, Option<(u16, u16, u32)>) {
+    pub fn update(&mut self, parameter: u32, lock: GpcClockLock, max_uv: u32) -> GpcClockLock {
         let asked = if parameter == u32::from(AUTO_VBIOS_GPC_NDIV) {
             lock.min_ndiv
         } else if parameter <= u32::from(MAX_SAFE_GPC_NDIV) {
@@ -158,37 +158,50 @@ impl CardRequest {
         } else {
             0 // refused as a whole
         };
-        self.asked = asked > MIN_SAFE_GPC_NDIV;
-        let Some(card) = self.card.as_ref().filter(|_| self.asked) else {
-            return (lock, None);
+        self.asked = if asked > MIN_SAFE_GPC_NDIV { asked } else { 0 };
+        let cap = match &self.card {
+            Some(card) if self.asked != 0 => card.max_ndiv(max_uv),
+            _ => MAX_SAFE_GPC_NDIV,
         };
-        let cap = card.max_ndiv(max_uv);
-        if asked <= cap {
-            self.refused = 0;
+        self.highest = cap;
+        if self.asked <= cap {
+            self.reported = 0;
         }
         if cap >= MAX_SAFE_GPC_NDIV {
-            return (lock, None);
+            return lock;
         }
-        let refusal =
-            (asked > cap && asked != self.refused).then(|| (asked, cap, card.volt_uv(asked)));
-        if refusal.is_some() {
-            self.refused = asked;
-        }
-        let limited = GpcClockLock {
+        GpcClockLock {
             min_ndiv: lock.min_ndiv.min(cap),
             max_ndiv: if lock.max_ndiv == 0 {
                 cap
             } else {
                 lock.max_ndiv.min(cap)
             },
-        };
-        (limited, refusal)
+        }
+    }
+
+    /// The NDIV that was asked for and the highest that the card can run, if that is lower. Once per request.
+    pub fn take_lowered(&mut self) -> Option<(u16, u16)> {
+        if self.asked <= self.highest || self.asked == self.reported {
+            return None;
+        }
+        self.reported = self.asked;
+        Some((self.asked, self.highest))
+    }
+
+    /// What was asked for, if `target` is the clock that replaces it, else `target`.
+    pub fn asked_for(&self, target: u16) -> u16 {
+        if target == self.highest {
+            target.max(self.asked)
+        } else {
+            target
+        }
     }
 
     /// The rail that the card's own curve needs for a clock that was asked for, else 0.
     pub fn volt_uv(&self, ndiv: u16) -> u32 {
         match &self.card {
-            Some(card) if self.asked => card.volt_uv(ndiv),
+            Some(card) if self.asked != 0 => card.volt_uv(ndiv),
             _ => 0,
         }
     }

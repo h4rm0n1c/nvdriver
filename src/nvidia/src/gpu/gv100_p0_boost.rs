@@ -1684,18 +1684,18 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nv_rs_abi::NvStatus;
     extern crate std;
     use std::collections::BTreeMap;
 
-    struct MockGv100 {
-        regs: BTreeMap<u32, u32>,
+    pub(crate) struct MockGv100 {
+        pub(crate) regs: BTreeMap<u32, u32>,
     }
 
     impl MockGv100 {
-        fn new(boot0: u32) -> Self {
+        pub(crate) fn new(boot0: u32) -> Self {
             let mut regs = BTreeMap::new();
             regs.insert(PMC_BOOT_0, boot0);
             regs.insert(VID0_PWM_0, 0x0000_0360);

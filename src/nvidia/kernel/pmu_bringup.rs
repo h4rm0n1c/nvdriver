@@ -158,6 +158,13 @@ unsafe extern "C" {
         applied_ndiv: u32,
         applied_khz: u32,
     );
+    fn nv_rs_p0_gpc_volt_limit_log(
+        gpu_id: u32,
+        asked_khz: u32,
+        used_khz: u32,
+        highest_khz: u32,
+        limit_uv: u32,
+    );
     fn nv_rs_volt_scale_log(
         gpu_id: u32,
         load_st: u32,
@@ -3108,7 +3115,7 @@ fn run_runtime_engines(
                                 if gpc_step.report_clamp {
                                     log_p0_gpc_clamp(
                                         io.registers.pci_token(),
-                                        req_gpc,
+                                        field!(io, card_rail).asked_for(req_gpc),
                                         gpc_step.notice_ndiv(
                                             p0_state.restore.as_ref().map(|st| st.cur_gpc_ndiv),
                                         ),
@@ -3432,7 +3439,7 @@ fn run_runtime_engines(
                                         if gpc_step.report_clamp {
                                             log_p0_gpc_clamp(
                                                 regs.pci_token(),
-                                                immediate_req_gpc,
+                                                card_asked_for(parts_ptr, immediate_req_gpc),
                                                 gpc_step.notice_ndiv(
                                                     p0_state.restore.as_ref().map(|st| st.cur_gpc_ndiv),
                                                 ),
@@ -3469,6 +3476,14 @@ fn run_runtime_engines(
                                         tick_aux.last_target_gpc
                                     };
                                     tick_aux.last_target_gpc = new_gpc;
+                                    // Here `cur_gpc_ndiv` is the clock of this request, after every limit.
+                                    if tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active
+                                        && !p0_state.boost_dirty
+                                        && let Some(st) = &p0_state.restore
+                                    {
+                                        let vmax = vbios_vf_volt_bounds(vbios_vf).1;
+                                        log_card_lowered(regs.pci_token(), parts_ptr, st.cur_gpc_ndiv, vmax);
+                                    }
                                     // Peek hardware idle counters WITHOUT resetting them yet so
                                     // the HBM pre-write check observes every busy cycle from the
                                     // previous 1 Hz boundary straight through the PLL write with
@@ -5453,12 +5468,28 @@ fn card_rail_request(
     let parameter = requested_v100_p0_gpc_ndiv(pci);
     // SAFETY: `parts_ptr` is the live `Parts` of the runtime that calls this on its one thread.
     let request = unsafe { &mut (*(*parts_ptr).persist.as_ptr()).card_rail };
-    let (lock, refusal) = request.update(parameter, lock, vbios_vmax);
-    if let Some((asked, runs, uv)) = refusal {
+    request.update(parameter, lock, vbios_vmax)
+}
+
+/// Logs a clock that was asked for and is above what this card can run, with `used`, the clock that runs.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn log_card_lowered(pci: *mut c_void, parts_ptr: *mut Parts<'_>, used: u16, limit_uv: u32) {
+    use nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz;
+    // SAFETY: as in `card_rail_request`.
+    let request = unsafe { &mut (*(*parts_ptr).persist.as_ptr()).card_rail };
+    if let Some((asked, highest)) = request.take_lowered() {
+        let [asked, used, highest] = [asked, used, highest].map(ndiv_to_khz);
         // SAFETY: the logger consumes only scalar values.
-        unsafe { nv_rs_pmu_power_log(nv_rs_pci_gpu_id(pci), 25, asked.into(), runs.into(), uv) };
+        unsafe { nv_rs_p0_gpc_volt_limit_log(nv_rs_pci_gpu_id(pci), asked, used, highest, limit_uv) };
     }
-    lock
+}
+
+/// [`CardRequest::asked_for`] of this GPU.
+#[cfg(not(nv_rs_edu_guest))]
+fn card_asked_for(parts_ptr: *mut Parts<'_>, target: u16) -> u16 {
+    // SAFETY: as in `card_rail_request`.
+    unsafe { &(*(*parts_ptr).persist.as_ptr()).card_rail }.asked_for(target)
 }
 
 /// The rail that this card's own curve needs for an asked-for clock, else 0.
@@ -6498,7 +6529,6 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // total from the PMU. When the CPU reads the total from an INA3221, no input is checked.
 // Stage 24 (speed fuse, uV for 1290 MHz, uV for 1530 MHz): what the V/F curve of the card's own VBIOS asks for, at
 // its worst temperature up to 81 C and without a margin. 0 uV: above 1050 mV. No line: tables not understood.
-// Stage 25 (NDIV asked for, the lower one that runs instead, uV that the first would need with the margin).
 // Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
 // THERM_CHANNEL group had the fan policy's ROM row. Stage 12 (FAN_LOAD(0), SET 0x16,
 // SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. Not sent, for example: 0x40 (no
