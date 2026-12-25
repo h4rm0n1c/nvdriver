@@ -1136,8 +1136,8 @@ pub fn with_factory_oc(
             merged.cuda_max_gpc_khz = merged.cuda_max_gpc_khz.min(max);
         }
     }
-    // A graphics delta alone that moved nothing leaves the record as it was.
-    if oc.is_graphics_delta_only() && merged.p0_gpc_max_khz == orig.p0_gpc_max_khz {
+    // A graphics delta alone that changed nothing leaves the record as it was.
+    if oc.is_graphics_delta_only() && merged == orig {
         return clocks;
     }
     merged.boost_gpc_khz = merged.boost_gpc_khz.max(merged.base_gpc_khz);
@@ -7776,6 +7776,16 @@ mod tests {
             status::OK
         );
         assert_eq!(get(&status_params, 0x758), 1_594_500);
+        // A delta below one step keeps this maximum, and Boost comes down to it.
+        let step = VbiosFactoryOcOverlay {
+            gpc2_delta_khz: 1_000,
+            ..small
+        };
+        let merged = with_factory_oc(Some(boost_above), Some(step));
+        assert_eq!(
+            merged.map(|c| (c.p0_gpc_max_khz, c.boost_gpc_khz, c.cuda_max_gpc_khz)),
+            Some((1_582_000, 1_582_000, 1_582_000))
+        );
         // A Tesla P40 takes no graphics delta: its own clock tables have no rule for one.
         for (device, delta) in [(0x1b06u16, Some(254_000)), (0x1b38, None)] {
             let mut rom = zotac1070;
