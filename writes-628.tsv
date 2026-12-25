@@ -1,0 +1,635 @@
+# Stock 580.178.04, graphics-init register writes, in order. One GTX 750 Ti (GM107): 1 GPC, 5 TPCs, 2 PPCs.
+# register, value, order: two register traces of the card. stock_function, changed_by: offline run of the stock code.
+# changed_by: the tested input that changed the write. Tested: VBIOS image (Quadro M2000M), TPC count (4), register read values.
+#   "unknown" = no tested input changed it. This does not show that the value is the same on other boards.
+#   "VBIOS source, same in both" = the value comes from the VBIOS and is equal in the two images.
+# 0x4188b4 and 0x4188b8 are memory addresses of the traced run. Do not copy them.
+order	register	value	stock_function	changed_by	note
+1	0x4041f0	0x00004046	_nv030976rm	unknown	
+2	0x409890	0x00000045	_nv030976rm	unknown	
+3	0x4098b0	0x0000007f	_nv030976rm	unknown	
+4	0x407000	0x00004041	_nv030976rm	unknown	
+5	0x405bf0	0x00004044	_nv030976rm	unknown	
+6	0x41a890	0x00000042	_nv030976rm	unknown	
+7	0x41a8b0	0x0000007f	_nv030976rm	unknown	
+8	0x418c70	0x00004044	_nv030976rm	unknown	
+9	0x418cf0	0x00004044	_nv030976rm	unknown	
+10	0x419020	0x00004042	_nv030976rm	unknown	
+11	0x419038	0x00000042	_nv030976rm	unknown	
+12	0x418898	0x00000042	_nv030976rm	unknown	
+13	0x419a40	0x00004042	_nv030976rm	unknown	
+14	0x419a48	0x00004042	_nv030976rm	unknown	
+15	0x419a50	0x00004042	_nv030976rm	unknown	
+16	0x419a58	0x00004042	_nv030976rm	unknown	
+17	0x419a60	0x00004042	_nv030976rm	unknown	
+18	0x419a68	0x00004042	_nv030976rm	unknown	
+19	0x419a70	0x00004042	_nv030976rm	unknown	
+20	0x419a78	0x00004042	_nv030976rm	unknown	
+21	0x419a80	0x00004042	_nv030976rm	unknown	
+22	0x419cd4	0x00000002	_nv030976rm	unknown	
+23	0x419cdc	0x00000002	_nv030976rm	unknown	
+24	0x419c70	0x00004045	_nv030976rm	unknown	
+25	0x419fd0	0x00000044	_nv030976rm	unknown	
+26	0x419fd8	0x00000045	_nv030976rm	unknown	
+27	0x419fe0	0x00000044	_nv030976rm	unknown	
+28	0x419fe8	0x00000042	_nv030976rm	unknown	
+29	0x419ff0	0x00000045	_nv030976rm	unknown	
+30	0x419ff8	0x00000002	_nv030976rm	unknown	
+31	0x419f90	0x00000002	_nv030976rm	unknown	
+32	0x4041f4	0x00000002	_nv030977rm	unknown	
+33	0x409894	0x00000000	_nv030977rm	unknown	
+34	0x407004	0x00000000	_nv030977rm	unknown	
+35	0x41a894	0x00000000	_nv030977rm	unknown	
+36	0x418c74	0xffffffc0	_nv030977rm	unknown	
+37	0x418cf4	0xfffffffe	_nv030977rm	unknown	
+38	0x419024	0x000001fe	_nv030977rm	unknown	
+39	0x41889c	0x00000000	_nv030977rm	unknown	
+40	0x419d64	0x00000000	_nv030977rm	unknown	
+41	0x419a44	0x00000000	_nv030977rm	unknown	
+42	0x419a4c	0x00000000	_nv030977rm	unknown	
+43	0x419a54	0x00000000	_nv030977rm	unknown	
+44	0x419a5c	0x00000000	_nv030977rm	unknown	
+45	0x419a64	0x00000000	_nv030977rm	unknown	
+46	0x419a6c	0x00000000	_nv030977rm	unknown	
+47	0x419a74	0x00000000	_nv030977rm	unknown	
+48	0x419a7c	0x00000000	_nv030977rm	unknown	
+49	0x419a84	0x00000000	_nv030977rm	unknown	
+50	0x419cd8	0x00000000	_nv030977rm	unknown	
+51	0x419ce0	0x00000000	_nv030977rm	unknown	
+52	0x419c74	0x0000001e	_nv030977rm	unknown	
+53	0x419fd4	0x00000000	_nv030977rm	unknown	
+54	0x419fdc	0x00000000	_nv030977rm	unknown	
+55	0x419fe4	0x00000000	_nv030977rm	unknown	
+56	0x419ff4	0x00000000	_nv030977rm	unknown	
+57	0x419ffc	0x00000000	_nv030977rm	unknown	
+58	0x400100	0xffffffff	_nv033662rm	unknown	
+59	0x400500	0x00000000	_nv033664rm	read 0x400500	
+60	0x418880	0x00000000	_nv033207rm	read 0x100c80	
+61	0x418890	0x00000000	_nv033204rm	unknown	
+62	0x418894	0x00000000	_nv033207rm	unknown	
+63	0x4188b4	0x007fd400	_nv033298rm	unknown	memory address
+64	0x4188b8	0x007fd600	_nv033298rm	unknown	memory address
+65	0x40880c	0x00000000	_nv033396rm	unknown	netlist region 6
+66	0x408910	0x00000000	_nv033396rm	unknown	netlist region 6
+67	0x408984	0x00000000	_nv033396rm	unknown	netlist region 6
+68	0x41a8a0	0x00000000	_nv033396rm	unknown	netlist region 6
+69	0x400080	0x003003c2	_nv033396rm	unknown	netlist region 6
+70	0x400088	0x0001bfe7	_nv033396rm	unknown	netlist region 6
+71	0x40008c	0x00060000	_nv033396rm	unknown	netlist region 6
+72	0x400090	0x00000030	_nv033396rm	unknown	netlist region 6
+73	0x40013c	0x003901f3	_nv033396rm	unknown	netlist region 6
+74	0x400140	0x00000100	_nv033396rm	unknown	netlist region 6
+75	0x400144	0x00000000	_nv033396rm	unknown	netlist region 6
+76	0x400148	0x00000110	_nv033396rm	unknown	netlist region 6
+77	0x400138	0x00000000	_nv033396rm	unknown	netlist region 6
+78	0x400130	0x00000000	_nv033396rm	unknown	netlist region 6
+79	0x400134	0x00000000	_nv033396rm	unknown	netlist region 6
+80	0x400124	0x00000002	_nv033396rm	unknown	netlist region 6
+81	0x40415c	0x00000000	_nv033396rm	unknown	netlist region 6
+82	0x404170	0x00000000	_nv033396rm	unknown	netlist region 6
+83	0x4041b4	0x00000000	_nv033396rm	unknown	netlist region 6
+84	0x404488	0x00000000	_nv033396rm	unknown	netlist region 6
+85	0x40448c	0x00000000	_nv033396rm	unknown	netlist region 6
+86	0x407808	0x00000000	_nv033396rm	unknown	netlist region 6
+87	0x406024	0x00000000	_nv033396rm	unknown	netlist region 6
+88	0x405844	0x00ffffff	_nv033396rm	unknown	netlist region 6
+89	0x405850	0x00000000	_nv033396rm	unknown	netlist region 6
+90	0x405900	0x00000000	_nv033396rm	unknown	netlist region 6
+91	0x405908	0x00000000	_nv033396rm	unknown	netlist region 6
+92	0x40803c	0x00000010	_nv033396rm	unknown	netlist region 6
+93	0x407010	0x00000000	_nv033396rm	unknown	netlist region 6
+94	0x407040	0x40440424	_nv033396rm	unknown	netlist region 6
+95	0x407048	0x0000000a	_nv033396rm	unknown	netlist region 6
+96	0x405b44	0x00000000	_nv033396rm	unknown	netlist region 6
+97	0x405b50	0x00000000	_nv033396rm	unknown	netlist region 6
+98	0x418408	0x00000000	_nv033396rm	unknown	netlist region 6
+99	0x4184a0	0x00000000	_nv033396rm	unknown	netlist region 6
+100	0x418604	0x00000000	_nv033396rm	unknown	netlist region 6
+101	0x418680	0x00000000	_nv033396rm	unknown	netlist region 6
+102	0x418714	0x00000000	_nv033396rm	unknown	netlist region 6
+103	0x418384	0x00000000	_nv033396rm	unknown	netlist region 6
+104	0x418388	0x00000000	_nv033396rm	unknown	netlist region 6
+105	0x418814	0x00000000	_nv033396rm	unknown	netlist region 6
+106	0x418818	0x00000000	_nv033396rm	unknown	netlist region 6
+107	0x41881c	0x00000000	_nv033396rm	unknown	netlist region 6
+108	0x418b04	0x00000000	_nv033396rm	unknown	netlist region 6
+109	0x4188c8	0x00000000	_nv033396rm	unknown	netlist region 6
+110	0x4188cc	0x00000000	_nv033396rm	unknown	netlist region 6
+111	0x4188d0	0x00010000	_nv033396rm	unknown	netlist region 6
+112	0x4188d4	0x00010201	_nv033396rm	unknown	netlist region 6
+113	0x418910	0x00010001	_nv033396rm	unknown	netlist region 6
+114	0x418914	0x00000301	_nv033396rm	unknown	netlist region 6
+115	0x418918	0x00800000	_nv033396rm	unknown	netlist region 6
+116	0x418930	0x00000000	_nv033396rm	unknown	netlist region 6
+117	0x418934	0x00000000	_nv033396rm	unknown	netlist region 6
+118	0x418980	0x77777770	_nv033396rm	unknown	netlist region 6
+119	0x418984	0x77777777	_nv033396rm	unknown	netlist region 6
+120	0x418988	0x77777777	_nv033396rm	unknown	netlist region 6
+121	0x41898c	0x77777777	_nv033396rm	unknown	netlist region 6
+122	0x418c04	0x00000000	_nv033396rm	unknown	netlist region 6
+123	0x418c88	0x00000000	_nv033396rm	unknown	netlist region 6
+124	0x418d00	0x00000000	_nv033396rm	unknown	netlist region 6
+125	0x418f00	0x00000400	_nv033396rm	unknown	netlist region 6
+126	0x418f08	0x00000000	_nv033396rm	unknown	netlist region 6
+127	0x418e08	0x00000000	_nv033396rm	unknown	netlist region 6
+128	0x41900c	0x00000000	_nv033396rm	unknown	netlist region 6
+129	0x419018	0x00000000	_nv033396rm	unknown	netlist region 6
+130	0x418884	0x00000000	_nv033396rm	unknown	netlist region 6
+131	0x419dc4	0x00000000	_nv033396rm	unknown	netlist region 6
+132	0x419dc8	0x00000501	_nv033396rm	unknown	netlist region 6
+133	0x419dd0	0x00000000	_nv033396rm	unknown	netlist region 6
+134	0x419dd4	0x00000100	_nv033396rm	unknown	netlist region 6
+135	0x419dd8	0x00000001	_nv033396rm	unknown	netlist region 6
+136	0x419ddc	0x00000002	_nv033396rm	unknown	netlist region 6
+137	0x419de0	0x00000001	_nv033396rm	unknown	netlist region 6
+138	0x419d0c	0x00000000	_nv033396rm	unknown	netlist region 6
+139	0x419d10	0x00000014	_nv033396rm	unknown	netlist region 6
+140	0x419ab0	0x00000000	_nv033396rm	unknown	netlist region 6
+141	0x419ab8	0x000000e7	_nv033396rm	unknown	netlist region 6
+142	0x419abc	0x00000000	_nv033396rm	unknown	netlist region 6
+143	0x419acc	0x000000ff	_nv033396rm	unknown	netlist region 6
+144	0x419ac0	0x00000000	_nv033396rm	unknown	netlist region 6
+145	0x419aa8	0x00000000	_nv033396rm	unknown	netlist region 6
+146	0x419aac	0x00000000	_nv033396rm	unknown	netlist region 6
+147	0x419ad0	0x00000000	_nv033396rm	unknown	netlist region 6
+148	0x419ad4	0x00000000	_nv033396rm	unknown	netlist region 6
+149	0x419ae0	0x00000000	_nv033396rm	unknown	netlist region 6
+150	0x419ae4	0x00000000	_nv033396rm	unknown	netlist region 6
+151	0x419af0	0x00000000	_nv033396rm	unknown	netlist region 6
+152	0x419af4	0x00000000	_nv033396rm	unknown	netlist region 6
+153	0x419af8	0x00000000	_nv033396rm	unknown	netlist region 6
+154	0x419afc	0x00000000	_nv033396rm	unknown	netlist region 6
+155	0x419900	0x000000ff	_nv033396rm	unknown	netlist region 6
+156	0x41980c	0x00000010	_nv033396rm	unknown	netlist region 6
+157	0x419844	0x00000000	_nv033396rm	unknown	netlist region 6
+158	0x419838	0x000000ff	_nv033396rm	unknown	netlist region 6
+159	0x419850	0x00000004	_nv033396rm	unknown	netlist region 6
+160	0x419854	0x00000000	_nv033396rm	unknown	netlist region 6
+161	0x419858	0x00000000	_nv033396rm	unknown	netlist region 6
+162	0x419894	0x00100401	_nv033396rm	unknown	netlist region 6
+163	0x419898	0x00100401	_nv033396rm	unknown	netlist region 6
+164	0x41989c	0x00100401	_nv033396rm	unknown	netlist region 6
+165	0x419c98	0x00000000	_nv033396rm	unknown	netlist region 6
+166	0x419cc0	0x00000000	_nv033396rm	unknown	netlist region 6
+167	0x419cc4	0x00000000	_nv033396rm	unknown	netlist region 6
+168	0x419c0c	0x00000000	_nv033396rm	unknown	netlist region 6
+169	0x419e30	0x000000ff	_nv033396rm	unknown	netlist region 6
+170	0x419e00	0x00000000	_nv033396rm	unknown	netlist region 6
+171	0x419ea0	0x00000000	_nv033396rm	unknown	netlist region 6
+172	0x419ee4	0x00000000	_nv033396rm	unknown	netlist region 6
+173	0x419ea4	0x00000100	_nv033396rm	unknown	netlist region 6
+174	0x419ea8	0x01000000	_nv033396rm	unknown	netlist region 6
+175	0x419ee8	0x00000091	_nv033396rm	unknown	netlist region 6
+176	0x419eb4	0x00000000	_nv033396rm	unknown	netlist region 6
+177	0x419ebc	0x00000000	_nv033396rm	unknown	netlist region 6
+178	0x419ec0	0x00000000	_nv033396rm	unknown	netlist region 6
+179	0x419edc	0x000c1810	_nv033396rm	unknown	netlist region 6
+180	0x419ed8	0x00000000	_nv033396rm	unknown	netlist region 6
+181	0x419ee0	0x00000000	_nv033396rm	unknown	netlist region 6
+182	0x419f74	0x00005155	_nv033396rm	unknown	netlist region 6
+183	0x419f80	0x00000000	_nv033396rm	unknown	netlist region 6
+184	0x419f84	0x00000000	_nv033396rm	unknown	netlist region 6
+185	0x419f88	0x00000000	_nv033396rm	unknown	netlist region 6
+186	0x419f8c	0x00000000	_nv033396rm	unknown	netlist region 6
+187	0x419ccc	0x00000000	_nv033396rm	unknown	netlist region 6
+188	0x419cd0	0x00000000	_nv033396rm	unknown	netlist region 6
+189	0x419c80	0x3f006022	_nv033396rm	unknown	netlist region 6
+190	0x419c88	0x00000000	_nv033396rm	unknown	netlist region 6
+191	0x41be50	0x000000ff	_nv033396rm	unknown	netlist region 6
+192	0x41be04	0x00000000	_nv033396rm	unknown	netlist region 6
+193	0x41be08	0x00000004	_nv033396rm	unknown	netlist region 6
+194	0x41be0c	0x00000008	_nv033396rm	unknown	netlist region 6
+195	0x41be10	0x0e3b8bc7	_nv033396rm	unknown	netlist region 6
+196	0x41be14	0x00000000	_nv033396rm	unknown	netlist region 6
+197	0x41be18	0x00000000	_nv033396rm	unknown	netlist region 6
+198	0x41be3c	0x00100401	_nv033396rm	unknown	netlist region 6
+199	0x41be40	0x00100401	_nv033396rm	unknown	netlist region 6
+200	0x41be44	0x00100401	_nv033396rm	unknown	netlist region 6
+201	0x41be48	0x00100401	_nv033396rm	unknown	netlist region 6
+202	0x41be4c	0x00100401	_nv033396rm	unknown	netlist region 6
+203	0x41bfd4	0x00800000	_nv033396rm	unknown	netlist region 6
+204	0x41bfdc	0x00000000	_nv033396rm	unknown	netlist region 6
+205	0x41becc	0x00000000	_nv033396rm	unknown	netlist region 6
+206	0x408890	0x000000ff	_nv033396rm	unknown	netlist region 6
+207	0x408850	0x00000004	_nv033396rm	unknown	netlist region 6
+208	0x408878	0x00c81603	_nv033396rm	unknown	netlist region 6
+209	0x40887c	0x80543432	_nv033396rm	unknown	netlist region 6
+210	0x408880	0x0010581e	_nv033396rm	unknown	netlist region 6
+211	0x408884	0x00001205	_nv033396rm	unknown	netlist region 6
+212	0x408974	0x000000ff	_nv033396rm	unknown	netlist region 6
+213	0x408914	0x00000000	_nv033396rm	unknown	netlist region 6
+214	0x408918	0x00000000	_nv033396rm	unknown	netlist region 6
+215	0x40891c	0x00000000	_nv033396rm	unknown	netlist region 6
+216	0x408920	0x00000000	_nv033396rm	unknown	netlist region 6
+217	0x408924	0x00000000	_nv033396rm	unknown	netlist region 6
+218	0x408928	0x00000000	_nv033396rm	unknown	netlist region 6
+219	0x40892c	0x00000000	_nv033396rm	unknown	netlist region 6
+220	0x408930	0x00000000	_nv033396rm	unknown	netlist region 6
+221	0x408950	0x00000000	_nv033396rm	unknown	netlist region 6
+222	0x408954	0x0000ffff	_nv033396rm	unknown	netlist region 6
+223	0x408958	0x00000034	_nv033396rm	unknown	netlist region 6
+224	0x40895c	0x8531a003	_nv033396rm	unknown	netlist region 6
+225	0x408960	0x0561985a	_nv033396rm	unknown	netlist region 6
+226	0x408964	0x04e15c4f	_nv033396rm	unknown	netlist region 6
+227	0x408968	0x02808833	_nv033396rm	unknown	netlist region 6
+228	0x40896c	0x01f02438	_nv033396rm	unknown	netlist region 6
+229	0x408970	0x00012c00	_nv033396rm	unknown	netlist region 6
+230	0x408988	0x08040201	_nv033396rm	unknown	netlist region 6
+231	0x40898c	0x80402010	_nv033396rm	unknown	netlist region 6
+232	0x419e5c	0x00000000	_nv033396rm	unknown	netlist region 6
+233	0x419e58	0x00000000	_nv033396rm	unknown	netlist region 6
+234	0x419ed8	0x80000f90	_nv033628rm	VBIOS source, same in both	
+235	0x419ee0	0x0feef37a	_nv033628rm	VBIOS source, same in both	
+236	0x419ee0	0x11111111	_nv033628rm	VBIOS source, same in both	
+237	0x419ee0	0x24924911	_nv033628rm	VBIOS source, same in both	
+238	0x419ee0	0x00000049	_nv033628rm	VBIOS source, same in both	
+239	0x419ee0	0x00000000	_nv033628rm	VBIOS source, same in both	
+240	0x419ad0	0x00000000	_nv033628rm	VBIOS source, same in both	
+241	0x419ad4	0x0feef37a	_nv033628rm	VBIOS source, same in both	
+242	0x419ad4	0x11111111	_nv033628rm	VBIOS source, same in both	
+243	0x419ad4	0x24924911	_nv033628rm	VBIOS source, same in both	
+244	0x419ad4	0x00000049	_nv033628rm	VBIOS source, same in both	
+245	0x419ad4	0x00000000	_nv033628rm	VBIOS source, same in both	
+246	0x419ae0	0x00000000	_nv033628rm	VBIOS source, same in both	
+247	0x419ae4	0x0feef37a	_nv033628rm	VBIOS source, same in both	
+248	0x419ae4	0x11111111	_nv033628rm	VBIOS source, same in both	
+249	0x419ae4	0x24924911	_nv033628rm	VBIOS source, same in both	
+250	0x419ae4	0x00000049	_nv033628rm	VBIOS source, same in both	
+251	0x419ae4	0x00000000	_nv033628rm	VBIOS source, same in both	
+252	0x419af0	0xfc000f90	_nv033628rm	VBIOS source, same in both	
+253	0x419af4	0x0feef37a	_nv033628rm	VBIOS source, same in both	
+254	0x419af4	0x11111111	_nv033628rm	VBIOS source, same in both	
+255	0x419af4	0x24924911	_nv033628rm	VBIOS source, same in both	
+256	0x419af4	0x00000049	_nv033628rm	VBIOS source, same in both	
+257	0x419af4	0x00000000	_nv033628rm	VBIOS source, same in both	
+258	0x419af8	0x00000000	_nv033628rm	VBIOS source, same in both	
+259	0x419afc	0x0feef37a	_nv033628rm	VBIOS source, same in both	
+260	0x419afc	0x11111111	_nv033628rm	VBIOS source, same in both	
+261	0x419afc	0x24924911	_nv033628rm	VBIOS source, same in both	
+262	0x419afc	0x00000049	_nv033628rm	VBIOS source, same in both	
+263	0x419afc	0x00000000	_nv033628rm	VBIOS source, same in both	
+264	0x503018	0x00000001	_nv033609rm	read 0x503018	
+265	0x418980	0x00043210	_nv033418rm	TPC count	
+266	0x418984	0x00000000	_nv033418rm	unknown	
+267	0x418988	0x00000000	_nv033418rm	unknown	
+268	0x41898c	0x00000000	_nv033418rm	unknown	
+269	0x500914	0x00000105	_nv033424rm	TPC count	
+270	0x500910	0x00040005	_nv033643rm	TPC count	
+271	0x500918	0x0019999a	_nv033643rm	TPC count	
+272	0x41bfd4	0x0019999a	_nv033643rm	TPC count	
+273	0x4188ac	0x00000002	_nv033289rm	unknown	
+274	0x408850	0x00000002	_nv033280rm	read 0x408850	
+275	0x408958	0x00000032	_nv033280rm	read 0x408958	
+276	0x419f80	0x80000000	_nv037451rm	VBIOS source, same in both	
+277	0x419f84	0x00000000	_nv013060rm	VBIOS source, same in both	
+278	0x419f84	0x00000000	_nv013060rm	VBIOS source, same in both	
+279	0x419f84	0x00000000	_nv013060rm	VBIOS	
+280	0x419f84	0x0a800066	_nv013060rm	VBIOS	
+281	0x419f84	0x01700152	_nv013060rm	VBIOS	
+282	0x419f84	0x01700017	_nv013060rm	VBIOS	
+283	0x419f84	0x00000017	_nv013060rm	VBIOS	
+284	0x419f84	0x02001c3d	_nv013060rm	VBIOS	
+285	0x419f84	0x00002800	_nv013060rm	VBIOS	
+286	0x419f84	0x00000000	_nv013060rm	VBIOS source, same in both	
+287	0x419f84	0x0000000c	_nv013060rm	VBIOS	
+288	0x419f84	0x00802000	_nv013060rm	VBIOS	
+289	0x419f84	0x00001002	_nv013060rm	VBIOS	
+290	0x419f84	0x00007400	_nv013060rm	VBIOS	
+291	0x419f84	0x0080000c	_nv013060rm	VBIOS	
+292	0x419f88	0x80000000	_nv037451rm	VBIOS source, same in both	
+293	0x419f8c	0x00021c00	_nv037451rm	VBIOS	
+294	0x419aa8	0x80000000	_nv037451rm	VBIOS source, same in both	
+295	0x419aac	0xd028c080	_nv013060rm	VBIOS	
+296	0x419aac	0x0000844b	_nv013060rm	VBIOS	
+297	0x419aac	0x00c000c0	_nv013060rm	VBIOS	
+298	0x419aac	0x0002285c	_nv013060rm	VBIOS	
+299	0x419aac	0x10010000	_nv013060rm	VBIOS	
+300	0x419aac	0x00081e04	_nv013060rm	VBIOS	
+301	0x419aac	0x24000000	_nv013060rm	VBIOS	
+302	0x419aac	0x00004002	_nv013060rm	VBIOS	
+303	0x419aac	0x00402000	_nv013060rm	VBIOS	
+304	0x419aac	0x40800000	_nv013060rm	VBIOS	
+305	0x419aac	0x0000c040	_nv013060rm	VBIOS	
+306	0x419aac	0x00000624	_nv013060rm	VBIOS	
+307	0x419aac	0x00210200	_nv013060rm	VBIOS	
+308	0x419aac	0x00086182	_nv013060rm	VBIOS	
+309	0x40895c	0x84d18804	_nv013060rm	VBIOS	
+310	0x408960	0x05118055	_nv013060rm	VBIOS	
+311	0x408964	0x04b1504a	_nv013060rm	VBIOS	
+312	0x408968	0x0270a42f	_nv013060rm	VBIOS	
+313	0x40896c	0x0060345b	_nv013060rm	VBIOS	
+314	0x408970	0x0001380b	_nv013060rm	VBIOS	
+315	0x419894	0x00000012	_nv013060rm	VBIOS	
+316	0x419898	0x01652d76	_nv013060rm	VBIOS	
+317	0x41989c	0x04014073	_nv013060rm	VBIOS	
+318	0x419804	0x00000020	_nv037451rm	VBIOS	
+319	0x41be3c	0x1170000f	_nv013060rm	VBIOS	
+320	0x41be40	0x00000006	_nv013060rm	VBIOS	
+321	0x41be44	0x07107800	_nv013060rm	VBIOS	
+322	0x41be48	0x0000cdff	_nv013060rm	VBIOS	
+323	0x41be4c	0x00000000	_nv013060rm	VBIOS	
+324	0x41be00	0x00000004	_nv037451rm	VBIOS	
+325	0x419ccc	0x80000000	_nv037451rm	VBIOS source, same in both	
+326	0x419cd0	0x00000012	_nv013060rm	VBIOS	
+327	0x419cd0	0x00004c00	_nv013060rm	VBIOS	
+328	0x419cd0	0x0060000a	_nv013060rm	VBIOS	
+329	0x419cd0	0x0000001d	_nv013060rm	VBIOS	
+330	0x419cd0	0x00503000	_nv013060rm	VBIOS	
+331	0x419cd0	0x00000005	_nv013060rm	VBIOS	
+332	0x408878	0x0148300e	_nv013060rm	VBIOS	
+333	0x40887c	0x80ac7666	_nv013060rm	VBIOS	
+334	0x408880	0x002ca232	_nv013060rm	VBIOS	
+335	0x408884	0x00002012	_nv013060rm	VBIOS	
+336	0x400500	0x00010001	_nv033298rm	unknown	
+337	0x400100	0xffffffff	_nv033298rm	unknown	
+338	0x40013c	0xffffffff	_nv033298rm	unknown	
+339	0x400124	0x00000002	_nv033298rm	unknown	
+340	0x409c24	0x000e0000	_nv032220rm	unknown	
+341	0x404000	0xc0000000	_nv032224rm	unknown	
+342	0x404600	0xc0000000	_nv032224rm	unknown	
+343	0x408030	0xc0000000	_nv032224rm	unknown	
+344	0x406018	0xc0000000	_nv032224rm	unknown	
+345	0x404490	0xc0000000	_nv032224rm	unknown	
+346	0x407020	0x40000000	_nv032224rm	unknown	
+347	0x405840	0xc0000000	_nv032224rm	unknown	
+348	0x405844	0x00ffffff	_nv032224rm	unknown	
+349	0x419cc0	0x00000008	_nv031913rm	read 0x419cc0	
+350	0x50448c	0xc0000000	_nv031913rm	unknown	
+351	0x504c8c	0xc0000000	_nv031913rm	unknown	
+352	0x50548c	0xc0000000	_nv031913rm	unknown	
+353	0x505c8c	0xc0000000	_nv031913rm	unknown	
+354	0x50648c	0xc0000000	_nv031913rm	TPC count	
+355	0x503038	0xc0000000	_nv032397rm	unknown	
+356	0x503238	0xc0000000	_nv032397rm	unknown	
+357	0x500420	0xc0000000	_nv033298rm	unknown	
+358	0x500900	0xc0000000	_nv033298rm	unknown	
+359	0x500824	0xc0000000	_nv033298rm	unknown	
+360	0x501028	0xc0000000	_nv033298rm	unknown	
+361	0x504508	0xffffffff	_nv033298rm	unknown	
+362	0x50450c	0xffffffff	_nv033298rm	unknown	
+363	0x504224	0xc0000000	_nv031934rm	unknown	
+364	0x500084	0xc0000000	_nv033298rm	unknown	
+365	0x504430	0xc0000000	_nv032401rm	unknown	
+366	0x50464c	0x00000005	_nv033545rm	unknown	
+367	0x504d08	0xffffffff	_nv033298rm	unknown	
+368	0x504d0c	0xffffffff	_nv033298rm	unknown	
+369	0x504a24	0xc0000000	_nv031934rm	unknown	
+370	0x500084	0xc0000000	_nv033298rm	unknown	
+371	0x504c30	0xc0000000	_nv032401rm	unknown	
+372	0x504e4c	0x00000005	_nv033545rm	unknown	
+373	0x505508	0xffffffff	_nv033298rm	unknown	
+374	0x50550c	0xffffffff	_nv033298rm	unknown	
+375	0x505224	0xc0000000	_nv031934rm	unknown	
+376	0x500084	0xc0000000	_nv033298rm	unknown	
+377	0x505430	0xc0000000	_nv032401rm	unknown	
+378	0x50564c	0x00000005	_nv033545rm	unknown	
+379	0x505d08	0xffffffff	_nv033298rm	unknown	
+380	0x505d0c	0xffffffff	_nv033298rm	unknown	
+381	0x505a24	0xc0000000	_nv031934rm	unknown	
+382	0x500084	0xc0000000	_nv033298rm	unknown	
+383	0x505c30	0xc0000000	_nv032401rm	unknown	
+384	0x505e4c	0x00000005	_nv033545rm	unknown	
+385	0x506508	0xffffffff	_nv033298rm	TPC count	
+386	0x50650c	0xffffffff	_nv033298rm	TPC count	
+387	0x506224	0xc0000000	_nv031934rm	TPC count	
+388	0x500084	0xc0000000	_nv033298rm	TPC count	
+389	0x506430	0xc0000000	_nv032401rm	TPC count	
+390	0x50664c	0x00000005	_nv033545rm	TPC count	
+391	0x502c90	0xffffffff	_nv033298rm	unknown	
+392	0x502c94	0xffffffff	_nv033298rm	unknown	
+393	0x410144	0x40000000	_nv033185rm	unknown	
+394	0x410070	0x40000000	_nv033185rm	unknown	
+395	0x410204	0xffffffff	_nv033185rm	unknown	
+396	0x410208	0xffffffff	_nv033185rm	unknown	
+397	0x410544	0x40000000	_nv033185rm	unknown	
+398	0x410470	0x40000000	_nv033185rm	unknown	
+399	0x410604	0xffffffff	_nv033185rm	unknown	
+400	0x410608	0xffffffff	_nv033185rm	unknown	
+401	0x400108	0xffffffff	_nv033298rm	unknown	
+402	0x400138	0xffffffff	_nv033298rm	unknown	
+403	0x400118	0xffffffff	_nv033298rm	unknown	
+404	0x400130	0xffffffff	_nv033298rm	unknown	
+405	0x40011c	0xffffffff	_nv032727rm	unknown	
+406	0x400134	0xffffffff	_nv032725rm	unknown	
+407	0x400054	0x2c350f63	_nv033426rm	unknown	
+408	0x405804	0x00000000	_nv044213rm	unknown	
+409	0x405808	0x00000000	_nv044213rm	unknown	
+410	0x40580c	0x00000000	_nv044213rm	unknown	
+411	0x405810	0x00000000	_nv044213rm	unknown	
+412	0x405814	0x00000001	_nv044213rm	unknown	
+413	0x405820	0x00000001	_nv044213rm	unknown	
+414	0x405824	0x00000004	_nv044213rm	unknown	
+415	0x405804	0x3f800000	_nv044213rm	unknown	
+416	0x405808	0x3f800000	_nv044213rm	unknown	
+417	0x40580c	0x3f800000	_nv044213rm	unknown	
+418	0x405810	0x3f800000	_nv044213rm	unknown	
+419	0x405814	0x00000002	_nv044213rm	unknown	
+420	0x405820	0x00000002	_nv044213rm	unknown	
+421	0x405824	0x00000004	_nv044213rm	unknown	
+422	0x405804	0x3f800000	_nv044213rm	unknown	
+423	0x405808	0x3f800000	_nv044213rm	unknown	
+424	0x40580c	0x3f800000	_nv044213rm	unknown	
+425	0x405810	0x3f800000	_nv044213rm	unknown	
+426	0x405814	0x00000004	_nv044213rm	unknown	
+427	0x405820	0x00000003	_nv044213rm	unknown	
+428	0x405824	0x00000004	_nv044213rm	unknown	
+429	0x405818	0x00000000	_nv044216rm	unknown	
+430	0x40581c	0x00000001	_nv044216rm	unknown	
+431	0x405820	0x00000001	_nv044216rm	unknown	
+432	0x405824	0x00000005	_nv044216rm	unknown	
+433	0x405818	0x3f800000	_nv044216rm	unknown	
+434	0x40581c	0x00000001	_nv044216rm	unknown	
+435	0x405820	0x00000002	_nv044216rm	unknown	
+436	0x405824	0x00000005	_nv044216rm	unknown	
+437	0x405814	0x00000000	_nv044701rm	unknown	
+438	0x405820	0x00000004	_nv044701rm	unknown	
+439	0x405824	0x00000004	_nv044701rm	unknown	
+440	0x405814	0x00000000	_nv044701rm	unknown	
+441	0x405820	0x00000005	_nv044701rm	unknown	
+442	0x405824	0x00000004	_nv044701rm	unknown	
+443	0x405814	0x00000000	_nv044701rm	unknown	
+444	0x405820	0x00000006	_nv044701rm	unknown	
+445	0x405824	0x00000004	_nv044701rm	unknown	
+446	0x405814	0x00000000	_nv044701rm	unknown	
+447	0x405820	0x00000007	_nv044701rm	unknown	
+448	0x405824	0x00000004	_nv044701rm	unknown	
+449	0x405814	0x00000000	_nv044701rm	unknown	
+450	0x405820	0x00000008	_nv044701rm	unknown	
+451	0x405824	0x00000004	_nv044701rm	unknown	
+452	0x405814	0x00000000	_nv044701rm	unknown	
+453	0x405820	0x00000009	_nv044701rm	unknown	
+454	0x405824	0x00000004	_nv044701rm	unknown	
+455	0x405814	0x00000000	_nv044701rm	unknown	
+456	0x405820	0x0000000a	_nv044701rm	unknown	
+457	0x405824	0x00000004	_nv044701rm	unknown	
+458	0x405814	0x00000000	_nv044701rm	unknown	
+459	0x405820	0x0000000b	_nv044701rm	unknown	
+460	0x405824	0x00000004	_nv044701rm	unknown	
+461	0x405814	0x00000000	_nv044701rm	unknown	
+462	0x405820	0x0000000c	_nv044701rm	unknown	
+463	0x405824	0x00000004	_nv044701rm	unknown	
+464	0x405814	0x00000000	_nv044701rm	unknown	
+465	0x405820	0x0000000d	_nv044701rm	unknown	
+466	0x405824	0x00000004	_nv044701rm	unknown	
+467	0x405814	0x00000000	_nv044701rm	unknown	
+468	0x405820	0x0000000e	_nv044701rm	unknown	
+469	0x405824	0x00000004	_nv044701rm	unknown	
+470	0x405814	0x00000000	_nv044701rm	unknown	
+471	0x405820	0x0000000f	_nv044701rm	unknown	
+472	0x405824	0x00000004	_nv044701rm	unknown	
+473	0x40581c	0x00000000	_nv044703rm	unknown	
+474	0x405820	0x00000003	_nv044703rm	unknown	
+475	0x405824	0x00000005	_nv044703rm	unknown	
+476	0x40581c	0x00000000	_nv044703rm	unknown	
+477	0x405820	0x00000004	_nv044703rm	unknown	
+478	0x405824	0x00000005	_nv044703rm	unknown	
+479	0x40581c	0x00000000	_nv044703rm	unknown	
+480	0x405820	0x00000005	_nv044703rm	unknown	
+481	0x405824	0x00000005	_nv044703rm	unknown	
+482	0x40581c	0x00000000	_nv044703rm	unknown	
+483	0x405820	0x00000006	_nv044703rm	unknown	
+484	0x405824	0x00000005	_nv044703rm	unknown	
+485	0x40581c	0x00000000	_nv044703rm	unknown	
+486	0x405820	0x00000007	_nv044703rm	unknown	
+487	0x405824	0x00000005	_nv044703rm	unknown	
+488	0x40581c	0x00000000	_nv044703rm	unknown	
+489	0x405820	0x00000008	_nv044703rm	unknown	
+490	0x405824	0x00000005	_nv044703rm	unknown	
+491	0x40581c	0x00000000	_nv044703rm	unknown	
+492	0x405820	0x00000009	_nv044703rm	unknown	
+493	0x405824	0x00000005	_nv044703rm	unknown	
+494	0x40581c	0x00000000	_nv044703rm	unknown	
+495	0x405820	0x0000000a	_nv044703rm	unknown	
+496	0x405824	0x00000005	_nv044703rm	unknown	
+497	0x40581c	0x00000000	_nv044703rm	unknown	
+498	0x405820	0x0000000b	_nv044703rm	unknown	
+499	0x405824	0x00000005	_nv044703rm	unknown	
+500	0x40581c	0x00000000	_nv044703rm	unknown	
+501	0x405820	0x0000000c	_nv044703rm	unknown	
+502	0x405824	0x00000005	_nv044703rm	unknown	
+503	0x40581c	0x00000000	_nv044703rm	unknown	
+504	0x405820	0x0000000d	_nv044703rm	unknown	
+505	0x405824	0x00000005	_nv044703rm	unknown	
+506	0x40581c	0x00000000	_nv044703rm	unknown	
+507	0x405820	0x0000000e	_nv044703rm	unknown	
+508	0x405824	0x00000005	_nv044703rm	unknown	
+509	0x40581c	0x00000000	_nv044703rm	unknown	
+510	0x405820	0x0000000f	_nv044703rm	unknown	
+511	0x405824	0x00000005	_nv044703rm	unknown	
+512	0x4041f0	0x00004046	_nv030976rm	unknown	
+513	0x409890	0x00000045	_nv030976rm	unknown	
+514	0x4098b0	0x0000007f	_nv030976rm	unknown	
+515	0x407000	0x00004041	_nv030976rm	unknown	
+516	0x405bf0	0x00004044	_nv030976rm	unknown	
+517	0x4078c0	0x00000042	_nv030976rm	unknown	
+518	0x406000	0x00004044	_nv030976rm	unknown	
+519	0x405860	0x00004042	_nv030976rm	unknown	
+520	0x40590c	0x00004044	_nv030976rm	unknown	
+521	0x408040	0x00004044	_nv030976rm	unknown	
+522	0x408810	0x00004042	_nv030976rm	unknown	
+523	0x408818	0x00004042	_nv030976rm	unknown	
+524	0x408a80	0x00004042	_nv030976rm	unknown	
+525	0x408a88	0x00004042	_nv030976rm	unknown	
+526	0x408a90	0x00004042	_nv030976rm	unknown	
+527	0x408a98	0x00004042	_nv030976rm	unknown	
+528	0x408aa0	0x00004042	_nv030976rm	unknown	
+529	0x408aa8	0x00004042	_nv030976rm	unknown	
+530	0x4089a8	0x00004042	_nv030976rm	unknown	
+531	0x4089b0	0x00000042	_nv030976rm	unknown	
+532	0x4089b8	0x00004042	_nv030976rm	unknown	
+533	0x41a890	0x00000042	_nv030976rm	unknown	
+534	0x41a8b0	0x0000007f	_nv030976rm	unknown	
+535	0x418c70	0x00004044	_nv030976rm	unknown	
+536	0x418cf0	0x00004044	_nv030976rm	unknown	
+537	0x419020	0x00004042	_nv030976rm	unknown	
+538	0x419038	0x00000042	_nv030976rm	unknown	
+539	0x418898	0x00000042	_nv030976rm	unknown	
+540	0x419a40	0x00004042	_nv030976rm	unknown	
+541	0x419a48	0x00004042	_nv030976rm	unknown	
+542	0x419a50	0x00004042	_nv030976rm	unknown	
+543	0x419a58	0x00004042	_nv030976rm	unknown	
+544	0x419a60	0x00004042	_nv030976rm	unknown	
+545	0x419a68	0x00004042	_nv030976rm	unknown	
+546	0x419a70	0x00004042	_nv030976rm	unknown	
+547	0x419a78	0x00004042	_nv030976rm	unknown	
+548	0x419a80	0x00004042	_nv030976rm	unknown	
+549	0x419cd4	0x00000002	_nv030976rm	unknown	
+550	0x419cdc	0x00000002	_nv030976rm	unknown	
+551	0x419c70	0x00004045	_nv030976rm	unknown	
+552	0x419fd0	0x00000044	_nv030976rm	unknown	
+553	0x419fd8	0x00000045	_nv030976rm	unknown	
+554	0x419fe0	0x00000044	_nv030976rm	unknown	
+555	0x419fe8	0x00000042	_nv030976rm	unknown	
+556	0x419ff0	0x00000045	_nv030976rm	unknown	
+557	0x419ff8	0x00000002	_nv030976rm	unknown	
+558	0x419f90	0x00000002	_nv030976rm	unknown	
+559	0x418500	0x00004044	_nv030976rm	unknown	
+560	0x418608	0x00004042	_nv030976rm	unknown	
+561	0x418688	0x00004042	_nv030976rm	unknown	
+562	0x418718	0x00000042	_nv030976rm	unknown	
+563	0x418828	0x00000044	_nv030976rm	unknown	
+564	0x418bbc	0x00004042	_nv030976rm	unknown	
+565	0x418970	0x00004042	_nv030976rm	unknown	
+566	0x418d70	0x00004044	_nv030976rm	unknown	
+567	0x418f0c	0x00004044	_nv030976rm	unknown	
+568	0x418e0c	0x00004044	_nv030976rm	unknown	
+569	0x419868	0x00000042	_nv030976rm	unknown	
+570	0x41be28	0x00000042	_nv030976rm	unknown	
+571	0x41bfe8	0x00004044	_nv030976rm	unknown	
+572	0x41bed0	0x00004044	_nv030976rm	unknown	
+573	0x4041f4	0x00000002	_nv030977rm	unknown	
+574	0x409894	0x00000000	_nv030977rm	unknown	
+575	0x407004	0x00000000	_nv030977rm	unknown	
+576	0x4078c4	0x00000000	_nv030977rm	unknown	
+577	0x406004	0x00000000	_nv030977rm	unknown	
+578	0x405864	0x00000000	_nv030977rm	unknown	
+579	0x405910	0xfffffff0	_nv030977rm	unknown	
+580	0x408044	0x00000000	_nv030977rm	unknown	
+581	0x408814	0x00000000	_nv030977rm	unknown	
+582	0x40881c	0x00000000	_nv030977rm	unknown	
+583	0x408a84	0x00000000	_nv030977rm	unknown	
+584	0x408a8c	0x00000000	_nv030977rm	unknown	
+585	0x408a94	0x00000000	_nv030977rm	unknown	
+586	0x408a9c	0x00000000	_nv030977rm	unknown	
+587	0x408aa4	0x00000000	_nv030977rm	unknown	
+588	0x408aac	0x00000000	_nv030977rm	unknown	
+589	0x4089ac	0x00000000	_nv030977rm	unknown	
+590	0x408a24	0x00000000	_nv030977rm	unknown	
+591	0x41a894	0x00000000	_nv030977rm	unknown	
+592	0x418c74	0xffffffc0	_nv030977rm	unknown	
+593	0x418cf4	0xfffffffe	_nv030977rm	unknown	
+594	0x419024	0x000001fe	_nv030977rm	unknown	
+595	0x41889c	0x00000000	_nv030977rm	unknown	
+596	0x419d64	0x00000000	_nv030977rm	unknown	
+597	0x419a44	0x00000000	_nv030977rm	unknown	
+598	0x419a4c	0x00000000	_nv030977rm	unknown	
+599	0x419a54	0x00000000	_nv030977rm	unknown	
+600	0x419a5c	0x00000000	_nv030977rm	unknown	
+601	0x419a64	0x00000000	_nv030977rm	unknown	
+602	0x419a6c	0x00000000	_nv030977rm	unknown	
+603	0x419a74	0x00000000	_nv030977rm	unknown	
+604	0x419a7c	0x00000000	_nv030977rm	unknown	
+605	0x419a84	0x00000000	_nv030977rm	unknown	
+606	0x419cd8	0x00000000	_nv030977rm	unknown	
+607	0x419ce0	0x00000000	_nv030977rm	unknown	
+608	0x419c74	0x0000001e	_nv030977rm	unknown	
+609	0x419fd4	0x00000000	_nv030977rm	unknown	
+610	0x419fdc	0x00000000	_nv030977rm	unknown	
+611	0x419fe4	0x00000000	_nv030977rm	unknown	
+612	0x419ff4	0x00000000	_nv030977rm	unknown	
+613	0x419ffc	0x00000000	_nv030977rm	unknown	
+614	0x418504	0x0001fffe	_nv030977rm	unknown	
+615	0x41860c	0x00000000	_nv030977rm	unknown	
+616	0x41868c	0x00000000	_nv030977rm	unknown	
+617	0x41871c	0x00000000	_nv030977rm	unknown	
+618	0x418388	0x00000000	_nv030977rm	unknown	
+619	0x41882c	0x00000000	_nv030977rm	unknown	
+620	0x418bc0	0x00000004	_nv030977rm	unknown	
+621	0x418974	0x00000028	_nv030977rm	unknown	
+622	0x418d74	0xffffffe0	_nv030977rm	unknown	
+623	0x418f10	0xffffffe0	_nv030977rm	unknown	
+624	0x418e10	0xfffffffe	_nv030977rm	unknown	
+625	0x41986c	0x00001fc4	_nv030977rm	unknown	
+626	0x41be2c	0x04135fc0	_nv030977rm	unknown	
+627	0x41bfec	0xfffffff0	_nv030977rm	unknown	
+628	0x41bed4	0xfffffffe	_nv030977rm	unknown	
