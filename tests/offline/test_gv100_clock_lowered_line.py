@@ -42,8 +42,8 @@ class Gv100ClockLoweredLine(unittest.TestCase):
 
 
 class CardRailWiring(unittest.TestCase):
-    """The rules are in `CardRequest`, which has tests that run. The governor tick can't run on a host, so this checks
-    that the kernel code asks them."""
+    """The rules are in `CardRequest`, which has tests that run. test_pmu_volt_rail_status.py runs the governor tick with
+    some of them. This checks that each step of the kernel code asks them."""
 
     RUST = " ".join((ROOT / "src/nvidia/kernel/pmu_bringup.rs").read_text(encoding="utf-8").split())
 
@@ -84,7 +84,7 @@ class CardRailWiring(unittest.TestCase):
             "report, only of a clock that runs, after every step": "if clock_active && !p0_state.boost_dirty && let "
                 "Some(st) = &p0_state.restore { let vmax = vbios_vf_volt_bounds(vbios_vf).1; let control = "
                 "(p0_state.pmu_volt_loaded, volt_raised); log_card_lowered(regs.pci_token(), parts_ptr, "
-                "st.cur_gpc_ndiv, control, reasons != 0, vmax); } // SAFETY: `regs` retains the live PCI handle. "
+                "st.cur_gpc_ndiv, control, reasons != 0, vmax); } #[cfg(not(nv_rs_edu_guest))] set_parts_budget(parts_ptr, None); // SAFETY: `regs` retains the live PCI handle. "
                 "Parked ticks",
             "report, power and thermal limit": "let reasons = if clock_active { tick_aux.power_cap_gov "
                                                ".clock_reasons(new_gpc, power_cap, thermal_cap) } else { 0 };",
