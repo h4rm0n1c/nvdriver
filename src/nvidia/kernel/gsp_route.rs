@@ -3108,6 +3108,10 @@ fn gsp_vf_voltage_control(cmd: u32) -> bool {
 /// (`RmGssLegacyRpcCmd` returns the physical RM's status). `pre` answers events `0x15` and `0x16`
 /// of the second from the thermal limits before it asks here.
 ///
+/// Also `NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT` (`0x2080_0157`): its flags (`0x48`) carry
+/// `ROUTE_TO_PHYSICAL`, and stock answers `NOT_SUPPORTED` on a TU117 and a GA104 without
+/// ECC. The pre-GSP answer is OK unless a closed VBIOS gate was read.
+///
 /// Also `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x2080_2a02`): its flags (`0x30349`) carry
 /// `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL`, so stock serializes it to GSP-RM on a firmware client
 /// (`rmresControlSerialization_Prologue_IMPL`, `resource.c:220`) and returns GSP-RM's status as
@@ -3123,6 +3127,7 @@ fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
             && (matches!(
                 cmd,
                 0x2080_1322
+                    | nv_rs_core::rmapi::gpu::CMD_GPU_QUERY_INFOROM_ECC_SUPPORT
                     | nv_rs_core::rmapi::r620_translate::CMD_GPU_QUERY_ECC_STATUS
                     | 0x2080_8546
             ) || gsp_clock_offset_control(cmd)
@@ -22898,6 +22903,20 @@ mod tests {
     }
 
     #[test]
+    fn gsp_not_supported_for_inforom_ecc_support_is_final() {
+        // Stock sends it to GSP-RM (flag 0x40) and answers 0x56 on boards without ECC.
+        // The local answer must not replace that.
+        let m = nv_rs_core::rmapi::server::control_info(0x2080_0157).expect("in 580 table");
+        assert_eq!((m.param_size, m.flags), (0, 0x48));
+        assert!(!nv_rs_core::rmapi::server::gsp_host_side_control(0x2080_0157));
+        assert!(gsp_not_supported_is_final(0x2080, 0x2080_0157));
+        assert!(!gsp_not_supported_is_final(0x0080, 0x2080_0157));
+        // The InfoROM version controls beside it keep their fallback.
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_014b));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_0156));
+    }
+
+    #[test]
     fn gsp_not_supported_for_a_ce_pce_mask_is_final() {
         // stock returns GSP-RM's NOT_SUPPORTED for an unexposed copy engine; no GV100 table answer
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_2a02));
@@ -23963,7 +23982,7 @@ mod tests {
                 class: 0x80,
                 ..EMPTY
             }));
-            let mut node = Node::new();
+            let mut node = std::boxed::Box::new(Node::new());
             let mut params = [0u8; 32];
             wr(&mut params, 12, 1); // engineType = GR0
             let (st, writes, ctrl3, ctrl4) = crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
@@ -24453,6 +24472,130 @@ mod tests {
                 g.mem.fini();
                 g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
                 assert!(g.sys.close());
+                forget_gpu(gpu, None);
+            });
+        });
+    }
+
+    /// The free of a sparse range in the shape of the Vulkan CTS `memory.allocation` cases (64 KiB, top-down, 8 KiB of
+    /// video memory mapped and unmapped again) with the tables in video memory behind the BAR1 window: the page-table
+    /// writes, one flush and one TLB invalidate (stock `_gvaspaceInternalFree`), and the RM free's unmap of the range
+    /// after it (`unmap_range_for_space`) takes the receipt and touches nothing.
+    #[test]
+    fn sparse_virtual_free_flushes_and_invalidates_once() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
+        struct RegsReset;
+        impl Drop for RegsReset {
+            fn drop(&mut self) {
+                // SAFETY: a fixture switch without arguments.
+                unsafe { fixture_gsp_regs(false) };
+            }
+        }
+        let kinds = || -> std::vec::Vec<(u8, u64)> {
+            crate::ga10x_mem::fixture_log::accesses().into_iter().map(|(k, o, _)| (k, o)).collect()
+        };
+
+        let gpu = 0x7777_00f6u32;
+        let owner = 0x1736_0002u64;
+        let client = 0xc136_0002u32;
+        let dev_h = 0x0080_0002u32;
+        let vas_h = 0x90f1_0002u32;
+        let mem_h = 0x50a0_0002u32;
+        let space_id = 0x737u64;
+        let (a, b, pa, len) = (0xdf_ffff_0000u64, 0xdf_fffe_0000u64, 0x2000_0000u64, 0x1_0000u64);
+        let floor = 0x0100_0000u64;
+        let mut map = [0u64; 1];
+
+        // SAFETY: a fixture switch without arguments; torn down by `_reset`.
+        unsafe { fixture_gsp_regs(true) };
+        crate::ga10x_mem::fixture_log::bar1_store(true);
+        let _reset = RegsReset;
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).expect("test gpu");
+                // Ampere: tables in video memory, all of the area in the BAR1 window, `NV_UFLUSH` chip.
+                g.mem.zero_fb = false;
+                g.mem.flush_mode = fw::SysmembarFlush::LegacyUflush;
+                g.mem.test_set_pool(floor, 64, map.as_mut_ptr());
+                g.mem.test_set_pt_window(Some(floor));
+                let root = g.mem.alloc(0x1000, 0x1000).expect("alloc test root pd3");
+                g.mem.test_register_vas_pages(root, &[root]).expect("register test root");
+                g.mem.sparsify_range(root, a, len).expect("sparsify a");
+                g.mem.sparsify_range(root, b, len).expect("sparsify b");
+                g.mem
+                    .map4k_range_vram_flags_tracked(root, a, pa, 2, 6, false, false)
+                    .expect("map");
+                g.mem.unmap4k_range_opt(root, a, 2, true).expect("unmap");
+                objs::seed_test_vas(g, 0, client, dev_h, vas_h, root, space_id);
+
+                let mut node = Node::default();
+                node.classes
+                    .memory
+                    .insert(nv_rs_core::rmapi::memory::Object {
+                        client,
+                        handle: mem_h,
+                        gpu,
+                        size: len,
+                        backing: nv_rs_core::rmapi::memory::Backing::Virtual {
+                            space: vas_h,
+                            range: Some(nv_rs_core::rmapi::memory::Extent {
+                                base: a,
+                                last: a + len - 1,
+                            }),
+                            pte_kind: 0,
+                            page_size: 0x1000,
+                            sparse: true,
+                        },
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    })
+                    .expect("insert sparse virtual object");
+                assert!(add(Mirror {
+                    used: true,
+                    gpu,
+                    owner,
+                    client,
+                    parent: 0,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+
+                // SAFETY: a fixture switch without arguments; it clears the log.
+                unsafe { fixture_gsp_regs(true) };
+                assert_eq!(pre_free_virtual_sparse(&node, client, dev_h, mem_h, owner), None);
+                let invalidate = u64::from(fw::VF_MMU_INVALIDATE);
+                let got = kinds();
+                // the slot's two words, the range's 64 KiB entry and its 4 KiB entries, the flush read, the invalidate
+                let want: [u8; 10] = *b"RRQFRrwwwr";
+                assert_eq!(got.iter().map(|&(k, _)| k).collect::<std::vec::Vec<_>>(), want, "{got:x?}");
+                assert_eq!(got[4], (b'R', 0), "one flush, through the window");
+                assert_eq!(got.iter().filter(|&&a| a == (b'w', invalidate)).count(), 1, "one TLB invalidate");
+                assert_eq!(g.mem.probe4k(root, a).1, 0, "freed");
+
+                // the RM free's unmap of the range: the receipt, nothing on the bus
+                // SAFETY: a fixture switch without arguments; it clears the log.
+                unsafe { fixture_gsp_regs(true) };
+                let mut engines = crate::rmapi_engine::LiveEnginePool::new();
+                assert_eq!(
+                    nv_rs_core::rmapi::channel::Engine::unmap_space_checked(
+                        &mut engines,
+                        gpu,
+                        root,
+                        space_id,
+                        a,
+                        len,
+                        false
+                    ),
+                    nv_rs_core::rmapi::status::OK
+                );
+                assert_eq!(kinds(), [], "nothing done twice");
+
+                g.mem.test_set_pt_window(None);
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
                 forget_gpu(gpu, None);
             });
         });
