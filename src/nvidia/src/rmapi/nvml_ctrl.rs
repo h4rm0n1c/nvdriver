@@ -1118,9 +1118,10 @@ fn prom_factory_oc(mut rd32: impl FnMut(u64) -> u32) -> Option<Option<VbiosFacto
 }
 
 /// The P0 graphics maximum of a GP10x board with its factory delta, as stock makes it
-/// (`_nv012441rm`): the sum in GPC2CLK MHz goes down to a step of 25.3125 MHz.
+/// (`_nv012441rm`): the sum in GPC2CLK MHz goes down to a step of 25.3125 MHz. Stock cuts the delta to
+/// whole MHz before it adds it (`_nv020183rm`).
 fn gp10x_gpc_max_with_delta(max_khz: u32, gpc2_delta_khz: i32) -> u32 {
-    let gpc2_mhz = (i64::from(max_khz) * 2 + i64::from(gpc2_delta_khz)) / 1000;
+    let gpc2_mhz = i64::from(max_khz) * 2 / 1000 + i64::from(gpc2_delta_khz / 1000);
     u32::try_from(gp10x_clock_step(gpc2_mhz, false) * 500).unwrap_or(0)
 }
 
@@ -5643,7 +5644,8 @@ fn prom_max_clocks(rd32: &mut impl FnMut(u64) -> u32) -> Option<MaxClocks> {
 /// not done here (stock divergence SD-157).
 fn prom_max_clocks_gp10x(rd32: &mut impl FnMut(u64) -> u32, gp102: bool) -> Option<MaxClocks> {
     const SYS2CLK: u32 = 3;
-    let overlay = read_prom_vbios_factory_oc(&mut *rd32);
+    // A table of deltas that this decoder can't use gives no value.
+    let overlay = prom_factory_oc(&mut *rd32)?;
     let gpc_khz = with_factory_oc(read_prom_vbios_p0_clocks(&mut *rd32), overlay)?.p0_gpc_max_khz;
 
     let tables = prom_perf_tables(rd32, 4)?;
@@ -5673,14 +5675,21 @@ fn prom_max_clocks_gp10x(rd32: &mut impl FnMut(u64) -> u32, gp102: bool) -> Opti
         return None;
     };
 
+    let (base, levels) = (u32::from(base), u32::from(levels));
+    let program_size = base + 12 + 2 * u32::from(curves);
+    if pstates + 10 + 57 * levels > PROM_BYTES
+        || programs + 8 + u32::from(count) * program_size > PROM_BYTES
+    {
+        return None;
+    }
+
     // Each of the two domains has one program: type and maximum in MHz.
-    let base = u32::from(base);
     let mut program = |domain: u32, usage: u8, kind: u8| {
         let at = domains + 7 + 9 * domain;
         let [is, first, last] = [0, 1, 2].map(|i| prom_u8(rd32, at + i));
-        let row = programs + 8 + u32::from(first) * (base + 12 + 2 * u32::from(curves));
-        let fits = is == usage && first == last && first < count && row + base + 12 <= PROM_BYTES;
-        (fits && prom_u8(rd32, row) == kind).then(|| (row, i64::from(prom_u16(rd32, row + 1))))
+        let row = programs + 8 + u32::from(first) * program_size;
+        let known = is == usage && first == last && first < count;
+        (known && prom_u8(rd32, row) == kind).then(|| (row, i64::from(prom_u16(rd32, row + 1))))
     };
     let (gpc_program, gpc_end) = program(0, 1, 0xa0)?;
     let (_, mut sys_end) = program(SYS2CLK, 2, 0x22)?;
@@ -5692,9 +5701,9 @@ fn prom_max_clocks_gp10x(rd32: &mut impl FnMut(u64) -> u32, gp102: bool) -> Opti
         (percent, sys_end) = (85, 3240);
     }
 
-    let p0 = (0..u32::from(levels))
+    let p0 = (0..levels)
         .map(|i| pstates + 10 + 57 * i)
-        .find(|&row| row + 57 <= PROM_BYTES && prom_u8(rd32, row) == 0x0f)?;
+        .find(|&row| prom_u8(rd32, row) == 0x0f)?;
     let sys_row = p0 + 3 + 6 * SYS2CLK;
     let sys_max = i64::from((prom_u32(rd32, sys_row + 2) >> 14) & 0x3fff).min(sys_end);
     if gpc_khz == 0 || sys_max == 0 || !(1..=100).contains(&percent) {
@@ -9073,6 +9082,12 @@ mod tests {
             let clocks = gp10x_max_mhz(board.0, &prom);
             assert_eq!(clocks, Some(expected), "{board:?} {p0:?} {delta_mhz}");
         }
+        // Stock's `delta / 1000` in `_nv020183rm` goes towards zero.
+        for (delta_khz, expected) in [(-500, (3822, 3417)), (152_999, (3974, 3569))] {
+            let prom = gp10x_prom((3822, 3417), delta_khz, GP104.1);
+            let clocks = gp10x_max_mhz(GP104.0, &prom);
+            assert_eq!(clocks, Some(expected), "{delta_khz} kHz");
+        }
         // The lower SYS2CLK limit is only for GP102 boards in stock's list, up to a build number.
         for (chip, board, video) in [
             (6, (b"G6110050", b"350", 0x0149_5fdb), 3569),
@@ -9108,10 +9123,25 @@ mod tests {
             ("no ratio for SYS2CLK", 0x608 + 12 * 19 + 8, 4),
             ("ratio 0", 0x608 + 12 * 19 + 9, 0),
             ("ratio 101", 0x608 + 12 * 19 + 9, 101),
+            ("another table of factory deltas", 0x5a0, 0x20),
         ] {
             let mut prom = good;
             prom[at] = byte;
             assert_eq!(gp10x_max_mhz([0x130, 4], &prom), None, "{what}");
+        }
+        // All rows of a table must be inside the VBIOS, also those that are not used: the P-state
+        // table and the clock programs at the end of it, then with one row more in the count.
+        let end = PROM_BYTES as usize;
+        for (ptr, from, size) in [(0x300, 0x480, 10 + 2 * 57), (0x28c, 0x600, 8 + 30 * 19)] {
+            let at = end - size;
+            let mut prom = std::vec![0; end];
+            prom[..0x900].copy_from_slice(&good);
+            prom[at..].copy_from_slice(&good[from..from + size]);
+            prom[ptr..ptr + 4].copy_from_slice(&(at as u32).to_le_bytes());
+            let clocks = gp10x_max_mhz([0x130, 4], &prom);
+            assert_eq!(clocks, Some((3974, 3569)), "{at:#x}");
+            prom[at + 3] += 1;
+            assert_eq!(gp10x_max_mhz([0x130, 4], &prom), None, "{at:#x}");
         }
         for chip in [[0x130, 0], [0x130, 5], [0x130, 9], [0x140, 0]] {
             assert_eq!(read_prom_max_clocks(chip, |_| panic!()), None);
