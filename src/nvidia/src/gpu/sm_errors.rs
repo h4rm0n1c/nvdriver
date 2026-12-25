@@ -10,6 +10,7 @@ pub type SmErrorWords = [u32; 12];
 
 /// More than the 84 SMs of a full GV100.
 const SLOTS: usize = 96;
+const TRIES: usize = 3;
 /// Owner of a slot that one side works on. No instance block has this page number.
 const BUSY: u32 = u32::MAX;
 /// What the start of a channel adds to the clock of the table; a capture adds 1. More captures
@@ -181,14 +182,15 @@ impl SmErrors {
         since
     }
 
-    /// True for the first error since `clear` that is dropped: for one log line.
-    fn first_drop(&self) -> bool {
-        !self.dropped.swap(true, Ordering::Relaxed)
+    /// `sm` for the first error since `clear` that is dropped: for one log line.
+    fn dropped(&self, sm: u32) -> Option<u32> {
+        (!self.dropped.swap(true, Ordering::Relaxed)).then_some(sm)
     }
 
-    /// True when an error, the first since `clear`, is dropped for want of a free slot.
+    /// Returns the SM of an error that is dropped for want of a free slot, if it is the first since
+    /// `clear`.
     #[must_use]
-    pub fn add(&self, instance: u64, error: &SmError) -> bool {
+    pub fn add(&self, instance: u64, error: &SmError) -> Option<u32> {
         let owner = (instance >> 12) as u32;
         let claim = |slot: &&Slot, from: u32| {
             slot.owner
@@ -204,24 +206,28 @@ impl SmErrors {
         };
         let slots = || self.slots.iter();
         let mut kept = *error;
-        let mut lost = false;
+        let mut lost = None;
         let slot = if let Some(slot) = slots().find(|slot| same(slot) && claim(slot, owner)) {
             kept = slot.error();
             merge(&mut kept, error);
             slot
-        } else if let Some(slot) = slots().find(|slot| claim(slot, 0)) {
-            slot
         } else {
-            // The table is full, so the oldest error makes room: a channel that is gone can leave one.
-            lost = self.first_drop();
-            let owned =
-                |slot: &Slot| Some(slot.owner.load(Ordering::Relaxed)).filter(|&at| at != BUSY);
-            let oldest = slots()
-                .filter(|slot| owned(slot).is_some())
-                .min_by_key(|slot| slot.stamp.load(Ordering::Relaxed));
-            match oldest.filter(|slot| owned(slot).is_some_and(|at| claim(slot, at))) {
+            // In a full table the oldest error makes room: a channel that is gone can leave one.
+            let mut oldest = || {
+                let used = slots().map(|slot| (slot, slot.owner.load(Ordering::Relaxed)));
+                let (slot, owner) = used
+                    .filter(|&(_, owner)| owner != 0 && owner != BUSY)
+                    .min_by_key(|(slot, _)| slot.stamp.load(Ordering::Relaxed))?;
+                claim(&slot, owner).then(|| {
+                    lost = self.dropped(slot.sm.load(Ordering::Relaxed));
+                    slot
+                })
+            };
+            // The recovery can take that slot first. Then it soon is free.
+            let mut room = || slots().find(|slot| claim(slot, 0)).or_else(&mut oldest);
+            match (0..TRIES).find_map(|_| room()) {
                 Some(slot) => slot,
-                None => return lost,
+                None => return self.dropped(error.sm),
             }
         };
         slot.stamp.store(kept.stamp, Ordering::Relaxed);
@@ -257,8 +263,8 @@ impl SmErrors {
             }
             let error = slot.error();
             slot.owner.store(0, Ordering::Release);
-            if error.stamp >= since && !each(error) && self.first_drop() {
-                first = Some(error.sm);
+            if error.stamp >= since && !each(error) {
+                first = first.or(self.dropped(error.sm));
             }
         }
         first
@@ -311,7 +317,7 @@ mod tests {
             self.1.stamp()
         }
         fn sm_error(&mut self, instance: u64, error: &SmError) {
-            assert!(!self.1.add(instance, error));
+            assert_eq!(self.1.add(instance, error), None);
         }
     }
 
@@ -455,23 +461,31 @@ mod tests {
         // More errors than slots: the last ones stay, and only the first loss is told. `clear`
         // forgets the errors and tells the next loss again.
         let overflow = |gpu: &Gpu| -> Vec<u32> {
-            let all = 0..SLOTS as u32 + 4;
-            all.filter(|&sm| gpu.1.add(A, &error(gpu.1.stamp(), sm, 1)))
+            let all = 3..SLOTS as u32 + 7;
+            all.filter_map(|sm| gpu.1.add(A, &error(gpu.1.stamp(), sm, 1)))
                 .collect()
         };
-        assert_eq!(overflow(&gpu), [SLOTS as u32]);
+        assert_eq!(overflow(&gpu), [3]);
         let kept: BTreeSet<_> = gpu.errors(A).iter().map(|error| error.0).collect();
-        assert_eq!(kept, (4..SLOTS as u32 + 4).collect());
+        assert_eq!(kept, (7..SLOTS as u32 + 7).collect());
         assert_eq!(overflow(&gpu), []);
         // They are of a channel that is gone. The slot that the recovery works on is not touched.
         gpu.1.slots[4].stamp.store(0, Ordering::Relaxed);
         gpu.1.slots[4].owner.store(BUSY, Ordering::Relaxed);
-        assert!(!gpu.1.add(B, &error(gpu.1.stamp(), 7, 1)));
+        let add = |sm| gpu.1.add(B, &error(gpu.1.stamp(), sm, 1));
+        assert_eq!(add(7), None);
         assert_eq!(gpu.1.slots[4].owner.load(Ordering::Relaxed), BUSY);
         assert_eq!(gpu.errors(B).len(), 1);
+        // A free slot is no loss: the next one is told. Without any slot, the new error is lost.
+        gpu.1.dropped.store(false, Ordering::Relaxed);
+        assert_eq!(add(8), None);
+        for slot in &gpu.1.slots {
+            slot.owner.store(BUSY, Ordering::Relaxed);
+        }
+        assert_eq!((add(9), add(10)), (Some(9), None));
         gpu.1.clear();
         assert_eq!(gpu.errors(A), []);
-        assert_eq!(overflow(&gpu), [SLOTS as u32]);
+        assert_eq!(overflow(&gpu), [3]);
     }
 
     fn error(stamp: u64, sm: u32, word: u32) -> SmError {
@@ -562,10 +576,8 @@ mod tests {
         // The slot of the table keeps the time of the masks too.
         let errors = SmErrors::new();
         for stamp in [1, 3] {
-            assert!(!errors.add(
-                A,
-                &SmError::new(stamp, 6, words(1, 0xe, 0x100, stamp as u32))
-            ));
+            let error = SmError::new(stamp, 6, words(1, 0xe, 0x100, stamp as u32));
+            assert_eq!(errors.add(A, &error), None);
         }
         let mut kept = None;
         let _ = errors.take(A, 0, &mut |error| kept.replace(error).is_none());

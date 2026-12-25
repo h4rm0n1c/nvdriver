@@ -671,10 +671,10 @@ impl RegisterIo for IrqCheckedIo<'_> {
 
     fn sm_error(&mut self, instance: u64, error: &SmError) {
         if let Some(errors) = self.1
-            && errors.add(instance, error)
+            && let Some(sm) = errors.add(instance, error)
         {
             // SAFETY: `self.0` is the live handle that the caller read these registers with.
-            unsafe { nv_rs_bringup_note(self.0, NOTE_SM_ERROR_DROPPED, error.sm) };
+            unsafe { nv_rs_bringup_note(self.0, NOTE_SM_ERROR_DROPPED, sm) };
         }
     }
 }
@@ -27540,11 +27540,11 @@ mod tests {
         pool.take_sm_errors(GPUS[0].1, BLOCKS[0], since, &mut |_| false);
         assert_eq!(notes(), [(NOTE_SM_ERROR_DROPPED, 7)]);
 
-        for sm in 0..200 {
+        for sm in 5..200 {
             found(&mut pool, GPUS[1].0, BLOCKS[1], sm);
         }
-        let kept = left(&mut pool, GPUS[1].1).len() as u32;
-        assert_eq!(notes(), [(NOTE_SM_ERROR_DROPPED, kept)]);
+        // The first one that had to go.
+        assert_eq!(notes(), [(NOTE_SM_ERROR_DROPPED, 5)]);
     }
 
     /// Each start of the engine empties the table and logs the first loss again, on both ways to
@@ -27570,12 +27570,12 @@ mod tests {
                 assert!(engine.active);
                 NOTES.take();
                 let stamp = engine.sm_error_stamp();
-                for sm in 0..200 {
+                for sm in 5..200 {
                     engine.sm_error(0x12_3000, &SmError::new(stamp, sm, [1; 12]));
                 }
                 let mut notes = NOTES.take();
                 notes.retain(|note| note.0 == NOTE_SM_ERROR_DROPPED);
-                assert_eq!(notes, [(NOTE_SM_ERROR_DROPPED, 96)], "{gp104} {round}");
+                assert_eq!(notes, [(NOTE_SM_ERROR_DROPPED, 5)], "{gp104} {round}");
                 engine.active = false;
             }
         }
