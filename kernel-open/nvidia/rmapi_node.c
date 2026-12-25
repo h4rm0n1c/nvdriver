@@ -15459,6 +15459,10 @@ struct nv_rs_pgraph_rc_gpu_queue {
     u32 count;
     u32 reserved;
     bool poll_retry_needed;
+    /* Pending while the next poll waits, after one that could not rearm the interrupt. */
+    struct delayed_work poll_due;
+    /* Polls since the last request, with the running one. */
+    u32 polls;
     struct nv_rs_pgraph_rc_req diag_req;
     bool diag_valid;
     u32 dropped_count;
@@ -15489,6 +15493,12 @@ static bool nv_rs_pgraph_rc_inflight_is_stale(void)
 
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work);
 static DECLARE_WORK(nv_rs_pgraph_rc_work, nv_rs_pgraph_rc_work_fn);
+
+static void nv_rs_pgraph_rc_poll_due_fn(struct work_struct *work)
+{
+    (void)work;
+    queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
+}
 
 /* Folds another request for the same runtime, instance and Xid into a queued one. An Xid 31
  * (Pascal MMU fault) record is one fault: VA_HI:VA_LO in ex_mask:detail and INFO in warp_esr, so
@@ -15533,6 +15543,8 @@ static void nv_rs_pgraph_rc_clear_gpu_locked(struct nv_rs_pgraph_rc_gpu_queue *q
     q->count = 0;
     q->reserved = 0;
     q->poll_retry_needed = false;
+    cancel_delayed_work(&q->poll_due);
+    q->polls = 0;
     q->diag_valid = false;
     q->dropped_count = 0;
 }
@@ -15572,7 +15584,7 @@ static struct nv_rs_pgraph_rc_gpu_queue *nv_rs_pgraph_rc_find_or_alloc_gpu_locke
 static bool nv_rs_pgraph_rc_gpu_idle_locked(const struct nv_rs_pgraph_rc_gpu_queue *q)
 {
     return q->count == 0 && q->reserved == 0 && !q->diag_valid &&
-           q->dropped_count == 0 && !q->poll_retry_needed;
+           q->dropped_count == 0 && !q->poll_retry_needed && q->polls == 0;
 }
 
 u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry)
@@ -15636,6 +15648,8 @@ void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id)
         q = nv_rs_pgraph_rc_find_or_alloc_gpu_locked(gpu_id);
         if (q) {
             q->poll_retry_needed = true;
+            /* A poll that waits keeps its time: an error that stays must not keep the worker busy. */
+            q->polls = 0;
             queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
         }
     }
@@ -15713,27 +15727,36 @@ static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req,
     return queued;
 }
 
-/* A pass that can't rearm the GPU's interrupt is the only one left to read it, so it runs again. No
- * lock is held in the delay. A GPU that was removed has no interrupt handle, which ends it too. */
-static void nv_rs_pgraph_rc_poll(u32 gpu_id)
+/* One poll of a GPU. If it can't rearm the GPU's interrupt, nothing else reads it, so the next poll
+ * follows 100 ms later. The worker serves the other GPUs meanwhile. `q` keeps `epoch` until it is
+ * purged (its GPU stops or goes, or the module does): then no other poll follows. */
+static void nv_rs_pgraph_rc_poll(struct nv_rs_pgraph_rc_gpu_queue *q, u32 gpu_id, u64 epoch)
 {
-    u32 polls;
+    unsigned long flags;
+    bool armed = true;
+    bool last = false;
 
-    for (polls = 1; nv_rs_rmapi_state && !READ_ONCE(nv_rs_pgraph_rc_stopping); polls++) {
-        bool armed;
-
+    if (nv_rs_rmapi_state) {
         nv_rs_rmapi_lock_acquire();
         armed = nv_rs_rmapi_service_interrupts_for_gpu(gpu_id);
         mutex_unlock(&nv_rs_rmapi_lock);
-        if (armed)
-            break;
-        if (polls == NV_RS_PGRAPH_RC_MAX_POLLS) {
-            pr_err("NVRM: GPU 0x%x: the interrupt could not be rearmed after %u polls; its errors are no longer read\n",
-                   gpu_id, polls);
-            break;
-        }
-        msleep(100);
     }
+    spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+    if (q->epoch == epoch) {
+        last = !armed && q->polls >= NV_RS_PGRAPH_RC_MAX_POLLS;
+        if (armed || last) {
+            q->polls = 0;
+        } else {
+            q->poll_retry_needed = true;
+            queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &q->poll_due, msecs_to_jiffies(100));
+        }
+        if (nv_rs_pgraph_rc_gpu_idle_locked(q))
+            q->gpu_id = 0;
+    }
+    spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+    if (last)
+        pr_err("NVRM: GPU 0x%x: the interrupt could not be rearmed after %u polls; its errors are no longer read\n",
+               gpu_id, NV_RS_PGRAPH_RC_MAX_POLLS);
 }
 
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
@@ -15748,6 +15771,8 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         bool have_diag = false;
         bool retry_needed = false;
         u64 req_epoch = 0;
+        struct nv_rs_pgraph_rc_gpu_queue *poll_q = NULL;
+        u64 poll_epoch = 0;
         u32 poll_gpu_id = 0;
         u32 dropped = 0;
         u32 i;
@@ -15762,7 +15787,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                 bool can_poll;
                 if (q->gpu_id == 0)
                     continue;
-                can_poll = q->poll_retry_needed &&
+                can_poll = q->poll_retry_needed && !delayed_work_pending(&q->poll_due) &&
                            (q->count + q->reserved) < NV_RS_PGRAPH_RC_GPU_RING_CAP;
                 if (q->count > 0 || q->diag_valid || q->dropped_count > 0 || can_poll) {
                     if (q->count > 0) {
@@ -15786,10 +15811,13 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                         drop_sample = q->dropped_sample;
                         q->dropped_count = 0;
                     }
-                    if (q->poll_retry_needed &&
-                        (q->count + q->reserved) < NV_RS_PGRAPH_RC_GPU_RING_CAP) {
+                    /* A request taken above keeps its slot, so there is still room for the poll. */
+                    if (can_poll) {
+                        poll_q = q;
+                        poll_epoch = q->epoch;
                         poll_gpu_id = q->gpu_id;
                         q->poll_retry_needed = false;
+                        q->polls++;
                     }
                     if (have_req) {
                         nv_rs_pgraph_rc_inflight = true;
@@ -15867,7 +15895,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                 nv_rs_rmapi_pgraph_rc_release_slots(req.gpu_id, req_epoch, 1u);
         }
         if (poll_gpu_id != 0)
-            nv_rs_pgraph_rc_poll(poll_gpu_id);
+            nv_rs_pgraph_rc_poll(poll_q, poll_gpu_id, poll_epoch);
         spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
         nv_rs_pgraph_rc_inflight = false;
         nv_rs_pgraph_rc_inflight_gpu_id = 0;
@@ -16249,6 +16277,8 @@ int nv_rs_rmapi_node_init(void)
     {
         unsigned long flags;
 
+        for (u32 i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++)
+            INIT_DELAYED_WORK(&nv_rs_pgraph_rc_gpus[i].poll_due, nv_rs_pgraph_rc_poll_due_fn);
         spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
         nv_rs_pgraph_rc_stopping = false;
         nv_rs_pgraph_rc_reset_all_locked();
@@ -16400,6 +16430,9 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_pgraph_rc_reset_all_locked();
         spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
     }
+    /* The worker queues no poll now: the epochs are new. A poll that is due can still queue the worker. */
+    for (u32 i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++)
+        cancel_delayed_work_sync(&nv_rs_pgraph_rc_gpus[i].poll_due);
     cancel_work_sync(&nv_rs_pgraph_rc_work);
     atomic_set(&nv_rs_rusd_stopping, 1);
     cancel_delayed_work_sync(&nv_rs_rusd_work);

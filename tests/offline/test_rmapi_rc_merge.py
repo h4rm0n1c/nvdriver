@@ -64,6 +64,7 @@ typedef uint64_t u64;
 #define spin_lock_irqsave(lock, flags) ((void)(flags = 0))
 #define spin_unlock_irqrestore(lock, flags) ((void)(flags))
 #define queue_work(queue, work) ((void)0)
+struct delayed_work { int pending; };
 /* CODE */
 static struct nv_rs_pgraph_rc_gpu_queue nv_rs_pgraph_rc_gpus[NV_RS_RMAPI_MAX_GPUS];
 static bool nv_rs_pgraph_rc_stopping, nv_rs_pgraph_rc_inflight_stale;
@@ -102,44 +103,213 @@ POLL_HARNESS = r"""
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+typedef uint8_t u8;
 typedef uint32_t u32;
-/* MAX */
-#define READ_ONCE(x) (x)
+typedef uint64_t u64;
+#define NV_RS_RMAPI_MAX_GPUS 4
+#define DEFINE_SPINLOCK(name) int name
+#define DECLARE_WAIT_QUEUE_HEAD(name) int name
+#define DECLARE_WORK(name, fn) int name
+#define spin_lock_irqsave(lock, flags) (flags = 0, bad |= *(lock) != 0, *(lock) = 1)
+#define spin_unlock_irqrestore(lock, flags) ((void)(flags), *(lock) = 0)
+/* A wait that is not over at once would hang the removal of a GPU. */
+#define wait_event(wq, over) (bad |= !(over))
+#define wake_up_all(wq) ((void)0)
+#define msecs_to_jiffies(ms) (ms)
+#define msleep(ms) (bad = 1)
 #define pr_err(...) (lines++)
-static int nv_rs_rmapi_lock, held, passes, fails, lines, delays, bad;
-static bool nv_rs_rmapi_state = true, nv_rs_pgraph_rc_stopping;
-static void nv_rs_rmapi_lock_acquire(void) { held++; }
-static void mutex_unlock(int *lock) { (void)lock; held--; }
+#define pr_err_ratelimited(...) (drops++)
+#define mutex_unlock(lock) (*(lock) = 0)
+struct work_struct;
+struct delayed_work { bool pending; unsigned long at; };
+/* The clock wraps in the first wait. */
+#define START ((unsigned long)-50)
+static unsigned long jiffies;
+static bool bad, work_queued, nv_rs_rmapi_state = true;
+static int nv_rs_rmapi_lock, lines, drops;
+#define queue_work(wq, work) (work_queued = true)
+#define queue_delayed_work(wq, work, delay) \
+    ((work)->pending ? (void)0 : (void)((work)->pending = true, (work)->at = jiffies + (delay)))
+#define delayed_work_pending(work) ((work)->pending)
+#define cancel_delayed_work(work) ((work)->pending = false)
+/* What the worker did: the time and the GPU, negative for a recovery. */
+static struct { long at; int gpu; } did[80];
+static int count, fails[16];
+static void (*during_poll)(void);
+static void note(int gpu)
+{
+    did[count].at = (long)(jiffies - START);
+    did[count++].gpu = gpu;
+}
+static void nv_rs_rmapi_lock_acquire(void) { nv_rs_rmapi_lock = 1; }
 static bool nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id)
 {
-    bad |= gpu_id != 7 || held != 1;
-    return ++passes > fails;
+    bad |= !nv_rs_rmapi_lock;
+    note((int)gpu_id);
+    if (during_poll)
+        during_poll();
+    return fails[gpu_id]-- <= 0;
 }
-static void msleep(u32 ms)
+static void nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 gen, u64 inst, u64 info,
+                                           u32 xid, u32 esr, bool *retry)
 {
-    bad |= held != 0 || ms == 0;
-    delays++;
+    note(-(int)gpu_id);
 }
-/* POLL */
-static int check(const char *what, int failures, int want_passes, int want_lines)
+static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 fault_info, u32 warp_esr) {}
+/* CODE */
+/* The delayed work that is due first. */
+static struct delayed_work *next_due(void)
 {
-    fails = failures;
-    passes = lines = delays = 0;
-    nv_rs_pgraph_rc_poll(7);
-    if (!bad && !held && passes == want_passes && lines == want_lines &&
-        delays == (want_passes ? want_passes - 1 : 0))
+    struct delayed_work *next = NULL;
+
+    for (int i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct delayed_work *work = &nv_rs_pgraph_rc_gpus[i].poll_due;
+        if (work->pending && (!next || (long)(work->at - next->at) < 0))
+            next = work;
+    }
+    return next;
+}
+static void run_until(long end)
+{
+    for (;;) {
+        struct delayed_work *due = next_due();
+
+        if (work_queued) {
+            work_queued = false;
+            nv_rs_pgraph_rc_work_fn(NULL);
+        } else if (due && (long)(due->at - START) <= end) {
+            jiffies = due->at;
+            due->pending = false;
+            nv_rs_pgraph_rc_poll_due_fn(NULL);
+        } else {
+            break;
+        }
+    }
+    jiffies = START + (unsigned long)end;
+}
+static void start(int failures)
+{
+    nv_rs_pgraph_rc_stopping = false;
+    nv_rs_pgraph_rc_reset_all_locked();
+    jiffies = START;
+    work_queued = false;
+    during_poll = NULL;
+    count = lines = drops = 0;
+    fails[7] = failures;
+    fails[8] = 0;
+    nv_rs_rmapi_pgraph_rc_request_poll(7);
+}
+static void fault(u32 gpu_id, u64 inst)
+{
+    nv_rs_rmapi_schedule_pgraph_rc_fault(gpu_id, 1, inst, 13, 1, 2, 3, 0);
+}
+/* What nv_rs_rmapi_node_exit does before it cancels both works. */
+static void stop(void)
+{
+    nv_rs_pgraph_rc_stopping = true;
+    nv_rs_pgraph_rc_reset_all_locked();
+}
+/* The GPU stops, and another one gets its queue. */
+static void replace(void)
+{
+    during_poll = NULL;
+    nv_rs_rmapi_purge_pgraph_rc_gpu(7);
+    nv_rs_rmapi_pgraph_rc_request_poll(8);
+}
+static void ask(void) { nv_rs_rmapi_pgraph_rc_request_poll(7); }
+/* `want` has the times and GPUs up to a 0. All is done, and no queue is left in use. */
+static int check(const char *what, const int (*want)[2], int want_lines)
+{
+    int n = 0, i;
+    bool ok = !bad && lines == want_lines && !next_due() && !work_queued;
+
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++)
+        ok &= nv_rs_pgraph_rc_gpus[i].gpu_id == 0;
+    for (; want[n][1]; n++)
+        ok &= n < count && did[n].at == want[n][0] && did[n].gpu == want[n][1];
+    if (ok && n == count)
         return 0;
-    printf("%s: %d passes, %d lines, %d delays\n", what, passes, lines, delays);
+    printf("%s: bad %d, %d lines, timer %d:", what, bad, lines, next_due() != NULL);
+    for (i = 0; i < count; i++)
+        printf(" %ld:%d", did[i].at, did[i].gpu);
+    printf("\n");
+    bad = false;
     return 1;
 }
+#define WANT(...) (const int[][2]){ __VA_ARGS__, { 0, 0 } }
+#define FIVE(at) { at, 7 }, { at + 100, 7 }, { at + 200, 7 }, { at + 300, 7 }, { at + 400, 7 }
 int main(void)
 {
-    int wrong = check("rearmed at once", 0, 1, 0);
-    wrong |= check("rearmed at the third pass", 2, 3, 0);
-    wrong |= check("never rearmed", 100, 5, 1);
-    nv_rs_pgraph_rc_stopping = true;
-    wrong |= check("the module unloads", 100, 0, 0);
-    return wrong;
+    int wrong = 0;
+
+    start(0);
+    run_until(1000);
+    wrong |= check("rearmed at once", WANT({ 0, 7 }), 0);
+
+    start(2);
+    run_until(1000);
+    fails[7] = 100;
+    ask();
+    run_until(3000);
+    wrong |= check("rearmed at the third poll, then never", WANT({ 0, 7 }, { 100, 7 }, { 200, 7 }, FIVE(1000)), 1);
+
+    start(100);
+    run_until(30);
+    fails[8] = 1;
+    fault(8, 0x1000);
+    run_until(50);
+    nv_rs_rmapi_pgraph_rc_request_poll(8);
+    run_until(1000);
+    wrong |= check("another GPU in between", WANT({ 0, 7 }, { 30, -8 }, { 50, 8 }, { 100, 7 }, { 150, 8 },
+                   { 200, 7 }, { 300, 7 }, { 400, 7 }), 1);
+
+    start(100);
+    run_until(150);
+    ask();
+    run_until(1000);
+    wrong |= check("a new request in the wait", WANT({ 0, 7 }, { 100, 7 }, FIVE(200)), 1);
+
+    start(100);
+    during_poll = replace;
+    run_until(1000);
+    wrong |= check("the GPU stops during a poll", WANT({ 0, 7 }, { 0, 8 }), 0);
+
+    start(100);
+    run_until(150);
+    nv_rs_pgraph_rc_drain_gpu(7, true);
+    fault(8, 0x1000);
+    run_until(170);
+    ask();
+    run_until(1000);
+    wrong |= check("the GPU goes in the wait and comes back",
+                   WANT({ 0, 7 }, { 100, 7 }, { 150, -8 }, FIVE(170)), 1);
+
+    start(100);
+    run_until(150);
+    stop();
+    run_until(1000);
+    ask();
+    run_until(2000);
+    wrong |= check("the module unloads in the wait", WANT({ 0, 7 }, { 100, 7 }), 0);
+
+    start(100);
+    during_poll = stop;
+    run_until(1000);
+    wrong |= check("the module unloads during a poll", WANT({ 0, 7 }), 0);
+
+    /* A fault without a reserved slot that finds the ring full leaves a line. */
+    start(0);
+    for (u64 inst = 1; inst <= NV_RS_PGRAPH_RC_GPU_RING_CAP + 1; inst++)
+        fault(8, inst << 12);
+    run_until(0);
+    if (drops != 1 || count != NV_RS_PGRAPH_RC_GPU_RING_CAP + 1) {
+        printf("full ring: %d lines, %d done\n", drops, count);
+        wrong = 1;
+    }
+    return wrong | bad;
 }
 """
 
@@ -176,13 +346,24 @@ class RcMergeTests(unittest.TestCase):
 
     def test_a_poll_that_cannot_rearm_runs_again(self):
         text = SOURCE.read_text()
-        limit = re.search(r"^#define NV_RS_PGRAPH_RC_MAX_POLLS .*$", text, re.M)
-        poll = re.search(r"^static void nv_rs_pgraph_rc_poll\(.*?^\}", text, re.M | re.S)
-        self.assertIsNotNone(limit)
-        self.assertIsNotNone(poll)
-        self.assertIn("nv_rs_pgraph_rc_poll(poll_gpu_id);", text)
-        harness = POLL_HARNESS.replace("/* MAX */", limit.group()).replace("/* POLL */", poll.group())
-        self.run_harness(harness, "rmapi_rc_poll")
+        code = re.search(
+            r"^#define NV_RS_PGRAPH_RC_GPU_RING_CAP .*?"
+            r"^void nv_rs_rmapi_schedule_pgraph_rc_fault\(.*?^\}",
+            text,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(code)
+        self.run_harness(POLL_HARNESS.replace("/* CODE */", code.group()), "rmapi_rc_poll")
+
+    def test_the_unload_cancels_the_waiting_poll_before_the_worker(self):
+        body = SOURCE.read_text().split("\nvoid nv_rs_rmapi_node_exit(void)\n", 1)[1]
+        steps = [
+            "nv_rs_pgraph_rc_stopping = true;",
+            "cancel_delayed_work_sync(&nv_rs_pgraph_rc_gpus[i].poll_due);",
+            "cancel_work_sync(&nv_rs_pgraph_rc_work);",
+        ]
+        places = [body.index(step) for step in steps]
+        self.assertEqual(places, sorted(places))
 
     def test_merge_rules(self):
         text = SOURCE.read_text()
