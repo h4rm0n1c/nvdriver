@@ -33707,6 +33707,8 @@ fn tesla_clocks_need_the_gpc_mask() {
             (gpcs, 0xbad0_0102),
         ] {
             let mut sub = tesla_subdevice(ids.0, ids.1, &rom);
+            // As at the first open: a failed read keeps what an earlier good read gave.
+            (sub.facts().gr_fs, sub.facts().gpc_mask_read) = (None, false);
             tesla_attach(&mut sub, count, disabled);
             assert!(sub.facts().vbios_tesla_clocks.unwrap().read);
             assert_eq!(
