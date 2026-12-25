@@ -478,7 +478,8 @@ fn clear_pgraph_exceptions_impl(
     let gp10x = boot.is_gp10x();
     // The context whose SM errors are kept for its debugger. On Maxwell and GP100 the loop below
     // reads the offsets of a GV100, which are wrong there.
-    let sm_owner = if gp10x || boot.boot0_arch == 0x140 {
+    let sm_offsets_known = gp10x || boot.boot0_arch == 0x140;
+    let sm_owner = if sm_offsets_known {
         out.faulting_inst_ptr().map(|instance| (instance, stamp))
     } else {
         None
@@ -492,14 +493,19 @@ fn clear_pgraph_exceptions_impl(
     // fails no capture, because an SM can give it at each read.
     let mut lost = None;
     let mut required = |io: &mut _, reg| match read_required_snapshot_reg(io, reg, strict_capture) {
-        Ok(value) => no_fault_word(value),
+        Ok(value) => value,
         Err(error) => {
             lost.get_or_insert(error);
             0
         }
     };
     if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
-        let gpc_mask = required(io, PGRAPH_EXCEPTION1);
+        let mut gpc_mask = required(io, PGRAPH_EXCEPTION1);
+        if is_pri_fault_word(gpc_mask) {
+            // It names no GPC, and the clears below would hide an error: read each of them.
+            io.gpc_exception_unread(0xff);
+            gpc_mask = 0x3f;
+        }
         if gpc_mask != 0 {
             let mut rem = gpc_mask & 0x3f;
             while rem != 0 {
@@ -530,11 +536,19 @@ fn clear_pgraph_exceptions_impl(
                 let tpcs = if unread { 0x7f } else { gpc_ex >> 16 };
                 for tpc in (0..7u32).filter(|tpc| (tpcs >> tpc) & 1 != 0) {
                     let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
-                    let tpc_ex = required(io, base + 0x508);
+                    let word = required(io, base + 0x508);
+                    let tpc_unread = is_pri_fault_word(word);
+                    let tpc_ex = no_fault_word(word);
                     let unit = (tpc_ex & TPC_EX_UNITS) != 0;
                     // The SM registers count only if the TPC names its SM. Maxwell and GP100 have
                     // other SM registers at Volta's ECC offsets (`+0x64c`: the global ESR mask).
-                    let sm = (tpc_ex & TPC_EX_SM) != 0;
+                    // Without the word of the TPC they are read where the offsets are right, so
+                    // that the clears below hide no error; a TPC that is not there has none.
+                    let named = (tpc_ex & TPC_EX_SM) != 0;
+                    let sm = named || (tpc_unread && sm_offsets_known);
+                    if tpc_unread && !unread {
+                        io.gpc_exception_unread(gpc);
+                    }
                     if unit || (tpc_ex != 0 && !sm) {
                         out.unit_error |= unit;
                         if (tpc_ex & TPC_EX_PE) != 0
@@ -551,7 +565,7 @@ fn clear_pgraph_exceptions_impl(
                         );
                     }
                     if sm && gp10x {
-                        let warp = required(io, base + GP10X_SM_HWW_WARP_ESR);
+                        let warp = no_fault_word(required(io, base + GP10X_SM_HWW_WARP_ESR));
                         let global = read_optional_snapshot_reg(io, base + GP10X_SM_HWW_GLOBAL_ESR);
                         let detail = ((gpc & 0xf) << 28) | ((tpc & 0xf) << 24);
                         let fatal_here = (warp & 0xffff) != 0
@@ -559,13 +573,15 @@ fn clear_pgraph_exceptions_impl(
                         if fatal_here {
                             keep_sm_error(io, sm_owner, base, None);
                         }
-                        merge_gpc_detail_fields(
-                            &mut out.gpc_detail,
-                            &mut out.gpc_detail_valid,
-                            &mut out.gpc_detail_fatal,
-                            detail,
-                            fatal_here,
-                        );
+                        if named || fatal_here {
+                            merge_gpc_detail_fields(
+                                &mut out.gpc_detail,
+                                &mut out.gpc_detail_valid,
+                                &mut out.gpc_detail_fatal,
+                                detail,
+                                fatal_here,
+                            );
+                        }
                         // The first non-zero warp ESR, also when an earlier TPC's fatal global
                         // ESR named the detail.
                         if (warp & 0xffff) != 0 && out.warp_esr == 0 {
@@ -584,13 +600,15 @@ fn clear_pgraph_exceptions_impl(
                             | ((tpc & 0xf) << 24)
                             | ((g_esr & 0xff) << 16)
                             | (lrf_st & 0xffff);
-                        merge_gpc_detail_fields(
-                            &mut out.gpc_detail,
-                            &mut out.gpc_detail_valid,
-                            &mut out.gpc_detail_fatal,
-                            detail,
-                            false,
-                        );
+                        if named {
+                            merge_gpc_detail_fields(
+                                &mut out.gpc_detail,
+                                &mut out.gpc_detail_valid,
+                                &mut out.gpc_detail_fatal,
+                                detail,
+                                false,
+                            );
+                        }
                         let mut uncorr = 0u32;
                         if (lrf_st & SM_LRF_ECC_UNCORRECTED_MASK) != 0 {
                             uncorr |= SM_ECC_UNIT_LRF;
@@ -620,8 +638,8 @@ fn clear_pgraph_exceptions_impl(
                             );
                             out.sm_ecc_uncorrected |= uncorr;
                         }
-                        let sm0_warp = required(io, base + 0x730);
-                        let sm1_warp = required(io, base + 0x7b0);
+                        let sm0_warp = no_fault_word(required(io, base + 0x730));
+                        let sm1_warp = no_fault_word(required(io, base + 0x7b0));
                         let w0 = sm0_warp & 0x0000_ffff;
                         let w1 = sm1_warp & 0x0000_ffff;
                         let w = if w0 != 0 { w0 } else { w1 };
@@ -1572,6 +1590,7 @@ mod tests {
         regs: BTreeMap<u32, u32>,
         stuck_pmc: u32,
         after_sw: std::collections::VecDeque<(u32, u32)>,
+        unread: std::vec::Vec<u32>,
     }
 
     impl FakeGpu {
@@ -1580,6 +1599,7 @@ mod tests {
                 regs: BTreeMap::new(),
                 stuck_pmc: 0,
                 after_sw: Default::default(),
+                unread: std::vec::Vec::new(),
             }
         }
         fn set(&mut self, reg: u32, val: u32) {
@@ -1616,6 +1636,10 @@ mod tests {
     }
 
     impl RegisterIo for FakeGpu {
+        fn gpc_exception_unread(&mut self, gpc: u32) {
+            self.unread.push(gpc);
+        }
+
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             if offset == PMC_INTR_0 {
                 let mut pmc = self.stuck_pmc;
@@ -2120,7 +2144,8 @@ mod tests {
             // A fault word is no error. All ones in the word of a GPC fails no capture either, so
             // the interrupt stays on, as before this word was read.
             assert_eq!(xid(&[(GPC2 + 0x2c90, 0xbadf_101b)]), (None, 0));
-            assert_eq!(xid(&[(TPC3 + 0x508, 0xbadf_1014)]).0, None);
+            assert_eq!(xid(&[(TPC3 + 0x508, 0xbadf_1014)]), (None, 0));
+            assert_eq!(xid(&[(PGRAPH_EXCEPTION1, 0xbadf_1014)]), (None, 0));
             let (result, summary, gpu) = sweep(&[(GPC2 + 0x2c90, u32::MAX)], false);
             assert_eq!((result, summary.fatal_xid_code()), (Ok(()), None));
             assert_ne!(gpu.get(0x0041_9c30), 0);
@@ -2156,6 +2181,24 @@ mod tests {
                 let (result, summary, _) = sweep(&regs, false);
                 assert_eq!((result, summary.warp_esr), (Ok(()), 0xe), "{lost:x?}");
             }
+            // A fault word in the mask of the GPCs or in the word of the TPC hides no SM error, which
+            // the clears would take away. Not so for the TPC word of Maxwell and GP100: the offsets
+            // of their SM registers are not known here.
+            let word = 0xbadf_1014;
+            let regs = [(PGRAPH_EXCEPTION1, word), (TPC3 + 0x508, 2), sm_error];
+            assert_eq!(xid(&regs), (Some(GR_EXCEPTION), 0x2300_0000));
+            let found = matches!(boot0, 0x1400_00a1 | 0x1370_00a1).then_some(GR_EXCEPTION);
+            for mask in [1 << 2, word] {
+                let regs = [(PGRAPH_EXCEPTION1, mask), (TPC3 + 0x508, word), sm_error];
+                assert_eq!(xid(&regs).0, found, "{mask:x}");
+            }
+            // Each lost word is reported for the log.
+            let unread = |reg, word| sweep(&[(reg, word)], false).2.unread;
+            assert_eq!(unread(GPC2 + 0x2c90, word), [2]);
+            assert_eq!(unread(GPC2 + 0x2c90, u32::MAX), [2]);
+            assert_eq!(unread(TPC3 + 0x508, word), [2]);
+            assert_eq!(unread(PGRAPH_EXCEPTION1, word)[0], 0xff);
+            assert_eq!(unread(TPC3 + 0x508, 4), []);
             // Nor does an SM that can't be read, next to another error of the same TPC: of the PE, of
             // the same SM, or of the other SM.
             let pairs: [&[(u32, u32)]; 4] = if gp10x {

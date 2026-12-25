@@ -1187,7 +1187,9 @@ a new entry starts at SD-26.
   fault word (`_nv032471rm` and its handlers).
 - **nvdriver:** `rmw_hww_reset_bit30` writes nothing when the register reads all ones or `0xbad0xxxx` to `0xbadfxxxx`.
   Such a word in `GPC+0x2c90` is no error of the units either: stock takes each of its bits for one and stops the
-  channel. nvdriver reads all TPCs of that GPC, logs note `0x49520006` once per start of the engine and goes on.
+  channel. nvdriver reads all TPCs of that GPC, logs note `0x49520006` once per start of the engine and goes on. The
+  same holds for the mask of the GPCs (`0x400118`), then it reads all GPCs, and for the word of a TPC (`TPC+0x508`),
+  then it reads the SM registers, except on Maxwell and GP100, where it does not know their offsets.
 - **Why:** the word is an error code of the bus. Written back, it sets unrelated bits. We also visit three PPCs of each
   GPC with a PES error, and a GPC can have fewer.
 - **Stock's likely reason:** guess: it visits only units that exist and does not expect the read to fail.

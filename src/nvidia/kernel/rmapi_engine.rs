@@ -482,8 +482,10 @@ struct LiveIrqContext {
     sm_errors: SmErrors,
     /// `NOTE_GPC_EXCEPTION_UNREAD` was logged since the start of the engine.
     gpc_unread_noted: AtomicBool,
-    /// Interrupt threads between the first read of a fault and its place in the recovery queue.
-    serving: AtomicU32,
+    /// Interrupt threads between the first read of a fault and its place in the recovery queue: those
+    /// that started while `serving_turn` was even, and those that started while it was odd.
+    serving: [AtomicU32; 2],
+    serving_turn: AtomicU32,
 }
 
 /// See [`LiveIrqContext::serve`].
@@ -507,28 +509,41 @@ impl LiveIrqContext {
             total_serviced: AtomicU32::new(0),
             sm_errors: SmErrors::new(),
             gpc_unread_noted: AtomicBool::new(false),
-            serving: AtomicU32::new(0),
+            serving: [const { AtomicU32::new(0) }; 2],
+            serving_turn: AtomicU32::new(0),
         }
     }
 
     /// Held by the interrupt thread from before it reads a fault until the fault is in the queue.
     fn serve(&self) -> Serving<'_> {
-        self.serving.fetch_add(1, Ordering::Relaxed);
+        let [even, odd] = &self.serving;
+        let turn = self.serving_turn.load(Ordering::Relaxed);
+        let serving = if turn & 1 == 0 { even } else { odd };
+        serving.fetch_add(1, Ordering::Relaxed);
         // Before the reads of the GPU: pairs with the fence in `wait_until_served`.
         fence(Ordering::SeqCst);
-        Serving(&self.serving)
+        Serving(serving)
     }
 
     /// Waits for the interrupt threads that can have read a fault before now. One that starts later
-    /// sees the GPU as it is now.
+    /// sees the GPU as it is now, and the wait does not include it: with a channel that faults all
+    /// the time, there is always one. Changing the turn once is not enough. A thread can take the
+    /// turn, and count itself only after an earlier wait has changed it.
+    ///
+    /// The RMAPI mutex, which the caller holds, lets only one wait run.
     ///
     /// Not `synchronize_irq`: on a GV100 the same thread also sends RM events, and for that it tries
     /// the RMAPI lock, which the caller holds, for up to 200 ms (`ga10x_events::post`).
     fn wait_until_served(&self) {
-        fence(Ordering::SeqCst);
-        while self.serving.load(Ordering::Acquire) != 0 {
-            // SAFETY: the caller holds only the RMAPI mutex, so it can sleep.
-            unsafe { nv_rs_os_schedule_tick() };
+        let [even, odd] = &self.serving;
+        for _ in 0..2 {
+            let turn = self.serving_turn.fetch_add(1, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
+            let serving = if turn & 1 == 0 { even } else { odd };
+            while serving.load(Ordering::Acquire) != 0 {
+                // SAFETY: the caller holds only the RMAPI mutex, so it can sleep.
+                unsafe { nv_rs_os_schedule_tick() };
+            }
         }
     }
 
@@ -14514,10 +14529,16 @@ mod tests {
         SCHEDULED_RC.with(|v| v.borrow_mut().retain(|fault| fault.0 != inst_ptr));
     }
 
+    impl LiveIrqContext {
+        fn is_serving(&self) -> bool {
+            self.serving.iter().any(|count| count.load(Ordering::Acquire) != 0)
+        }
+    }
+
     fn note_serving(gpu_id: u32) {
         for irq in &LIVE_IRQ_CONTEXTS {
             if irq.gpu_id.load(Ordering::Acquire) == gpu_id {
-                let serving = irq.serving.load(Ordering::Acquire) != 0;
+                let serving = irq.is_serving();
                 SERVING.with_borrow_mut(|seen| seen.push(serving));
             }
         }
@@ -27946,11 +27967,45 @@ mod tests {
         irq.armed.store(false, Ordering::Release);
         let seen = SERVING.take();
         assert!(seen.len() >= 2 && seen.iter().all(|&serving| serving), "{seen:?}");
-        assert_eq!(irq.serving.load(Ordering::Acquire), 0);
+        assert!(!irq.is_serving());
         recover(runtime_gen, inst);
         assert!(!enabled(0x201));
         irq.gpu_id.store(0, Ordering::Release);
         parts().0.clear_test_engine();
+    }
+
+    /// A channel that faults all the time: the next interrupt thread starts before the last one is
+    /// done. The start of another channel waits only for those that had started before it.
+    #[test]
+    fn a_start_does_not_wait_for_later_interrupts() {
+        fn next_interrupt(irq: &'static LiveIrqContext, last: Serving<'static>, started: u32) {
+            RUNNING_IRQ.set(Some(Box::new(move || {
+                assert!(started < 4, "the start waits for ever");
+                let next = irq.serve();
+                drop(last);
+                next_interrupt(irq, next, started + 1);
+            })));
+        }
+        static IRQ: LiveIrqContext = LiveIrqContext::new();
+        // One that had read the turn before an earlier start changed it, and counted itself after.
+        let late = IRQ.serve();
+        IRQ.serving_turn.fetch_add(1, Ordering::Relaxed);
+        next_interrupt(&IRQ, late, 1);
+        IRQ.wait_until_served();
+        assert!(IRQ.is_serving());
+        RUNNING_IRQ.take();
+        assert!(!IRQ.is_serving());
+
+        let late = IRQ.serve();
+        IRQ.serving_turn.fetch_add(1, Ordering::Relaxed);
+        let done = std::rc::Rc::new(Cell::new(false));
+        let mark = std::rc::Rc::clone(&done);
+        RUNNING_IRQ.set(Some(Box::new(move || {
+            drop(late);
+            mark.set(true);
+        })));
+        IRQ.wait_until_served();
+        assert!(done.get(), "a thread of the other turn was not waited for");
     }
 
     /// The deferred recovery of an Xid 8 record, as the C ring's worker calls it. The interrupt
