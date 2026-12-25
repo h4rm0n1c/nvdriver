@@ -2724,6 +2724,8 @@ pub struct GpuFacts {
     pub nvenc_caps_words: Option<[u32; 2]>,
     /// The NVENC capability bits of the VBIOS of a GV100 (`nvml_ctrl::read_prom_nvenc_flags`).
     pub vbios_nvenc_flags: Option<u32>,
+    /// A PROM read of those bits failed and none has given them since: the next open reads again.
+    pub vbios_nvenc_flags_failed: bool,
     /// The answer of `0x00800294`, from the branding registers (`brand_caps::from_attach`).
     pub brand_caps: u32,
     /// PCI class code (base class, sub class, programming interface; config dword 8 >> 8) as the
@@ -3188,6 +3190,7 @@ impl GpuFacts {
             vgx_fuse_read: false,
             nvenc_caps_words: None,
             vbios_nvenc_flags: None,
+            vbios_nvenc_flags_failed: false,
             brand_caps: 0,
             pci_class: 0,
             display_fuse: None,
@@ -3801,6 +3804,16 @@ impl GpuFacts {
     pub fn display_fuse_read(&self) -> bool {
         let failed = crate::gpu::bar0_poll::is_pri_fault_word;
         self.display_fuse.is_some_and(|fuse| !failed(fuse.fuse))
+    }
+    /// Reads `vbios_nvenc_flags` from the PROM. A failed read keeps what an earlier one gave.
+    pub fn read_vbios_nvenc_flags(&mut self, rd32: impl FnMut(u64) -> Option<u32>) {
+        match crate::rmapi::nvml_ctrl::read_prom_nvenc_flags(rd32) {
+            Some(flags) => {
+                self.vbios_nvenc_flags = flags.or(self.vbios_nvenc_flags);
+                self.vbios_nvenc_flags_failed = false;
+            }
+            None => self.vbios_nvenc_flags_failed = self.vbios_nvenc_flags.is_none(),
+        }
     }
     /// Whether this chip has attach register `index` (`node::ATTACH_REGISTERS`): Maxwell, Pascal and GV100 have the
     /// branding registers, and only GV100 the Titan fuse and the NVENC words after it.

@@ -3319,7 +3319,7 @@ fn p100_pcie_gr_topology_uses_fuse_status() {
 /// A failed read (`0xbadxxxxx` or all ones) of an attach word gives no GPC, TPC, copy-engine or ECC state.
 /// The controls refuse, the next open reads again, and what a good read gave stays.
 mod failed_attach_reads {
-    use super::super::node::{ATTACH_NVENC, ATTACH_REGISTERS, ATTACH_VGX_FUSE};
+    use super::super::node::{ATTACH_NVENC, ATTACH_REGISTERS, ATTACH_TEMPERATURE, ATTACH_VGX_FUSE};
     use super::*;
 
     type Words = [u32; ATTACH_REGISTERS.len()];
@@ -3553,6 +3553,125 @@ mod failed_attach_reads {
                 assert!(!node.gpu_needs_attach_registers(0));
                 assert_eq!(read(&node), []);
             }
+        }
+    }
+
+    /// A retry reads the branding words only. Each other fact stays as the first open left it.
+    #[test]
+    fn of_the_vgx_fuse_leave_the_other_facts() {
+        const GP104: (u32, u32) = (0x1340_00a1, 0x1bb3_10de);
+        const P100_PCIE: (u32, u32) = (0x1300_00a1, 0x15f8_10de);
+        for chip in [P100_PCIE, GP104, V100] {
+            let (mut node, ..) = open(chip);
+            let mut words = v100_words();
+            // A copy-engine map that no default of these chips gives.
+            words[2..8].copy_from_slice(&[2, 2, 3, 3, 1, 1]);
+            words[11..13].fill(1 << 30);
+            words[ATTACH_TEMPERATURE] = if chip == V100 { 45 << 5 } else { 45 << 8 };
+            // FBPs, FBPAs, floorsweeping, LTCs, slice size and DRAM type.
+            words[30..41].copy_from_slice(&[4, 8, 0, 0, 0, 2, 0, 0x0002_0080, 0, 7, 7]);
+            words[ATTACH_VGX_FUSE] = u32::MAX;
+            node.gpu_attach_registers(0, &words).unwrap();
+            let before = facts(&node);
+            let CeState::Loaded(map) = before.ce else {
+                panic!("no map");
+            };
+            assert_ne!(Some(map), CeMapping::default_for_arch(before.arch()));
+            assert_ne!(map, CeMapping::from_present_mask(0x07, 0));
+            assert!(before.gr_fs.is_some() && before.fb_geo.is_some());
+            // What the adapter passes on the next open: all ones for a register that it does not read.
+            let mut again = [u32::MAX; ATTACH_REGISTERS.len()];
+            for (index, word) in again.iter_mut().enumerate() {
+                if node.gpu_attach_register(0, index).is_some() {
+                    assert!(index >= ATTACH_VGX_FUSE, "{index}");
+                    *word = 1;
+                }
+            }
+            node.gpu_attach_registers(0, &again).unwrap();
+            let after = facts(&node);
+            assert!(after.is_vgx && after.vgx_fuse_read);
+            let expected = GpuFacts {
+                is_vgx: after.is_vgx,
+                vgx_fuse_read: after.vgx_fuse_read,
+                brand_caps: after.brand_caps,
+                ..before
+            };
+            assert_eq!(after.ce, before.ce, "{chip:x?}");
+            assert_eq!(after, expected, "{chip:x?}");
+        }
+    }
+
+    /// A PROM with the BIT 'B' data at an unaligned address, as GV100 VBIOS images have it.
+    fn nvenc_prom(flags: u32) -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x1000];
+        rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x01");
+        rom[0x10c..0x112].copy_from_slice(&[b'B', 2, 0x25, 0, 0x3e, 2]);
+        rom[0x24a..0x24e].copy_from_slice(&flags.to_le_bytes());
+        rom
+    }
+
+    fn prom_word(rom: &[u8], addr: u64) -> Option<u32> {
+        let at = addr.checked_sub(0x30_0000)? as usize;
+        Some(u32::from_le_bytes(rom.get(at..at + 4)?.try_into().unwrap()))
+    }
+
+    #[test]
+    fn of_the_vbios_flags_are_read_again() {
+        let good = nvenc_prom(0x4112);
+        let (mut node, ..) = open(V100);
+        node.gpu_attach_registers(0, &v100_words()).unwrap();
+        assert!(!node.gpu_needs_attach_registers(0));
+        // The read of the activation.
+        let gpu = node.gpus.facts_mut(0xb300).unwrap();
+        gpu.read_vbios_nvenc_flags(|_| Some(u32::MAX));
+        assert!(node.gpu_needs_attach_registers(0));
+        // Registers are not read for it.
+        assert!((0..ATTACH_REGISTERS.len()).all(|i| node.gpu_attach_register(0, i).is_none()));
+        // A second failure leaves it missing, and the good read of a later open ends it.
+        node.gpu_attach_prom(0, |_| None);
+        assert!(node.gpu_needs_attach_registers(0));
+        node.gpu_attach_prom(0, |addr| prom_word(&good, addr));
+        assert_eq!(facts(&node).vbios_nvenc_flags, Some(0x4112));
+        assert!(!node.gpu_needs_attach_registers(0));
+        node.gpu_attach_prom(0, |_| panic!("nothing is missing"));
+        // A later activation that fails keeps the flags.
+        let gpu = node.gpus.facts_mut(0xb300).unwrap();
+        gpu.read_vbios_nvenc_flags(|_| None);
+        assert_eq!(facts(&node).vbios_nvenc_flags, Some(0x4112));
+        assert!(!node.gpu_needs_attach_registers(0));
+        // A good PROM without the token is not read at each open.
+        let mut without = good.clone();
+        without[0x10c] = b'Z';
+        let gpu = node.gpus.facts_mut(0xb300).unwrap();
+        gpu.vbios_nvenc_flags = None;
+        gpu.read_vbios_nvenc_flags(|addr| prom_word(&without, addr));
+        assert_eq!(facts(&node).vbios_nvenc_flags, None);
+        assert!(!node.gpu_needs_attach_registers(0));
+        node.gpu_attach_prom(0, |_| panic!("nothing is missing"));
+    }
+
+    /// The flags of a GV100 lie in two PROM words. A failed one gives no flags, though the joined
+    /// dword does not look like a failed read.
+    #[test]
+    fn of_one_prom_word_give_no_vbios_flags() {
+        use crate::rmapi::nvml_ctrl::read_prom_nvenc_flags;
+        let rom = nvenc_prom(0x4112);
+        assert_eq!(
+            read_prom_nvenc_flags(|addr| prom_word(&rom, addr)),
+            Some(Some(0x4112))
+        );
+        for (word, bad) in [0x30_0248, 0x30_024c]
+            .into_iter()
+            .flat_map(|word| BAD.map(|bad| (word, bad)))
+        {
+            let read = read_prom_nvenc_flags(|addr| {
+                if addr == word {
+                    Some(bad)
+                } else {
+                    prom_word(&rom, addr)
+                }
+            });
+            assert_eq!(read, None, "{word:#x} = {bad:#x}");
         }
     }
 
@@ -35204,12 +35323,13 @@ fn nvenc_caps_v2_of_gv100_come_from_the_fuse_the_strap_and_the_vbios() {
             rom[0x20c..0x210].copy_from_slice(&flags.to_le_bytes());
             rom
         });
-        node.gpus.facts_mut(0xb300).unwrap().vbios_nvenc_flags = prom.and_then(|rom| {
-            crate::rmapi::nvml_ctrl::read_prom_nvenc_flags(|addr| {
+        if let Some(rom) = prom {
+            let gpu = node.gpus.facts_mut(0xb300).unwrap();
+            gpu.read_vbios_nvenc_flags(|addr| {
                 let at = addr.checked_sub(0x30_0000)? as usize;
                 Some(u32::from_le_bytes(rom.get(at..at + 4)?.try_into().unwrap()))
-            })
-        });
+            });
+        }
         let mut params = [0xeeu8; 12];
         let rc = capability_control(
             &mut node,

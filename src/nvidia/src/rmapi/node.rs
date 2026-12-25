@@ -7044,15 +7044,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
     /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet
     /// or cached a PCIe bus-loss / PRI fault word, or whose floorsweeping, copy-engine,
-    /// VGX fuse or (GV100) NVENC words failed.
+    /// VGX fuse or (GV100) NVENC words or VBIOS NVENC flags failed.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .is_some_and(|facts| {
                 facts.is_pre_gsp()
-                    && (0..ATTACH_REGISTERS.len()).any(|index| facts.lacks_attach_register(index))
+                    && (facts.vbios_nvenc_flags_failed
+                        || (0..ATTACH_REGISTERS.len())
+                            .any(|index| facts.lacks_attach_register(index)))
             })
+    }
+
+    /// Reads the NVENC flags of the VBIOS again for a GV100 whose earlier PROM read failed.
+    /// `rd32` reads one BAR0 word of the GPU behind `minor`.
+    pub fn gpu_attach_prom(&mut self, minor: u32, rd32: impl FnMut(u64) -> Option<u32>) {
+        if let Some(facts) = self
+            .gpus
+            .gpu_id_of_minor(minor)
+            .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
+            .filter(|facts| facts.vbios_nvenc_flags_failed)
+        {
+            facts.read_vbios_nvenc_flags(rd32);
+        }
     }
 
     /// The values the adapter read from [`ATTACH_REGISTERS`], in that order.
@@ -7127,9 +7142,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             CeMapping::from_registers_for_arch(arch, &words)
         };
+        // All words are failed ones when the adapter did not read this group: the mapping is then
+        // a default, and does not replace one that an earlier open gave.
+        let ce_read = !words.iter().all(|&word| failed(word));
         facts.ce = match mapping {
             // `refresh_invalidated_ce` reads the map again when the topology change is complete.
             _ if facts.ce == CeState::Invalidated => facts.ce,
+            _ if !ce_read && matches!(facts.ce, CeState::Loaded(_)) => facts.ce,
             Some(mapping) => CeState::Loaded(mapping),
             None if facts.ce == CeState::NotLoaded => CeState::Unknown, // `gpu_open` did this before
             None => facts.ce,
