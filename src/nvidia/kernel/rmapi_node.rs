@@ -10506,8 +10506,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) -> 
                 if eng.retry_pending_rc_sched_restores() {
                     crate::uvm_interface_ffi::queue_backing_reclaim();
                 }
-                if deferred_rearm {
-                    eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
+                if deferred_rearm || irq_quiesced {
+                    // Also when the storm breaker has turned the interrupt off: the rearm below
+                    // fails until this has seen that the source is gone.
+                    eng.refresh_pgraph_irq_servicer(!deferred_rearm, &mut follow_up_faults);
                 }
             }
             engines.service_interrupts_for_gpu(gpu_id);

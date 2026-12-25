@@ -14866,6 +14866,8 @@ mod tests {
         /// The module parameter `live_pci_irq`.
         static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
         static POLL_REQUESTS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        /// The callbacks of the interrupt and their context.
+        static IRQ_BOUND: Cell<Option<(IrqCallbacks, *mut c_void)>> = const { Cell::new(None) };
         /// Makes the RC slot reservation fail, as with a full per-GPU ring.
         static RC_RING_FULL: Cell<bool> = const { Cell::new(false) };
         /// The notes that the engine logged, as `(code, value)`.
@@ -14920,6 +14922,42 @@ mod tests {
             }
         }
         error
+    }
+
+    /// The register model of the GPU for the interrupt callbacks. False if the test has none for `pci`.
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_test_irq_read(pci: *mut c_void, offset: u64, value: &mut u32) -> bool {
+        mock_pci_read32(pci, offset).map(|word| *value = word.unwrap_or(u32::MAX)).is_some()
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_test_irq_write(pci: *mut c_void, offset: u64, value: u32) -> bool {
+        mock_pci_write32(pci, offset, value).is_some()
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_irq_bind(_irq: *mut c_void, ops: &IrqCallbacks, context: *mut c_void) -> i32 {
+        IRQ_BOUND.set(Some((*ops, context)));
+        0
+    }
+
+    /// As in `irq_adapter.c`: the callbacks mask again what they refused to unmask.
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_irq_arm(irq: *mut c_void) -> i32 {
+        let (ops, context) = IRQ_BOUND.get().expect("no interrupt is bound");
+        // SAFETY: the callbacks were bound with their own context, a static.
+        let error = unsafe { (ops.unmask)(context) };
+        if error != 0 {
+            nv_rs_irq_quiesce(irq);
+        }
+        error
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_irq_quiesce(_irq: *mut c_void) -> i32 {
+        let (ops, context) = IRQ_BOUND.get().expect("no interrupt is bound");
+        // SAFETY: as in `nv_rs_irq_arm`.
+        unsafe { (ops.mask)(context) }
     }
 
     /// Bus address of the memory that the tests give to a fault ring.
@@ -17784,25 +17822,148 @@ mod tests {
         }
     }
 
-    /// The worker asks again only for a poll pass that could not rearm the interrupt.
-    #[test]
-    fn a_poll_pass_says_when_it_could_not_rearm_the_interrupt() {
-        unsafe extern "C" {
-            fn nv_rs_test_irq(set: bool, arm_rc: i32);
+    /// The interrupt of a V100 that was armed when its engine started, as the hardware enables show it.
+    struct IrqLine {
+        gpu: u32,
+        instance: u64,
+        mock: MockPraminGuard,
+        _node: crate::rmapi_node::TestRmapiNode,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl IrqLine {
+        const OWNER: *mut c_void = core::ptr::dangling_mut();
+        const ALL: u32 = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+
+        fn start() -> Self {
+            let lock = crate::rmapi_node::lock_test_engine_pool();
+            let mock = MockPraminGuard::install();
+            let node = crate::rmapi_node::test_rmapi_node();
+            LIVE_PCI_IRQ.set(true);
+            set_cold_irq_handle(mock.pci(), Self::OWNER);
+            // SAFETY: the test holds the pool lock and owns the node. The borrows end here.
+            let (gpu, instance) = unsafe {
+                let pool = &mut *crate::rmapi_node::test_engine_pool();
+                let table = &mut (*node.node).classes.channels;
+                activate_gv100(pool, &mock, table);
+                // With a second group the recovery may not reset the graphics engine.
+                for group in [0x100, 0x200] {
+                    let _ = open_tsg(table, pool, group, 2);
+                }
+                let channel = table.channel(1, 0x101).unwrap();
+                (channel.gpu, channel.instance.address)
+            };
+            POLL_REQUESTS.take();
+            let line = Self { gpu, instance, mock, _node: node, _lock: lock };
+            assert_eq!(line.stall(), Self::ALL);
+            line
         }
-        let _lock = crate::rmapi_node::lock_test_engine_pool();
-        const GPU: u32 = 0x7700;
-        register_live_irq_handle(GPU, core::ptr::dangling_mut());
-        for (arm_rc, armed) in [(-5, false), (0, true)] {
-            // SAFETY: the test holds the pool lock. The stubs of the interrupt ignore the handle.
+
+        /// The enabled interrupts of the bank with these set and clear registers.
+        fn enabled(&self, set: u32, clear: u32) -> u32 {
+            self.mock.with(|m| {
+                m.reg_writes.iter().fold(0, |on, &(reg, value)| match reg {
+                    _ if reg == u64::from(set) => on | value,
+                    _ if reg == u64::from(clear) => on & !value,
+                    _ => on,
+                })
+            })
+        }
+
+        fn stall(&self) -> u32 {
+            self.enabled(PMC_INTR_EN_SET_0, 0x180)
+        }
+
+        fn servicer(&self) -> StormGuardedServicer {
+            LIVE_IRQ_CONTEXTS[0].load_servicer()
+        }
+
+        /// PGRAPH interrupts, and no register of it shows why: nothing can clear that.
+        fn set_stuck_source(&self, stuck: bool) {
+            set_reg(u64::from(PMC_INTR_0), if stuck { PMC_BIT_PGRAPH } else { 0 });
+        }
+
+        /// The recovery of a channel. True if it asks for a poll.
+        fn recover(&self) -> bool {
+            let null = core::ptr::null_mut;
+            // SAFETY: the test is the only user of the node and the pool; the null pointers are optional.
             unsafe {
-                nv_rs_test_irq(true, arm_rc);
-                assert_eq!(crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(GPU), armed);
+                crate::rmapi_node::nv_rs_rmapi_rc_recover_fault(
+                    self.gpu, self.instance, 13, true, null(), null(), null(), core::ptr::null_mut(),
+                );
             }
+            self.asked_for_poll()
         }
-        register_live_irq_handle(GPU, core::ptr::null_mut());
+
+        fn asked_for_poll(&self) -> bool {
+            POLL_REQUESTS.take().contains(&self.gpu)
+        }
+
+        /// One pass of the worker's poll. False if the worker has to run it again.
+        fn poll(&self) -> bool {
+            // SAFETY: as in `recover`.
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(self.gpu) }
+        }
+    }
+
+    impl Drop for IrqLine {
+        fn drop(&mut self) {
+            // SAFETY: the test still holds the pool lock, and no borrow of the pool is left.
+            unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
+            set_cold_irq_handle(self.mock.pci(), core::ptr::null_mut());
+            LIVE_IRQ_CONTEXTS[0].sync_from_engine(core::ptr::null_mut(), 0, 0, StormGuardedServicer::new(0));
+            IRQ_BOUND.set(None);
+            LIVE_PCI_IRQ.set(false);
+        }
+    }
+
+    /// The storm breaker has turned the interrupt off. The worker (`nv_rs_pgraph_rc_poll`) gets `false`
+    /// from each of its five passes while the source stays, and the first pass after it is gone turns the
+    /// interrupt on again.
+    #[test]
+    fn a_poll_turns_the_interrupt_on_again_when_its_source_is_gone() {
+        let line = IrqLine::start();
+        line.set_stuck_source(true);
+        assert!(line.recover());
+        for _ in 0..5 {
+            assert_eq!((line.poll(), line.stall()), (false, 0));
+        }
+        line.set_stuck_source(false);
+        assert_eq!((line.poll(), line.stall()), (true, IrqLine::ALL));
+        assert!(!line.recover());
+    }
+
+    /// A GPU whose interrupt works gets no poll, and a poll leaves the count of its storm breaker.
+    #[test]
+    fn a_healthy_interrupt_needs_no_poll() {
+        let line = IrqLine::start();
+        assert!(!line.recover());
+        LIVE_IRQ_CONTEXTS[0].total_serviced.store(7, Ordering::Release);
+        assert_eq!((line.poll(), line.stall()), (true, IrqLine::ALL));
+        assert_eq!(line.servicer().total_serviced, 7);
+    }
+
+    /// A poll during a reset of the graphics engine touches nothing. It runs again after the reset.
+    #[test]
+    fn a_poll_waits_for_the_reset_of_the_graphics_engine() {
+        unsafe extern "C" {
+            fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
+        }
+        let line = IrqLine::start();
+        line.set_stuck_source(true);
+        assert!(line.recover() && !line.poll());
+        line.set_stuck_source(false);
+        let writes = || line.mock.with(|m| m.reg_writes.len());
+        let before = (writes(), line.servicer());
+        // SAFETY: sets a flag of the test's own model.
+        unsafe { nv_rs_test_gr_reset_set_in_flight(true) };
+        assert!(line.poll());
+        assert_eq!((writes(), line.servicer()), before);
         // SAFETY: as above.
-        unsafe { nv_rs_test_irq(false, 0) };
+        unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
+        notify_gr_reset_complete(line.mock.pci());
+        assert!(line.asked_for_poll());
+        assert_eq!((line.poll(), line.stall()), (true, IrqLine::ALL));
     }
 
     /// The SM order controls get the masks that PGRAPH of a Tesla P100 reports. Nothing is written,
