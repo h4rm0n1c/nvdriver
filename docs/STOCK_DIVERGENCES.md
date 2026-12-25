@@ -1192,7 +1192,8 @@ a new entry starts at SD-26.
     except on Maxwell and GP100, where it does not know their offsets.
   - If the unread register can hide a worse error than those found, or if it is the context, nothing is cleared and the
     sweep runs again, up to four times (`SWEEP_ATTEMPTS`). The errors that a failed attempt found stay, with the
-    context that was read with them.
+    context that was read with them. If that context was unread, and the context that a later attempt reads shows no
+    fatal error itself, the error is reported without a context and no channel is stopped.
   - After that the errors found are reported, and what could not be read is not cleared. Note `0x49520006` gives the
     address of the first such register. If the interrupt comes back for it, everything is cleared, so that the storm
     breaker does not turn the interrupt of the whole GPU off.

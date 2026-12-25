@@ -349,11 +349,13 @@ impl PgraphExceptionSummary {
     }
 
     /// Adds what a failed attempt found: a register that it read can be unread now. A fatal error
-    /// keeps the context that was read with it.
+    /// keeps the context that was read with it. If that context was unread, a context that shows no
+    /// fatal error now does not get the error.
     fn keep(&mut self, before: &Self) {
         if before.fatal_xid_code().is_none() {
             return;
         }
+        let shows_none = self.fatal_xid_code().is_none();
         if before.gpc_detail_valid && (before.sm_ecc_uncorrected != 0 || !self.gpc_detail_fatal) {
             self.gpc_detail = before.gpc_detail;
             self.gpc_detail_valid = true;
@@ -369,6 +371,8 @@ impl PgraphExceptionSummary {
         self.unit_error |= before.unit_error;
         if before.faulting_inst_ptr().is_some() {
             self.current_ctx = before.current_ctx;
+        } else if shows_none {
+            self.current_ctx = 0;
         }
     }
 
@@ -3077,12 +3081,14 @@ mod tests {
         let front_end = (0x40_4000, 1);
         let gone = [PGRAPH_EXCEPTION, 0x40_4000, FECS_CURRENT_CTX];
         for answer in ANSWERS {
-            // The errors, what the first attempt can't read, what the later ones can't, and the Xid.
-            for (errors, first, later, xid) in [
-                (&[front_end][..], PGRAPH_EXCEPTION1, &gone[..], 13),
-                (&[front_end, (LRF, 0)], LRF, &gone, 13),
-                (&[front_end, (LRF, 0)], LRF, &[ALL], 13),
-                (&[(LRF, 0x2000)], FECS_CURRENT_CTX, &[LRF], 48),
+            // The errors, what the first attempt can't read, what the later ones can't, and the fault.
+            // The last one is read without its context, and the context that is read later shows no error.
+            let owner = ErrorGpu::CONTEXT;
+            for (errors, first, later, fault) in [
+                (&[front_end][..], PGRAPH_EXCEPTION1, &gone[..], (13, owner)),
+                (&[front_end, (LRF, 0)], LRF, &gone, (13, owner)),
+                (&[front_end, (LRF, 0)], LRF, &[ALL], (13, owner)),
+                (&[(LRF, 0x2000)], FECS_CURRENT_CTX, &[LRF], (48, 0)),
             ] {
                 let mut gpu = error_gpu(errors, &[(first, u32::MAX)], answer);
                 let mut outcome = ServiceOutcome::default();
@@ -3100,7 +3106,7 @@ mod tests {
                 if faults.is_empty() {
                     outcome.give_up(&mut faults);
                 }
-                assert_eq!(faults, [(xid, ErrorGpu::CONTEXT)], "{later:x?} {answer:x?}");
+                assert_eq!(faults, [fault], "{later:x?} {answer:x?}");
             }
         }
         // Another context that comes later did not cause the error.
@@ -3112,6 +3118,28 @@ mod tests {
         clear_pgraph_exceptions_capturing(&mut gpu, false, false, &mut summary).unwrap();
         assert_eq!(summary.current_ctx, ErrorGpu::CONTEXT);
         assert_eq!(summary.fatal_xid_code(), Some(13));
+    }
+
+    /// The first attempt finds a fatal error and can't read the context. The next one reads the context
+    /// of another channel, and shows no fatal error.
+    #[test]
+    fn a_context_that_shows_no_fatal_error_does_not_get_the_one_of_an_attempt_without_a_context() {
+        // An ECC error that the hardware corrected.
+        let harmless = (THERE + 0x358, 1);
+        for answer in ANSWERS {
+            for (error, xid) in [((0x40_4000, 1), 13), ((HERE + 0x358, 0x2000), 48)] {
+                let mut outcome = ServiceOutcome::default();
+                let mut faults = std::vec::Vec::new();
+                let mut attempt = |errors: &[(u32, u32)], context| {
+                    let mut gpu = error_gpu(errors, &[(FECS_CURRENT_CTX, u32::MAX)], context);
+                    let mut servicer = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+                    servicer.thread_service_into_with_sink(&mut gpu, &mut outcome, &mut faults)
+                };
+                assert!(attempt(&[error], answer).is_err());
+                assert_eq!(attempt(&[harmless], Ok(0x8000_0999)), Ok(()));
+                assert_eq!(faults, [(xid, 0)], "{answer:x?}");
+            }
+        }
     }
 
     /// Without an answer from the GPU the interrupt thread must not try all the registers.
