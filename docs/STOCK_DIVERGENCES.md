@@ -82,10 +82,10 @@ a new entry starts at SD-26.
 - **nvdriver**: `runtime_pmu_volt_load` validates `VID0_PWM_0/1` before transport service. Admission checks unretired live `0x0e/0x02` SETs, unretired `VoltRailSet` commands and sticky same-session loss of voltage authority. A held mutation permits at most one nonblocking service pass. Successful acquisition after a held mutation requires a second valid register pair. The resulting period and floor-clamped boot voltage feed staging. Initial or fresh invalid PWM returns `(0x80, 0x80)`. Admission refusal keeps the first-rail diagnostic and performs no BAR2 staging writes or LPQ posts.
   - **Strict replies:** a live voltage SET (`0x0e/0x02`) or reading (`0x0e/0x04`) counts only from a published reply that was copied to the caller in full and had a regular message frame (`pmu_exec_volt_rpc_strict`). Stock takes the status byte of any matched reply (`_nv052461rm` `0xa065ab`): a short reply leaves that byte as sent (`_nv052433rm` `0xa07828..0xa07858`), and a wrong frame number or checksum is only logged (`_nv013403rm` `0x573608..0x5736e1`, `0x5737b0..0x573818`). Symptom: the PMU VOLT log line shows `get=0x40` or `set=0x40`.
   - **Unretired SET:** while a voltage SET has no matched reply, runtime scaling uses no cached voltage and sends no second SET, and a loaded restore stays pending (`pmu_volt_transport_state`, `pmu_volt_cached_uv_eligible`). One nonblocking service pass may retire it when a late clean reply is there. A reply with a wrong frame number or checksum never retires it (SD-36), so this then lasts for the session. Symptom: clocks stay at the PWM fallback, the unload note `504d007b` appears, and the rail stays raised after unload.
-  - **A start that did not raise the rail:** if a voltage went out at the start and the raise was not confirmed, the 1 Hz tick tries again while the GPU is active and the target clock needs more than the boot rail (`retry_startup_volt`). After a failed try it waits 1, 2, 4, 8, 16 and then 32 s, also when the PMU refuses. Until a try works, the clocks stay at the cap of the boot rail.
+  - **A start that did not raise the rail:** if a voltage went out at this start and no raise was measured, the 1 Hz tick tries again while the GPU is active and the target clock needs more than the boot rail (`retry_startup_volt`). A restore record of an earlier open is no reason to try. After a failed try it waits 1, 2, 4, 8, 16 and then 32 s, also when the PMU refuses, and after 8 tries it stops until the next load. All PMU waits of one try together end after 0.5 s, because the same thread serves GR resets and HSHUB updates; the next try goes on from the voltage that it measures. A try counts only if the rail, measured in that try, is high enough for the clock. Until then the clocks stay at the cap of the boot rail. After a late raise the ceiling of the power limit goes to the new clock in one step, but only if nothing has lowered it and the power is more than 10 W below the limit (`PowerCapGovernor::follow_late_raise`). Symptom: the clock stays at 1110 or 930 MHz for up to about 95 s after the load, or until the next load.
   - **Measured startup raise:** `runtime_pmu_volt_init_and_scale` reads `VID0_PWM_0/1` before and after each voltage reading (`runtime_pmu_volt_sample_verified_status`). It takes the boot voltage and the raised voltage only when both PWM reads are settled and equal and agree with the PMU within one 6,250 uV step, and it reports a raise only when the lower of the two values reaches the target. Once a SET went out, a startup voltage counts as confirmed only from such a reading after the last SET; an acknowledgment alone is not enough. Symptom: no raise is reported although the log line shows `set=0x0` and a higher PWM value.
   - **Measured restore:** `runtime_pmu_volt_restore_to` takes a bracketed measurement before it sends a SET, in the same way as startup. If that one fails its check, it sends none. It takes a fresh measurement only when its last SET is less than one step from the target, each SET was acknowledged, and the connection to the PMU is still usable; if no SET is needed, the first one decides. It reports success only when both values of the deciding measurement are less than one step from the target. Otherwise the retained record keeps the highest of its earlier value, the voltages sent and the valid PMU readings, also a reading whose check against the PWM fails. A PWM value counts only from a measurement that passed its check, and from the fresh one only if the connection is still usable after it. At startup, a reading is taken after the SETs only if every one was acknowledged and the connection is still usable; its PMU value then also counts if its check fails. A boot reading that fails its check is not recorded, and startup then sends no SET. Symptom of a restore whose measurement fails: the unload note `504d007b` although no SET is outstanding; the record is kept for a later try.
-  - **One direction per call:** `runtime_pmu_volt_ensure_for_ndiv` only raises and `runtime_pmu_volt_step_live` only lowers. A failed raise still adds the highest voltage it sent to the retained rollback record. A transport error is never followed by a reading that would count it as done.
+  - **One direction per call:** `runtime_pmu_volt_ensure_for_ndiv` only raises and `runtime_pmu_volt_step_live` only lowers. A failed raise still adds the highest voltage it sent or measured, its start included, to the retained rollback record. A transport error is never followed by a reading that would count it as done.
   - **Measured runtime steps:** `runtime_pmu_volt_ask` takes a bracketed measurement before its first SET and, if it sent one, another after the last, with the same PWM period. A raise steps from the lower of the two measured values, a drop from the higher one. It sends nothing if the target lies between them. It reports the lower value after its steps, and no voltage if the target lies between the two values or if a drop ended with the lower value at the target and the higher one still above it. A reading that fails its check confirms nothing, but in a request to raise a higher PMU value is kept for the restore record. Symptom: runtime scaling has no voltage and the clocks stay at the PWM fallback, although the PMU gives a plausible reading.
   - **Limits of runtime steps:** a target at or below the cached voltage is taken without a new measurement (`runtime_pmu_volt_ensure_for_ndiv`), as long as no SET is unretired. A SET that is acknowledged but shows no measured effect is sent again at every tick, without the pause of `VoltAskPacing`; no automatic target triggers this. A request to lower the rail to a voltage that is not a whole PWM step is never confirmed, because the PWM ends up to one step above it: one SET to the same voltage and two readings at every tick. The clock table and the override give whole steps only, so this needs a VBIOS minimum above 650,000 uV or a boot voltage above 750,000 uV that is not a whole step.
 - **Why**: Retiring a prior SET can change the live PWM while a retry is waiting. Early refusal protects both voltage mutation paths and prevents staging from using the earlier PWM sample.
@@ -198,6 +198,16 @@ a new entry starts at SD-26.
 - **Stock's likely reason**: Guess: the list is for NVIDIA's bug report tools.
 - **Suspect it when**: The kernel log has an Xid of a channel error, and a tool that reads these two controls reports no error. Or a MIG monitoring tool that is not an administrator gets `INSUFFICIENT_PERMISSIONS`.
 - **Code**: `src/nvidia/src/rmapi/gpu.rs` (`CMD_RC_GET_ERROR_COUNT`, comment `stock divergence SD-118`); `src/nvidia/kernel/gsp_route.rs` (`mig_is_on`); `src/nvidia/src/rmapi/node.rs` (`refuses_rc_error_info`).
+- **Status**: Open.
+
+### SD-195 — The GPU recovery action is taken from GSP-RM's recovery events only
+
+- **Stock**: The kernel side keeps `currentRecoveryAction` (`gpuGetRecoveryAction_IMPL`, 620.85.02 `gpu.c:7478-7490`), the answer of `NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION` (`0x208001b2`, flags 0x108, answered by CPU-RM). `_gpuRefreshRecoveryActionInLock` (580.178.04 `gpu.c:6976-7050`, 620.85.02 `gpu.c:7501-7610`) recomputes it whenever a recovery input changes: the reboot and bus-reset properties that GSP-RM's `RECOVERY_ACTION` events set (`_kgspRpcGspEventRecoveryAction`, 580.178.04 `kernel_gsp.c:1730-1761`); the GPU's connection state; the PBUS reset scratch bits (`gpuIsDeviceMarkedForReset`, `gpuIsDeviceMarkedForDrainAndReset`: `NV_PBUS_SW_SCRATCH30`, which survive a driver reload until the GPU is reset); 620's fabric memory state (RECOVER_IMEX_DOMAIN) and Blackwell's coupled reset. When the action changes after the first computation, it logs Xid 154 and raises `NV2080_NOTIFIERS_GPU_RECOVERY_ACTION`.
+- **nvdriver**: On a GSP-RM GPU (GA10x route) the kernel side answers `0x208001b2` from the flags of GSP-RM's recovery events alone (`RecoveryFlags::action`): SYSTEM_REBOOT, OS/NODE_REBOOT, BUS_RESET, DRAIN_P2P or NONE, in stock's order. It does not read the scratch bits or the connection state, so it never reports GPU_RESET (1) or DRAIN_AND_RESET (4), and it never reports RECOVER_IMEX_DOMAIN (5). It logs no Xid 154 and raises no event when the action changes. The flags are per GPU, where stock's SYS_* properties are system-wide.
+- **Why**: Before, the control went to GSP-RM, which answered OK without writing the reply. The event flags were already kept; the scratch-bit marking and Xid 154 belong to RC paths nvdriver does not have.
+- **Stock's likely reason**: Not applicable (stock owns all the inputs).
+- **Suspect it when**: `nvidia-smi -q` shows recovery action "None" on a GPU that stock (or the previous driver load) marked for reset or for drain-and-reset, a monitoring tool waits for a recovery-action event or an Xid 154 that never comes, or a system-wide reboot request on one GPU is not reported on the others.
+- **Code**: `src/nvidia/src/gpu/gsp_event.rs` (`RecoveryFlags::action`, comment `stock divergence SD-195`); `src/nvidia/kernel/ga10x_gsp.rs` (`recovery_action`); `src/nvidia/kernel/gsp_route.rs` (`0x2080_01b2`).
 - **Status**: Open.
 
 ---
@@ -1387,10 +1397,21 @@ a new entry starts at SD-26.
   not bring it back, even if it answers again. That takes a reboot.
   `s2idle_keep_gpu=2` drops both conditions, for a desktop whose compositor uses the GPU, and refuses S3 (`EBUSY`
   from `.prepare`, before any device is suspended) while the GPU has a session to lose. Hibernation is not refused.
+  For the sleep nvdriver takes the clock boosts of the programs back (`NV2080_CTRL_CMD_PERF_BOOST`: libcuda asks for one
+  without an end and clears it about 15 s after the last work, which a frozen program cannot do) and asks for them again
+  at resume. The sleep can end a boost with an end early: one for CUDA returns for about two seconds only, also if it
+  had run out before, any other not at all. If a subdevice also holds a CUDA boost without an end, GSP-RM has one
+  without an end for both, and both return as such. GSP-RM counts the CUDA boosts of all programs together: if one did
+  not return, its program's own CLEAR would end another one's boost. At most 1,024 are taken back. One that GSP-RM
+  refuses or does not answer about is lost, and the program's CLEAR for it is answered without GSP-RM; if GSP-RM still
+  holds it, it stays until its subdevice is freed. Not taken back: a boost without the CUDA flag of a subdevice that
+  asked for both kinds, which no CLEAR reaches.
 - **Why**: suspend-to-idle does not cut the GPU's power, so its programs can go on without saving anything.
 - **Stock's likely reason**: a guess: the power. An idle GPU in D0 draws several watts for the whole sleep.
-- **Suspect it when**: the system draws more power or gets warm in suspend-to-idle on AC power.
-- **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_stays_on`, `nv_rs_pmops_prepare`).
+- **Suspect it when**: the system draws more power or gets warm in suspend-to-idle on AC power, or a program runs at
+  lower clocks after a sleep than before.
+- **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_stays_on`, `nv_rs_pmops_prepare`),
+  `src/nvidia/kernel/gsp_route.rs` (`pause_perf_boosts`, `resume_perf_boosts`).
 - **Status**: Open.
 
 ### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
@@ -1759,6 +1780,27 @@ a new entry starts at SD-26.
   `nv_rs_ioctl_syncobj_get_syncfd`).
 - **Status:** open.
 
+### SD-181: a fence that waits for a semaphore ends with an error when the GPU's GSP-RM session ends
+- **Stock:** a suspend keeps the semaphore surface and its waiters. When the surface goes, RM deletes the pending
+  waiters and tells nobody (`semsurfDestruct_IMPL`, 580.178.04 `sem_surf.c:904-971`). The fence of nvidia-drm ends when
+  its value is reached, else at its own timeout with `-ETIMEDOUT` (`nvidia-drm-fence.c:896`, `:762`).
+- **nvdriver:** when the session ends while the display module has the GPU open, which is what a suspend does, each
+  waiter with a kernel callback gets it: with status 0 if its value was reached, else with `NV_ERR_OPERATING_SYSTEM`,
+  and `nvidia_rs_drm` signals the fence with `-ENODEV`. A waiter for which the callback ring has no room (more than
+  1,000 waits were pending) gets nothing: its fence ends by its own timeout and is not released. A value that is reached
+  while the session ends, or only through a waiter in the other of the two tables, can count as not reached. So can one
+  in the fast table that cannot be read at that moment, because the DMA mapping of its page on another GPU is being
+  removed. In the other table the waiters of such a slot stay for the normal poll, and a fence whose value is not reached
+  then either ends by its own timeout. When a GPU is removed, `nvidia_rs_drm` ends its fences itself, with `-ETIMEDOUT`.
+- **Why:** the channels end with the session, so nothing raises the semaphore any more, and the fence could hold up a
+  compositor for its whole timeout.
+- **Stock's likely reason:** guess: its channels come back after a suspend and go on with their work.
+- **Suspect it when:** a fence or a `sync_file` reports `-ENODEV` after a suspend.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`unpublish_fast_semsurf_gpu`, `end_rm_semsurf_callbacks`),
+  `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_semsurf_rm_callback_ex`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_semsurf_waiter_fired`).
+- **Status:** open.
+
 ### SD-95: another device's DMA-BUF attach fails for memory without system pages
 - **Stock:** 580.178.04 `nvidia-drm-gem.c` sets no `.pin` in its GEM object functions, so another device's attach
   succeeds and `nv_drm_gem_prime_get_sg_table` fails when the importer maps the buffer.
@@ -1795,6 +1837,23 @@ a new entry starts at SD-26.
 - **Status:** open.
 
 ## RM API objects
+
+### SD-197: the SM issue throttle list is asked of GSP-RM at each query, and not answered with MIG on
+- **Stock:** `kgraphicsLoadStaticInfo_KERNEL` (620.85.02 `kernel_graphics.c:1446-1468`) asks GSP-RM once per GR engine
+  for `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x20800b05`) and keeps the list (none after
+  NOT_SUPPORTED). `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080123d`,
+  `subdeviceCtrlCmdKGrGetSmIssueThrottleCtrl_IMPL`, `kernel_graphics.c:3468-3537`) reads the kept list: of the first
+  GR engine, or with MIG on of the GR engine of the caller's GPU instance.
+- **nvdriver:** the GA10x route sends `0x20800b05` (16,352 bytes) to GSP-RM at each `0x2080123d` and reads the first
+  GR engine's list from the reply. With MIG on it sends `0x2080123d` itself to GSP-RM, which has no KernelGraphics.
+- **Why:** the list does not change while GSP-RM runs, so the answers are the same; asking at the query keeps the
+  boot sequence as it is. The GPU instance of a MIG caller is not known on this route.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a trace shows a 16 KiB internal control for each SM issue throttle query, or a MIG client gets
+  INVALID_STATE (`0x40`) from `0x2080123d`.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`sm_issue_throttle_ctrl`, comment `stock divergence SD-197`),
+  `src/nvidia/src/rmapi/providers/kernel_graphics.rs`.
+- **Status:** open.
 
 ### SD-113: the ECC state of a GV100 can come from bit 0 of `0x9a050c`, and UVM is told that ECC is on
 - **Stock:** takes the ECC state from FECS register `0x409660`: bit 16 for the FBPA and 15 for L2 (`_nv031834rm`). A
@@ -2401,16 +2460,18 @@ a new entry starts at SD-26.
   nvdriver may learn of a failed read only after 4 s, and the cap of the last reading says nothing about the next load.
   So a board with input limits then gets the lowest cap of the governor, the boot clock of 555 MHz, also while it is
   idle and if the PMU never gave a reading. The start-up may still raise the clock after a failed reading; the first
-  tick lowers it. A board whose PMU is not asked, because the driver does not understand its tables, keeps its clock.
-  The clock reason is SW Power Cap. Until the failure is known, the last cap stays. The driver reads again after 1, 2, 4
-  and at most 32 s, but only once the PMU has answered every request that timed out, also one for the voltage or the
-  fan; then the cap rises in the usual steps. A PMU that stays silent, has halted or refused the power tables gets no
-  request, and the cap stays until the runtime starts again. A board without input limits has no cap at the default
-  limit without a reading, as before, but its readings can come back too.
+  tick lowers it. A board whose PMU is not asked, because the driver does not understand its tables, keeps its clock,
+  also when the PMU halts. The clock reason is SW Power Cap. Until the failure is known, the last cap stays; that takes
+  up to 8 s when a voltage request of the same tick got no answer either. The driver reads again after 1, 2, 4 and at
+  most 32 s, but only once the PMU has answered every request that timed out, also one for the voltage or the fan; then
+  the cap rises in the usual steps. A PMU that stays silent, has halted or refused the power tables gets no request, and
+  the cap stays until the runtime starts again. A board without input limits has no cap at the default limit without a
+  reading, as before, but its readings can come back too.
 - **Boards with a sensor that the CPU reads:** at each start the driver looks for an INA3221 on the GPU's I2C ports. If
   it finds one, the CPU reads the total there, and the input limits are not applied. Only with `v100_pmu_power=1` are
-  they applied, in a tick where that read fails. On two Quadro GV100 and a Tesla V100 PCIe the search finds none.
-  Which boards have one there is not known; the search starts with the ports of a V100-SXM2.
+  they applied, in a tick where that read fails. If the PMU's read fails too, such a board does not get the lowest cap.
+  On two Quadro GV100 and a Tesla V100 PCIe the search finds none. Which boards have one there is not known; the search
+  starts with the ports of a V100-SXM2.
 - **Why:** nvdriver does not run the PMU's policies. A total within its limit had 196 W on inputs 1 and 2 of a Quadro.
 - **Stock's likely reason:** guess: the balancing lets the board use both inputs up to their limits at the same time.
 - **Suspect it when:** a Quadro GV100 has a lower clock than under stock and SW Power Cap as the reason, although its
@@ -3262,4 +3323,23 @@ a new entry starts at SD-26.
   cannot be queried or changed, or a kernel client gets INVALID_ARGUMENT from one of these two controls for a list of
   more than 87381 entries.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`powergating_parameter_list`, comment `stock divergence SD-166`).
+- **Status:** open.
+
+### SD-152: `0x2080853b` omits unsampled non-die/non-local thermal channels and faulted SW-offset channels
+- **Stock:** `_nv058639rm` (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`) queries each requested channel's backing
+  `THERM_DEVICE` provider (including I2C/PMU board sensors, HBM2 memory sensors, and additional GPU providers) and
+  propagates provider/offset read errors (such as `_nv058976rm`/`_nv058977rm` `0x56`).
+- **nvdriver:** when a decoded VBIOS Thermal Channel Table is active, `sampled_thermal_channel_mask` restricts
+  `0x2080853b` to local (`tgt_gpu == 0`) GPU die devices (`dev_type` in `0x01 | 0x03 | 0x10 | 0x12`) with verified
+  die providers (`0`, `1`, `9`) whose live BAR0 SW offset register (`0x204a0` for provider `1`, `0x206f8` for
+  provider `9`) read cleanly without a PRI fault. Unsampled I2C/HBM2 channels, non-local channels, unsupported
+  providers, and channels with a faulted offset register are excluded from the returned `objMask` rather than
+  returning an unadjusted or fabricated GPU die temperature.
+- **Why:** the legacy RM path currently samples only the local GPU die temperature and BAR0 SW thermal offset
+  registers, not I2C/PMU or HBM2 thermal sensors; failing closed prevents reporting the GPU die temperature under
+  a board/memory sensor identity or as an unadjusted hotspot reading.
+- **Stock's likely reason:** stock has live PMU/I2C/HBM2 thermal device drivers for every channel in the VBIOS table.
+- **Suspect it when:** `nvidia-smi -q -d TEMPERATURE` reports `N/A` for a board, memory, or secondary thermal
+  channel that stock reports on a board with I2C/HBM2 sensors, or omits the hotspot channel after a BAR0 PRI fault.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`sampled_thermal_channel_mask`, `resolve_channel_offset_sw_fxp`).
 - **Status:** open.
