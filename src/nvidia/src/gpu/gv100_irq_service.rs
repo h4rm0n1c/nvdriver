@@ -1028,6 +1028,7 @@ fn capture_and_clear(
             .map_err(PgraphClearPhaseError::CleanupFailed)?;
     }
 
+    let fatal_before_cleanup = out.gpc_detail_fatal;
     if (eff & PGRAPH_EX_GPC) != 0 {
         let mpc = if volta { 0x403f_0000 } else { HWW_ENABLE };
         // Before the broadcast writes: the ESRs of each PES (`PPC + 0x38`, up to three in a GPC,
@@ -1094,6 +1095,8 @@ fn capture_and_clear(
         }
         // A GP100's ECC errors, before its global ESR: a status word left as it is could raise the
         // exception again until the storm breaker turns the PGRAPH interrupts off.
+        // A unit error that only the cleanup found also gives way to an ECC error.
+        unit_detail |= !fatal_before_cleanup && out.gpc_detail_fatal;
         gp100_ecc
             .clear(io, out, unit_detail)
             .map_err(PgraphClearPhaseError::CleanupFailed)?;
@@ -3236,6 +3239,32 @@ mod tests {
             let mut gpu = error_gpu(&[(GPC1 + 0x420, 1)], &unread, answer);
             let (.., outcome) = serve(&mut gpu, false);
             assert_eq!(outcome.pgraph_unread, PMC_BOOT_42, "{answer:x?}");
+        }
+    }
+
+    /// GP100: the cleanup finds a PE error in TPC 0, then an ECC error in TPC 1. The detail names
+    /// TPC 1, unless an SM error that was fatal before has it.
+    #[test]
+    fn an_ecc_error_takes_the_detail_of_a_unit_error_that_the_cleanup_found() {
+        let (tpc0, tpc1) = (GPC1 + 0x4000, GPC1 + 0x4800);
+        for answer in ANSWERS {
+            for (warp, detail) in [(0, 0x1100_0000), (0xe, 0x1200_0000)] {
+                let errors = [
+                    (tpc0 + 0x84, 0x100),
+                    (tpc1 + 0x6b8, 0x100),
+                    (HERE + 0x648, warp),
+                ];
+                let unread = [(tpc0 + 0x508, u32::MAX), (tpc1 + 0x6b8, 1)];
+                let mut gpu = error_gpu(&errors[..2 + usize::from(warp != 0)], &unread, answer);
+                gpu.boot0 = 0x1300_00a1;
+                let mut summary = PgraphExceptionSummary::default();
+                // One attempt: a second one would read the status word in its capture.
+                let cleared =
+                    clear_pgraph_exceptions_capturing(&mut gpu, true, false, &mut summary);
+                assert_eq!(cleared, Ok(()));
+                assert_eq!(summary.sm_ecc_uncorrected, SM_ECC_UNIT_LRF);
+                assert_eq!(summary.gpc_detail, detail, "{warp:x} {answer:x?}");
+            }
         }
     }
 
