@@ -186,8 +186,9 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         # A floor that was set while idle also holds for the thermal restoration in the tick of the wake.
         restore = (
             "eff_max = eff_max.min( tick_aux.power_cap_gov.ceiling(effective_pl_mw), ); "
+            "st.max_gpc_ndiv = eff_max; "
             "// The rail goes up before the clock: the power cap or the next // retune raises both. "
-            "p0_state.boost_dirty |= nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0_on_rail( regs, st, eff_max,"
+            "p0_state.boost_dirty |= nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0_on_rail( regs, st, volt_raised,"
         )
         self.assertIn(restore, source)
         self.assertIn(
