@@ -1,6 +1,6 @@
 extern crate std;
 use super::*;
-use crate::gpu::pmu_clk_groups::tests as clocks;
+use crate::gpu::{pmu_clk_groups::tests as clocks, pmu_volt};
 use std::vec::Vec;
 
 // Made-up tables in the shape of a GV100 VBIOS: a guard, clock limits, and a sum of quadratics over the speed
@@ -265,8 +265,36 @@ fn request(speed: u32) -> CardRequest {
     }
 }
 
-fn lock(min_ndiv: u16, max_ndiv: u16) -> GpcClockLock {
-    GpcClockLock { min_ndiv, max_ndiv }
+const UNLOCKED: LockedGpcRange = LockedGpcRange::UNLOCKED;
+
+/// `nvidia-smi -lgc min,max`
+fn lgc(min_mhz: u32, max_mhz: u32) -> LockedGpcRange {
+    LockedGpcRange {
+        min_khz: Some(min_mhz * 1000),
+        max_khz: Some(max_mhz * 1000),
+    }
+}
+
+/// The NDIV that the parameter gives, as `effective_v100_p0_gpc_ndiv` of the kernel has it for these cards.
+fn base(parameter: u32) -> u16 {
+    match parameter {
+        AUTO => AUTO_OPEN_LOOP_MAX_GPC_NDIV,
+        0..=204 => parameter as u16,
+        _ => 0,
+    }
+}
+
+/// One tick with nothing set yet.
+fn ask(request: &mut CardRequest, parameter: u32, range: LockedGpcRange, max_uv: u32) -> CardTick {
+    request.update(parameter, base(parameter), range, max_uv, (0, None))
+}
+
+fn lowered(asked_khz: (u32, u32), wanted: u16, highest: u16) -> Option<Lowered> {
+    Some(Lowered {
+        asked_khz,
+        wanted,
+        highest,
+    })
 }
 
 #[test]
@@ -292,58 +320,81 @@ fn a_card_runs_what_its_curve_and_the_margin_allow() {
     assert!(unusable.read_card(&vb, |_| Some(1949)).is_none() && unusable.card.is_none());
 }
 
+/// The clocks up to the automatic one, 1290 MHz, are all that runs without a request.
 #[test]
 fn without_a_request_no_clock_and_no_voltage_changes() {
     for speed in [1700, 1949, 2200] {
         for max_uv in [800_000, 950_000, MAX_SAFE_VOLT_UV] {
-            // Automatic with no lock, an upper limit only, or a minimum that the boot clock meets; a parameter
-            // of 0, with a lock too; one that the driver does not take.
-            for (parameter, lock) in [
-                (AUTO, lock(0, 0)),
-                (AUTO, lock(0, 160)),
-                (AUTO, lock(40, 204)),
-                (AUTO, lock(74, 204)),
-                (0, lock(0, 0)),
-                (0, lock(190, 190)),
-                (205, lock(0, 0)),
+            // Automatic with no range, an upper limit only, or a minimum that the boot clock meets; a parameter
+            // of 0; one that the driver does not take.
+            for (parameter, range) in [
+                (AUTO, UNLOCKED),
+                (AUTO, lgc(0, 1200)),
+                (AUTO, lgc(300, 1530)),
+                (AUTO, lgc(555, 1530)),
+                (0, UNLOCKED),
+                (205, UNLOCKED),
             ] {
                 let mut request = self::request(speed);
                 // Also after a request that ended.
-                request.update(204, GpcClockLock::UNLOCKED, max_uv);
-                assert_eq!(request.update(parameter, lock, max_uv), lock);
-                assert_eq!(request.take_lowered(), None);
-                for ndiv in 0..=MAX_SAFE_GPC_NDIV {
+                ask(&mut request, 204, UNLOCKED, max_uv);
+                let lock = range.to_ndiv_lock();
+                for ndiv in 0..=AUTO_OPEN_LOOP_MAX_GPC_NDIV {
+                    let set = (ndiv, Some(MIN_SAFE_VOLT_UV));
+                    let tick = request.update(parameter, base(parameter), range, max_uv, set);
+                    let same = CardTick {
+                        lock,
+                        ndiv: lock.clamp_active_ndiv(base(parameter)),
+                        raise: false,
+                    };
+                    assert_eq!(tick, same);
+                    assert_eq!(request.take_lowered(ndiv), None);
                     assert_eq!(request.volt_uv(ndiv), 0);
+                    assert_eq!(request.thermal_ndiv(ndiv, 74, None), ndiv);
                     for uv in [0, 750_000, 900_000] {
-                        assert_eq!(request.startup((ndiv, uv), lock, 825_000), (ndiv, uv));
+                        let start = request.startup(
+                            parameter,
+                            base(parameter),
+                            (ndiv, uv),
+                            (825_000, max_uv),
+                        );
+                        assert_eq!(start, (ndiv, uv));
+                        assert_eq!(
+                            request.step_uv(ndiv, uv, max_uv),
+                            required_volt_uv_for_ndiv(ndiv, uv.min(max_uv), max_uv)
+                        );
+                        let line = target_volt_uv_for_ndiv(ndiv);
+                        assert_eq!(request.may_drop_to(uv, ndiv, 700_000), uv >= line);
                     }
                 }
             }
         }
     }
-    // A card whose tables are not known keeps today's clock and voltage for a request too.
-    let mut unknown = CardRequest::NONE;
-    assert_eq!(unknown.update(204, lock(190, 204), 950_000), lock(190, 204));
-    assert_eq!(unknown.take_lowered(), None);
-    assert_eq!(
-        unknown.startup((204, 900_000), lock(0, 0), 650_000),
-        (204, 900_000)
-    );
+    // A card whose tables are not known, or whose voltage is fixed, keeps today's clock and voltage for a request.
+    let mut fixed = request(1700);
+    fixed.forget_card();
+    for mut unknown in [CardRequest::NONE, fixed] {
+        let range = lgc(1425, 1530);
+        let tick = ask(&mut unknown, 204, range, 950_000);
+        assert_eq!((tick.lock, tick.ndiv), (range.to_ndiv_lock(), 204));
+        assert_eq!(unknown.take_lowered(204), None);
+        let start = unknown.startup(204, 204, (204, 900_000), (650_000, 950_000));
+        assert_eq!((start, unknown.volt_uv(204)), ((204, 900_000), 0));
+    }
 }
 
 #[test]
 fn a_request_gets_the_rail_of_the_card_or_a_clock_that_it_can_run() {
     let start = |speed: u32, parameter: u16, today_uv: u32| {
         let mut request = self::request(speed);
-        let lock = request.update(parameter.into(), GpcClockLock::UNLOCKED, MAX_SAFE_VOLT_UV);
-        (
-            request.startup((parameter, today_uv), lock, MIN_SAFE_VOLT_UV),
-            request.take_lowered(),
-        )
+        let today = (parameter, today_uv);
+        let limits_uv = (MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV);
+        let start = request.startup(parameter.into(), parameter, today, limits_uv);
+        (start, request.take_lowered(start.0))
     };
     // Never below the line that every card has (`target_volt_uv_for_ndiv`), which wins for the fast die.
     let line = target_volt_uv_for_ndiv;
-    let lowered_190 = Some((190, 181));
+    let lowered_190 = lowered((1_425_000, 1_425_000), 190, 181);
     assert_eq!(start(1700, 172, 0), ((172, 912_500 + 43_750), None));
     assert_eq!(start(1700, 190, line(190)), ((181, 1_043_750), lowered_190));
     assert_eq!(start(1949, 190, line(190)), ((190, 868_750 + 43_750), None));
@@ -362,48 +413,345 @@ fn a_request_gets_the_rail_of_the_card_or_a_clock_that_it_can_run() {
     assert_eq!(fast.max_ndiv(line(204) - 1), 203);
 }
 
+/// The clock and the rail of one GPU, moved by the same calls in the same order as the governor tick of
+/// `pmu_bringup.rs` does it.
+#[derive(Clone, Debug)]
+struct Gpu {
+    request: CardRequest,
+    parameter: u32,
+    range: LockedGpcRange,
+    max_uv: u32,
+    applied: u16,
+    target: u16,
+    running: u16,
+    rail_uv: u32,
+    pending_drop: Option<u32>,
+    dirty: bool,
+    idle: bool,
+    power_cap: u16,
+    thermal_cap: u16,
+}
+
+impl Gpu {
+    fn start(card: Option<CardRail>, parameter: u32, max_uv: u32) -> Self {
+        let mut request = CardRequest {
+            card,
+            ..CardRequest::NONE
+        };
+        let base = base(parameter);
+        let today = pmu_volt::max_ndiv_for_volt_ceiling(base, max_uv).unwrap();
+        let (running, uv) =
+            request.startup(parameter, base, (today, 0), (MIN_SAFE_VOLT_UV, max_uv));
+        Self {
+            request,
+            parameter,
+            range: UNLOCKED,
+            max_uv,
+            applied: running,
+            target: running,
+            running,
+            rail_uv: uv.max(target_volt_uv_for_ndiv(running)),
+            pending_drop: None,
+            dirty: false,
+            idle: false,
+            power_cap: u16::MAX,
+            thermal_cap: u16::MAX,
+        }
+    }
+
+    /// `runtime_pmu_volt_ensure_for_ndiv`
+    fn ensure(&mut self, ndiv: u16) -> bool {
+        let floor = MIN_SAFE_VOLT_UV.max(self.request.volt_uv(ndiv));
+        let need = required_volt_uv_for_ndiv(ndiv, floor, self.max_uv);
+        self.rail_uv = self.rail_uv.max(need.unwrap_or(0));
+        need.is_some()
+    }
+
+    /// `slow`: the 1 Hz tick. `busy`: work wakes the GPU, or none has run for a while. `drops`: the PMU lowers the
+    /// rail when asked, else later.
+    fn tick(&mut self, slow: bool, busy: bool, cools: bool, drops: bool) {
+        let set = (self.applied, Some(self.rail_uv));
+        let base = base(self.parameter);
+        let CardTick { lock, ndiv, raise } =
+            self.request
+                .update(self.parameter, base, self.range, self.max_uv, set);
+        self.dirty |= raise;
+        let max_uv = self.max_uv;
+        let by_line = |ndiv| pmu_volt::max_ndiv_for_volt_ceiling(ndiv, max_uv).unwrap();
+        if slow && !self.idle {
+            self.target = by_line(ndiv);
+            let now = self.target.min(self.power_cap).min(self.thermal_cap);
+            if now != 0 && (now != self.applied || self.dirty) && self.ensure(now) {
+                (self.applied, self.running, self.dirty) = (now, now, false);
+            }
+        }
+        if self.idle && (busy || lock.prevent_low_power_idle()) {
+            let wake = lock.clamp_active_ndiv(self.applied.max(MIN_SAFE_GPC_NDIV));
+            let wake = by_line(wake.min(self.power_cap).min(self.thermal_cap));
+            if self.ensure(wake) {
+                (self.running, self.idle, self.dirty) = (wake, false, false);
+                if lock.is_active() {
+                    self.applied = wake;
+                    self.target = lock.clamp_active_ndiv(self.target.max(wake));
+                }
+            }
+        } else if slow && !busy && !lock.prevent_low_power_idle() {
+            (self.running, self.rail_uv, self.idle) = (40, MIN_SAFE_VOLT_UV, true);
+        }
+        if self.idle {
+            return;
+        }
+        if slow {
+            // The thermal guard goes back to the full clock, without a change of the rail.
+            if cools {
+                self.thermal_cap = u16::MAX;
+            }
+            let max = self
+                .request
+                .thermal_ndiv(self.applied, self.running, Some(self.rail_uv));
+            self.dirty |= max < self.applied;
+            self.running = max.min(self.thermal_cap);
+        }
+        let target = match lock.is_active() {
+            true => lock.clamp_active_ndiv(self.target),
+            false => self.target,
+        };
+        let step = by_line(target.min(self.power_cap).min(self.thermal_cap));
+        if step > self.running {
+            self.pending_drop = None;
+            if self.ensure(step) {
+                (self.applied, self.running, self.dirty) = (step, step, false);
+            }
+        } else if step != 0 && step < self.running {
+            (self.applied, self.running, self.dirty) = (step, step, false);
+            let uv = self.request.step_uv(step, MIN_SAFE_VOLT_UV, self.max_uv);
+            match uv.filter(|&uv| uv < self.rail_uv) {
+                Some(uv) if drops => self.rail_uv = uv,
+                Some(uv) => self.pending_drop = Some(uv),
+                None => {}
+            }
+        } else if let Some(uv) = self.pending_drop.take() {
+            if self.request.may_drop_to(uv, self.running, MIN_SAFE_VOLT_UV) {
+                self.rail_uv = self.rail_uv.min(uv);
+            }
+        }
+    }
+}
+
+/// Parameter writes, ranges, idle, wake, power and thermal limits in any order: no clock above the automatic one
+/// runs with a rail below the card's curve. Without a request the card is as one whose curve is not known.
+#[test]
+fn no_order_of_events_runs_a_requested_clock_below_the_curve() {
+    let ranges = [
+        UNLOCKED,
+        lgc(300, 1200),
+        lgc(1200, 1200),
+        lgc(1425, 1425),
+        lgc(1600, 1600),
+        lgc(750, 1530),
+    ];
+    let mut seed = 1u32;
+    let mut pick = move |count: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as usize % count
+    };
+    let cards = [1700, 1949, 2200].map(card);
+    let mut above = [0; 3];
+    for run in 0..3_000 {
+        let asks = run % 4 != 0;
+        let parameters: &[u32] = if asks {
+            &[AUTO, 0, 205, 160, 172, 181, 190, 204]
+        } else {
+            &[AUTO]
+        };
+        let ranges = if asks { &ranges[..] } else { &ranges[..2] };
+        let max_uv = [900_000, 950_000, MAX_SAFE_VOLT_UV][pick(3)];
+        let card = cards[run % 3];
+        let mut gpu = Gpu::start(Some(card), parameters[pick(parameters.len())], max_uv);
+        let mut unknown = Gpu::start(None, gpu.parameter, max_uv);
+        for step in 0..60 {
+            let event = pick(12);
+            let (parameter, range) = (
+                parameters[pick(parameters.len())],
+                ranges[pick(ranges.len())],
+            );
+            let (power_cap, thermal_cap) =
+                ([u16::MAX, 186, 178, 150][pick(4)], [180, 160][pick(2)]);
+            let (busy, cools, drops) = (pick(4) != 0, pick(2) != 0, pick(3) != 0);
+            for gpu in [&mut gpu, &mut unknown] {
+                match event {
+                    0 | 1 => gpu.parameter = parameter,
+                    2 => gpu.range = range,
+                    3 => gpu.power_cap = power_cap,
+                    4 => gpu.thermal_cap = thermal_cap,
+                    _ => gpu.tick(event > 8, busy, cools, drops),
+                }
+            }
+            if gpu.running > AUTO_OPEN_LOOP_MAX_GPC_NDIV {
+                above[run % 3] += 1;
+                let need = card.curve_uv(gpu.running);
+                assert!(
+                    need.is_some_and(|uv| uv <= gpu.rail_uv),
+                    "{run} {step} {gpu:?}"
+                );
+            }
+            if !asks {
+                let state = |gpu: &Gpu| (gpu.running, gpu.applied, gpu.rail_uv, gpu.dirty);
+                assert_eq!(state(&gpu), state(&unknown), "{run} {step}");
+            }
+        }
+    }
+    assert!(above.iter().all(|&steps| steps > 1_000), "{above:?}");
+}
+
+/// The example of the review: start with 190, idle, write 511, work. The wake takes the old clock.
+#[test]
+fn a_request_that_ended_keeps_the_rail_while_its_clock_runs() {
+    let need = card(1949).curve_uv(190).unwrap() + FIXED_CLOCK_MARGIN_UV;
+    assert!(need > target_volt_uv_for_ndiv(190));
+    for parameter in [AUTO, 0, 205] {
+        let mut gpu = Gpu::start(Some(card(1949)), 190, MAX_SAFE_VOLT_UV);
+        assert_eq!((gpu.running, gpu.rail_uv), (190, need));
+        gpu.tick(true, false, false, true);
+        assert_eq!((gpu.running, gpu.rail_uv), (40, MIN_SAFE_VOLT_UV));
+        gpu.parameter = parameter;
+        gpu.tick(false, true, false, true);
+        assert_eq!((gpu.running, gpu.rail_uv), (190, need), "{parameter}");
+        // A step of the power limit before the next 1 Hz tick.
+        gpu.power_cap = 186;
+        gpu.tick(false, true, false, true);
+        let need = card(1949).curve_uv(186).unwrap() + FIXED_CLOCK_MARGIN_UV;
+        assert_eq!((gpu.running, gpu.rail_uv), (186, need), "{parameter}");
+    }
+}
+
+#[test]
+fn a_clock_that_runs_already_gets_the_rail_when_somebody_asks_for_it() {
+    let mut gpu = Gpu::start(Some(card(1700)), AUTO, MAX_SAFE_VOLT_UV);
+    assert_eq!((gpu.running, gpu.rail_uv), (172, 750_000));
+    gpu.parameter = 172;
+    gpu.tick(false, true, false, true);
+    assert!(gpu.dirty);
+    gpu.tick(true, true, false, true);
+    assert_eq!((gpu.running, gpu.rail_uv), (172, 912_500 + 43_750));
+    gpu.tick(true, true, false, true);
+    assert!(!gpu.dirty);
+}
+
 /// `nvidia-smi`, NVML and hwmon show the clock of register `0x132a58` (`update_live_telemetry`). After a start with
-/// a parameter, and after live requests, that is the clock that runs. A lowered request is reported once.
+/// a parameter, and after live requests, that is the clock that runs. A lowered request is reported once, with the
+/// clocks as somebody typed them.
 #[test]
 fn the_clock_that_is_read_back_is_the_one_that_runs() {
-    use crate::gpu::gv100_p0_boost::{
-        boost_gv100_p0, tests::MockGv100, LockedGpcRange, P0BoostStatus,
-        AUTO_OPEN_LOOP_MAX_GPC_NDIV,
-    };
+    use crate::gpu::gv100_p0_boost::{boost_gv100_p0, tests::MockGv100, P0BoostStatus};
     const GV100: u32 = 0x1400_00a1;
+    let same = |mhz: u32| (mhz * 1000, mhz * 1000);
     let mut gpu = MockGv100::new(GV100);
     let mut request = self::request(1700);
-    for (parameter, lgc_mhz, runs_khz, lowered) in [
-        (190, None, 1_357_500, Some((190, 181))),
-        (190, None, 1_357_500, None),
-        (AUTO, None, 1_290_000, None),
-        (AUTO, Some(1530), 1_357_500, Some((204, 181))),
-        (AUTO, Some(1530), 1_357_500, None),
-        (AUTO, Some(1425), 1_357_500, Some((190, 181))),
-        (AUTO, None, 1_290_000, None), // -rgc
-        (AUTO, Some(1425), 1_357_500, Some((190, 181))),
-        (AUTO, Some(1350), 1_350_000, None),
+    for (parameter, range, runs_khz, report) in [
+        (190, UNLOCKED, 1_357_500, lowered(same(1425), 190, 181)),
+        (190, UNLOCKED, 1_357_500, None),
+        (AUTO, UNLOCKED, 1_290_000, None),
+        (
+            AUTO,
+            lgc(1530, 1530),
+            1_357_500,
+            lowered(same(1530), 204, 181),
+        ),
+        (AUTO, lgc(1530, 1530), 1_357_500, None),
+        // Above the highest clock of the driver, and between two steps.
+        (
+            AUTO,
+            lgc(1600, 1600),
+            1_357_500,
+            lowered(same(1600), 204, 181),
+        ),
+        (204, lgc(1600, 1600), 1_357_500, None),
+        (
+            AUTO,
+            lgc(1400, 1400),
+            1_357_500,
+            lowered(same(1400), 187, 181),
+        ),
+        (
+            AUTO,
+            lgc(1425, 1425),
+            1_357_500,
+            lowered(same(1425), 190, 181),
+        ),
+        (AUTO, UNLOCKED, 1_290_000, None), // -rgc
+        (
+            AUTO,
+            lgc(1425, 1425),
+            1_357_500,
+            lowered(same(1425), 190, 181),
+        ),
+        (AUTO, lgc(1350, 1350), 1_350_000, None),
+        (
+            AUTO,
+            lgc(1425, 1530),
+            1_357_500,
+            lowered((1_425_000, 1_530_000), 190, 181),
+        ),
+        // The parameter counts where the range allows it.
+        (
+            198,
+            lgc(1200, 1530),
+            1_357_500,
+            lowered(same(1485), 198, 181),
+        ),
+        // Automatic within the range is 1290 MHz, which this card can run.
+        (AUTO, lgc(750, 1530), 1_290_000, None),
     ] {
-        let khz = lgc_mhz.map(|mhz: u32| mhz * 1000);
-        let range = LockedGpcRange {
-            min_khz: khz,
-            max_khz: khz,
-        };
-        let lock = request.update(parameter, range.to_ndiv_lock(), MAX_SAFE_VOLT_UV);
-        let base = match parameter {
-            AUTO => AUTO_OPEN_LOOP_MAX_GPC_NDIV,
-            explicit => explicit as u16,
-        };
-        let ndiv = lock.clamp_active_ndiv(base);
-        let P0BoostStatus::Boosted { .. } = boost_gv100_p0(&mut gpu, ndiv, |_| {}) else {
-            panic!("{parameter} {lgc_mhz:?}");
+        let tick = ask(&mut request, parameter, range, MAX_SAFE_VOLT_UV);
+        let P0BoostStatus::Boosted { saved, .. } = boost_gv100_p0(&mut gpu, tick.ndiv, |_| {})
+        else {
+            panic!("{parameter} {range:?}");
         };
         let shown = crate::gpu::nafll_clock::decode_nafll_khz(GV100, gpu.regs[&0x13_2a58]);
-        assert_eq!(shown, Some(runs_khz), "{parameter} {lgc_mhz:?}");
+        assert_eq!(shown, Some(runs_khz), "{parameter} {range:?}");
         // The boot-voltage notice names what was asked for as well, not the lowered target.
-        let asked = lgc_mhz.map_or(base, |mhz| (2 * mhz / 15) as u16);
-        assert_eq!(request.asked_for(ndiv), asked);
+        if let Some(report) = report {
+            assert_eq!(request.asked_for(tick.ndiv), report.wanted);
+        }
         assert_eq!(request.asked_for(100), 100);
-        assert_eq!(request.take_lowered(), lowered, "{parameter} {lgc_mhz:?}");
+        let taken = request.take_lowered(saved.cur_gpc_ndiv);
+        assert_eq!(taken, report, "{parameter} {range:?}");
     }
+}
+
+/// `-lgc 750,1530` on a card whose limit is below what 1290 MHz needs.
+#[test]
+fn a_range_whose_automatic_clock_is_too_high_is_reported() {
+    let mut request = self::request(1700);
+    let max_uv = 900_000;
+    let highest = card(1700).max_ndiv(max_uv);
+    assert!((101..172).contains(&highest));
+    let tick = ask(&mut request, AUTO, lgc(750, 1530), max_uv);
+    assert_eq!(tick.ndiv, highest);
+    let report = lowered((750_000, 1_530_000), 172, highest);
+    assert_eq!(request.take_lowered(highest), report);
+    assert_eq!(request.take_lowered(highest), None);
+}
+
+/// The power limit raises a clock in steps of 200 ms. The line names the clock at the end of that, or the one that
+/// runs after 5 s.
+#[test]
+fn a_lowered_clock_is_reported_when_it_is_reached() {
+    let mut request = self::request(1700);
+    let report = lowered((1_530_000, 1_530_000), 204, 181);
+    ask(&mut request, 204, UNLOCKED, MAX_SAFE_VOLT_UV);
+    for running in [172, 178] {
+        assert_eq!(request.take_lowered(running), None);
+    }
+    assert_eq!(request.take_lowered(181), report);
+    let other = lowered((1_425_000, 1_425_000), 190, 181);
+    let ticks = |request: &mut CardRequest| {
+        (0..100).find(|_| {
+            ask(request, 190, UNLOCKED, MAX_SAFE_VOLT_UV);
+            request.take_lowered(160) == other
+        })
+    };
+    assert_eq!(ticks(&mut request), Some(25));
+    assert_eq!(ticks(&mut request), None);
 }

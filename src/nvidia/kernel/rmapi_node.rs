@@ -7656,7 +7656,8 @@ struct PowerLimitSlot {
     vbios_min_mw: AtomicU32,
     vbios_default_mw: AtomicU32,
     vbios_max_mw: AtomicU32,
-    locked_gpc_packed: AtomicU32,
+    /// `LockedGpcRange::pack`.
+    locked_gpc_range: core::sync::atomic::AtomicU64,
     locked_gpc_epoch: AtomicU32,
 }
 
@@ -7670,7 +7671,9 @@ impl PowerLimitSlot {
             vbios_min_mw: AtomicU32::new(0),
             vbios_default_mw: AtomicU32::new(0),
             vbios_max_mw: AtomicU32::new(0),
-            locked_gpc_packed: AtomicU32::new(0),
+            locked_gpc_range: core::sync::atomic::AtomicU64::new(
+                nv_rs_core::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED.pack(),
+            ),
             locked_gpc_epoch: AtomicU32::new(0),
         }
     }
@@ -7878,7 +7881,10 @@ fn reset_gpu_power_limit_slot(gpu_id: u32) {
         slot.limit_mw.store(0, Ordering::Relaxed);
         slot.request_mw.store(0, Ordering::Relaxed);
         slot.activity_epoch.store(0, Ordering::Relaxed);
-        slot.locked_gpc_packed.store(0, Ordering::Relaxed);
+        slot.locked_gpc_range.store(
+            nv_rs_core::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED.pack(),
+            Ordering::Relaxed,
+        );
         slot.locked_gpc_epoch.store(0, Ordering::Relaxed);
         slot.gpu_id.store(0, Ordering::Release);
     }
@@ -7963,9 +7969,9 @@ fn publish_e0af_locked_range(
     let Some(f) = node.gpus.facts_mut(gid) else {
         return;
     };
-    let lock = f.locked_gpc_range.to_ndiv_lock();
-    if set_gpu_locked_gpc_clocks(gid, lock) {
-        if lock.prevent_low_power_idle() {
+    let range = f.locked_gpc_range;
+    if set_gpu_locked_gpc_clocks(gid, range) {
+        if range.to_ndiv_lock().prevent_low_power_idle() {
             signal_gpu_activity(gid);
         }
     } else {
@@ -7979,12 +7985,12 @@ fn publish_e0af_locked_range(
 #[inline]
 pub(crate) fn set_gpu_locked_gpc_clocks(
     gpu_id: u32,
-    lock: nv_rs_core::gpu::gv100_p0_boost::GpcClockLock,
+    range: nv_rs_core::gpu::gv100_p0_boost::LockedGpcRange,
 ) -> bool {
     let Some(slot) = power_limit_slot(gpu_id, true) else {
         return false;
     };
-    slot.locked_gpc_packed.store(lock.pack(), Ordering::Relaxed);
+    slot.locked_gpc_range.store(range.pack(), Ordering::Relaxed);
     slot.locked_gpc_epoch.fetch_add(1, Ordering::Release);
     true
 }
@@ -7992,17 +7998,17 @@ pub(crate) fn set_gpu_locked_gpc_clocks(
 #[inline]
 pub(crate) fn gpu_locked_gpc_clocks(
     gpu_id: u32,
-) -> (nv_rs_core::gpu::gv100_p0_boost::GpcClockLock, u32) {
+) -> (nv_rs_core::gpu::gv100_p0_boost::LockedGpcRange, u32) {
     power_limit_slot(gpu_id, false)
         .map(|slot| {
             let epoch = slot.locked_gpc_epoch.load(Ordering::Acquire);
-            let packed = slot.locked_gpc_packed.load(Ordering::Relaxed);
+            let packed = slot.locked_gpc_range.load(Ordering::Relaxed);
             (
-                nv_rs_core::gpu::gv100_p0_boost::GpcClockLock::unpack(packed),
+                nv_rs_core::gpu::gv100_p0_boost::LockedGpcRange::unpack(packed),
                 epoch,
             )
         })
-        .unwrap_or((nv_rs_core::gpu::gv100_p0_boost::GpcClockLock::UNLOCKED, 0))
+        .unwrap_or((nv_rs_core::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED, 0))
 }
 
 /// `error_notifier`. Returns the number of channels notified.

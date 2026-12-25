@@ -78,7 +78,7 @@ use nv_rs_core::{
 };
 // #136 power path: only built outside the EDU guest, like the code that uses it.
 #[cfg(not(nv_rs_edu_guest))]
-use nv_rs_core::gpu::{fan_cooler, gv100_pmu_tables::{self, card_rail::CardRequest}, rom, rom_bit, RuntimeVariant};
+use nv_rs_core::gpu::{fan_cooler, gv100_pmu_tables::{self, card_rail::{CardRequest, CardTick}}, rom, rom_bit, RuntimeVariant};
 
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -162,10 +162,12 @@ unsafe extern "C" {
     );
     fn nv_rs_p0_gpc_volt_limit_log(
         gpu_id: u32,
-        asked_khz: u32,
+        asked_min_khz: u32,
+        asked_max_khz: u32,
         used_khz: u32,
-        highest_khz: u32,
+        needed_khz: u32,
         limit_uv: u32,
+        highest_khz: u32,
     );
     fn nv_rs_volt_scale_log(
         gpu_id: u32,
@@ -3047,8 +3049,10 @@ fn run_runtime_engines(
                                 let override_uv =
                                     pmu_volt::override_volt_uv(unsafe { nv_rs_v100_p0_volt_uv() });
                                 let auto_volt_enabled = unsafe { nv_rs_v100_pmu_volt() };
-                                let (req_gpc, startup_volt_uv) = compute_startup_gpc_and_volt(
-                                    io.registers.pci_token(),
+                                let gpc_parameter = requested_v100_p0_gpc_ndiv(io.registers.pci_token());
+                                let base_gpc = effective_v100_p0_gpc_ndiv(gpc_parameter, vbios_vf);
+                                let today = compute_startup_gpc_and_volt(
+                                    base_gpc,
                                     vbios_vf,
                                     override_uv,
                                     auto_volt_enabled,
@@ -3056,23 +3060,15 @@ fn run_runtime_engines(
                                 );
                                 // A fixed `v100_p0_volt_uv` is the user's own choice and stays. Without
                                 // automatic voltage the boot rail and its clock cap stay.
-                                let card_rail_used =
-                                    auto_volt_enabled && override_uv == 0 && vbios_vf.is_some();
-                                let (vbios_vmin, vbios_vmax) = vbios_vf_volt_bounds(vbios_vf);
-                                let (mut req_gpc, mut startup_volt_uv) = (req_gpc, startup_volt_uv);
-                                if card_rail_used {
-                                    let lock = card_rail_request(
-                                        io.registers.pci_token(),
-                                        io.parts,
-                                        nv_rs_core::gpu::gv100_p0_boost::GpcClockLock::UNLOCKED,
-                                        vbios_vmax,
-                                    );
-                                    (req_gpc, startup_volt_uv) = field!(io, card_rail).startup(
-                                        (req_gpc, startup_volt_uv),
-                                        lock,
-                                        vbios_vmin,
-                                    );
+                                if !auto_volt_enabled || override_uv != 0 || vbios_vf.is_none() {
+                                    field!(io, card_rail).forget_card();
                                 }
+                                let (req_gpc, startup_volt_uv) = field!(io, card_rail).startup(
+                                    gpc_parameter,
+                                    base_gpc,
+                                    today,
+                                    vbios_vf_volt_bounds(vbios_vf),
+                                );
                                 // Snapshot hardware P0 baseline (clocks + boot `VID0_PWM_1` 0x43)
                                 // BEFORE PMU VOLT modifies `VID0_PWM_1` so teardown restores the
                                 // true boot rail and `restore_gv100_p0` matches it cleanly.
@@ -3104,8 +3100,7 @@ fn run_runtime_engines(
                                 // the slow retune path so a lower voltage override cannot admit
                                 // an unsupported high NDIV at startup.
                                 let startup_volt_supports_req =
-                                    rail_supports_ndiv(volt_raised, live_volt_uv, req_gpc)
-                                        && live_volt_uv.unwrap_or(0) >= card_volt_uv(io.parts, req_gpc);
+                                    rail_supports_ndiv(volt_raised, live_volt_uv, req_gpc, card_volt_uv(io.parts, req_gpc));
                                 let mut p0_boost_khz = None;
                                 let gpc_step = runtime_startup_p0_boost(
                                     io.registers,
@@ -3135,7 +3130,7 @@ fn run_runtime_engines(
                                 runtime_init_tick_aux(
                                     io,
                                     ina3221_loc,
-                                    vbios_vf,
+                                    base_gpc,
                                     xve_id,
                                     gpc_step.applied,
                                     live_volt_uv,
@@ -3148,24 +3143,23 @@ fn run_runtime_engines(
                                     unsafe { (*io.parts.persist.as_ptr()).tick_aux.assume_init_mut() };
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
                                     let this_gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
-                                    let (gpc_lock, cur_lock_epoch) =
+                                    let (gpc_range, cur_lock_epoch) =
                                         crate::rmapi_node::gpu_locked_gpc_clocks(this_gpu_id);
                                     let lock_changed =
                                         cur_lock_epoch != tick_aux.last_clock_lock_epoch;
                                     if lock_changed {
                                         tick_aux.last_clock_lock_epoch = cur_lock_epoch;
                                     }
-                                    let card_volt_before = card_volt_uv(parts_ptr, tick_aux.applied_gpc_ndiv);
-                                    let gpc_lock = if card_rail_used {
-                                        let vmax = vbios_vf_volt_bounds(vbios_vf).1;
-                                        card_rail_request(regs.pci_token(), parts_ptr, gpc_lock, vmax)
-                                    } else {
-                                        gpc_lock
-                                    };
-                                    if volt_raised
-                                        && card_volt_uv(parts_ptr, tick_aux.applied_gpc_ndiv) > card_volt_before
-                                    {
-                                        // The same clock is asked for now: raise its voltage too.
+                                    let CardTick { lock: gpc_lock, ndiv: raw_new_req_gpc, raise } =
+                                        card_rail_tick(
+                                            regs.pci_token(),
+                                            parts_ptr,
+                                            gpc_range,
+                                            vbios_vf,
+                                            (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv),
+                                        );
+                                    if raise && volt_raised && p0_state.pmu_volt_loaded {
+                                        // The next retune raises the rail, also for the same clock.
                                         p0_state.boost_dirty = true;
                                     }
                                     let is_1hz_tick = tick_aux.slow_tick_div == 0;
@@ -3200,10 +3194,8 @@ fn run_runtime_engines(
                                         // ranges with floor <= `AUTO_OPEN_LOOP_MAX_GPC_NDIV` (e.g.
                                         // `1290,1530`) preserve the automatic open-loop ceiling.
                                         // All targets remain bounded below by live V/F rail
-                                        // voltage, thermal tier, and `-pl`.
-                                        let raw_new_req_gpc = gpc_lock.clamp_active_ndiv(
-                                            effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf),
-                                        );
+                                        // voltage, thermal tier, and `-pl`. `raw_new_req_gpc` has the range
+                                        // applied.
                                         #[cfg(not(nv_rs_edu_guest))]
                                         if transport_has_failed(parts_ptr) {
                                             if let Some(hw_cap) =
@@ -3305,6 +3297,13 @@ fn run_runtime_engines(
                                             volt_raised,
                                             tick_aux.live_volt_uv,
                                             immediate_req_gpc,
+                                            // The write below raises the rail for the card first, but
+                                            // only while the PMU takes a voltage.
+                                            if p0_state.pmu_volt_loaded {
+                                                0
+                                            } else {
+                                                card_volt_uv(parts_ptr, immediate_req_gpc)
+                                            },
                                         );
                                         let gpc_step = p0_state.clamp_notice.retune_with_cap_dirty(
                                             immediate_req_gpc,
@@ -3444,7 +3443,7 @@ fn run_runtime_engines(
                                         if gpc_step.report_clamp {
                                             log_p0_gpc_clamp(
                                                 regs.pci_token(),
-                                                card_asked_for(parts_ptr, immediate_req_gpc),
+                                                with_card_rail(parts_ptr, |card| card.asked_for(immediate_req_gpc)),
                                                 gpc_step.notice_ndiv(
                                                     p0_state.restore.as_ref().map(|st| st.cur_gpc_ndiv),
                                                 ),
@@ -3481,14 +3480,6 @@ fn run_runtime_engines(
                                         tick_aux.last_target_gpc
                                     };
                                     tick_aux.last_target_gpc = new_gpc;
-                                    // Here `cur_gpc_ndiv` is the clock of this request, after every limit.
-                                    if tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active
-                                        && !p0_state.boost_dirty
-                                        && let Some(st) = &p0_state.restore
-                                    {
-                                        let vmax = vbios_vf_volt_bounds(vbios_vf).1;
-                                        log_card_lowered(regs.pci_token(), parts_ptr, st.cur_gpc_ndiv, vmax);
-                                    }
                                     // Peek hardware idle counters WITHOUT resetting them yet so
                                     // the HBM pre-write check observes every busy cycle from the
                                     // previous 1 Hz boundary straight through the PLL write with
@@ -4305,6 +4296,7 @@ fn run_runtime_engines(
                                                                         volt_raised,
                                                                         tick_aux.live_volt_uv,
                                                                         wake_ndiv,
+                                                                        card_volt_uv(parts_ptr, wake_ndiv),
                                                                     )
                                                                 {
                                                                     wake_volt_ok = false;
@@ -4507,7 +4499,17 @@ fn run_runtime_engines(
                                             if effective_pl_mw != 0 && tick_aux.applied_gpc_ndiv > 0 {
                                                 eff_max = eff_max.min(tick_aux.applied_gpc_ndiv);
                                             }
-                                            st.max_gpc_ndiv = eff_max;
+                                            st.max_gpc_ndiv = if volt_raised {
+                                                with_card_rail(parts_ptr, |card| {
+                                                    card.thermal_ndiv(eff_max, st.cur_gpc_ndiv, tick_aux.live_volt_uv)
+                                                })
+                                            } else {
+                                                eff_max
+                                            };
+                                            if st.max_gpc_ndiv < eff_max {
+                                                // The power cap or the next retune raises the rail first.
+                                                p0_state.boost_dirty = true;
+                                            }
                                             let _ =
                                                 nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0(
                                                     regs,
@@ -4666,18 +4668,13 @@ fn run_runtime_engines(
                                                 // frequency on ramp-up; lower voltage AFTER lowering
                                                 // frequency on ramp-down (#543, #853).
                                                 let desired_volt_uv = if volt_raised && p0_state.pmu_volt_loaded {
-                                                    let base_floor = base_volt_floor
-                                                        .max(vbios_vmin)
-                                                        .max(card_volt_uv(parts_ptr, eff_pl_gpc))
-                                                        .min(vbios_vmax);
                                                     if override_uv != 0 {
                                                         Some(volt_ceil)
                                                     } else {
-                                                        pmu_volt::required_volt_uv_for_ndiv(
-                                                            eff_pl_gpc,
-                                                            base_floor,
-                                                            vbios_vmax,
-                                                        )
+                                                        let base_uv = base_volt_floor.max(vbios_vmin);
+                                                        with_card_rail(parts_ptr, |card| {
+                                                            card.step_uv(eff_pl_gpc, base_uv, vbios_vmax)
+                                                        })
                                                     }
                                                 } else {
                                                     None
@@ -4744,6 +4741,7 @@ fn run_runtime_engines(
                                                             volt_raised,
                                                             tick_aux.live_volt_uv,
                                                             eff_pl_gpc,
+                                                            card_volt_uv(parts_ptr, eff_pl_gpc),
                                                         )
                                                     {
                                                         volt_up_ok = false;
@@ -4855,11 +4853,10 @@ fn run_runtime_engines(
                                             // live clock still permits `drop_v`.
                                             if volt_raised && p0_state.pmu_volt_loaded {
                                                 let hw_gpc = nv_rs_core::gpu::gv100_p0_boost::read_gv100_gpc_nafll_ndiv(regs);
-                                                let min_safe_v =
-                                                    pmu_volt::target_volt_uv_for_ndiv(live_gpc)
-                                                        .max(base_volt_floor)
-                                                        .max(card_volt_uv(parts_ptr, live_gpc));
-                                                if drop_v < min_safe_v
+                                                let may_drop = with_card_rail(parts_ptr, |card| {
+                                                    card.may_drop_to(drop_v, live_gpc, base_volt_floor)
+                                                });
+                                                if !may_drop
                                                     || tick_aux.live_volt_uv.is_some_and(|v| v <= drop_v)
                                                 {
                                                     tick_aux.pending_volt_drop_uv = None;
@@ -4891,6 +4888,11 @@ fn run_runtime_engines(
                                                 tick_aux.pending_volt_drop_uv = None;
                                             }
                                         }
+                                    }
+                                    // After every limit and step of this tick.
+                                    if clock_active && !p0_state.boost_dirty && let Some(st) = &p0_state.restore {
+                                        let vmax = vbios_vf_volt_bounds(vbios_vf).1;
+                                        log_card_lowered(regs.pci_token(), parts_ptr, st.cur_gpc_ndiv, vmax);
                                     }
                                     // SAFETY: `regs` retains the live PCI handle. Parked ticks
                                     // use trylock so an RM ioctl waiting for this worker can proceed.
@@ -5010,7 +5012,7 @@ struct TickAux {
 fn runtime_init_tick_aux(
     io: &mut PmuIo<'_, '_>,
     ina3221_loc: Option<(u32, u8)>,
-    vbios_vf: Option<nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile>,
+    last_req_gpc: u16,
     xve_id: u32,
     applied_gpc_ndiv: u16,
     live_volt_uv: Option<u32>,
@@ -5035,7 +5037,6 @@ fn runtime_init_tick_aux(
     let default_pl_mw =
         crate::rmapi_node::gpu_default_power_limit_mw(init_gpu_id, [0x140, 0, 0], xve_id);
     let live_mclk_khz = hbm_session.current_khz;
-    let last_req_gpc = effective_v100_p0_gpc_ndiv(io.registers.pci_token(), vbios_vf);
     let saved_idle_pcie_gen = io.registers.retained_gv100_idle_pcie_gen();
     let aux = field!(io, tick_aux).write(TickAux {
         slow_tick_div: 0,
@@ -5482,20 +5483,28 @@ fn read_card_rail(io: &mut PmuIo<'_, '_>, gpu_id: u32) {
     }
 }
 
-/// Notes the clock that is asked for, and limits it to what this card can run within the voltage limit (stock
-/// divergence SD-176).
+/// Runs `f` on the card's own curve and the present request (stock divergence SD-176).
+#[cfg(not(nv_rs_edu_guest))]
+fn with_card_rail<T>(parts_ptr: *mut Parts<'_>, f: impl FnOnce(&mut CardRequest) -> T) -> T {
+    // SAFETY: `parts_ptr` is the live `Parts` of the runtime, which calls this on its one thread, and `f` can't
+    // reach `parts_ptr` for a second borrow.
+    f(unsafe { &mut (*(*parts_ptr).persist.as_ptr()).card_rail })
+}
+
+/// Takes the request of this tick: `v100_p0_gpc_ndiv` or its map, read here once, and `range`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn card_rail_request(
+fn card_rail_tick(
     pci: *mut c_void,
     parts_ptr: *mut Parts<'_>,
-    lock: nv_rs_core::gpu::gv100_p0_boost::GpcClockLock,
-    vbios_vmax: u32,
-) -> nv_rs_core::gpu::gv100_p0_boost::GpcClockLock {
+    range: nv_rs_core::gpu::gv100_p0_boost::LockedGpcRange,
+    vbios_vf: Option<nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile>,
+    applied: (u16, Option<u32>),
+) -> CardTick {
     let parameter = requested_v100_p0_gpc_ndiv(pci);
-    // SAFETY: `parts_ptr` is the live `Parts` of the runtime that calls this on its one thread.
-    let request = unsafe { &mut (*(*parts_ptr).persist.as_ptr()).card_rail };
-    request.update(parameter, lock, vbios_vmax)
+    let base = effective_v100_p0_gpc_ndiv(parameter, vbios_vf);
+    let vmax = vbios_vf_volt_bounds(vbios_vf).1;
+    with_card_rail(parts_ptr, |card| card.update(parameter, base, range, vmax, applied))
 }
 
 /// Logs a clock that was asked for and is above what this card can run, with `used`, the clock that runs.
@@ -5503,27 +5512,20 @@ fn card_rail_request(
 #[inline(never)]
 fn log_card_lowered(pci: *mut c_void, parts_ptr: *mut Parts<'_>, used: u16, limit_uv: u32) {
     use nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz;
-    // SAFETY: as in `card_rail_request`.
-    let request = unsafe { &mut (*(*parts_ptr).persist.as_ptr()).card_rail };
-    if let Some((asked, highest)) = request.take_lowered() {
-        let [asked, used, highest] = [asked, used, highest].map(ndiv_to_khz);
+    if let Some(lowered) = with_card_rail(parts_ptr, |card| card.take_lowered(used)) {
+        let (asked_min, asked_max) = lowered.asked_khz;
+        let [used, needed, highest] = [used, lowered.wanted, lowered.highest].map(ndiv_to_khz);
+        // SAFETY: `pci` is the live handle of this runtime.
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
         // SAFETY: the logger consumes only scalar values.
-        unsafe { nv_rs_p0_gpc_volt_limit_log(nv_rs_pci_gpu_id(pci), asked, used, highest, limit_uv) };
+        unsafe { nv_rs_p0_gpc_volt_limit_log(gpu_id, asked_min, asked_max, used, needed, limit_uv, highest) };
     }
 }
 
-/// [`CardRequest::asked_for`] of this GPU.
-#[cfg(not(nv_rs_edu_guest))]
-fn card_asked_for(parts_ptr: *mut Parts<'_>, target: u16) -> u16 {
-    // SAFETY: as in `card_rail_request`.
-    unsafe { &(*(*parts_ptr).persist.as_ptr()).card_rail }.asked_for(target)
-}
-
-/// The rail that this card's own curve needs for an asked-for clock, else 0.
+/// The rail that this card's own curve needs for a clock that somebody asked for, else 0.
 #[cfg(not(nv_rs_edu_guest))]
 fn card_volt_uv(parts_ptr: *mut Parts<'_>, ndiv: u16) -> u32 {
-    // SAFETY: as in `card_rail_request`.
-    unsafe { &(*(*parts_ptr).persist.as_ptr()).card_rail }.volt_uv(ndiv)
+    with_card_rail(parts_ptr, |card| card.volt_uv(ndiv))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5657,13 +5659,12 @@ fn teardown_idle_pcie_gen(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn compute_startup_gpc_and_volt(
-    pci: *mut c_void,
+    raw_req_gpc: u16,
     vbios_vf: Option<nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile>,
     override_uv: u32,
     auto_volt_enabled: bool,
     boot_volt_cap: u16,
 ) -> (u16, u32) {
-    let raw_req_gpc = effective_v100_p0_gpc_ndiv(pci, vbios_vf);
     // Reduce target NDIV when a validated card-specific VBIOS voltage ceiling is below its
     // calibrated voltage requirement rather than undervolting; without a validated V/F profile,
     // stay on the boot rail cap unless an explicit `v100_p0_volt_uv` override is set.
@@ -6382,10 +6383,9 @@ fn requested_v100_p0_gpc_ndiv(pci: *mut c_void) -> u32 {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn effective_v100_p0_gpc_ndiv(
-    pci: *mut c_void,
+    raw: u32,
     vbios_vf: Option<nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile>,
 ) -> u16 {
-    let raw = requested_v100_p0_gpc_ndiv(pci);
     if raw == u32::from(nv_rs_core::gpu::gv100_p0_boost::AUTO_VBIOS_GPC_NDIV) {
         // Cap automatic open-loop `SW_OVERRIDE_NDIV` boost at `AUTO_OPEN_LOOP_MAX_GPC_NDIV`
         // (`1290 MHz` / `172`): rigid `SW_OVERRIDE_NDIV` bypasses GV100 hardware NAFLL ADC/LUT
@@ -6405,8 +6405,9 @@ fn effective_v100_p0_gpc_ndiv(
     }
 }
 
-fn rail_supports_ndiv(volt_raised: bool, live_volt_uv: Option<u32>, ndiv: u16) -> bool {
-    volt_raised && live_volt_uv.is_some_and(|v| v >= pmu_volt::target_volt_uv_for_ndiv(ndiv))
+/// `card_uv` is what the card's own curve needs for `ndiv` ([`card_volt_uv`]).
+fn rail_supports_ndiv(volt_raised: bool, live_volt_uv: Option<u32>, ndiv: u16, card_uv: u32) -> bool {
+    volt_raised && live_volt_uv.is_some_and(|v| v >= pmu_volt::target_volt_uv_for_ndiv(ndiv).max(card_uv))
 }
 
 #[inline]

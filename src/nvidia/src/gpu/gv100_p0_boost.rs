@@ -157,7 +157,34 @@ impl LockedGpcRange {
         max_khz: None,
     };
 
-    /// Quantizes the kHz bounds into a packed NDIV lock for the GV100 clock governor.
+    /// Both bounds in one word, for one atomic store. `u32::MAX` stands for an unlocked bound.
+    #[inline]
+    pub const fn pack(self) -> u64 {
+        const fn half(khz: Option<u32>) -> u64 {
+            match khz {
+                None => u32::MAX as u64,
+                Some(u32::MAX) => u32::MAX as u64 - 1,
+                Some(khz) => khz as u64,
+            }
+        }
+        (half(self.min_khz) << 32) | half(self.max_khz)
+    }
+
+    #[inline]
+    pub const fn unpack(packed: u64) -> Self {
+        const fn half(word: u32) -> Option<u32> {
+            match word {
+                u32::MAX => None,
+                khz => Some(khz),
+            }
+        }
+        Self {
+            min_khz: half((packed >> 32) as u32),
+            max_khz: half(packed as u32),
+        }
+    }
+
+    /// Quantizes the kHz bounds into an NDIV lock for the GV100 clock governor.
     ///
     /// Rounds inward (`min` up, `max` down) whenever at least one `7.5 MHz` hardware step
     /// lies inside `[min_khz, max_khz]` so a floor is never rounded down nor a ceiling
@@ -214,19 +241,6 @@ impl GpcClockLock {
     #[inline]
     pub const fn is_active(self) -> bool {
         self.min_ndiv != 0 || self.max_ndiv != 0
-    }
-
-    #[inline]
-    pub const fn pack(self) -> u32 {
-        ((self.min_ndiv as u32) << 16) | (self.max_ndiv as u32)
-    }
-
-    #[inline]
-    pub const fn unpack(packed: u32) -> Self {
-        Self {
-            min_ndiv: (packed >> 16) as u16,
-            max_ndiv: (packed & 0xffff) as u16,
-        }
     }
 
     /// True when the locked minimum clock exceeds the P8 low-power ceiling (`MIN_SAFE_GPC_NDIV`,
@@ -4269,8 +4283,24 @@ pub(crate) mod tests {
         let unlocked = LockedGpcRange::UNLOCKED.to_ndiv_lock();
         assert!(!unlocked.is_active());
         assert!(!unlocked.prevent_low_power_idle());
-        assert_eq!(unlocked.pack(), 0);
-        assert_eq!(GpcClockLock::unpack(0), unlocked);
+        // The packed word keeps the kHz, and an unlocked bound apart from 0 kHz.
+        for (min_khz, max_khz) in [
+            (None, None),
+            (Some(0), None),
+            (None, Some(1_200_000)),
+            (Some(750_000), Some(1_600_001)),
+        ] {
+            let range = LockedGpcRange { min_khz, max_khz };
+            assert_eq!(LockedGpcRange::unpack(range.pack()), range);
+        }
+        let highest = LockedGpcRange {
+            min_khz: Some(u32::MAX),
+            max_khz: Some(u32::MAX),
+        };
+        assert_eq!(
+            LockedGpcRange::unpack(highest.pack()).to_ndiv_lock(),
+            highest.to_ndiv_lock()
+        );
         assert_eq!(unlocked.clamp_active_ndiv(0), 0);
         assert_eq!(
             unlocked.clamp_active_ndiv(DEFAULT_P0_GPC_NDIV),
@@ -4293,7 +4323,6 @@ pub(crate) mod tests {
         .to_ndiv_lock();
         assert!(lock_1425.is_active());
         assert!(lock_1425.prevent_low_power_idle());
-        assert_eq!(GpcClockLock::unpack(lock_1425.pack()), lock_1425);
         assert_eq!(lock_1425.clamp_active_ndiv(190), 190);
         assert_eq!(lock_1425.clamp_active_ndiv(160), 190);
         assert_eq!(lock_1425.clamp_active_ndiv(0), 0); // respects v100_p0_gpc_ndiv=0

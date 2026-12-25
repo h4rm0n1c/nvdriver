@@ -777,13 +777,19 @@ void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_n
             req_ndiv, req_khz / 1000, (req_khz % 1000) / 100,
             applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100);
 }
-void nv_rs_p0_gpc_volt_limit_log(u32 gpu_id, u32 asked_khz, u32 used_khz, u32 highest_khz, u32 limit_uv)
+void nv_rs_p0_gpc_volt_limit_log(u32 gpu_id, u32 asked_min_khz, u32 asked_max_khz, u32 used_khz,
+                                 u32 needed_khz, u32 limit_uv, u32 highest_khz)
 {
-    pr_info("nvidia_rs: GV100 GPC clock lowered gpu=0x%08x: %u.%u MHz asked for, %u.%u MHz used; this card needs more than the limit of %u.%02u mV for the clock asked for, the highest clock within the limit is %u.%u MHz\n",
-            gpu_id,
-            asked_khz / 1000, (asked_khz % 1000) / 100,
+    char from[24] = "";
+    /* A range, as "750.0-1530.0". */
+    if (asked_min_khz != asked_max_khz)
+        snprintf(from, sizeof(from), "%u.%u-", asked_min_khz / 1000, (asked_min_khz % 1000) / 100);
+    pr_info("nvidia_rs: GV100 GPC clock lowered gpu=0x%08x: %s%u.%u MHz asked for, %u.%u MHz used; this card needs more than the limit of %u.%02u mV for %u.%u MHz, the highest clock within the limit is %u.%u MHz\n",
+            gpu_id, from,
+            asked_max_khz / 1000, (asked_max_khz % 1000) / 100,
             used_khz / 1000, (used_khz % 1000) / 100,
             limit_uv / 1000, (limit_uv % 1000) / 10,
+            needed_khz / 1000, (needed_khz % 1000) / 100,
             highest_khz / 1000, (highest_khz % 1000) / 100);
 }
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,

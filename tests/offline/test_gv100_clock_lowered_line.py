@@ -12,7 +12,11 @@ MAIN = """
 typedef unsigned int u32;
 #define pr_info printf
 %s
-int main(void) { nv_rs_p0_gpc_volt_limit_log(0x8100, 1530000, 1290000, 1492500, 1043750); }
+int main(void)
+{
+    nv_rs_p0_gpc_volt_limit_log(0x8100, 1600000, 1600000, 1290000, 1530000, 1043750, 1492500);
+    nv_rs_p0_gpc_volt_limit_log(0x8100, 750000, 1530000, 1237500, 1290000, 900000, 1237500);
+}
 """
 
 
@@ -24,23 +28,55 @@ class Gv100ClockLoweredLine(unittest.TestCase):
             build = ["cc", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", f"{tmp}/line"]
             subprocess.run(build, input=MAIN % function, text=True, check=True)
             out = subprocess.run([f"{tmp}/line"], check=True, timeout=5, capture_output=True, text=True).stdout
-        self.assertEqual(out, "nvidia_rs: GV100 GPC clock lowered gpu=0x00008100: 1530.0 MHz asked for, 1290.0 MHz used; "
-                              "this card needs more than the limit of 1043.75 mV for the clock asked for, the highest "
-                              "clock within the limit is 1492.5 MHz\n")
+        line = "nvidia_rs: GV100 GPC clock lowered gpu=0x00008100: "
+        self.assertEqual(out.splitlines(), [
+            line + "1600.0 MHz asked for, 1290.0 MHz used; this card needs more than the limit of 1043.75 mV for "
+                   "1530.0 MHz, the highest clock within the limit is 1492.5 MHz",
+            line + "750.0-1530.0 MHz asked for, 1237.5 MHz used; this card needs more than the limit of 900.00 mV for "
+                   "1290.0 MHz, the highest clock within the limit is 1237.5 MHz"])
 
-    def test_caller_passes_the_values_in_this_order(self):
-        rust = " ".join((ROOT / "src/nvidia/kernel/pmu_bringup.rs").read_text(encoding="utf-8").split())
-        for code in ("fn nv_rs_p0_gpc_volt_limit_log( gpu_id: u32, asked_khz: u32, used_khz: u32, highest_khz: u32, "
-                     "limit_uv: u32, );",
-                     "let [asked, used, highest] = [asked, used, highest].map(ndiv_to_khz);",
-                     "nv_rs_p0_gpc_volt_limit_log(nv_rs_pci_gpu_id(pci), asked, used, highest, limit_uv)",
-                     "log_card_lowered(regs.pci_token(), parts_ptr, st.cur_gpc_ndiv, vmax);"):
-            self.assertIn(code, rust)
 
-    def test_idle_clock_above_555_mhz_keeps_the_rail_of_the_card(self):
-        rust = " ".join((ROOT / "src/nvidia/kernel/pmu_bringup.rs").read_text(encoding="utf-8").split())
-        floor = rust.split("let p0_idle_v = ")[0].rsplit("let base_floor = ", 1)[1]
-        self.assertIn(".max(card_volt_uv(parts_ptr, capped_ndiv)) .min(vbios_vmax);", floor)
+class CardRailWiring(unittest.TestCase):
+    """The rules are in `CardRequest`, which has tests that run. The governor tick can't run on a host, so this checks
+    that the kernel code asks them."""
+
+    RUST = " ".join((ROOT / "src/nvidia/kernel/pmu_bringup.rs").read_text(encoding="utf-8").split())
+
+    def test_each_step_asks_the_card(self):
+        for step, code in {
+            "start": "let (req_gpc, startup_volt_uv) = field!(io, card_rail).startup( gpc_parameter, base_gpc, today, "
+                     "vbios_vf_volt_bounds(vbios_vf), );",
+            "start, rail that was reached": "rail_supports_ndiv(volt_raised, live_volt_uv, req_gpc, "
+                                            "card_volt_uv(io.parts, req_gpc));",
+            "tick": "let CardTick { lock: gpc_lock, ndiv: raw_new_req_gpc, raise } = card_rail_tick( regs.pci_token(), "
+                    "parts_ptr, gpc_range, vbios_vf, (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv), );",
+            "tick, one read": "card.update(parameter, base, range, vmax, applied)",
+            "same clock": "if raise && volt_raised && p0_state.pmu_volt_loaded { // The next retune raises the rail, also "
+                          "for the same clock. p0_state.boost_dirty = true; }",
+            "retune": "&& (ndiv > tick_aux.applied_gpc_ndiv || card_volt_uv(parts_ptr, ndiv) > "
+                      "tick_aux.live_volt_uv.unwrap_or(0))",
+            "retune, PMU that takes no voltage": "if p0_state.pmu_volt_loaded { 0 } else { card_volt_uv(parts_ptr, "
+                                                 "immediate_req_gpc) },",
+            "raise": "let floor = base_floor.max(card_volt_uv(parts_ptr, target_ndiv));",
+            "wake": "wake_ndiv, card_volt_uv(parts_ptr, wake_ndiv), )",
+            "idle above 555 MHz": ".max(card_volt_uv(parts_ptr, capped_ndiv)) .min(vbios_vmax);",
+            "thermal guard": "card.thermal_ndiv(eff_max, st.cur_gpc_ndiv, tick_aux.live_volt_uv)",
+            "power limit, up": "eff_pl_gpc, card_volt_uv(parts_ptr, eff_pl_gpc), )",
+            "power limit, down": "card.step_uv(eff_pl_gpc, base_uv, vbios_vmax)",
+            "late drop": "card.may_drop_to(drop_v, live_gpc, base_volt_floor) }); if !may_drop ||",
+            "report": "log_card_lowered(regs.pci_token(), parts_ptr, st.cur_gpc_ndiv, vmax); } // SAFETY: `regs` retains "
+                      "the live PCI handle. Parked ticks",
+            "report, order of the values": "nv_rs_p0_gpc_volt_limit_log(gpu_id, asked_min, asked_max, used, needed, "
+                                           "limit_uv, highest)",
+            "report, declaration": "fn nv_rs_p0_gpc_volt_limit_log( gpu_id: u32, asked_min_khz: u32, asked_max_khz: u32, "
+                                   "used_khz: u32, needed_khz: u32, limit_uv: u32, highest_khz: u32, );",
+        }.items():
+            with self.subTest(step):
+                self.assertEqual(self.RUST.count(code), 1)
+
+    def test_the_parameter_is_read_once_at_the_start_and_once_in_a_tick(self):
+        self.assertEqual(self.RUST.count("= requested_v100_p0_gpc_ndiv("), 2)
+        self.assertEqual(self.RUST.count("requested_v100_p0_gpc_ndiv("), 3)
 
 
 if __name__ == "__main__":
