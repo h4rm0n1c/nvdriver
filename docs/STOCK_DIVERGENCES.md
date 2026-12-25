@@ -2013,6 +2013,28 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`).
 - **Status:** open.
 
+### SD-169: the SM errors of a stopped context go through a table, and some are not kept
+
+- **Stock:** the interrupt writes each SM that a TPC names into the one record of the channel group (`_nv033790rm`,
+  `_nv056697rm`), also for an event that is not fatal. The registers come from `_nv032533rm` (GV100) and `_nv032531rm`
+  (GP102 to GP108).
+- **nvdriver:** the interrupt puts an SM with a fatal error into a table for each GPU (96 entries, by instance block).
+  The recovery moves the entries of each channel into the group, and does it again after it has cleared the engine. It
+  merges by the time of the captures, so the first warp error and the last report masks are the same as in stock's
+  record. These errors are not kept:
+  - an SM without a fatal error;
+  - an error that finds the table full, or a recovery without memory (log line `bringup note 49520005`);
+  - an error that comes after the recovery;
+  - an error of a new channel between the stamp of the interrupt and its read of the context.
+- **A late entry** of a channel that is free already keeps its place until a channel starts on the same instance block,
+  or until the engine starts again. The block that was freed last is used first. No later channel gets the error.
+- **Why:** the interrupt holds no lock and cannot reach the groups of the RM API.
+- **Stock's likely reason:** guess: its interrupt service holds the lock of the GPU, so the group is there.
+- **Suspect it when:** a debugger shows no error, or fewer SMs than on stock, after an exception.
+- **Code:** `src/nvidia/src/gpu/sm_errors.rs`, comment `stock divergence SD-169`; `src/nvidia/src/rmapi/channel.rs`
+  (`keep_sm_error`).
+- **Status:** open. Nothing reads the errors yet.
+
 ## VBIOS BIT token admission
 
 ### SD-87 — BIT directory entries with `data_ptr == 0` are skipped

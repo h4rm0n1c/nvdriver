@@ -5447,6 +5447,29 @@ impl<A: RmAlloc> Table<A> {
         !self.has_other_active_group_on_runlist(gpu, 0, None)
     }
 
+    /// Moves the errors that the interrupt found on the SMs from the engine into the group of the
+    /// live channel with this instance block. The recovery does this again after it has cleared the
+    /// engine, because that can find more errors.
+    pub fn keep_sm_errors(&mut self, engine: &mut dyn Engine, gpu: u32, instance_address: u64) {
+        let mut live = self.channels.iter().flatten();
+        let Some(group) = live
+            .find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
+            .map(|ch| (ch.client, ch.group))
+        else {
+            return;
+        };
+        for idx in 0..self.channels.len() {
+            let member = |ch: &&Channel| !ch.retire_pending && (ch.client, ch.group) == group;
+            let Some(ch) = self.channels[idx].as_ref().filter(member) else {
+                continue;
+            };
+            let (instance, since) = (ch.instance.address, ch.sm_errors_since);
+            engine.take_sm_errors(gpu, instance, since, &mut |error| {
+                self.keep_sm_error(group, error)
+            });
+        }
+    }
+
     /// Returns `Some((fault_chid, group_id, runlist, notified_channels))`.
     pub fn rc_recover_by_instance(
         &mut self,
@@ -5609,18 +5632,7 @@ impl<A: RmAlloc> Table<A> {
                 group.mmu_fault = Some(0x8012_0080);
             }
         }
-        for idx in 0..self.channels.len() {
-            let member = |ch: &&Channel| {
-                (ch.client, ch.group, ch.retire_pending) == (client, group_handle, false)
-            };
-            let Some(ch) = self.channels[idx].as_ref().filter(member) else {
-                continue;
-            };
-            let (instance, since) = (ch.instance.address, ch.sm_errors_since);
-            engine.take_sm_errors(gpu, instance, since, &mut |error| {
-                self.keep_sm_error((client, group_handle), error)
-            });
-        }
+        self.keep_sm_errors(engine, gpu, instance_address);
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
         let xid = XidNotification {
             time: engine.timestamp(gpu),

@@ -21,27 +21,43 @@ const START: u64 = 1 << 24;
 pub struct SmError {
     /// [`SmErrors::stamp`] of the capture whose warp error this is.
     pub stamp: u64,
+    /// The stamp of the capture whose report masks these are.
+    masks: u64,
     pub sm: u32,
     pub words: SmErrorWords,
+}
+
+impl SmError {
+    /// One capture.
+    pub const fn new(stamp: u64, sm: u32, words: SmErrorWords) -> Self {
+        Self {
+            stamp,
+            masks: stamp,
+            sm,
+            words,
+        }
+    }
 }
 
 /// Adds another capture of the same SM as stock does (`_nv056697rm`): the global ESR collects its
 /// bits, the report masks are the last ones, and the first warp error stays. First and last by
 /// stamp: stock has one record for all channels of a group and writes it in the interrupt, but
-/// here the recovery finds the captures channel by channel.
+/// here the recovery finds the captures channel by channel (stock divergence SD-169).
 pub fn merge(kept: &mut SmError, new: &SmError) {
     let (first, last) = if new.stamp < kept.stamp {
         (*new, *kept)
     } else {
         (*kept, *new)
     };
+    let newest = if new.masks < kept.masks { *kept } else { *new };
     *kept = if first.words[1] & 0xffff == 0 {
         last
     } else {
         first
     };
     kept.words[0] = first.words[0] | last.words[0];
-    (kept.words[3], kept.words[4]) = (last.words[3], last.words[4]);
+    kept.masks = newest.masks;
+    (kept.words[3], kept.words[4]) = (newest.words[3], newest.words[4]);
 }
 
 /// Reads the registers of one SM as stock does: `_nv032533rm` for SM `sm` of a GV100 TPC and
@@ -99,6 +115,7 @@ struct Slot {
     /// `NV_PGRAPH_PRI_FECS_CURRENT_CTX` bits 27:0 (instance block >> 12) of the context; 0 = free.
     owner: AtomicU32,
     stamp: AtomicU64,
+    masks: AtomicU64,
     sm: AtomicU32,
     words: [AtomicU32; 12],
 }
@@ -108,6 +125,7 @@ impl Slot {
     fn error(&self) -> SmError {
         SmError {
             stamp: self.stamp.load(Ordering::Relaxed),
+            masks: self.masks.load(Ordering::Relaxed),
             sm: self.sm.load(Ordering::Relaxed),
             words: from_fn(|i| self.words[i].load(Ordering::Relaxed)),
         }
@@ -131,6 +149,7 @@ impl SmErrors {
                 Slot {
                     owner: AtomicU32::new(0),
                     stamp: AtomicU64::new(0),
+                    masks: AtomicU64::new(0),
                     sm: AtomicU32::new(0),
                     words: [const { AtomicU32::new(0) }; 12],
                 }
@@ -195,6 +214,7 @@ impl SmErrors {
             return self.first_drop();
         };
         slot.stamp.store(kept.stamp, Ordering::Relaxed);
+        slot.masks.store(kept.masks, Ordering::Relaxed);
         slot.sm.store(kept.sm, Ordering::Relaxed);
         for (to, word) in slot.words.iter().zip(kept.words) {
             to.store(word, Ordering::Relaxed);
@@ -434,8 +454,7 @@ mod tests {
     }
 
     fn error(stamp: u64, sm: u32, word: u32) -> SmError {
-        let words = [word; 12];
-        SmError { stamp, sm, words }
+        SmError::new(stamp, sm, [word; 12])
     }
 
     /// The channel is freed and its instance block given to a new one while the interrupt works:
@@ -483,37 +502,55 @@ mod tests {
     /// `_nv056697rm` writes one record for all channels of a group, in the order of the
     /// interrupts. The recovery can find them in another order.
     #[test]
-    fn the_first_warp_error_stays_in_any_order_of_the_channels() {
+    fn three_captures_give_one_record_in_any_order_of_the_channels() {
         let words = |global, warp, pc, mask| [global, warp, pc, mask, mask, 0, 0, 0, pc, 0, 0, 0];
-        let [none, first, second] = [
-            (1, words(4, 0, 0x100, 1)),
-            (2, words(1, 0xe, 0x200, 2)),
-            (3, words(0x10, 0xf, 0x300, 3)),
-        ]
-        .map(|(stamp, words)| SmError {
-            stamp,
-            sm: 6,
-            words,
-        });
-        let merged = |all: [SmError; 3]| {
-            let mut kept = all[0];
-            merge(&mut kept, &all[1]);
-            merge(&mut kept, &all[2]);
-            (kept.stamp, kept.words[..3].to_vec())
-        };
-        for all in [
-            [none, first, second],
-            [none, second, first],
-            [first, none, second],
-            [first, second, none],
-            [second, none, first],
-            [second, first, none],
+        for (warps, warp, pc) in [
+            ([0xd, 0xe, 0xf], 0xd, 0x100),
+            ([0, 0xe, 0xf], 0xe, 0x200),
+            ([0, 0, 0xf], 0xf, 0x300),
         ] {
-            assert_eq!(merged(all), (2, [0x15, 0xe, 0x200].to_vec()));
+            let one = |i: usize, global| {
+                let at = i as u32 + 1;
+                SmError::new(at.into(), 6, words(global, warps[i], at * 0x100, at))
+            };
+            let all = [one(0, 4), one(1, 1), one(2, 0x10)];
+            for [a, b, c] in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                // The first two are one channel's, or all three are of different channels.
+                let mut kept = all[a];
+                merge(&mut kept, &all[b]);
+                merge(&mut kept, &all[c]);
+                assert_eq!(kept.words, words(0x15, warp, pc, 3), "{warps:?} {a}{b}{c}");
+                let mut pair = all[b];
+                merge(&mut pair, &all[c]);
+                let mut kept = all[a];
+                merge(&mut kept, &pair);
+                assert_eq!(
+                    kept.words,
+                    words(0x15, warp, pc, 3),
+                    "{warps:?} {a}({b}{c})"
+                );
+            }
         }
-        let mut kept = second;
-        merge(&mut kept, &first);
-        assert_eq!(kept.words, words(0x11, 0xe, 0x200, 3));
+        // The slot of the table keeps the time of the masks too.
+        let errors = SmErrors::new();
+        for stamp in [1, 3] {
+            assert!(!errors.add(
+                A,
+                &SmError::new(stamp, 6, words(1, 0xe, 0x100, stamp as u32))
+            ));
+        }
+        let mut kept = None;
+        let _ = errors.take(A, 0, &mut |error| kept.replace(error).is_none());
+        let mut kept = kept.unwrap();
+        merge(&mut kept, &SmError::new(2, 6, words(1, 0xf, 0x200, 2)));
+        assert_eq!(kept.words, words(1, 0xe, 0x100, 3));
     }
 
     /// The GPU stops to answer after `left` more reads.

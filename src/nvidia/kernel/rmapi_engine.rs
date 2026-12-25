@@ -27486,7 +27486,7 @@ mod tests {
         }
         let found = |pool: &mut LiveEnginePool, slot: usize, block: u64, sm: u32| {
             let stamp = pool.engines[slot].sm_error_stamp();
-            pool.engines[slot].sm_error(block, &SmError { stamp, sm, words: [1; 12] });
+            pool.engines[slot].sm_error(block, &SmError::new(stamp, sm, [1; 12]));
         };
         let left = |pool: &mut LiveEnginePool, gpu: u32| {
             let mut left = Vec::new();
@@ -27524,7 +27524,7 @@ mod tests {
         let stamp = pool.engines[GPUS[0].0].sm_error_stamp();
         let since = pool.start_sm_errors(GPUS[0].1, BLOCKS[0]);
         assert_eq!(left(&mut pool, GPUS[0].1), []);
-        pool.engines[GPUS[0].0].sm_error(BLOCKS[0], &SmError { stamp, sm: 6, words: [1; 12] });
+        pool.engines[GPUS[0].0].sm_error(BLOCKS[0], &SmError::new(stamp, 6, [1; 12]));
         pool.take_sm_errors(GPUS[0].1, BLOCKS[0], since, &mut |error| panic!("{error:?}"));
         assert_eq!(left(&mut pool, GPUS[0].1), []);
         assert_eq!(notes(), []);
@@ -27566,7 +27566,7 @@ mod tests {
                 NOTES.take();
                 let stamp = engine.sm_error_stamp();
                 for sm in 0..200 {
-                    engine.sm_error(0x12_3000, &SmError { stamp, sm, words: [1; 12] });
+                    engine.sm_error(0x12_3000, &SmError::new(stamp, sm, [1; 12]));
                 }
                 let mut notes = NOTES.take();
                 notes.retain(|note| note.0 == NOTE_SM_ERROR_DROPPED);

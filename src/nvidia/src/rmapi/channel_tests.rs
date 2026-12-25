@@ -10395,8 +10395,7 @@ fn a_recovery_keeps_the_sm_errors_with_the_group_that_it_stops() {
 }
 
 fn sm_error(at: u64, stamp: u64, sm: u32, warp: u32) -> (u64, SmError) {
-    let words = [warp; 12];
-    (at, SmError { stamp, sm, words })
+    (at, SmError::new(stamp, sm, [warp; 12]))
 }
 
 /// Two channels of a group with an error on the same SM: the group keeps the first in time, as the
@@ -10419,10 +10418,16 @@ fn a_recovery_keeps_the_first_sm_error_of_two_channels_and_reports_a_lost_one() 
     assert_eq!(warps(&world), [(6, 0xe)]);
     assert_eq!(world.engine.lost_sm_errors, []);
 
+    // The clear of the engine after the recovery finds another error, also of the other channel.
+    world.engine.sm_errors = [sm_error(two, 7, 8, 0x11), sm_error(two, 3, 6, 0xd)].into();
+    let table = &mut world.node.classes.channels;
+    table.keep_sm_errors(&mut world.engine, GPU, one);
+    assert_eq!(warps(&world), [(6, 0xd), (8, 0x11)]);
+
     world.engine.sm_errors = [sm_error(one, 6, 7, 0x10)].into();
     super::slab::fail::set(Some("SmErrorState"));
     recover(&mut world);
     super::slab::fail::set(None);
     assert_eq!(world.engine.lost_sm_errors, [7]);
-    assert_eq!(warps(&world), [(6, 0xe)]);
+    assert_eq!(warps(&world), [(6, 0xd), (8, 0x11)]);
 }

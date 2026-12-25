@@ -411,7 +411,7 @@ fn keep_sm_error(io: &mut impl RegisterIo, owner: Option<(u64, u64)>, tpc: u32, 
     if let Some((instance, stamp)) = owner
         && let Some((sm, words)) = super::sm_errors::read(io, tpc, sm)
     {
-        io.sm_error(instance, &super::sm_errors::SmError { stamp, sm, words });
+        io.sm_error(instance, &super::sm_errors::SmError::new(stamp, sm, words));
     }
 }
 
