@@ -350,7 +350,6 @@ fn without_a_request_no_clock_and_no_voltage_changes() {
                     assert_eq!(tick, same);
                     assert_eq!(request.take_lowered(ndiv), None);
                     assert_eq!(request.volt_uv(ndiv), 0);
-                    assert_eq!(request.thermal_ndiv(ndiv, 74, None), ndiv);
                     for uv in [0, 750_000, 900_000] {
                         let start = request.startup(
                             parameter,
@@ -646,7 +645,16 @@ impl Gpu {
                 self.thermal_cap = u16::MAX;
             }
             let full = self.applied.min(self.wake_cap);
-            let max = self.request.thermal_ndiv(full, self.running, self.live_uv);
+            // `thermal_tick_gv100_p0_on_rail`
+            let line_uv = match full > AUTO_OPEN_LOOP_MAX_GPC_NDIV {
+                true => target_volt_uv_for_ndiv(full),
+                false => 0,
+            };
+            let need_uv = self.request.volt_uv(full).max(line_uv);
+            let max = match need_uv > self.live_uv.unwrap_or(0) {
+                true => full.min(self.running),
+                false => full,
+            };
             self.running = max.min(self.thermal_cap);
             self.dirty |= max < full.min(self.thermal_cap);
         }

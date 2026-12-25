@@ -297,16 +297,6 @@ impl CardRequest {
                 .max(self.volt_uv(ndiv))
     }
 
-    /// The highest clock that the thermal guard may restore. It does not raise the rail, which can be the one of
-    /// the lower clock `running`: a card can wake at the limit of a thermal tier that ends in the same tick.
-    pub fn thermal_ndiv(&self, max_ndiv: u16, running: u16, live_uv: Option<u32>) -> u16 {
-        if self.volt_uv(max_ndiv) > live_uv.unwrap_or(0) {
-            max_ndiv.min(running)
-        } else {
-            max_ndiv
-        }
-    }
-
     /// The start-up clock and rail (0: leave the boot rail): `today`, limited to what the card can run with the
     /// rail in `limits_uv` and with the rail raised to the need of the card. `parameter` and `base` as in
     /// [`Self::update`].

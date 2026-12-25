@@ -59,14 +59,13 @@ class CardRailWiring(unittest.TestCase):
             "idle rail drop that is tried again": "ndiv <= permitted_ndiv && card_volt_uv(parts_ptr, ndiv) <= idle_v",
             "power limit, up without an answer": "if !volt_up_ok && !p0_state.boost_dirty && "
                                                  "!transport_has_failed(parts_ptr) { // The clock that runs stays",
-            "thermal guard, tries again": "if st.max_gpc_ndiv < eff_max.min(st.tier.max_gpc_ndiv()) {",
             "retune, PMU that takes no voltage": "if p0_state.pmu_volt_loaded { 0 } else { card_volt_uv(parts_ptr, "
                                                  "immediate_req_gpc) },",
             "raise": "let floor = base_floor.max(card_volt_uv(parts_ptr, target_ndiv));",
             "wake": "wake_ndiv, card_volt_uv(parts_ptr, wake_ndiv), )",
             "idle above 555 MHz": "let card_uv = card_volt_uv(parts_ptr, capped_ndiv);",
             "idle above 555 MHz, floor": ".max(card_uv) .min(vbios_vmax);",
-            "thermal guard": "card.thermal_ndiv(eff_max, st.cur_gpc_ndiv, tick_aux.live_volt_uv)",
+            "thermal guard": "volt_raised, tick_aux.live_volt_uv, card_volt_uv(parts_ptr, eff_max),",
             "power limit, up": "eff_pl_gpc, card_volt_uv(parts_ptr, eff_pl_gpc), )",
             "power limit, down": "card.step_uv(eff_pl_gpc, base_uv, vbios_vmax)",
             "late drop": "card.may_drop_to(drop_v, live_gpc, base_volt_floor) }); if !may_drop ||",
