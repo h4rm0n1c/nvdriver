@@ -5737,8 +5737,8 @@ fn prom_vpstate_v10(rd32: &mut impl FnMut(u64) -> u32) -> Option<VpstateV10> {
 /// word `+0x0c` of `0x2080a080`, from the header of the VBIOS Virtual P-state Table 1.0. Stock
 /// 580.178.04 (`_nv000272rm`, `_nv050849rm`) sets bit 0 always and one bit for each header byte
 /// that names a row with a P-state: byte 16 bit 1, byte 15 bit 2, byte 17 bit 3, byte 23 bit 4.
-/// Stock's bit 5 needs P-state 3.0, which GM107 does not have. `None` for another chip, another
-/// table or a failed read.
+/// Stock does not set bit 5 on a GTX 750 Ti; its rule was not derived. `None` for another chip,
+/// another table or a failed read.
 #[inline(never)]
 pub fn read_prom_perf_points(chip: [u32; 2], prom: impl FnMut(u64) -> Option<u32>) -> Option<u32> {
     if chip != GM107 {
