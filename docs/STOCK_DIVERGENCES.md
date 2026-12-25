@@ -120,7 +120,23 @@ a new entry starts at SD-26.
   alone counted 0 to 160 a second on an idle card and 5.6 to 14.6 million during copies from the host, so it does see a
   PCIe transfer that reaches the memory. Bit 29 counted about 500,000 a second on an idle card, probably from the
   driver's own register accesses: 64 reads added about 2,000. With it the counter never read zero, so no HBM PLL write
-  passed its check, not even the step down after a double-bit error. Not measured: CPU access through BAR1.
+  passed its check, not even the step down after a double-bit error. CPU access through BAR1 counts as well. The
+  highest reading in 2.2 seconds was 6 to 15 with an idle mapping, and 10.7 to 16.2 million while a program wrote and
+  read through it. The driver clears the counter every second, so that is the traffic of at most one second.
+
+### SD-188: 0x20808542 gives the event mask only, no event records
+
+- **Stock:** 580.178.04 `_nv058650rm` asks the PMU for its thermal event records, and puts in the reply the mask of
+  the supported events and 16 bytes for each of them.
+- **nvdriver:** gives the mask, and zeros for the records. On GM107 the mask comes from `NV_THERM_USE_A`
+  (`gm107_thermal_events`). Other GPUs get the GV100 word `0x00cc3404`.
+- **Why:** nvdriver does not ask the PMU for thermal events. A recording of stock on a GTX 750 Ti has zeros in every
+  record. The masks of the other chips have other event numbers and other PMU flags, which were not derived.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** NVML reports no thermal slowdown time on a GPU that was throttled, or a GPU other than GM107 or
+  GV100 shows a thermal slowdown reason as supported that stock shows as N/A.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_event_stats`, comment `stock divergence SD-188`).
+- **Status:** open.
 
 ### SD-192: all runlists of a GV100 are paused for a memory clock step, and the pause is read back
 
@@ -135,6 +151,21 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: after a fault it only has to keep the faulted channel from running again.
 - **Suspect it when:** a memory clock step is never applied and `0x2630` does not read back as written, or work stands
   still after a step (note `504d001d`).
+- **What the pause does not cover:** CPU access through a BAR1 mapping, which uses no runlist. A requested step waits
+  for a second without memory traffic, so a busy mapping holds it off: with one, a Quadro GV100 and a Tesla V100 PCIe
+  took none of four requested steps within 12 seconds. For a step down after a double-bit error, the worker clears the
+  counters after the pause and waits 0.1 ms only if it had to quiesce the engines actively. An already idle tick skips
+  that reset and wait. On the Tesla the step came about 2 seconds after the load that made the
+  errors had started, with the mapping busy. 48 words read through the mapping in that second were wrong, and none
+  later. The run cannot tell whether the unstable clock or the step made them, or why the look at the counters found
+  no traffic: a gap in it, or a counter that missed it. An access that starts between that look and the PLL write is
+  not held off by anything.
+- **Read in the code, not shown by a run:** the worker thread holds the lock of the RM API node during the step, so no
+  RM call of a program runs beside it. A mapping that is counted in every look would hold off the step down as well,
+  second after second, while the memory goes on making errors. The pause leaves alone `0x1620` and bit 0 of `0x26f0`.
+  The PMU clears bits of the first and that bit of the second when a script of its sequencer stops the memory, and sets
+  them again when the script lets it go (stock's precharge script has both commands, SD-193). A Quadro with an active
+  display was not tested.
 - **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`pause_gv100_runlists`), `src/nvidia/kernel/pmu_bringup.rs`
   (`restore_hbm_pfifo_sched`). **Status:** open.
 
@@ -1787,11 +1818,12 @@ a new entry starts at SD-26.
 - **nvdriver:** when the session ends while the display module has the GPU open, which is what a suspend does, each
   waiter with a kernel callback gets it: with status 0 if its value was reached, else with `NV_ERR_OPERATING_SYSTEM`,
   and `nvidia_rs_drm` signals the fence with `-ENODEV`. A waiter for which the callback ring has no room (more than
-  1,000 waits were pending) gets nothing: its fence ends by its own timeout and is not released. A value that is reached
-  while the session ends, or only through a waiter in the other of the two tables, can count as not reached. So can one
-  in the fast table that cannot be read at that moment, because the DMA mapping of its page on another GPU is being
-  removed. In the other table the waiters of such a slot stay for the normal poll, and a fence whose value is not reached
-  then either ends by its own timeout. When a GPU is removed, `nvidia_rs_drm` ends its fences itself, with `-ETIMEDOUT`.
+  1,000 waits were pending) stays: the normal poll completes it if its value is reached, else its fence ends by its own
+  timeout and is not released. A value that is reached while the session ends, or only through a waiter in the other of
+  the two tables, can count as not reached. So can one in the fast table that cannot be read at that moment, because the
+  DMA mapping of its page on another GPU is being removed. In the other table the waiters of such a slot stay for the
+  normal poll, and a fence whose value is not reached then either ends by its own timeout. When a GPU is removed,
+  `nvidia_rs_drm` ends its fences itself, with `-ETIMEDOUT`.
 - **Why:** the channels end with the session, so nothing raises the semaphore any more, and the fence could hold up a
   compositor for its whole timeout.
 - **Stock's likely reason:** guess: its channels come back after a suspend and go on with their work.

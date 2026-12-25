@@ -3156,6 +3156,16 @@ fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
         matrix[8..12].copy_from_slice(&IDS[0].to_le_bytes());
         matrix[12..16].copy_from_slice(&IDS[1].to_le_bytes());
         assert_eq!(p2p_caps_matrix(&node.gpus, &mut matrix), status::OK);
+        // Each GPU with itself follows its own chip. The recorded GM107 has no caps and the recorded
+        // GV100 has 0x67. GM108, GP107 and GP108 are inferred from the stock code.
+        for (boot0, entry) in boots.into_iter().zip([72, 72 + 4 * 9]) {
+            let expected = if [GM107, GM108, GP107, GP108].contains(&boot0) {
+                0
+            } else {
+                0x67
+            };
+            assert_eq!(word(&matrix, entry), expected, "{boots:x?}");
+        }
         (
             word(&caps, 0x84),
             word(&caps, 0x9c + 4),
@@ -13373,6 +13383,14 @@ fn check_semsurf_busy_retry(monitored: bool) {
             assert!(!monitored || now == thresholds, "{now:?}");
         }
 
+        // The advances 6 to 7 and 8 to 9 have no callback and stay. The poll does not perform them again.
+        let lowered = node.classes.write_semsurf_value(&rec, 0, 6, os);
+        assert_eq!(lowered, Ok(()));
+        let mut fired = [FiredSemWaiter::default(); 4];
+        node.classes
+            .poll_semsurf_waiters(Some(ended), os, &mut fired);
+        assert_eq!(node.classes.read_semsurf_value(&rec, 0, os), Ok(6));
+
         // A slot that cannot be read, or not written for an advance: what depends on it stays for the normal poll.
         for (wait_val, new_val) in [(20, 0), (7, 20), (6, 0)] {
             register(node, os, (rec.id, 1, ended, wait_val, new_val, true));
@@ -16948,6 +16966,38 @@ fn gv100_clock_steps_match_stock() {
     }
 }
 
+/// CUDA reads its memory clock rate from `0x2080a026`. Stock 580.178.04 gave 877000 kHz on a
+/// Tesla V100 (`reports/stock-uvm-parity-suite-b3.json`) and 715000 kHz on a Tesla P100 (#631),
+/// while the HBM PLL of these boards runs half a MHz higher.
+#[test]
+fn virtual_pstate_memory_clock_of_a_stock_hbm_pll_is_the_stock_rating() {
+    for (boot0, pci, rating_khz, pll_khz) in [
+        (0x1400_00a1u32, 0x1db5_10deu32, 877_000u32, 877_500u32),
+        (0x1300_00a1, 0x15f8_10de, 715_000, 715_500),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let f = sub.facts();
+        f.vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 0,
+            boost_gpc_khz: 0,
+            cuda_max_gpc_khz: 0,
+            p0_gpc_max_khz: 0,
+            p0_mclk_khz: rating_khz,
+        });
+        f.live_mclk_khz = pll_khz;
+        f.live_mclk_observed = true;
+        let mut params = std::vec![0u8; 532];
+        params[1] = 0x04; // virtual P-state 0x400
+        params[16] = 1; // one domain
+        params[20] = 0x10; // MCLK
+        assert_eq!(
+            sub.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut params),
+            0
+        );
+        assert_eq!(params[28..32], rating_khz.to_le_bytes(), "boot0 {boot0:#x}");
+    }
+}
+
 /// A UVM GPU VA space is refused for a `0x90f1` space of another GPU (stock
 /// `nvGpuOpsDupAddressSpace` `NV_ERR_OTHER_DEVICE_FOUND`), so a page tree built for GPU A never
 /// becomes the PDB of GPU B's space.
@@ -19377,6 +19427,25 @@ fn no_customer_boost_changes_one_byte() {
     assert_eq!(want[0x3f], 1);
     want[0x3f] = 0xff;
     assert!(read(true) == want);
+}
+
+/// The words that a GM107 board gives for `0x2080a080` and `0x20808542` reach their replies; the
+/// values are those of stock on a GTX 750 Ti [O].
+#[test]
+fn gm107_throttle_reason_words_come_from_the_board() {
+    let mut gpu = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    gpu.facts().vbios_perf_points = Some(0x0f);
+    gpu.facts().thermal_events = Some(0x68);
+    let mut params = std::vec![0u8; 52];
+    let cmd = CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS;
+    assert_eq!(gpu.control(cmd, &mut params), status::OK.0);
+    assert_eq!(params[0x0c..0x10], [0x0f, 0, 0, 0]);
+    let mut params = std::vec![0u8; 504];
+    assert_eq!(
+        gpu.control(CMD_THERMAL_EVENT_STATS, &mut params),
+        status::OK.0
+    );
+    assert_eq!(params[..4], [0x68, 0, 0, 0]);
 }
 
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
