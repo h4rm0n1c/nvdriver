@@ -2407,6 +2407,12 @@ impl Ga10xGpu {
         )
     }
 
+    /// Puts another transport under the GPU and returns the one it had.
+    #[cfg(test)]
+    pub(crate) fn test_swap_gsp(&mut self, gsp: *mut Ga10xGsp) -> *mut Ga10xGsp {
+        core::mem::replace(&mut self.gsp, gsp)
+    }
+
     /// Reports a runlist for `NV2080_ENGINE_TYPE_*` `engine`.
     #[cfg(test)]
     pub(crate) fn test_report_engine(&mut self, engine: usize) {
@@ -2458,6 +2464,11 @@ impl Ga10xGpu {
     /// [`Self::ce_classes`], an unknown copy class is `None`: the scrubber's methods are
     /// known only for these.
     pub fn scrub_ce_classes(&self) -> Option<(u32, u32)> {
+        // The scrubber's channel and pushes address `LOCAL_FB`; without FB the buffers are in system memory. Stock's
+        // CPU-RM creates no `CeUtils` on such a GPU either (`memmgrInitInternalChannels_IMPL`).
+        if self.is_zero_fb() {
+            return None;
+        }
         let profile = self.boot_id().profile()?;
         let copy = u32::from(profile.copy_engine_class);
         if matches!(copy, 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5 | 0xcab5) {
@@ -2653,9 +2664,10 @@ impl Ga10xGpu {
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where
     /// `copied_back` is `true` only when `rm_status == 0`, `params` is non-empty, and the GSP reply
     /// carried at least `h + params.len()` bytes. Note that `copied_back` indicates a full
-    /// successful reply and does not track every mutation of `params`: complete AUX replies
-    /// (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` `0x0073_1341` on `NV_ERR_BUSY_RETRY` / `NV_ERR_TIMEOUT_RETRY`)
-    /// also copy their retry parameters into `params` while returning `(rm_status, false)`.
+    /// successful reply and does not track every mutation of `params`: controls matched by
+    /// `fw::control_copies_params_on_error(cmd, rm_status)` (`0x0073_0108`, `0x0073_1341`,
+    /// `0x0073_1343`, `0x0073_1383`) also copy their error/retry output fields into `params`
+    /// while returning `(rm_status, false)`.
     #[inline(never)]
     pub fn rm_control_with_copyback(
         &mut self,
@@ -2705,10 +2717,8 @@ impl Ga10xGpu {
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns the RM status. Parameters are copied
-    /// back on success (`rm_status == 0` with a full payload), and complete AUX retry replies
-    /// (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` `0x0073_1341` on `NV_ERR_BUSY_RETRY` / `NV_ERR_TIMEOUT_RETRY`)
-    /// also update `params` on error with `retryTimeMs` / `replyType`; other errors leave `params`
-    /// unchanged.
+    /// back on success (`rm_status == 0` with a full payload), and complete error replies of the controls
+    /// matched by `fw::control_copies_params_on_error` update `params` too; other errors leave `params` unchanged.
     #[inline(never)]
     /// Architecture-matched sysmembar flush (`kbusSendSysmembarSingle`):
     /// - GH100 / GB100 / GB102 (`SysmembarFlush::GspControl`): GSP internal control
@@ -4283,7 +4293,13 @@ impl Ga10xGpu {
             );
             return Ok(());
         };
-        if !product.name.starts_with("NVIDIA GeForce") {
+        const GEFORCE_PREFIX: &[u8] = b"NVIDIA GeForce";
+        if product.name.len() < GEFORCE_PREFIX.len()
+            || !nv_rs_core::le::idx::eq(
+                &product.name.as_bytes()[..GEFORCE_PREFIX.len()],
+                GEFORCE_PREFIX,
+            )
+        {
             return Ok(());
         }
         // SEC2 is an exposed engine where the static 580 class database has a SEC2 class (AD106, GeForce, not the
@@ -5956,6 +5972,9 @@ impl Ga10xGpu {
     /// recoverable HBM baseline restore failures.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
+        // no fault service pass from here on (already so for a retirement, which closed it at the ENDING mark): RPCs
+        // follow, the channels fail and the firmware clients go below
+        crate::uvm_r620::close(self.gpu_id);
         self.restore_laptop_tgp_override_locked();
         self.publish_laptop_tgp_teardown_status_locked();
         // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are
@@ -6064,6 +6083,8 @@ impl Ga10xGpu {
 
     #[inline(never)]
     fn quarantine_skipped_teardown(&mut self) {
+        // as in `teardown`
+        crate::uvm_r620::close(self.gpu_id);
         self.restore_laptop_tgp_override_locked();
         self.publish_laptop_tgp_teardown_status_locked();
         // SAFETY: as in `teardown`
@@ -7029,6 +7050,8 @@ fn end_with_restore(
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
+            // no fault service pass from the ENDING mark on, before HMM retires the GPU's pages
+            crate::uvm_r620::close(gpu_id);
             vid_area_ending(gpu_id);
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
             // an HMM invalidation that got `p` before is done with it before it goes
@@ -7152,6 +7175,8 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            // as in `end`
+            crate::uvm_r620::close(gpu_id);
             vid_area_ending(gpu_id);
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
             // an HMM invalidation that got `p` before is done with it before it goes
@@ -7436,6 +7461,29 @@ mod tests {
         let mut params = [0; 8];
         assert_eq!(rm_control_reply(0, &reply, 0x2080_0a48, &mut params, ControlHeader::Optional), Ok((0x40, false)));
         assert_eq!(params, [0; 8]);
+    }
+
+    #[test]
+    fn error_reply_of_a_copyout_on_error_control_reaches_the_caller() {
+        let mut reply = [0u8; RM_CONTROL_HEADER_BYTES + 28];
+        reply[RM_CONTROL_HEADER_BYTES..].fill(0xa5);
+        let (dp_ctrl, generic) = (0x0073_1343, nv_rs_core::rmapi::status::GENERIC.0);
+        let unsupported = nv_rs_core::rmapi::status::NOT_SUPPORTED.0;
+        // (command, status, reply bytes, copied)
+        for (cmd, st, bytes, copied) in [
+            (dp_ctrl, generic, reply.len(), true),
+            (dp_ctrl, generic, reply.len() - 1, false),
+            (dp_ctrl, unsupported, reply.len(), false),
+            (0x0073_1365, generic, reply.len(), false),
+        ] {
+            reply[12..16].copy_from_slice(&st.to_le_bytes());
+            let mut params = [0x11u8; 28];
+            assert_eq!(
+                rm_control_reply(0, &reply[..bytes], cmd, &mut params, ControlHeader::Optional),
+                Ok((st, false))
+            );
+            assert_eq!(params, [if copied { 0xa5 } else { 0x11 }; 28], "{cmd:#x} {st:#x} {bytes}");
+        }
     }
 
     #[test]

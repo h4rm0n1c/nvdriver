@@ -28,7 +28,9 @@ use nv_rs_abi::NvStatus;
 use nv_rs_abi::{CardInfo, PciInfo};
 use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
-use nv_rs_core::rmapi::gpu::{self, GpuFacts, PciBars};
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::rmapi::gpu;
+use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
 use nv_rs_core::rmapi::memory::{os_desc_prepin, OsDescPin};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
 use nv_rs_core::rmapi::server::Caller;
@@ -677,15 +679,20 @@ pub(crate) unsafe fn ga10x_rusd_hwmon_sample(
 
 // SAFETY: These signatures match the kernel C adapters. Each call must satisfy the adapter's contract.
 unsafe extern "C" {
+    #[cfg(not(test))]
     fn nv_rs_hwmon_update_sample(
         gpu_id: u32,
         sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
     );
     fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
+    #[cfg(not(test))]
     fn nv_rs_hwmon_mark_polled(gpu_id: u32);
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_mem_clk(gpu_id: u32);
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    fn nv_rs_hwmon_invalidate_volt(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+    #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_rmapi_set_laptop_tgp_status(
         gpu_id: u32,
         state: u8,
@@ -5819,7 +5826,7 @@ fn refresh_live_pcie_link_caps(
 pub(crate) unsafe fn update_live_telemetry(
     pci: *mut core::ffi::c_void,
     mclk_khz: u32,
-    hw_util: Option<(u32, u32)>,
+    hw_util: Option<nv_rs_core::gpu::pmu_pmgr::HwUtil>,
     hw_power_mw: Option<u32>,
     hw_volt_uv: Option<u32>,
     blocking_node_lock: bool,
@@ -5887,13 +5894,11 @@ pub(crate) unsafe fn update_live_telemetry(
                 None
             };
         }
-        let mut cur_gpc_khz = None;
-        if matches!(f.arch()[0], 0x110 | 0x120) {
+        let cur_gpc_khz = if matches!(f.arch()[0], 0x110 | 0x120) {
             let clocks = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|off| {
                 let mut v = 0;
                 (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
             });
-            cur_gpc_khz = clocks.gpc_khz;
             if let Some(khz) = clocks.gpc_khz {
                 f.live_gpc_khz = khz;
             }
@@ -5906,12 +5911,13 @@ pub(crate) unsafe fn update_live_telemetry(
             if let Some(khz) = clocks.nvd_khz {
                 f.live_nvd_khz = khz;
             }
+            clocks.gpc_khz
         } else {
             let read_nafll_khz = |reg: u64| -> Option<u32> {
                 nv_rs_core::gpu::nafll_clock::decode_nafll_khz(f.boot0, rd(reg))
             };
-            cur_gpc_khz = read_nafll_khz(0x13_2a58);
-            if let Some(khz) = cur_gpc_khz {
+            let gpc_khz = read_nafll_khz(0x13_2a58);
+            if let Some(khz) = gpc_khz {
                 f.live_gpc_khz = khz;
             }
             if let Some(khz) = read_nafll_khz(0x13_6458) {
@@ -5932,7 +5938,8 @@ pub(crate) unsafe fn update_live_telemetry(
                     f.live_nvd_khz = khz;
                 }
             }
-        }
+            gpc_khz
+        };
         let mut mclk_state = nv_rs_core::gpu::telemetry_validity::State::Unread;
         let mut invalidate_hwmon_mem_clk = false;
         if mclk_khz >= 400_000 {
@@ -6002,20 +6009,11 @@ pub(crate) unsafe fn update_live_telemetry(
         }
         f.mclk_state =
             nv_rs_core::gpu::telemetry_validity::sampled_state(f.mclk_state, mclk_khz, mclk_state);
-        if let Some(uv) = hw_volt_uv {
-            if (500_000..=1_500_000).contains(&uv) {
-                f.live_volt_uv = uv;
-            }
-        } else if let Some(vp) = f.vbios_volt_pwm {
-            if let Some(uv) = vp.live_volt_uv(&rd) {
-                f.live_volt_uv = uv;
-            }
-        } else if let Some(uv) = f.gv100_rail_pwm_uv(&rd) {
-            f.live_volt_uv = uv;
-        }
-        let _util = if let Some((gpu_pct, mem_pct)) = hw_util {
-            f.live_gpu_util_pct = gpu_pct.min(100);
-            f.live_mem_util_pct = mem_pct.min(100);
+        let invalidate_hwmon_volt = f.update_live_volt_uv(hw_volt_uv, &rd);
+        f.live_video_util = hw_util.map(|util| util.video).unwrap_or_default();
+        let _util = if let Some(util) = hw_util {
+            f.live_gpu_util_pct = util.gpu_pct.min(100);
+            f.live_mem_util_pct = util.mem_pct.min(100);
             f.live_gpu_util_pct
         } else {
             let busy = nv_rs_core::gpu::thermal_power::gr_fallback_busy(
@@ -6035,7 +6033,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_power_mw = 0;
         }
         #[cfg(test)]
-        let _ = invalidate_hwmon_mem_clk;
+        let _ = (invalidate_hwmon_mem_clk, invalidate_hwmon_volt, bar0_ok, cur_gpc_khz);
         #[cfg(not(test))]
         let sample = {
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
@@ -6068,6 +6066,9 @@ pub(crate) unsafe fn update_live_telemetry(
         drop(node_guard);
         #[cfg(not(test))]
         {
+            if invalidate_hwmon_volt {
+                nv_rs_hwmon_invalidate_volt(gpu_id);
+            }
             if invalidate_hwmon_mem_clk {
                 nv_rs_hwmon_invalidate_mem_clk(gpu_id);
             }
@@ -6645,7 +6646,7 @@ pub(crate) unsafe fn flush_gpu_tlb_completed(gpu_id: u32, pdb_phys: u64) -> bool
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
 /// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy or the flush
 /// timed out ([`flush_gpu_tlb`]) (caller defers).
-#[cfg(not(nv_rs_edu_guest))]
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
 pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
     // SAFETY: The caller permits taking the node lock. A successful trylock guards the flush.
     unsafe {
@@ -8000,14 +8001,6 @@ unsafe fn rc_recover_fault_inner(
             } else {
                 let cur_gen = eng.runtime_gen;
                 let node = &mut *ptr;
-                if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT
-                    && let Some(gpu) = node.gpus.facts_mut(gpu_id)
-                {
-                    gpu.props.last_mmu_fault_valid = true;
-                    // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
-                    // | replayable(bit 7) | fault_type=PDE(0).
-                    gpu.props.last_mmu_fault_info = 0x8012_0080;
-                }
                 let mut os = KernelOs;
                 // Signal adaptive HBM2 stability backoff only on genuine FB/DRAM ECC Xids
                 // (48/63/64/94/95) — never on deferred PGRAPH SM SRAM ECC faults or generic
@@ -10617,13 +10610,11 @@ pub(crate) unsafe fn query_gpu_hw_facts(
         let node = live_rmapi_node_mut()?;
         let facts = node.gpus.facts_mut(gpu_id)?;
         let boot0 = facts.boot0;
-        let mut opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse);
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(g) = crate::ga10x::get(gpu_id) {
-            if g.display_fused_off() {
-                opt_display_fuse |= 1;
-            }
-        }
+        let opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse)
+            | crate::ga10x::get(gpu_id).map_or(0, |g| u32::from(g.display_fused_off()));
+        #[cfg(nv_rs_edu_guest)]
+        let opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse);
         let (bar0, bar0_size, bar1, bar1_size) = match facts.bars {
             Some(b) => (b.bar0, b.bar0_size, b.bar1, b.bar1_size),
             None => (0, 0, 0, 0),
