@@ -4038,6 +4038,7 @@ fn run_runtime_engines(
                                                                     .map_or(vbios_vmin, |p| {
                                                                         p.target_uv.max(vbios_vmin)
                                                                     })
+                                                                    .max(card_volt_uv(parts_ptr, capped_ndiv))
                                                                     .min(vbios_vmax);
                                                                 let p0_idle_v = if override_uv != 0 {
                                                                     volt_ceil

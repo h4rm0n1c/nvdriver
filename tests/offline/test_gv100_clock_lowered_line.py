@@ -37,6 +37,11 @@ class Gv100ClockLoweredLine(unittest.TestCase):
                      "log_card_lowered(regs.pci_token(), parts_ptr, st.cur_gpc_ndiv, vmax);"):
             self.assertIn(code, rust)
 
+    def test_idle_clock_above_555_mhz_keeps_the_rail_of_the_card(self):
+        rust = " ".join((ROOT / "src/nvidia/kernel/pmu_bringup.rs").read_text(encoding="utf-8").split())
+        floor = rust.split("let p0_idle_v = ")[0].rsplit("let base_floor = ", 1)[1]
+        self.assertIn(".max(card_volt_uv(parts_ptr, capped_ndiv)) .min(vbios_vmax);", floor)
+
 
 if __name__ == "__main__":
     unittest.main()
