@@ -19,6 +19,7 @@ use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::ctrl_ext10;
 use crate::rmapi::ctrl_ext3;
 use crate::rmapi::ctrl_ext4;
+use crate::rmapi::memory::heapsort_by_key;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::{escape, r620_translate, status};
 use nv_rs_abi::NvStatus;
@@ -71,7 +72,8 @@ pub const MAX_WALK_DEPTH: u8 = 16;
 /// profile tables), the non-`any_parent` parent->child hierarchy is acyclic with maximum depth 4
 /// below the client root (`0x37a701 -> 0xe0ac20 -> 0x2b5b80 -> 0x5d8d70 -> 0x8c1ce`), and
 /// `gpu.rs::depends_on` has maximum acyclic chain length 5 (`VASPACE -> virtual Memory ->
-/// ContextDma -> Channel -> PhysicalChannel -> Engine`). Only the five `any_parent: true` classes
+/// ContextDma -> Channel -> PhysicalChannel -> Engine`, where the physical channel is the
+/// channel's child rather than a dependant). Only the five `any_parent: true` classes
 /// (`0x02` `NV01_CONTEXT_DMA` and `0x05`/`0x78`/`0x79`/`0x7e` `NV01_EVENT*`) could otherwise nest past
 /// [`MAX_WALK_DEPTH`]. Enforcing `MAX_RESOURCE_DEPTH = 8` on every resource insertion leaves
 /// 4 extra levels of `any_parent` headroom under the deepest real class and 8 levels of
@@ -85,6 +87,8 @@ const CLASS_INTERNAL_ONLY: u32 = 0x80;
 const ALLOC_FLAG_SERIALIZED: u32 = 1;
 const CONTROL_FLAGS_REJECTED: u32 = 3;
 pub const CONTROL_FLAG_SERIALIZED: u32 = 4;
+/// `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (620.85.02 `control.h:263`): a failed control still copies its parameters out.
+pub const RMCTRL_COPYOUT_ON_ERROR: u32 = 0x800;
 
 /// Owner tag for in-kernel RM API callers (`rm_kernel_rmapi_op` / `nvidia-modeset`).
 pub const KERNEL_MODESET_OWNER: u64 = 0x4d4f_4445_5345_5400;
@@ -177,7 +181,7 @@ pub trait Objects {
     fn depends_on(&self, _candidate: &ObjectRef, _object: &ObjectRef) -> bool {
         false
     }
-    /// Fast pre-check before scanning every client resource in `next_dependant`.
+    /// Fast pre-check before asking every resource of the client in `next_related`.
     /// Returning `false` promises `depends_on(candidate, object)` is `false` for all
     /// live candidates.
     fn may_have_dependants(&self, _object: &ObjectRef) -> bool {
@@ -302,6 +306,9 @@ const MAX_CLIENT_GPUS: usize = 8;
 #[derive(Clone, Copy)]
 struct Client {
     handle: u32,
+    /// The root class it was allocated with (`NV01_ROOT` 0x0, `NV01_ROOT_NON_PRIV` 0x1, `NV01_ROOT_CLIENT` 0x41):
+    /// the client resource's external class.
+    class: u32,
     owner: u64,
     pid: u32,
     /// The effective uid of the client's OS security token (`osGetSecurityToken` at `rmclientConstruct_IMPL`,
@@ -310,6 +317,8 @@ struct Client {
     /// RsClient+0xb8: next generated resource index.
     generator: u32,
     share: ShareList,
+    /// See [`Server::context_ready`].
+    own_memory_last: u32,
     /// Sticky set of GPUs (`gpu_id != 0`) this client has touched via devices, allocations,
     /// DMA mappings, or GSP sessions (survives remote FREE and GPU teardown).
     gpus: [u32; MAX_CLIENT_GPUS],
@@ -396,7 +405,34 @@ impl Resource {
             child_count: 0,
         }
     }
+    /// The place in the child map and in `depRefMap`: NVOC class id, then handle.
+    const fn key(&self) -> (u32, u32) {
+        (self.internal_class, self.handle)
+    }
 }
+
+/// The neighbours of a resource in the pending-free list being built, as indices of [`Server::links`]: entry 0 is the
+/// end of the list on both sides, entry `slot + 1` is a resource's. One that is not listed links to itself.
+#[derive(Clone, Copy)]
+struct FreeLink {
+    prev: u32,
+    next: u32,
+}
+
+/// What the walk that builds the pending-free list visits: the client whose resources are all freed (its handle), or a
+/// resource (its slot).
+#[derive(Clone, Copy)]
+enum WalkTarget {
+    Client(u32),
+    Resource(u32),
+}
+
+/// Entries of `Server::order` that every level of the walk may use, however many the levels above it hold.
+const WALK_LEVEL_ROOM: usize = 2;
+/// Levels of the walk: the client and [`MAX_WALK_DEPTH`] resources below each other.
+const WALK_LEVELS: u8 = MAX_WALK_DEPTH + 1;
+/// Room in `Server::order` beyond one entry for every resource slot.
+const WALK_ROOM: usize = WALK_LEVEL_ROOM * WALK_LEVELS as usize;
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     clients: Slab<Client, C, A>,
@@ -408,8 +444,11 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     /// RsServer `clientCurrentHandleIndex`.
     client_index: u32,
     next_instance_id: u64,
-    /// Pending-free list of the request being served (slot numbers).
+    /// Pending-free list of the request being served (slot numbers). While the list is built it holds what each level
+    /// of the walk still has to visit ([`Self::collect_related`]), and the list is in `links`.
     order: DynVec<usize, A>,
+    /// The pending-free list being built. Outside of [`Self::build_free_order`] every entry links to itself.
+    links: DynVec<FreeLink, A>,
     /// The early-free selection [`Self::high_priority_free_roots`] hands out (handles), held with the same room as
     /// `order`: it lists a subset of one pending-free list, so it never needs more.
     free_roots: DynVec<u32, A>,
@@ -932,6 +971,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client_index: 0,
             next_instance_id: 1,
             order: DynVec::new(),
+            links: DynVec::new(),
             free_roots: DynVec::new(),
             deferred_nested: DynVec::new(),
         }
@@ -970,11 +1010,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
         }
     }
+    /// The root class a client was allocated with: its client resource's external class.
+    fn client_class(&self, handle: u32) -> Option<u32> {
+        let slot = self.client_slot(handle)?;
+        self.clients[slot].map(|client| client.class)
+    }
     /// The process a client was allocated by (`RmClient::ProcID`); 0 for a client the kernel made.
     pub fn client_pid(&self, handle: u32) -> Option<u32> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.pid)
     }
+    /// libcuda has created a context: it ends with `gpu::CMD_PERF_SET_CUDA_LIMIT`. The memory objects of `client` up to
+    /// the handle `last` are libcuda's own. It counts its handles up, and shader local memory that grows keeps its handle.
+    /// shortcut: program memory from before a second context counts as libcuda's own; keep ranges when that matters.
+    pub fn context_ready(&mut self, client: u32, last: u32) {
+        if let Some(entry) = self
+            .client_slot(client)
+            .and_then(|slot| self.clients[slot].as_mut())
+        {
+            entry.own_memory_last = last;
+        }
+    }
+
+    /// Whether the memory `handle` of `client` belongs to the program and not to libcuda. False before the client's
+    /// first [`Self::context_ready`].
+    pub fn is_program_memory(&self, client: u32, handle: u32) -> bool {
+        self.client_slot(client)
+            .and_then(|slot| self.clients[slot])
+            .is_some_and(|entry| entry.own_memory_last != 0 && handle > entry.own_memory_last)
+    }
+
     /// Whether `caller` came through the file that allocated `handle`.
     pub fn client_owned_by(&self, handle: u32, caller: &Caller) -> bool {
         self.client_slot(handle)
@@ -1445,7 +1510,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     /// Allocates an internal duplicated resource handle (e.g. `semsurfCtrlCmdRefMemory_IMPL`
     /// `0x00da_0001`) under `(dst_client, dst_parent)` without requiring an active source
-    /// handle in another client.
+    /// handle in another client. Stock's is a `DupObject` (620.85.02 `sem_surf.c:1005-1030`), whose object keeps
+    /// the source's NVOC class: the resource records the one the descriptors give `class`, as every other
+    /// insertion does, and a class without a descriptor is INVALID_CLASS.
     pub fn alloc_internal_resource(
         &mut self,
         dst_client: u32,
@@ -1462,6 +1529,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             return Err(status::INVALID_OBJECT_PARENT);
         }
+        let Some(descriptor) = resources::lookup(class) else {
+            return Err(status::INVALID_CLASS);
+        };
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(dst_client_slot)?
         } else {
@@ -1479,7 +1549,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
-        let res = Resource::new(dst_client, handle, dst_parent, class, class, false);
+        let res = Resource::new(
+            dst_client,
+            handle,
+            dst_parent,
+            class,
+            descriptor.internal_class,
+            false,
+        );
         self.insert_resource_at(slot, res);
         Ok(res.object())
     }
@@ -1903,6 +1980,88 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle == client || self.resource_slot(client, handle).is_some()
     }
 
+    /// 0x135 `NV0000_CTRL_CMD_SYSTEM_GET_PRIVILEGED_STATUS` (1 byte), `cliresCtrlCmdSystemGetPrivilegedStatus_IMPL`
+    /// (620.85.02 `client_resource.c:5116-5146`): KERNEL_HANDLE (2) for a kernel caller, PRIV_USER (1) from
+    /// administrator up, and PRIV_HANDLE (4) when `rmclientIsAdmin` (`client.c:430-440`): administrator up and a
+    /// client not allocated as `NV01_ROOT_NON_PRIV`.
+    fn privileged_status(&self, caller: &Caller, client: u32, params: &mut [u8]) -> NvStatus {
+        let Some(class) = self.client_class(client) else {
+            return status::INVALID_CLIENT;
+        };
+        let Some(flags) = params.first_mut() else {
+            return status::INVALID_PARAM_STRUCT;
+        };
+        let level = caller.priv_level();
+        let privileged = level != PrivLevel::User;
+        *flags = u8::from(privileged)
+            | (u8::from(level == PrivLevel::Kernel) << 1)
+            | (u8::from(privileged && class != escape::ROOT_NON_PRIV_CLASS) << 2);
+        status::OK
+    }
+
+    /// 0xd02 `NV0000_CTRL_CMD_CLIENT_GET_HANDLE_INFO` (16 bytes): `hObject` (+0), `index` (+4), `data` (+8).
+    /// `cliresCtrlCmdClientGetHandleInfo_IMPL` (620.85.02 `client_resource.c:5620-5649`) looks `hObject` up in the
+    /// calling client (OBJECT_NOT_FOUND, `clientGetResourceRef`, `rs_client.c:382`); the client's own handle names
+    /// the client resource. Index PARENT (1) writes the parent's handle (0 for the client) to `hResult`, the low
+    /// word of `data`; CLASSID (2) writes the external class to `iResult`; any other index is INVALID_ARGUMENT.
+    fn handle_info(&self, client: u32, params: &mut [u8]) -> NvStatus {
+        if params.len() < 16 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let object = crate::le::idx::u32(params, 0);
+        let (parent, class) = if object == client {
+            match self.client_class(client) {
+                Some(class) => (0, class),
+                None => return status::OBJECT_NOT_FOUND,
+            }
+        } else {
+            match self
+                .resource_slot(client, object)
+                .and_then(|slot| self.resources[slot])
+            {
+                Some(resource) => (resource.parent, resource.class),
+                None => return status::OBJECT_NOT_FOUND,
+            }
+        };
+        match crate::le::idx::u32(params, 4) {
+            1 => crate::le::idx::put_u32(params, 8, parent),
+            2 => crate::le::idx::put_u64(params, 8, u64::from(class)),
+            _ => return status::INVALID_ARGUMENT,
+        }
+        status::OK
+    }
+
+    /// 0xd05 `NV0000_CTRL_CMD_CLIENT_GET_CHILD_HANDLE` (12 bytes): `hParent` (+0), `classId` (+4), `hObject` (+8).
+    /// `cliresCtrlCmdClientGetChildHandle_IMPL` (620.85.02 `client_resource.c:5757-5780`) looks `hParent` up in the
+    /// calling client, then `refFindChildOfType` with an exact match (`rs_resource.c:440`; `childRefFindClass`,
+    /// `rs_client.c:1528`) takes the first child of NVOC class `classId` in the child map's (class, handle) order:
+    /// the lowest handle. None is OBJECT_NOT_FOUND and leaves `hObject`.
+    fn child_handle(&self, client: u32, params: &mut [u8]) -> NvStatus {
+        if params.len() < 12 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let parent = crate::le::idx::u32(params, 0);
+        if !self.object_exists(client, parent) {
+            return status::OBJECT_NOT_FOUND;
+        }
+        let class_id = crate::le::idx::u32(params, 4);
+        let child = self
+            .resources
+            .iter()
+            .flatten()
+            .filter(|r| r.client == client && r.parent == parent)
+            .filter(|r| active_internal_class(r.class, r.internal_class) == class_id)
+            .map(|r| r.handle)
+            .min();
+        match child {
+            Some(handle) => {
+                crate::le::idx::put_u32(params, 8, handle);
+                status::OK
+            }
+            None => status::OBJECT_NOT_FOUND,
+        }
+    }
+
     /// Whether `(client, parent)` is a resource of a class that takes no children ([`is_childless_class`]).
     fn childless_parent(&self, client: u32, parent: u32) -> bool {
         self.resource_slot(client, parent)
@@ -1969,16 +2128,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         self.clients[slot] = Some(Client {
             handle,
+            class: request.class,
             owner: caller.owner,
             pid: caller.pid,
             // `rmclientConstruct_IMPL` takes the token for a user client and for an NV01_ROOT_NON_PRIV (0x1) one
-            euid: if caller.is_kernel() && request.class != 1 {
+            euid: if caller.is_kernel() && request.class != escape::ROOT_NON_PRIV_CLASS {
                 NO_EUID
             } else {
                 euid
             },
             generator: 0,
             share: ShareList::new(),
+            own_memory_last: 0,
             gpus: [0; MAX_CLIENT_GPUS],
             gpus_overflow: false,
         });
@@ -2403,186 +2564,211 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.resources.alloc_slot_in_place()
     }
 
-    /// Room for `total` entries in the pending-free list and in the early-free selection, which lists a subset of
-    /// one pending-free list. Both or the allocation is refused, so neither a free nor the GSP-RM pre-free step before
-    /// it can find a list shorter than the table.
+    /// Room for `total` entries in the pending-free list, for the walk that builds it, and in the early-free
+    /// selection, which lists a subset of one pending-free list. All of it or the allocation is refused, so neither a
+    /// free nor the GSP-RM pre-free step before it can find a list shorter than the table.
     fn reserve_free_lists(&mut self, total: usize) -> bool {
-        self.order.reserve_total(total)
+        self.order.reserve_total(total + WALK_ROOM)
+            && self.links.reserve_total(total + 1)
             && self.free_roots.reserve_total(total)
             && self.deferred_nested.reserve_total(total)
     }
 
-    fn list_len(&self) -> usize {
-        self.order.len()
-    }
-    /// listRemove + listPrependExisting on the pending-free list.
+    /// listRemove + listPrependExisting on the pending-free list being built.
     fn move_to_front(&mut self, slot: usize) {
-        let end = match self
-            .order
-            .as_slice()
-            .iter()
-            .position(|entry| *entry == slot)
-        {
-            Some(position) => position,
-            None => {
-                if !self.order.try_push(slot) {
+        let entry = slot + 1;
+        // Taking out an entry that is not listed only touches the entry itself.
+        let FreeLink { prev, next } = self.links[entry];
+        self.links[prev as usize].next = next;
+        self.links[next as usize].prev = prev;
+        let first = self.links[0].next;
+        self.links[entry] = FreeLink {
+            prev: 0,
+            next: first,
+        };
+        self.links[first as usize].prev = entry as u32;
+        self.links[0].next = entry as u32;
+    }
+
+    /// Appends to `order` the resources of `client` that `related` picks, in the order of the child map and of
+    /// `depRefMap` (NVOC class id, then handle), in one pass over the table. At most `limit` (2 or more): with more of
+    /// them it appends the first ones and returns the key to continue `after`.
+    fn next_related<F: Fn(&Resource) -> bool>(
+        &mut self,
+        client: u32,
+        after: Option<(u32, u32)>,
+        limit: usize,
+        related: &F,
+    ) -> Option<(u32, u32)> {
+        let start = self.order.len();
+        let resources = &self.resources;
+        let key_of = |slot: &usize| resources[*slot].map_or((0, 0), |resource| resource.key());
+        // the last key still taken, once there were more than `limit`
+        let mut last = None;
+        for (slot, entry) in resources.iter().enumerate() {
+            let Some(resource) = entry else { continue };
+            let key = resource.key();
+            if resource.client != client
+                || after.is_some_and(|after| key <= after)
+                || last.is_some_and(|last| key >= last)
+                || !related(resource)
+            {
+                continue;
+            }
+            if self.order.len() - start == limit {
+                // Keep the first half. Sorting only when the room is used up again keeps this at a few sorts.
+                heapsort_by_key(&mut self.order.as_mut_slice()[start..], key_of);
+                while self.order.len() - start > limit / 2 {
+                    self.order.pop();
+                }
+                last = self.order.as_slice().last().map(key_of);
+                if last.is_some_and(|last| key > last) {
+                    continue;
+                }
+            }
+            // the room was reserved with the table's (`reserve_free_lists`), so the push cannot fail
+            let pushed = self.order.try_push(slot);
+            debug_assert!(pushed);
+        }
+        heapsort_by_key(&mut self.order.as_mut_slice()[start..], key_of);
+        last
+    }
+
+    /// Appends to `order` the children of `target` or its live dependants, in `(internal_class, handle)` order, and
+    /// returns the key to continue `after` when they are too many to hold.
+    ///
+    /// `order` holds them behind what the levels above still have to visit. That needs no allocation however large the
+    /// client is: each level below is sure of [`WALK_LEVEL_ROOM`] entries, this one takes at most half of the rest.
+    ///
+    /// Not inlined: its frame would be part of every level of the recursion.
+    #[inline(never)]
+    fn collect_related<O: Objects>(
+        &mut self,
+        target: WalkTarget,
+        dependants: bool,
+        after: Option<(u32, u32)>,
+        depth: u8,
+        objects: &O,
+    ) -> Option<(u32, u32)> {
+        let room = self.resources.len() + WALK_ROOM - self.order.len();
+        let held = WALK_LEVEL_ROOM * usize::from(WALK_LEVELS - depth);
+        let limit = WALK_LEVEL_ROOM + room.saturating_sub(held) / 2;
+        if dependants {
+            let WalkTarget::Resource(slot) = target else {
+                return None;
+            };
+            let object = self.resources[slot as usize]?.object();
+            if !objects.may_have_dependants(&object) {
+                return None;
+            }
+            let dependant = |resource: &Resource| {
+                !resource.invalidated && objects.depends_on(&resource.object(), &object)
+            };
+            return self.next_related(object.client, after, limit, &dependant);
+        }
+        let (client, parent) = match target {
+            WalkTarget::Client(client) => (client, client),
+            WalkTarget::Resource(slot) => {
+                let current = self.resources[slot as usize]?;
+                if current.child_count == 0 {
+                    return None;
+                }
+                (current.client, current.handle)
+            }
+        };
+        let child = |resource: &Resource| resource.parent == parent;
+        self.next_related(client, after, limit, &child)
+    }
+
+    /// `clientUpdatePendingFreeList(target, bMove = NV_TRUE)`: puts `target` at the front of the list, then recurses on
+    /// its children in `(internal_class, handle)` order and its live dependants in `(internal_class, handle)` order.
+    /// The one call without `bMove`, for the freed resource itself, finds an empty list, where it makes no difference.
+    ///
+    /// `depth` is 0 for the client itself and 1 for a resource the walk starts with, so a path has room for
+    /// [`MAX_WALK_DEPTH`] resources in both cases. This recurses on the kernel's stack, so it keeps no more than its
+    /// place in the list; the passes over the table are in [`Self::collect_related`].
+    fn update_pending<O: Objects>(&mut self, target: WalkTarget, objects: &O, depth: u8) {
+        if depth >= WALK_LEVELS {
+            return;
+        }
+        if let WalkTarget::Resource(slot) = target {
+            self.move_to_front(slot as usize);
+        }
+        let start = self.order.len();
+        let mut dependants = false;
+        let mut after = None;
+        loop {
+            after = self.collect_related(target, dependants, after, depth, objects);
+            let mut index = start;
+            while index < self.order.len() {
+                let related = WalkTarget::Resource(self.order[index] as u32);
+                self.update_pending(related, objects, depth + 1);
+                index += 1;
+            }
+            while self.order.len() > start {
+                self.order.pop();
+            }
+            if after.is_none() {
+                if dependants {
                     return;
                 }
-                self.order.len() - 1
-            }
-        };
-        // black_box: a plain shift loop is lowered to memmove, which the kernel build of
-        // this crate cannot link.
-        let mut index = end;
-        while index > 0 {
-            self.order[index] = core::hint::black_box(self.order[index - 1]);
-            index -= 1;
-        }
-        self.order[0] = slot;
-    }
-    /// The next child of `parent` after `after` in the child map's order: NVOC class id,
-    /// then handle.
-    fn next_child(&self, client: u32, parent: u32, after: Option<(u32, u32)>) -> Option<usize> {
-        let mut best: Option<(usize, (u32, u32))> = None;
-        for (slot, entry) in self.resources.iter().enumerate() {
-            let Some(resource) = entry else { continue };
-            if resource.client != client || resource.parent != parent {
-                continue;
-            }
-            let key = (resource.internal_class, resource.handle);
-            if after.is_some_and(|after| key <= after) {
-                continue;
-            }
-            if best.is_none_or(|(_, best_key)| key < best_key) {
-                best = Some((slot, key));
-            }
-        }
-        best.map(|(slot, _)| slot)
-    }
-    /// The next live (non-invalidated) dependant of `object` after `after` in
-    /// `(internal_class, handle)` order (`depRefMap`).
-    fn next_dependant<O: Objects>(
-        &self,
-        object: &ObjectRef,
-        after: Option<(u32, u32)>,
-        objects: &O,
-    ) -> Option<usize> {
-        let mut entries = self.resources.iter().enumerate();
-        // Avoid ordering work until the first matching dependant is found.
-        let (first_slot, first) = if let Some(after) = after {
-            entries.find_map(|(slot, entry)| {
-                let resource = entry.as_ref()?;
-                (resource.client == object.client
-                    && !resource.invalidated
-                    && (resource.internal_class, resource.handle) > after
-                    && objects.depends_on(&resource.object(), object))
-                .then_some((slot, resource))
-            })?
-        } else {
-            entries.find_map(|(slot, entry)| {
-                let resource = entry.as_ref()?;
-                (resource.client == object.client
-                    && !resource.invalidated
-                    && objects.depends_on(&resource.object(), object))
-                .then_some((slot, resource))
-            })?
-        };
-        let mut best = (first_slot, (first.internal_class, first.handle));
-        for (slot, entry) in entries {
-            let Some(resource) = entry else { continue };
-            if resource.client != object.client || resource.invalidated {
-                continue;
-            }
-            let key = (resource.internal_class, resource.handle);
-            if key < best.1
-                && after.is_none_or(|after| key > after)
-                && objects.depends_on(&resource.object(), object)
-            {
-                best = (slot, key);
-            }
-        }
-        Some(best.0)
-    }
-    /// `clientUpdatePendingFreeList(target, move)`: prepends `slot` (or moves it to the
-    /// front when `move_to_front`), then recurses on its children in `(internal_class,
-    /// handle)` order and its live dependants in `(internal_class, handle)` order.
-    fn update_pending<O: Objects>(
-        &mut self,
-        slot: usize,
-        move_to_front: bool,
-        objects: &O,
-        depth: u8,
-    ) {
-        if depth >= MAX_WALK_DEPTH {
-            return;
-        }
-        let Some(current) = self.resources[slot] else {
-            return;
-        };
-        let present = self.order.as_slice().contains(&slot);
-        if !present || move_to_front {
-            self.move_to_front(slot);
-        }
-        let object = current.object();
-        if current.child_count > 0 {
-            let mut after = None;
-            while let Some(child) = self.next_child(current.client, current.handle, after) {
-                let child_res = self.resources[child].expect("slot is live");
-                after = Some((child_res.internal_class, child_res.handle));
-                self.update_pending(child, true, objects, depth + 1);
-            }
-        }
-        if objects.may_have_dependants(&object) {
-            let mut after = None;
-            while let Some(dep) = self.next_dependant(&object, after, objects) {
-                let dep_res = self.resources[dep].expect("slot is live");
-                after = Some((dep_res.internal_class, dep_res.handle));
-                self.update_pending(dep, true, objects, depth + 1);
+                dependants = true;
             }
         }
     }
+
     /// Builds the pending-free list for `target` (a resource slot) or, with `None`, for
     /// every resource of `client`: serverFreeResourceTree's clientUpdatePendingFreeList and
     /// the RmClient post-processing `rmclientPostProcessPendingFreeList`, which moves each
     /// high-priority resource (class record `freePriority` 1) and its subtree to the front.
     fn build_free_order<O: Objects>(&mut self, client: u32, target: Option<usize>, objects: &O) {
         self.order.clear();
-        match target {
-            Some(slot) => self.update_pending(slot, false, objects, 0),
-            None => {
-                let mut after = None;
-                while let Some(child) = self.next_child(client, client, after) {
-                    let resource = self.resources[child].expect("slot is live");
-                    after = Some((resource.internal_class, resource.handle));
-                    self.update_pending(child, true, objects, 0);
-                }
+        if self.resources.is_empty() {
+            return; // no resource was ever allocated, so no room was reserved either
+        }
+        while self.links.len() <= self.resources.len() {
+            // the room was reserved with the table's (`reserve_free_lists`), so the push cannot fail
+            let own = self.links.len() as u32;
+            let pushed = self.links.try_push(FreeLink {
+                prev: own,
+                next: own,
+            });
+            debug_assert!(pushed);
+            if !pushed {
+                return;
             }
         }
+        match target {
+            Some(slot) => self.update_pending(WalkTarget::Resource(slot as u32), objects, 1),
+            None => self.update_pending(WalkTarget::Client(client), objects, 0),
+        }
         // The walk visits the list as it stood before each move; a moved entry lands in
-        // front of the walk, so visiting by handle of the remembered successor is exact.
-        let mut position = 0;
-        while position < self.list_len() {
-            let slot = self.order[position];
-            let next = if position + 1 < self.list_len() {
-                Some(self.order[position + 1])
-            } else {
-                None
-            };
-            if target.is_some_and(|target| target == slot) {
+        // front of the walk, so going on with the remembered successor is exact.
+        let mut entry = self.links[0].next as usize;
+        while entry != 0 {
+            let slot = entry - 1;
+            if target == Some(slot) {
                 break;
             }
+            entry = self.links[entry].next as usize;
             if self.resources[slot].is_some_and(|resource| resource.high_priority) {
-                self.update_pending(slot, true, objects, 0);
+                self.update_pending(WalkTarget::Resource(slot as u32), objects, 1);
             }
-            let Some(next_slot) = next else {
-                break;
+        }
+        // Hand the list over as slots and leave no entry linked.
+        let mut entry = 0;
+        loop {
+            let next = self.links[entry].next as usize;
+            self.links[entry] = FreeLink {
+                prev: entry as u32,
+                next: entry as u32,
             };
-            position = self
-                .order
-                .as_slice()
-                .iter()
-                .position(|entry| *entry == next_slot)
-                .unwrap_or(self.order.len());
+            if next == 0 {
+                return;
+            }
+            let pushed = self.order.try_push(next - 1);
+            debug_assert!(pushed);
+            entry = next;
         }
     }
 
@@ -3073,11 +3259,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // e.g. the event classes', differ between 580 and 615)
         let active = abi::current();
         let tables = abi::tables(active);
-        let internal = match active {
-            abi::Abi::R580 => object.internal_class,
-            abi::Abi::Gmc => abi::resource_in(active, object.class)
-                .map_or(object.internal_class, |d| d.internal_class),
-        };
+        let internal = active_internal_class(object.class, object.internal_class);
         let method = if let Some(method) = object_method(&tables, internal, request.cmd) {
             method
         } else if request.cmd == 0x0000_3d0f
@@ -3168,6 +3350,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             {
                 return status::INSUFFICIENT_PERMISSIONS;
             }
+            if let Err(status) = method.test_only_check(system.test_only_code()) {
+                return status;
+            }
         }
         if object.internal_class != CLIENT_CLASS_ID {
             return objects.control(&object, method, params);
@@ -3175,6 +3360,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         match request.cmd {
             client::CMD_BUILD_VERSION_V2 => {
                 client::build_version_v2_with_version(params, version_store, negotiated_version)
+            }
+            client::CMD_VGPU_GET_VGPU_VERSION => {
+                client::vgpu_version(params, version_store, negotiated_version)
             }
             client::CMD_SYSTEM_CPU_INFO => client::system_cpu_info(system, params),
             client::CMD_FEATURES => client::features(system, params),
@@ -3186,6 +3374,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_ATTACH_IDS => client::attach_ids(system, params),
             client::CMD_ACTIVE_DEVICE_IDS => client::active_device_ids(system, params),
             client::CMD_GSYNC_ATTACHED_IDS => client::gsync_attached_ids(params),
+            client::CMD_GPU_UUID_INFO => client::gpu_uuid_info(system, params),
             client::CMD_BOOST_GROUP_INFO => client::boost_group_info(params),
             client::CMD_GET_ACCOUNTING_STATE => client::get_accounting_state(system, params),
             client::CMD_GET_ACCOUNTING_PIDS => client::get_accounting_pids(system, params),
@@ -3198,10 +3387,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 client::p2p_get_caps_v2(system, params)
             }
             client::CMD_P2P_CAPS_MATRIX => client::p2p_caps_matrix(system, params),
+            client::CMD_RM_INSTANCE_ID => client::rm_instance_id(system, params),
+            client::CMD_GPU_GET_VIDEO_LINKS => client::video_links(system, params),
             client::CMD_DETACH_IDS => client::detach_ids(system, params),
             client::CMD_GET_PCI_INFO => client::get_pci_info(system, params),
             client::CMD_QUERY_DRAIN_STATE => client::query_drain_state(system, params),
             client::CMD_WAIT_ATTACH_NODES => client::wait_attach_nodes(system, params),
+            client::CMD_SYSTEM_CLASSLIST => client::system_classlist(abi::current(), params),
+            client::CMD_GPUS_POWER_STATUS => client::gpus_power_status(system, params),
+            client::CMD_GPU_INIT_STATUS => client::gpu_init_status(system, params),
+            client::CMD_SYNC_GPU_BOOST_INFO => client::sync_gpu_boost_info(params),
+            // CPU-RM answers that need no state, as the extended batch recorded them: PLATFORM_TYPE is DESKTOP
+            // (0; `cliresCtrlCmdSystemGetPlatformType_IMPL`, 620.85.02 `client_resource.c:1364`, no platform
+            // property is ever set), the GPS sensor queries are stubs that write nothing
+            // (`client_resource.c:6130`, `:6140`; `platform_request_handler_ctrl.c:2891`), NVLINK_BW_MODE is
+            // FULL with no scope (0/0; `gpu_mgr.c:3750-3770`, nothing sets another) and GSYNC_GET_ID_INFO finds no
+            // gsync board (INVALID_ARGUMENT; `gsync.c:562`).
+            client::CMD_PLATFORM_TYPE
+            | client::CMD_GPS_PERF_SENSORS
+            | client::CMD_GPS_EXTENDED_PERF_SENSORS
+            | client::CMD_GPS_FRM_DATA
+            | client::CMD_NVLINK_BW_MODE
+            | client::CMD_GSYNC_ID_INFO => crate::rmapi::ctrl_ext7::dispatch(request.cmd, params)
+                .unwrap_or(status::NOT_SUPPORTED),
             client::CMD_SET_INHERITED_SHARE_POLICY => {
                 let slot = self
                     .client_slot(request.client)
@@ -3225,9 +3433,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 params[0..4].copy_from_slice(&0u32.to_le_bytes());
                 status::OK
             }
+            client::CMD_PRIVILEGED_STATUS => self.privileged_status(caller, request.client, params),
+            client::CMD_CLIENT_GET_HANDLE_INFO => self.handle_info(request.client, params),
+            client::CMD_CLIENT_GET_CHILD_HANDLE => self.child_handle(request.client, params),
             // The other RmClientResource commands have no body yet, unless the class
             // table answers them from its objects.
             _ => objects.client_control(request.client, request.cmd, params),
+        }
+    }
+}
+
+/// An object's NVOC class in the active interface's tables, named by its external class: a few NVOC ids (e.g. the
+/// event classes') differ between 580 and 615, and an object records its 580 id.
+fn active_internal_class(class: u32, internal_class: u32) -> u32 {
+    let active = abi::current();
+    match active {
+        abi::Abi::R580 => internal_class,
+        abi::Abi::Gmc => {
+            abi::resource_in(active, class).map_or(internal_class, |d| d.internal_class)
         }
     }
 }
@@ -3276,7 +3499,7 @@ mod dependant_order_tests {
     }
 
     #[test]
-    fn dependant_selection_preserves_order_and_skips_ineligible_queries() {
+    fn related_selection_preserves_order_and_skips_ineligible_queries() {
         let mut server = Server::<4, 0>::new();
         let mut expected = Vec::new();
         let mut handles = Vec::new();
@@ -3323,18 +3546,33 @@ mod dependant_order_tests {
             .flatten()
             .filter(|r| r.client == 1 && !r.invalidated)
             .count();
-        let mut after = None;
-        for &(key, slot) in &expected {
-            assert_eq!(server.next_dependant(&object, after, &probe), Some(slot));
-            after = Some(key);
+        let related = |resource: &Resource| {
+            !resource.invalidated && probe.depends_on(&resource.object(), &object)
+        };
+        // Whatever the limit, the batches put together are all of them in order.
+        for limit in [2, 3, 7, expected.len() - 1, expected.len(), 1000] {
+            let mut found = Vec::new();
+            let mut after = None;
+            probe.calls.set(0);
+            loop {
+                after = server.next_related(1, after, limit, &related);
+                let batch = server.order.as_slice();
+                assert!((1..=limit).contains(&batch.len()), "limit {limit}");
+                found.extend_from_slice(batch);
+                server.order.clear();
+                if after.is_none() {
+                    break;
+                }
+            }
+            assert!(found.iter().eq(expected.iter().map(|(_, slot)| slot)));
+            if limit >= expected.len() {
+                assert_eq!(probe.calls.get(), live);
+            }
         }
-        assert_eq!(server.next_dependant(&object, after, &probe), None);
-        assert!(probe.calls.get() < live * (expected.len() + 1));
         probe.calls.set(0);
-        assert_eq!(
-            server.next_dependant(&object, Some((u32::MAX, u32::MAX)), &probe),
-            None
-        );
+        let end = Some((u32::MAX, u32::MAX));
+        assert_eq!(server.next_related(1, end, 8, &related), None);
+        assert!(server.order.is_empty());
         assert_eq!(probe.calls.get(), 0);
     }
 }
