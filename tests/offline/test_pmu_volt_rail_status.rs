@@ -2531,6 +2531,8 @@ fn runtime_ensure_keeps_the_highest_voltage_and_no_unconfirmed_one() {
         (750_000, 1_000_000, Some(750_000), 850_000, None, Some(775_000), 850_000),
         (750_000, 1_000_000, Some(750_000), 750_000, Some((775_000, SetFault::Short)), None, 775_000),
         (750_000, 770_000, Some(750_000), 750_000, None, Some(750_000), 750_000),
+        // The first SET is not sent. The start measurement, 760,000 and 762,500 uV, is above the cached voltage.
+        (760_000, 1_000_000, Some(750_000), 750_000, Some((775_000, SetFault::Reject)), None, 762_500),
     ] {
         runtime_case(rail, |io| {
             (io.set_fault, io.max_limit_uv) = (fault, limit);

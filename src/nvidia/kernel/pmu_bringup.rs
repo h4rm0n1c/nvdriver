@@ -8056,7 +8056,8 @@ fn runtime_pmu_volt_ask(
         start_rail.upper_uv()
     };
     let mut steps = 0u32;
-    let mut upper_debt_uv: Option<u32> = None;
+    // A raise reports its start measurement too, also if its first SET is not sent.
+    let mut upper_debt_uv = raise_only.then_some(start_rail.upper_uv());
     while (if raise_only {
         cur_uv < clamped
     } else {
