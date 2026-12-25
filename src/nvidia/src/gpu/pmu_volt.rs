@@ -478,6 +478,7 @@ pub const fn next_safe_rollback_step_uv(current_uv: u32, target_uv: u32) -> Opti
 /// requesters give up after 5 s. So after each unanswered request the next one waits
 /// 1, 2, 4, 8, 16 and then every 32 s: at the ceiling the thread is blocked 4 s out of
 /// 36, and a PMU that answers again is noticed within about 32 s. An answer resets it.
+/// The power reads have a pacing of their own, by the same rule ([`PowerReadPacing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoltAskPacing {
     wait_s: u32,
@@ -492,6 +493,11 @@ impl VoltAskPacing {
             wait_s: 0,
             next_ns: 0,
         }
+    }
+
+    /// Whether the last request failed.
+    pub const fn has_failed(&self) -> bool {
+        self.wait_s != 0
     }
 
     /// Whether a request may be sent at `now_ns`.
@@ -517,6 +523,44 @@ impl VoltAskPacing {
 impl Default for VoltAskPacing {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Paces the power reads of a session, and says whether they watch the board (stock divergence SD-186).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PowerReadPacing {
+    pacing: VoltAskPacing,
+    asked: bool,
+    has_reading: bool,
+}
+
+impl PowerReadPacing {
+    /// The PMU gets its power tables from here on. That is no failed read: the first one that fails
+    /// waits 1 s.
+    pub const fn ask(&mut self) {
+        self.asked = true;
+    }
+
+    /// Whether the PMU was asked for the power and the last read gave none. A PMU that nobody asked
+    /// (the driver does not understand its tables) says nothing about the power, also when it halts.
+    pub const fn is_unwatched(&self) -> bool {
+        self.asked && !self.has_reading
+    }
+
+    /// [`VoltAskPacing::has_failed`].
+    pub const fn has_failed(&self) -> bool {
+        self.pacing.has_failed()
+    }
+
+    /// [`VoltAskPacing::due`].
+    pub const fn due(&self, now_ns: u64) -> bool {
+        self.pacing.due(now_ns)
+    }
+
+    /// Records whether the read that ended at `now_ns` gave the power.
+    pub const fn record(&mut self, now_ns: u64, has_reading: bool) {
+        self.pacing.record(now_ns, has_reading);
+        self.has_reading = has_reading;
     }
 }
 
@@ -2846,6 +2890,25 @@ mod tests {
         pacing.record(40 * S, false);
         assert!(!pacing.due(41 * S - 1));
         assert!(pacing.due(41 * S));
+    }
+
+    #[test]
+    fn power_reads_watch_the_board_only_once_the_pmu_was_asked() {
+        let mut reads = PowerReadPacing::default();
+        // A PMU that nobody asked for the power halts.
+        reads.record(S, false);
+        assert!(!reads.is_unwatched());
+
+        let mut reads = PowerReadPacing::default();
+        reads.ask();
+        assert!(reads.is_unwatched() && !reads.has_failed() && reads.due(0));
+        reads.record(S, false);
+        assert!(reads.is_unwatched() && reads.has_failed());
+        assert!(!reads.due(2 * S - 1) && reads.due(2 * S));
+        reads.record(2 * S, true);
+        assert!(!reads.is_unwatched() && !reads.has_failed());
+        reads.record(3 * S, false);
+        assert!(reads.is_unwatched() && !reads.due(4 * S - 1));
     }
 
     /// Ten minutes of 5 Hz ticks that each want the voltage from a silent PMU: the

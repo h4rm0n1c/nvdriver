@@ -41,6 +41,7 @@ struct State {
     budget: RefCell<Option<level_guard::Budget>>,
     volt_pacing: RefCell<pmu_volt::VoltAskPacing>,
     status_shape: RefCell<Option<(u32, u16)>>,
+    power_pacing: RefCell<pmu_volt::PowerReadPacing>,
     input_limits: RefCell<gv100_pmu_tables::PwrInputLimits>,
     input_limit_logged: RefCell<bool>,
     power_req_buf: RefCell<Vec<u8>>,
@@ -1835,6 +1836,8 @@ fn pacing_and_halt_margins_preserved_across_pre_and_post_retirement_errors() {
     assert!(io.state.transport.borrow().has_failed());
     assert!(io.state.transport.borrow().is_falcon_halted());
     assert!(io.state.status_shape.borrow().is_none());
+    // A voltage request found the halt: there is no power reading from here on either.
+    assert!(io.state.power_pacing.borrow().has_failed());
     assert!(pmu_handle_if_halted(&mut io, 0));
     assert_eq!(*io.registers.icd_writes.borrow(), [0x1508, 0x1408, 0x0e08]);
     POWER_LOGS.with(|logs| {
@@ -1882,8 +1885,17 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
     *state.status_shape.borrow_mut() = None;
     reset_logs();
 
+    // Nobody asked the PMU yet. Then the groups went out (`pmu_upload_groups_sequence`).
+    let input_limits = [gv100_pmu_tables::PwrInputLimit { channel: 6, limit_mw: 175_000 }; 4];
+    *state.input_limits.borrow_mut() = input_limits;
+    assert!(!pmu_inputs_unwatched(&mut io));
+    state.power_pacing.borrow_mut().ask();
+    assert!(pmu_inputs_unwatched(&mut io));
+
     // The model answers the COPY_OUT and leaves the zero-filled record readable.
     runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
+    // So the first tick has a reading, and the limits are watched before it.
+    assert!(!pmu_inputs_unwatched(&mut io));
     assert_eq!(*state.status_shape.borrow(), Some((1, 1)));
     assert_eq!(io.posts.len(), 3);
     assert_eq!(*state.budget.borrow(), Some(level_guard::Budget::lasting(0, 17)));
@@ -1898,7 +1910,8 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
     reset_logs();
     runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
 
-    assert_eq!(*state.status_shape.borrow(), None);
+    // The PMU works, so the tick tries again, but not at once.
+    assert_eq!(*state.status_shape.borrow(), Some((1, 1)));
     assert_eq!(*state.budget.borrow(), Some(level_guard::Budget::lasting(0, 17)));
     assert_eq!(io.posts.len(), 4);
     assert_eq!(io.regs[&MSGQ_HEAD], io.regs[&MSGQ_TAIL]);
@@ -1911,6 +1924,112 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
             &[(4, sets + 1, 0, 0), (8, 0xffff, 0, 0), (7, sets, 0, 0)]
         );
     });
+    io.copy_out_read_fails = None;
+    clock::NS.set(clock::NS.get() + 1_000_000_000);
+    assert!(pmu_inputs_unwatched(&mut io));
+    assert_eq!(pmu_power_read(&mut io), Some(0));
+    assert!(!pmu_inputs_unwatched(&mut io));
+
+    // A PMU that halted in the start-up gets no request.
+    *state.status_shape.borrow_mut() = None;
+    io.registers.cpuctl.set(0x10);
+    runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
+    assert_eq!(*state.status_shape.borrow(), None);
+    assert!(pmu_inputs_unwatched(&mut io));
+    // Without input limits there is nothing to watch.
+    *state.input_limits.borrow_mut() = Default::default();
+    assert!(!pmu_inputs_unwatched(&mut io));
+
+    // A first sample that fails is the first failed read: the next one waits 1 s, not 2 s.
+    let state = State::default();
+    let mut io = PmuIo::started(&state, &rpc);
+    state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+    *state.input_limits.borrow_mut() = input_limits;
+    state.power_pacing.borrow_mut().ask();
+    io.copy_out_read_fails = Some(0);
+    runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
+    let now = clock::NS.get();
+    assert!(!state.power_pacing.borrow().due(now + 999_999_999));
+    assert!(state.power_pacing.borrow().due(now + 1_000_000_000));
+    assert!(pmu_inputs_unwatched(&mut io));
+
+    // A halt says nothing about the power of a board whose PMU nobody asked.
+    let state = State::default();
+    let mut io = PmuIo::started(&state, &rpc);
+    *state.input_limits.borrow_mut() = input_limits;
+    io.registers.cpuctl.set(0x10);
+    assert!(pmu_handle_if_halted(&mut io, 0));
+    assert!(!pmu_inputs_unwatched(&mut io));
+}
+
+#[test]
+fn power_reads_start_again_after_a_failure_unless_the_pmu_is_silent_or_halted() {
+    const S: u64 = 1_000_000_000;
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+    io.copy_out_power = vec![(0, 200_000)];
+    let stage_8 = || POWER_LOGS.with(|logs| logs.borrow().iter().filter(|log| log.0 == 8).count());
+    reset_logs();
+    clock::NS.set(S);
+    assert_eq!(pmu_power_read(&mut io), Some(200_000));
+
+    // One timeout. The voltage requests wait too, so that the thread is not blocked twice.
+    io.mode = Mode::Silent;
+    assert_eq!(pmu_power_read(&mut io), None);
+    assert!(!state.volt_pacing.borrow().due(S));
+    let (late, posts) = (io.posts.last().unwrap().seq, io.posts.len());
+    // The PMU would answer a new request, but the old one can still act: nothing is sent and the
+    // copy-out region is not touched, however long it takes.
+    io.mode = Mode::AutoReply;
+    io.auto_replied = posts;
+    let written = io.bar2_bytes_written;
+    for now in [S, 2 * S, 100 * S] {
+        clock::NS.set(now);
+        assert_eq!(pmu_power_read(&mut io), None);
+    }
+    assert_eq!((io.posts.len(), io.bar2_bytes_written), (posts, written));
+    // Its late reply is no reading, but lets the next request out.
+    io.enqueue_reply(late);
+    assert_eq!(pmu_power_read(&mut io), Some(200_000));
+    assert_eq!(io.posts.len(), posts + 1);
+    assert_eq!(pmu_power_read(&mut io), Some(200_000));
+    assert_eq!(stage_8(), 1);
+
+    // Failures that the PMU answers: 1 s, 2 s, ... between the requests, and one log line.
+    io.copy_out_read_fails = Some(0);
+    let posts = io.posts.len();
+    for (now, sent) in [(200, 1), (200, 1), (201, 2), (202, 2), (203, 3), (206, 3), (207, 4)] {
+        clock::NS.set(now * S);
+        assert_eq!(pmu_power_read(&mut io), None);
+        assert_eq!(io.posts.len(), posts + sent, "{now} s");
+    }
+    // A refused request blocked nobody either, so the voltage requests do not wait.
+    io.copy_out_read_fails = None;
+    io.mode = Mode::Fw(2);
+    clock::NS.set(215 * S);
+    assert_eq!(pmu_power_read(&mut io), None);
+    assert_eq!(io.posts.len(), posts + 5);
+    assert_eq!(stage_8(), 2);
+    assert!(state.volt_pacing.borrow().due(200 * S));
+
+    // A halted PMU, and a transport that failed otherwise, get nothing more.
+    for halted in [true, false] {
+        let state = State::default();
+        let mut io = PmuIo::started(&state, &rpc);
+        state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+        if halted {
+            io.registers.cpuctl.set(0x10);
+        } else {
+            state.transport.borrow_mut().mark_failed();
+        }
+        assert_eq!(pmu_power_read(&mut io), None);
+        let (posts, written) = (io.posts.len(), io.bar2_bytes_written);
+        clock::NS.set(clock::NS.get() + 100 * S);
+        assert_eq!(pmu_power_read(&mut io), None);
+        assert_eq!((io.posts.len(), io.bar2_bytes_written), (posts, written));
+    }
 }
 
 #[test]
@@ -2104,7 +2223,7 @@ fn completed_rail_set_timeout_status_allows_retry_with_status_surface_held() {
 }
 
 #[test]
-fn pmgr_timeout_disables_polling_without_retiring_voltage_status() {
+fn pmgr_timeout_does_not_retire_voltage_status() {
     reset_logs();
     let state = State::default();
     let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
@@ -2132,7 +2251,6 @@ fn pmgr_timeout_disables_polling_without_retiring_voltage_status() {
 
     io.mode = Mode::Silent;
     assert_eq!(pmu_power_read(&mut io), None);
-    assert_eq!(*state.status_shape.borrow(), None);
     assert_eq!(*state.budget.borrow(), Some(level_guard::Budget::lasting(0, 17)));
     assert_eq!(io.posts.len(), 5);
     let copy_out = [

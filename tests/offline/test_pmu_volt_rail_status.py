@@ -16,6 +16,7 @@ FUNCTIONS = [
     "runtime_pmu_power_poll_status",
     "pmu_power_read",
     "pmu_check_input_limits",
+    "pmu_inputs_unwatched",
     "pmu_log_halt_icd",
     "pmu_handle_halted_cpuctl",
     "pmu_handle_if_halted",
@@ -85,10 +86,8 @@ def extract_production(bringup_path: Path) -> str:
             "field!(io, transport).has_failed()",
             "io.state.transport.borrow().has_failed()",
         )
-        body = body.replace(
-            "field!(io, volt_pacing).due(",
-            "io.state.volt_pacing.borrow().due(",
-        )
+        for pacing in ("volt_pacing", "power_pacing"):
+            body = body.replace(f"field!(io, {pacing}).due(", f"io.state.{pacing}.borrow().due(")
         body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?);\s*\};", r"\1;", body, flags=re.S)
         body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?)\s*\}", r"\1", body, flags=re.S)
         if name in ("pmu_volt_cached_uv_eligible", "runtime_pmu_volt_ensure_for_ndiv", "retry_startup_volt"):
@@ -173,8 +172,28 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
         check = "tick_limit_mw = pmu_check_input_limits(&mut pio, tick_limit_mw, mw);"
-        self.assertIn("mw = pmu_power_read(&mut pio)?; " + check, source)
-        self.assertIn("power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw)", source)
+        # Without a reading, a board with input limits gets the floor, also while it is idle.
+        unwatched = (
+            "let reading = pmu_power_read(&mut pio); inputs_unwatched = ina3221_loc.is_none() "
+            "&& pmu_inputs_unwatched(&mut pio); let mw = reading?; "
+        )
+        # Asked from the first group on. Each runtime start begins without a failure.
+        asked = "field!(io, power_pacing).ask(); let sets ="
+        self.assertIn(asked, source)
+        self.assertIn("(&raw mut (*place).power_pacing).write(Default::default());", source)
+        self.assertIn(unwatched + check, source)
+        # A floor that was set while idle also holds for the thermal restoration in the tick of the wake.
+        restore = (
+            "eff_max = eff_max.min( tick_aux.power_cap_gov.ceiling(effective_pl_mw), ); "
+            "st.max_gpc_ndiv = eff_max; let _ = nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0("
+        )
+        self.assertIn(restore, source)
+        self.assertIn(
+            "let unwatched_cap = inputs_unwatched .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc)); "
+            "let power_cap = if !power_capping { u16::MAX } else if let Some(cap) = unwatched_cap { cap } "
+            "else { tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw) };",
+            source,
+        )
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(
             harness.replace("/* PRODUCTION */", production),

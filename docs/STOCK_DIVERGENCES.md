@@ -2455,22 +2455,35 @@ a new entry starts at SD-26.
   above a limit for a short time. In two card runs one of two Quadros read up to 192 W on inputs 1 and 2 and needed up
   to 1.7 s to get below 175 W. With a limit of 200 W on the total, the total of both cards stayed above 200 W for 1.5
   to 1.9 s. A warm card started higher. The PMU is read about five times a second, so a shorter peak would not be seen.
-- **Without a reading:** an input that reads 0 or cannot be read does not count in that tick. After a failed read of
-  the total there are no input limits. One failed read stops the readings until the runtime starts again. With the
-  default limit on the total the clock then has no power cap.
+- **Without a reading:** an input that reads 0 or cannot be read does not count in that tick. If the total cannot be
+  read, stock's PMU keeps its last limits and reads again at the next due time of the rows (`0x15f07`, `0x15fe1`).
+  nvdriver may learn of a failed read only after 4 s, and the cap of the last reading says nothing about the next load.
+  So a board with input limits then gets the lowest cap of the governor, the boot clock of 555 MHz, also while it is
+  idle and if the PMU never gave a reading. The start-up may still raise the clock after a failed reading; the first
+  tick lowers it. A board whose PMU is not asked, because the driver does not understand its tables, keeps its clock,
+  also when the PMU halts. The clock reason is SW Power Cap. Until the failure is known, the last cap stays; that takes
+  up to 8 s when a voltage request of the same tick got no answer either. The driver reads again after 1, 2, 4 and at
+  most 32 s, but only once the PMU has answered every request that timed out, also one for the voltage or the fan; then
+  the cap rises in the usual steps. A PMU that stays silent, has halted or refused the power tables gets no request, and
+  the cap stays until the runtime starts again. A board without input limits has no cap at the default limit without a
+  reading, as before, but its readings can come back too.
 - **Boards with a sensor that the CPU reads:** at each start the driver looks for an INA3221 on the GPU's I2C ports. If
   it finds one, the CPU reads the total there, and the input limits are not applied. Only with `v100_pmu_power=1` are
-  they applied, in a tick where that read fails. On two Quadro GV100 and a Tesla V100 PCIe the search finds none.
-  Which boards have one there is not known; the search starts with the ports of a V100-SXM2.
+  they applied, in a tick where that read fails. If the PMU's read fails too, such a board does not get the lowest cap.
+  On two Quadro GV100 and a Tesla V100 PCIe the search finds none. Which boards have one there is not known; the search
+  starts with the ports of a V100-SXM2.
 - **Why:** nvdriver does not run the PMU's policies. A total within its limit had 196 W on inputs 1 and 2 of a Quadro.
 - **Stock's likely reason:** guess: the balancing lets the board use both inputs up to their limits at the same time.
 - **Suspect it when:** a Quadro GV100 has a lower clock than under stock and SW Power Cap as the reason, although its
-  power is well below the limit that `nvidia-smi` shows. Log stage 23 of the PMU power log names the input.
-- **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`limit_with_input`), `src/nvidia/src/gpu/gv100_pmu_tables.rs`
-  (`pwr_policy_input_limits`), `src/nvidia/kernel/pmu_bringup.rs` (`pmu_check_input_limits`), comments `stock
-  divergence SD-186`.
+  power is well below the limit that `nvidia-smi` shows. Log stage 23 of the PMU power log names the input. Or the clock
+  stays at 555 MHz under load and `nvidia-smi` shows no power: stage 8 has the status of the failed read.
+- **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`limit_with_input`, `tick_without_reading`),
+  `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy_input_limits`), `src/nvidia/src/gpu/pmu_fbq.rs`
+  (`try_settle_timeouts`), `src/nvidia/kernel/pmu_bringup.rs` (`pmu_check_input_limits`, `pmu_power_read`), comments
+  `stock divergence SD-186`.
 - **Status:** open. Card runs on two Quadro GV100 and a Tesla V100 PCIe on 2026-12-24: from 3 s after the start of a
   load no reading was more than 0.4 W above a limit. No load came near the limit of input 0 or the Tesla's input limits.
+  The cap without a reading has not run on a card.
 
 ### SD-189: the PMU's own power policies are not started on a GV100
 
@@ -2973,9 +2986,9 @@ a new entry starts at SD-26.
 - **nvdriver:** on GV100 bit 0 is set while `PowerCapGovernor` holds the GPC clock below its target, from the first
   power reading above the limit until the cap is at the target again. After a thermal step it is also set while the
   power is at most 10 W below the limit, because the cap does not rise then. Without a power sensor it is set while
-  the limit is low enough to lower the clock. Bit 1 (SW Thermal Slowdown) is set while the thermal tier (75 C, 81 C)
-  is the lower cap. An idle GPU has no reason. The times stay 0. Other chips without GSP-RM have no governor here, and
-  always show no reason.
+  the limit is low enough to lower the clock, and without a reading for the input limits (SD-186). Bit 1 (SW Thermal
+  Slowdown) is set while the thermal tier (75 C, 81 C) is the lower cap. An idle GPU has no reason. The times stay 0.
+  Other chips without GSP-RM have no governor here, and always show no reason.
 - **Why:** the reasons must name what lowers the clock, and in nvdriver that is this governor, not a PMU policy.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** `nvidia-smi -q -d PERFORMANCE` shows other clock event reasons than stock under the same load, or
