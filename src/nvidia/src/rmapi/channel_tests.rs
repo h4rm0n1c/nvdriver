@@ -28,7 +28,7 @@ use super::status;
 use super::system::Gpu;
 use super::vaspace::{self, VaSpace};
 use crate::fifo::{self, RamfcParameters, RamfcServices, RunlistChannel};
-use crate::gpu::sm_errors::SmErrorWords;
+use crate::gpu::sm_errors::SmError;
 use crate::mmu::{ramin::Aperture, vram};
 use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
 extern crate std;
@@ -82,8 +82,12 @@ pub(super) struct RecordingEngine {
     /// A preempt on this runlist confirms nothing.
     unconfirmed_runlist: Option<u32>,
     pub gr_reset: bool,
-    /// SM errors that the interrupt found: (instance block, SM number, words).
-    pub sm_errors: Vec<(u64, u32, SmErrorWords)>,
+    /// SM errors that the interrupt found, with their instance block.
+    pub sm_errors: Vec<(u64, SmError)>,
+    /// The SMs whose error the recovery could not keep.
+    pub lost_sm_errors: Vec<u32>,
+    /// The instance blocks of the channels so far.
+    pub sm_error_starts: Vec<u64>,
     pub scrub_rebuild_runlist: Option<u32>,
     pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
@@ -128,6 +132,8 @@ impl Default for RecordingEngine {
             unconfirmed_runlist: None,
             gr_reset: false,
             sm_errors: Vec::new(),
+            lost_sm_errors: Vec::new(),
+            sm_error_starts: Vec::new(),
             scrub_rebuild_runlist: None,
             runlist_prefix: 0,
             timeslice: None,
@@ -168,6 +174,10 @@ impl Engine for RecordingEngine {
             .get(&register)
             .copied()
             .ok_or(status::NOT_SUPPORTED)
+    }
+    fn write_bar0(&mut self, _: u32, register: u32, value: u32) -> Result<(), NvStatus> {
+        self.log.push(format!("bar0 {register:#x} = {value:#x}"));
+        Ok(())
     }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
@@ -470,9 +480,22 @@ impl Engine for RecordingEngine {
     fn gr_reset_in_flight(&self, _: u32) -> bool {
         self.gr_reset
     }
-    fn take_sm_errors(&mut self, _: u32, at: u64, each: &mut dyn FnMut(u32, SmErrorWords)) {
-        for (_, sm, words) in self.sm_errors.extract_if(.., |error| error.0 == at) {
-            each(sm, words);
+    fn start_sm_errors(&mut self, _: u32, at: u64) -> u64 {
+        self.sm_error_starts.push(at);
+        self.sm_error_starts.len() as u64
+    }
+    fn take_sm_errors(
+        &mut self,
+        _: u32,
+        at: u64,
+        since: u64,
+        each: &mut dyn FnMut(SmError) -> bool,
+    ) {
+        assert_eq!(self.sm_error_starts[since as usize - 1], at);
+        for (_, error) in self.sm_errors.extract_if(.., |error| error.0 == at) {
+            if !each(error) {
+                self.lost_sm_errors.push(error.sm);
+            }
         }
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
@@ -10360,7 +10383,7 @@ fn a_recovery_keeps_the_sm_errors_with_the_group_that_it_stops() {
     debugged_context(&mut world, SESSION, 0);
     let other = record(&world, CH0).instance.address;
     let found = [(mine, 6, 0xe), (other, 6, 0xf), (other, 7, 0x10)];
-    world.engine.sm_errors = found.map(|(at, sm, warp)| (at, sm, [warp; 12])).into();
+    world.engine.sm_errors = found.map(|(at, sm, warp)| sm_error(at, 0, sm, warp)).into();
 
     recover(&mut world);
     assert_eq!(errors(&world, second.0), [(6, 0xf), (7, 0x10)]);
@@ -10373,6 +10396,44 @@ fn a_recovery_keeps_the_sm_errors_with_the_group_that_it_stops() {
     world.compute_group(TSG, SHARE);
     assert_eq!(errors(&world, first.0), []);
     assert_eq!(errors(&world, second.0), [(6, 0xf), (7, 0x10)]);
+}
+
+fn sm_error(at: u64, stamp: u64, sm: u32, warp: u32) -> (u64, SmError) {
+    (at, SmError::new(stamp, sm, [warp; 12]))
+}
+
+/// Two channels of a group with an error on the same SM: the group keeps the first in time, as the
+/// one record of stock, although the recovery comes to the other channel first. An error that finds
+/// no memory is reported to the engine.
+#[test]
+fn a_recovery_keeps_the_first_sm_error_of_two_channels_and_reports_a_lost_one() {
+    let mut world = World::new();
+    debugged_context(&mut world, SESSION, 0);
+    let params = ChannelParams::workload(1, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH1, &params).0, 0);
+    let [one, two] = [CH0, CH1].map(|ch| record(&world, ch).instance.address);
+    world.engine.sm_errors = [sm_error(one, 5, 6, 0xf), sm_error(two, 4, 6, 0xe)].into();
+    recover(&mut world);
+    let group = (world.client, TSG);
+    let warps = |world: &World| -> Vec<(u32, u32)> {
+        let errors = world.node.classes.channels.sm_errors(group);
+        errors.map(|(sm, words)| (sm, words[1])).collect()
+    };
+    assert_eq!(warps(&world), [(6, 0xe)]);
+    assert_eq!(world.engine.lost_sm_errors, []);
+
+    // The clear of the engine after the recovery finds another error, also of the other channel.
+    world.engine.sm_errors = [sm_error(two, 7, 8, 0x11), sm_error(two, 3, 6, 0xd)].into();
+    let table = &mut world.node.classes.channels;
+    table.keep_sm_errors(&mut world.engine, GPU, one);
+    assert_eq!(warps(&world), [(6, 0xd), (8, 0x11)]);
+
+    world.engine.sm_errors = [sm_error(one, 6, 7, 0x10)].into();
+    super::slab::fail::set(Some("SmErrorState"));
+    recover(&mut world);
+    super::slab::fail::set(None);
+    assert_eq!(world.engine.lost_sm_errors, [7]);
+    assert_eq!(warps(&world), [(6, 0xd), (8, 0x11)]);
 }
 
 /// READ_ALL_SM_ERROR_STATES (0x83de030c) gives the stored words of the debugged context at their SM
@@ -10404,7 +10465,7 @@ fn a_debugger_reads_and_clears_the_sm_errors_of_its_context() {
         let mut world = World::new();
         debugged_context(&mut world, SESSION, 0);
         let first = (world.client, world.who.owner);
-        let mine = record(&world, CH0).instance.address;
+        let mine_at = record(&world, CH0).instance.address;
         let second = second_client(&mut world);
         (world.client, world.who.owner) = second;
         debugged_context(&mut world, SESSION, 0);
@@ -10413,9 +10474,9 @@ fn a_debugger_reads_and_clears_the_sm_errors_of_its_context() {
         let error = |code: u32| [4, code, 0x1000, 0, 0, 0, 0, 0, 0x1000, 0, 0, 0];
         let last = sms - 1;
         world.engine.sm_errors = [
-            (mine, 1, error(0xe)),
-            (other, 2, error(0xf)),
-            (other, last, error(0x10)),
+            (mine_at, SmError::new(1, 1, error(0xe))),
+            (other, SmError::new(1, 2, error(0xf))),
+            (other, SmError::new(1, last, error(0x10))),
         ]
         .into();
         recover(&mut world);
@@ -10469,6 +10530,31 @@ fn a_debugger_reads_and_clears_the_sm_errors_of_its_context() {
         (world.client, world.who.owner) = first;
         assert_eq!(read(&mut world, 0, sms, 0), (0, mine));
         assert_eq!(mmu_fault_of(&mut world, SESSION)[1], 1);
+
+        // A recovery that finds another error between two reads changes the kept one as stock
+        // does (the first warp error stays, the global ESR collects), and can add an SM.
+        let later = [1, 0x10, 0x2000, 0, 0, 0, 0, 0, 0x2000, 0, 0, 0];
+        world.engine.sm_errors = [
+            (mine_at, SmError::new(2, 1, later)),
+            (mine_at, SmError::new(2, 3, later)),
+        ]
+        .into();
+        let table = &mut world.node.classes.channels;
+        table.keep_sm_errors(&mut world.engine, GPU, mine_at);
+        let merged = [(8 + 0x30, 5), (12 + 0x30, 0xe)];
+        let (status, reply) = read(&mut world, 0, sms, 0);
+        assert_eq!(status, 0);
+        assert_eq!(reply[..2], merged);
+        assert!(reply.contains(&(8 + 3 * 0x30, 1)) && reply.contains(&(12 + 3 * 0x30, 0x10)));
+        // The clear leaves SM 3, and a new error of a cleared SM is a new one.
+        assert_eq!(clear(&mut world, 0, 2), 0);
+        assert_eq!(read(&mut world, 0, 2, 0), (0, Vec::new()));
+        assert_ne!(read(&mut world, 0, 1, 3), (0, Vec::new()));
+        world.engine.sm_errors = [(mine_at, SmError::new(3, 1, later))].into();
+        let table = &mut world.node.classes.channels;
+        table.keep_sm_errors(&mut world.engine, GPU, mine_at);
+        let fresh = [(8, 1), (12, 0x10), (16, 0x2000), (40, 0x2000)];
+        assert_eq!(read(&mut world, 0, 1, 1), (0, Vec::from(fresh)));
 
         // The session ends with its compute object, also when another one gets the same handle.
         assert_eq!(world.free(COMPUTE), 0);
