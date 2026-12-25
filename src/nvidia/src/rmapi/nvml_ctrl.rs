@@ -6165,6 +6165,14 @@ fn prom_pwr_policy_index(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<Pro
     const PWR_POLICY_SLOT: u32 = 0x2c;
     let Some((dptr, image0_end, expansion_delta)) = prom_bit_perf_group(rd32, PWR_POLICY_SLOT + 4)?
     else {
+        // The token is short only if the last 'P' token is usable. A last token that was
+        // refused may have held the table, so that is not "no limit".
+        let header = prom_bit_scan(rd32, true)?;
+        header.find_last_token(
+            &mut |at| prom_byte_opt(rd32, at),
+            PROM_BYTES as usize,
+            PERF_V2,
+        )?;
         return Some(None);
     };
     let pwr_policy_raw = prom_u32(rd32, dptr + PWR_POLICY_SLOT);
@@ -7066,6 +7074,11 @@ mod tests {
         // No table: Fermi 70.26.43.00.00 has a zero pointer; a short token has none.
         assert_eq!(read(&image(0x9c, 0, NO_INDEX)), Some(true));
         assert_eq!(read(&image(0x2c, 0x300, NO_INDEX)), Some(true));
+        // A later full-size token that is refused (null pointer) may have held the table.
+        let mut refused = image(0x2c, 0x300, NO_INDEX);
+        bit_header_at(&mut refused, 0x100, 12, 6, 2, true);
+        refused[0x112..0x118].copy_from_slice(&[b'P', 2, 0x9c, 0x00, 0x00, 0x00]);
+        assert_eq!(read(&refused), None);
 
         // An index, also one whose entry is not usable, is not "no limit".
         for off in [0x30a, 0x30d] {
