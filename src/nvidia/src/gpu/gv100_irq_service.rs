@@ -367,10 +367,10 @@ impl PgraphExceptionSummary {
 
     /// Adds what a failed attempt found: a register that it read can be unread now. A fatal error
     /// keeps the context that was read with it. If that context was unread, a context that shows no
-    /// fatal error now does not get the error.
-    fn keep(&mut self, before: &Self) {
+    /// fatal error now does not get the error. Returns the context that it takes away for that, else 0.
+    fn keep(&mut self, before: &Self) -> u32 {
         if before.fatal_xid_code().is_none() {
-            return;
+            return 0;
         }
         let shows_none = self.fatal_xid_code().is_none();
         if before.gpc_detail_valid && (before.sm_ecc_uncorrected != 0 || !self.gpc_detail_fatal) {
@@ -389,8 +389,18 @@ impl PgraphExceptionSummary {
         if before.faulting_inst_ptr().is_some() {
             self.current_ctx = before.current_ctx;
         } else if shows_none {
-            self.current_ctx = 0;
+            return core::mem::take(&mut self.current_ctx);
         }
+        0
+    }
+
+    /// `true` if this has a fatal error that `before` does not have. A summary does not say which unit
+    /// of a GPC or which SM had an error, so a second error of the same kind does not count: it can be
+    /// the one of `before`, read again.
+    const fn has_new_error(&self, before: &Self) -> bool {
+        (self.exception & !before.exception & PGRAPH_EX_NON_GPC_HWW_MASK) != 0
+            || (self.unit_error && !before.unit_error)
+            || (self.sm_ecc_uncorrected != 0 && before.sm_ecc_uncorrected == 0)
     }
 
     /// Adds an error of a unit in a GPC, with the place that `gpc_detail` describes.
@@ -689,6 +699,26 @@ pub fn clear_pgraph_exceptions_capturing(
     out: &mut PgraphExceptionSummary,
 ) -> Result<(), PgraphClearPhaseError> {
     let before = core::mem::take(out);
+    let mut taken = 0;
+    let result = capture_and_clear(io, force_all, retry, out, &before, &mut taken);
+    // The cleanup reads registers whose word the capture could not read. An error that only it found
+    // belongs to the context that this attempt read, also if a later write failed.
+    if taken != 0 && out.has_new_error(&before) {
+        out.current_ctx = taken;
+    }
+    result
+}
+
+/// [`clear_pgraph_exceptions_capturing`] with the result of the failed attempt in `before`. `taken`
+/// gets the context that [`PgraphExceptionSummary::keep`] took away.
+fn capture_and_clear(
+    io: &mut impl RegisterIo,
+    force_all: bool,
+    retry: bool,
+    out: &mut PgraphExceptionSummary,
+    before: &PgraphExceptionSummary,
+    taken: &mut u32,
+) -> Result<(), PgraphClearPhaseError> {
     let mut lost = Lost {
         reg: 0,
         status: NvStatus(0),
@@ -946,7 +976,7 @@ pub fn clear_pgraph_exceptions_capturing(
     }
 
     out.unread = lost.reg;
-    out.keep(&before);
+    *taken = out.keep(before);
     let hides_more = match out.fatal_xid_code() {
         Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC) => false,
         Some(_) => lost.ecc,
@@ -2733,6 +2763,7 @@ mod tests {
 
     /// A GPU with the GPCs 0 to 2 and the TPCs 0 to 3 in each. The interrupt stays on as long as one
     /// of `errors` is there, and any write to its register, also a broadcast one, clears it.
+    #[derive(Clone, Default)]
     struct ErrorGpu {
         boot0: u32,
         errors: BTreeMap<u32, u32>,
@@ -2740,10 +2771,25 @@ mod tests {
         unread: std::vec::Vec<(u32, Result<u32, NvStatus>, u32)>,
         reads: u32,
         armed: u32,
+        /// Each attempt reads another context.
+        moving: bool,
+        /// The context that each attempt has read, and if it has also read a fatal error.
+        attempts: std::vec::Vec<(u32, bool)>,
     }
 
     impl ErrorGpu {
         const CONTEXT: u32 = 0x8000_0200;
+
+        /// `true` if the word of `reg` says that there is a fatal error.
+        fn shows_error(&self, reg: u32, word: u32) -> bool {
+            let gpc = (0x50_0000..0x53_0000).contains(&reg);
+            match reg {
+                PGRAPH_EXCEPTION => word & PGRAPH_EX_NON_GPC_HWW_MASK != 0,
+                _ if gpc && reg & 0x7fff == GPC_EXCEPTION => word & GPC_EX_UNITS != 0,
+                _ if gpc && reg & 0x47ff == 0x4508 => word & TPC_EX_UNITS != 0,
+                _ => self.errors.contains_key(&reg),
+            }
+        }
 
         /// The word of a register that can be read.
         fn word(&self, reg: u32) -> u32 {
@@ -2825,13 +2871,26 @@ mod tests {
     impl RegisterIo for ErrorGpu {
         fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
             self.reads += 1;
+            if reg == PGRAPH_EXCEPTION {
+                self.attempts.push((0, false));
+            }
             for (at, answer, times) in &mut self.unread {
                 if (*at == reg || *at == ALL) && *times > 0 {
                     *times -= 1;
                     return *answer;
                 }
             }
-            Ok(self.word(reg))
+            let mut word = self.word(reg);
+            let shown = self.shows_error(reg, word);
+            let count = self.attempts.len() as u32;
+            if let Some((context, error)) = self.attempts.last_mut() {
+                *error |= shown;
+                if reg == FECS_CURRENT_CTX {
+                    word += if self.moving { count } else { 0 };
+                    *context = word;
+                }
+            }
+            Ok(word)
         }
 
         fn write32(&mut self, reg: u32, value: u32) -> Result<(), NvStatus> {
@@ -2863,11 +2922,20 @@ mod tests {
     /// The attempts of the interrupt thread. `left`: an earlier sweep left something. Returns the
     /// faults, and whether the interrupt is on afterwards.
     fn serve(gpu: &mut ErrorGpu, left: bool) -> (std::vec::Vec<(u32, u32)>, bool, ServiceOutcome) {
+        let start = PgraphExceptionSummary {
+            left,
+            ..PgraphExceptionSummary::default()
+        };
+        serve_after(gpu, start)
+    }
+
+    /// The same after a failed attempt with the result `start`.
+    fn serve_after(
+        gpu: &mut ErrorGpu,
+        start: PgraphExceptionSummary,
+    ) -> (std::vec::Vec<(u32, u32)>, bool, ServiceOutcome) {
         let mut outcome = ServiceOutcome {
-            pgraph_sweep: PgraphExceptionSummary {
-                left,
-                ..PgraphExceptionSummary::default()
-            },
+            pgraph_sweep: start,
             ..ServiceOutcome::default()
         };
         let mut faults = std::vec::Vec::new();
@@ -3022,8 +3090,8 @@ mod tests {
                                         .map(|&(at, bits, _)| (at, bits))
                                         .collect(),
                                     unread,
-                                    reads: 0,
-                                    armed: 0,
+                                    moving: true,
+                                    ..ErrorGpu::default()
                                 };
                                 let xids: std::vec::Vec<_> =
                                     errors.iter().map(|&(at, _, xid)| (at, xid)).collect();
@@ -3033,6 +3101,14 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A context is reported only if the attempt that read it has also read a fatal error.
+    fn check_contexts(name: &str, gpu: &ErrorGpu, faults: &[(u32, u32)]) {
+        for &(_, context) in faults.iter().filter(|fault| fault.1 != 0) {
+            let shown = gpu.attempts.contains(&(context, true));
+            assert!(shown, "{name}: {faults:x?} {:x?}", gpu.attempts);
         }
     }
 
@@ -3046,7 +3122,30 @@ mod tests {
             let unread: std::vec::Vec<u32> = gpu.unread.iter().map(|lost| lost.0).collect();
             let lost = |reg: u32| always && unread.contains(&reg);
             let offsets_known = gpu.boot0 != 0x1170_00a1;
+            // The same after an attempt that found an error and could not read its context.
+            let place = (0x2300_0000, true);
+            for (exception, unit_error, sm_ecc_uncorrected, (gpc_detail, valid)) in [
+                (PGRAPH_EX_FE, false, 0, (0, false)),
+                (PGRAPH_EX_GPC, true, 0, place),
+                (PGRAPH_EX_GPC, false, 1, place),
+            ] {
+                let mut gpu = gpu.clone();
+                let old = PgraphExceptionSummary {
+                    exception,
+                    unit_error,
+                    sm_ecc_uncorrected,
+                    gpc_detail,
+                    gpc_detail_valid: valid,
+                    gpc_detail_fatal: valid,
+                    left: always,
+                    ..PgraphExceptionSummary::default()
+                };
+                let (faults, ..) = serve_after(&mut gpu, old);
+                assert!(!faults.is_empty(), "{name}: the old error is lost");
+                check_contexts(name, &gpu, &faults);
+            }
             let (faults, on, outcome) = serve(&mut gpu, false);
+            check_contexts(name, &gpu, &faults);
             // An ECC status word of a GP100 is cleared with its own bits only. An error in one that
             // is unread for ever stays, and the storm breaker turns the PGRAPH interrupt off.
             let stays: std::vec::Vec<u32> = errors
@@ -3079,13 +3178,9 @@ mod tests {
                 expected,
                 "{name}: {faults:?}"
             );
-            let context = if lost(FECS_CURRENT_CTX) {
-                0
-            } else {
-                ErrorGpu::CONTEXT
-            };
+            let no_context = lost(FECS_CURRENT_CTX);
             assert!(
-                faults.iter().all(|fault| fault.1 == context),
+                faults.iter().all(|fault| (fault.1 == 0) == no_context),
                 "{name}: {faults:x?}"
             );
             // An error that nobody reported leaves a trace in the log.
@@ -3112,8 +3207,7 @@ mod tests {
                 .iter()
                 .map(|&(reg, times)| (reg, answer, times))
                 .collect(),
-            reads: 0,
-            armed: 0,
+            ..ErrorGpu::default()
         }
     }
 
@@ -3278,6 +3372,143 @@ mod tests {
                 assert_eq!(faults, [(xid, 0)], "{answer:x?}");
             }
         }
+    }
+
+    /// The first attempt finds an error and can't read the context. The next one reads another context,
+    /// but not the word that names a unit. An error that only its cleanup finds, in the register of that
+    /// unit, gets this context. The old error alone does not.
+    #[test]
+    fn an_error_that_only_the_cleanup_finds_keeps_the_context_of_its_attempt() {
+        const OTHER: u32 = 0x8000_0999;
+        const V100: u32 = 0x1400_00a1;
+        const P100: u32 = 0x1300_00a1;
+        const FE: (u32, u32) = (0x40_4000, 1);
+        const TPC: u32 = HERE + 0x508;
+        const GPC: u32 = GPC1 + 0x2c90;
+        const LRF: u32 = HERE + 0x6b8;
+        const ALWAYS: u32 = u32::MAX;
+        // The faults: of a sweep that clears everything, and of one that leaves what it can't read
+        // to the next one.
+        type Faults = &'static [(u32, u32)];
+        const FOUND: (Faults, Faults) = (&[(13, OTHER)], &[(13, 0), (13, OTHER)]);
+        const NONE: (Faults, Faults) = (&[(13, 0)], &[(13, 0)]);
+        const FOUND_AGAIN: (Faults, Faults) = (&[(13, 0)], &[(13, 0), (13, OTHER)]);
+        let check =
+            |boot0, old, new: (u32, u32), unread: &[(u32, u32)], context, faults| {
+                for answer in ANSWERS {
+                    let (all, some): (Faults, Faults) = faults;
+                    for (left, expected) in [(true, all), (false, some)] {
+                        let mut outcome = ServiceOutcome::default();
+                        outcome.pgraph_sweep.left = left;
+                        let mut found = std::vec::Vec::new();
+                        let mut attempt =
+                            |gpu: &mut ErrorGpu, last_attempt| {
+                                gpu.boot0 = boot0;
+                                outcome.last_attempt = last_attempt;
+                                StormGuardedServicer::new(PMC_BIT_PGRAPH)
+                                    .thread_service_into_with_sink(gpu, &mut outcome, &mut found)
+                            };
+                        let no_context = [(FECS_CURRENT_CTX, ALWAYS)];
+                        let mut gpu = error_gpu(&[old], &no_context, answer);
+                        assert!(attempt(&mut gpu, false).is_err());
+                        let mut gpu = error_gpu(&[new], unread, answer);
+                        gpu.unread.push((FECS_CURRENT_CTX, context, ALWAYS));
+                        assert_eq!(attempt(&mut gpu, true), Ok(()));
+                        assert_eq!(
+                            found, expected,
+                            "{old:x?} {new:x?} {unread:x?} {answer:x?} {left}"
+                        );
+                        assert!(gpu.errors.is_empty());
+                    }
+                }
+            };
+
+        let other = Ok(OTHER);
+        for (reg, word) in [
+            (HERE + 0x84, TPC),
+            (HERE + 0x430, TPC),
+            (GPC1 + 0x420, GPC),
+            (GPC1 + 0x900, GPC),
+            (GPC1 + 0x824, GPC),
+            (GPC1 + 0x3038, GPC),
+            (0x40_7020, PGRAPH_EXCEPTION),
+        ] {
+            let unread = [(word, ALWAYS)];
+            check(V100, FE, (reg, 0x100), &unread, other, FOUND);
+            // The reset and enable bits are no error, and an unread register does not say that there
+            // is one.
+            check(V100, FE, (reg, 0xc000_0000), &unread, other, NONE);
+            let both = [(word, ALWAYS), (reg, ALWAYS)];
+            check(V100, FE, (reg, 0x100), &both, other, NONE);
+            // An unread context is none.
+            let no_context: (Faults, Faults) = (&[(13, 0)], &[(13, 0), (13, 0)]);
+            for context in ANSWERS {
+                check(V100, FE, (reg, 0x100), &unread, context, no_context);
+            }
+            // The old error again. A sweep that leaves it reports it. The next one finds it there
+            // with the other context, as any error that stays.
+            check(
+                V100,
+                (reg, 0x100),
+                (reg, 0x100),
+                &unread,
+                other,
+                FOUND_AGAIN,
+            );
+        }
+
+        // A GP100 has ECC errors that can be read only in the cleanup.
+        let once = [(LRF, 1)];
+        let ecc: Faults = &[(48, OTHER)];
+        check(P100, FE, (LRF, 0x100), &once, other, (ecc, ecc));
+        check(P100, FE, (LRF, 0x010), &once, other, NONE);
+        let old: Faults = &[(48, 0)];
+        check(P100, (LRF, 0x100), (LRF, 0x100), &once, other, (old, old));
+        // The error of a unit that is not fatal.
+        let unread = [(PGRAPH_EXCEPTION, ALWAYS)];
+        check(V100, FE, (0x40_a790, 0x100), &unread, other, NONE);
+
+        // An attempt between them reads a third context, and clears nothing. The last one does not
+        // give that context to the error, also if it reads none itself.
+        for (last, context) in [(other, OTHER), (ANSWERS[0], 0)] {
+            let mut summary = PgraphExceptionSummary {
+                exception: PGRAPH_EX_FE,
+                left: true,
+                ..PgraphExceptionSummary::default()
+            };
+            let unread = [(TPC, ALWAYS), (HERE + 0x358, 1)];
+            let mut gpu = error_gpu(&[(HERE + 0x84, 0x100)], &unread, ANSWERS[0]);
+            gpu.unread
+                .push((FECS_CURRENT_CTX, Ok(ErrorGpu::CONTEXT), 1));
+            gpu.unread.push((FECS_CURRENT_CTX, last, ALWAYS));
+            let first = clear_pgraph_exceptions_capturing(&mut gpu, false, true, &mut summary);
+            assert!(matches!(
+                first,
+                Err(PgraphClearPhaseError::CaptureFailed(_))
+            ));
+            assert_eq!(summary.current_ctx, 0);
+            clear_pgraph_exceptions_capturing(&mut gpu, false, false, &mut summary).unwrap();
+            assert_eq!((summary.unit_error, summary.current_ctx), (true, context));
+        }
+
+        // A later write fails.
+        let mut gpu = Gp100Ecc::new(&[(1, 2, 0x100, 0x010)]);
+        gpu.base.set(FECS_CURRENT_CTX, OTHER);
+        gpu.answers.insert(LRF, [Ok(0x010)].into());
+        gpu.fail_write = Some(HERE + 0x4a0);
+        let mut summary = PgraphExceptionSummary {
+            exception: PGRAPH_EX_FE,
+            ..PgraphExceptionSummary::default()
+        };
+        let result = clear_pgraph_exceptions_capturing(&mut gpu, false, false, &mut summary);
+        assert!(matches!(
+            result,
+            Err(PgraphClearPhaseError::CleanupFailed(_))
+        ));
+        assert_eq!(
+            (summary.fatal_xid_code(), summary.current_ctx),
+            (Some(48), OTHER)
+        );
     }
 
     /// Without an answer from the GPU the interrupt thread must not try all the registers.
