@@ -229,8 +229,8 @@ a new entry starts at SD-26.
   718.75 mV, XBAR, SYS and NVD target 1380, 1410 and 1350 MHz independently of the GPC clock. If the PMU has
   not confirmed the voltage on wake, a 25 mV margin can cap the GPC at 555 MHz even at 718.75 mV. A wake at
   that cap also targets 555 MHz for XBAR, SYS and NVD. The voltage for a GPC clock comes from constants
-  made for V100-SXM2 boards, not from the curve of the card, and does not look at the other three clocks. With the
-  defaults the rail is 750 mV on a Quadro and stays at the boot voltage on the Tesla.
+  made for V100-SXM2 boards, and for a clock that somebody asked for also from the curve of the card (SD-198). It does
+  not look at the other three clocks. With the defaults the rail is 750 mV on a Quadro and stays at the boot voltage on the Tesla.
 - **Why:** the driver does not upload the clock groups of `pmu_clk_groups.rs`.
 - **Stock's likely reason:** a closed loop can lower a clock when the rail droops, so the rail needs less margin. This
   is read from the design, not measured.
@@ -2501,7 +2501,9 @@ a new entry starts at SD-26.
   no curve, and an explicit clock then has the voltage of `target_volt_uv_for_ndiv` as before.
 - **Why:** the fixed line was made on V100-SXM2 cards. The slowest die that the VBIOS of a V100 PCIe allows needs
   937.5 mV for 1425 MHz, where the line has 837.5 mV. The margin stands for the missing reaction to droop: it is what
-  the line has above stock at 1425 MHz (793.75 mV). It is not measured for other cards or clocks.
+  the line has above stock at 1425 MHz (793.75 mV). It is not measured for other cards or clocks. On one Quadro GV100
+  a fixed 1485 MHz failed at the 800 mV that stock computed for it (SD-200), so a fixed clock needs some margin there;
+  whether 43.75 mV is enough is not known.
 - **Stock's likely reason:** guess: with a clock that follows the rail, no margin for the worst temperature or for
   droop is needed.
 - **Suspect it when:** a V100 with an explicit clock uses more power than before or reaches less than was asked for.
