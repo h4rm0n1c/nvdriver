@@ -1540,26 +1540,19 @@ a new entry starts at SD-26.
   - The scan goes on around the unread register. Without the mask of the GPCs (`0x400118`) or the word of a GPC
     (`GPC+0x2c90`) it reads all that is behind it. Without the word of a TPC (`TPC+0x508`) it reads the SM registers,
     except on Maxwell, where it does not know their offsets.
-  - If the unread register can hide a worse error than those found, or if it is the context, nothing is cleared and the
-    sweep runs again, up to four times (`SWEEP_ATTEMPTS`). The errors that a failed attempt found stay, with the
-    context that was read with them. If that context was unread, and the context that a later attempt reads shows no
-    fatal error itself, the error is reported without a context and no channel is stopped.
-    If only the cleanup of that later attempt finds a new fatal error, the report gets the context of that attempt.
-  - After that the errors found are reported, and what could not be read is not cleared. Note `0x49520006` gives the
-    address of the first such register. If the interrupt comes back for it, everything is cleared, so that the storm
-    breaker does not turn the interrupt of the whole GPU off.
+  - The sweep is tried again while a register is unread, up to four times (`SWEEP_ATTEMPTS`). Each attempt reports the
+    errors that it read, with the context that it read, and clears only those. Without the context or the chip it
+    reads, reports and clears no error, unless it is the last one.
+  - The last attempt reports without a context if that is still unread, and no channel is stopped then. It also clears
+    what can't be read, so that the storm breaker does not turn the interrupt of the whole GPU off. Note `0x49520006`
+    gives the address of an unread register.
   - The function that resets the error register of a unit first adds the error that it shows to the report
     (`reset_hww`). So an error of a unit behind an unread word is an Xid 13, as long as its own register can be read.
     The forced sweep of a recovery resets every unit; there a readable `PGRAPH_EXCEPTION` decides which unit outside
     the GPCs has an error.
-  - The recovery of a channel clears nothing while a register is unread that can hide another error. It leaves that to
-    the interrupt and does not reset the graphics engine then. If that interrupt can't be armed, the worker of the
-    recoveries polls the GPU. A poll turns the interrupt on again if nothing is pending any more. If it can't, it runs
-    again, up to five times 100 ms apart, and then the log says that the errors are no longer read. The worker serves
-    the other GPUs in between. Maxwell and Pascal have no interrupt here, so there one poll follows a recovery. With
-    `live_pci_irq=0` no interrupt comes: the recovery then reports what it can read in its last attempt. The RM events
-    of a GV100 (`ga10x_events=1`) stay on without that interrupt.
-  - An unread register is not written back. In that last sweep it gets its start-up value with bit 30, if its unit is
+  - The recovery of a channel leaves what it can't read to the interrupt, and does not reset the graphics engine then.
+    Without a bound interrupt (Maxwell, Pascal, `live_pci_irq=0`) its last attempt clears everything.
+  - An unread register is not written back. In the last attempt it gets its start-up value with bit 30, if its unit is
     known to exist. The two ECC status words of a GP100's TPC (`TPC+0x6b8`, `TPC+0x4a0`) are the exception: only their
     own bits are known to clear them, so an unread one gets no write. If it can never be read and keeps the exception
     up, the storm breaker turns the PGRAPH interrupt off.
