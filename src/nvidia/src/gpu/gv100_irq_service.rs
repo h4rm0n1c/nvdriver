@@ -753,7 +753,8 @@ fn capture_and_clear(
         // counts as a Volta without known offsets, after the retries.
         read_word(io, PMC_BOOT_0)
             .or_else(|_| read_word(io, PMC_BOOT_42).map(|word| word & 0x1ff0_0000))
-            .map_err(|status| lost.note(PMC_BOOT_0, status, true))
+            // Not `PMC_BOOT_0`: its address, 0, means that no register is unread.
+            .map_err(|status| lost.note(PMC_BOOT_42, status, true))
             .unwrap_or(0)
     } else {
         0
@@ -3224,6 +3225,17 @@ mod tests {
                 sweep_pgraph_exceptions(gpu, true, false, &mut summary, || {}).unwrap();
                 assert_eq!(summary.fatal_xid_code(), xid, "{esr:x} {answer:x?}");
             }
+        }
+    }
+
+    /// Without the chip id the sweep names `PMC_BOOT_42`: the address of `PMC_BOOT_0` is 0.
+    #[test]
+    fn an_unread_chip_id_is_in_the_log() {
+        for answer in ANSWERS {
+            let unread = [(PMC_BOOT_0, u32::MAX), (PMC_BOOT_42, u32::MAX)];
+            let mut gpu = error_gpu(&[(GPC1 + 0x420, 1)], &unread, answer);
+            let (.., outcome) = serve(&mut gpu, false);
+            assert_eq!(outcome.pgraph_unread, PMC_BOOT_42, "{answer:x?}");
         }
     }
 
