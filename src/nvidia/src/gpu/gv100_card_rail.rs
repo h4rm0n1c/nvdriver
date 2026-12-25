@@ -113,8 +113,41 @@ impl CardRail {
     }
 }
 
-/// Governor ticks (5 Hz) that a lowered clock may take to be reached before it is reported as it is then.
+/// Governor ticks (5 Hz) in a row that one reason holds before it is reported with the clock that runs then. The
+/// highest clock of the card is reported when it is reached.
 const REPORT_WAIT: u8 = 25;
+
+/// Whether the rail can follow a clock that somebody asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RailControl {
+    Works,
+    /// The driver can't set a voltage: the PMU's voltage control is not loaded or has failed.
+    NotLoaded,
+    /// The PMU did not confirm the last voltage, or the one of the start.
+    NotConfirmed,
+}
+
+impl RailControl {
+    /// `loaded`: the PMU takes a voltage. `raised`: it confirmed one since the start. `failed`: not the last one.
+    pub const fn new(loaded: bool, raised: bool, failed: bool) -> Self {
+        if !loaded {
+            Self::NotLoaded
+        } else if !raised || failed {
+            Self::NotConfirmed
+        } else {
+            Self::Works
+        }
+    }
+}
+
+/// Why a clock that somebody asked for does not run. The numbers are those of `nv_rs_p0_gpc_lowered_log`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoweredReason {
+    /// It needs more than the highest voltage.
+    Limit = 0,
+    NotLoaded = 1,
+    NotConfirmed = 2,
+}
 
 /// Whether [`CardRail`] applies to one GPU now. Without a request the clocks up to the automatic one change
 /// nothing.
@@ -127,9 +160,10 @@ pub struct CardRequest {
     highest: u16,
     /// The lowest and the highest clock as somebody asked for them.
     asked_khz: (u32, u32),
-    /// The last `asked_khz` that [`Self::take_lowered`] returned.
-    reported_khz: (u32, u32),
-    /// Ticks since `asked_khz` changed, up to [`REPORT_WAIT`].
+    /// The reasons that were reported for `asked_khz`, one bit each.
+    reported: u8,
+    /// The reason of the last tick, and for how many ticks it holds, up to [`REPORT_WAIT`].
+    pending: Option<LoweredReason>,
     waited: u8,
 }
 
@@ -144,9 +178,10 @@ pub struct CardTick {
     pub raise: bool,
 }
 
-/// A clock that somebody asked for and that this card can't run.
+/// A clock that somebody asked for and that does not run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lowered {
+    pub reason: LoweredReason,
     pub asked_khz: (u32, u32),
     pub wanted: u16,
     pub highest: u16,
@@ -158,7 +193,8 @@ impl CardRequest {
         wanted: 0,
         highest: MAX_SAFE_GPC_NDIV,
         asked_khz: (0, 0),
-        reported_khz: (0, 0),
+        reported: 0,
+        pending: None,
         waited: 0,
     };
 
@@ -212,16 +248,13 @@ impl CardRequest {
             (min.or(max).unwrap_or(0), max.or(min).unwrap_or(0))
         };
         if self.asked_khz != asked_khz {
-            self.waited = 0;
+            (self.reported, self.pending) = (0, None);
         }
         self.asked_khz = asked_khz;
         self.highest = match &self.card {
             Some(card) if self.wanted != 0 => card.max_ndiv(max_uv),
             _ => MAX_SAFE_GPC_NDIV,
         };
-        if self.wanted <= self.highest {
-            self.reported_khz = (0, 0);
-        }
         if self.highest < MAX_SAFE_GPC_NDIV {
             lock.min_ndiv = lock.min_ndiv.min(self.highest);
             lock.max_ndiv = match lock.max_ndiv {
@@ -237,22 +270,71 @@ impl CardRequest {
         }
     }
 
-    /// The request that the card can't run, once for each. `running` is the clock that runs. The clock can rise
-    /// in steps, so this waits until it is the highest one, for [`REPORT_WAIT`] ticks at most.
-    pub fn take_lowered(&mut self, running: u16) -> Option<Lowered> {
-        if self.wanted <= self.highest || self.asked_khz == self.reported_khz {
+    /// The request that does not run, once for each reason. `running` is the clock that runs. `limited`: the power
+    /// limit or the thermal guard holds it down, so what the rail allows does not show.
+    pub fn take_lowered(
+        &mut self,
+        running: u16,
+        rail: RailControl,
+        limited: bool,
+    ) -> Option<Lowered> {
+        let reason = self.lowered_reason(running, rail, limited);
+        if self.pending != reason {
+            (self.pending, self.waited) = (reason, 0);
+        }
+        let reason = reason?;
+        if self.reported & (1 << reason as u8) != 0 {
             return None;
         }
-        if running != self.highest && self.waited < REPORT_WAIT {
+        // The clock can rise in steps, and the PMU can answer the next command.
+        if (reason != LoweredReason::Limit || running != self.highest) && self.waited < REPORT_WAIT
+        {
             self.waited += 1;
             return None;
         }
-        self.reported_khz = self.asked_khz;
+        self.reported |= 1 << reason as u8;
         Some(Lowered {
+            reason,
             asked_khz: self.asked_khz,
             wanted: self.wanted,
             highest: self.highest,
         })
+    }
+
+    fn lowered_reason(
+        &self,
+        running: u16,
+        rail: RailControl,
+        limited: bool,
+    ) -> Option<LoweredReason> {
+        if running >= self.wanted {
+            return None;
+        }
+        let rail = match rail {
+            RailControl::NotLoaded => LoweredReason::NotLoaded,
+            RailControl::NotConfirmed => LoweredReason::NotConfirmed,
+            RailControl::Works => {
+                return (self.wanted > self.highest).then_some(LoweredReason::Limit)
+            }
+        };
+        if running >= self.highest {
+            Some(LoweredReason::Limit)
+        } else {
+            (!limited).then_some(rail)
+        }
+    }
+
+    /// The line of the boot-voltage cap has named this request: the rail is no reason for a second line.
+    pub fn boot_cap_was_reported(&mut self) {
+        self.reported |=
+            1 << LoweredReason::NotLoaded as u8 | 1 << LoweredReason::NotConfirmed as u8;
+    }
+
+    /// Whether `ndiv` needs more than the boot rail, for a start whose raise was not measured. `boot_ndiv` is what
+    /// every card runs at the boot rail, `live_uv` the rail as it is known now. The card can need more already for a
+    /// lower clock that somebody asked for.
+    pub fn needs_start_raise(&self, ndiv: u16, boot_ndiv: u16, live_uv: Option<u32>) -> bool {
+        ndiv > boot_ndiv || self.volt_uv(ndiv) > live_uv.unwrap_or(0)
     }
 
     /// What the request gives without the limit of the card, if `target` is the clock that replaces it, else

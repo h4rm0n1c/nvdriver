@@ -162,7 +162,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         # measured raise lifts the cap of the boot rail, and the ceiling of the power limit follows it.
         self.assertIn("if is_1hz_tick && !volt_raised && p0_state.pmu_volt_loaded { let ndiv = ", source)
         self.assertIn(
-            "if ndiv > boot_volt_cap && retry_startup_volt( regs, parts_ptr, (u64::from(vbios_vmin) << 32) | "
+            "let live_uv = tick_aux.live_volt_uv; if with_card_rail(parts_ptr, |card| { "
+            "card.needs_start_raise(ndiv, boot_volt_cap, live_uv) }) && retry_startup_volt( regs, parts_ptr, (u64::from(vbios_vmin) << 32) | "
             "u64::from(vbios_vmax), (u64::from(override_uv) << 32) | u64::from(ndiv), &mut p0_state, "
             "&mut tick_aux.live_volt_uv, ) { volt_raised = true; "
             "tick_aux .power_cap_gov .follow_late_raise(boot_volt_cap); } }",
@@ -185,7 +186,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         # A floor that was set while idle also holds for the thermal restoration in the tick of the wake.
         restore = (
             "eff_max = eff_max.min( tick_aux.power_cap_gov.ceiling(effective_pl_mw), ); "
-            "st.max_gpc_ndiv = eff_max; let _ = nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0("
+            "// The rail goes up before the clock: the power cap or the next // retune raises both. "
+            "p0_state.boost_dirty |= nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0_on_rail( regs, st, eff_max,"
         )
         self.assertIn(restore, source)
         self.assertIn(

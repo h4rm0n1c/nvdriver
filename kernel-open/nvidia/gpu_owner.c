@@ -777,20 +777,27 @@ void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_n
             req_ndiv, req_khz / 1000, (req_khz % 1000) / 100,
             applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100);
 }
-void nv_rs_p0_gpc_volt_limit_log(u32 gpu_id, u32 asked_min_khz, u32 asked_max_khz, u32 used_khz,
-                                 u32 needed_khz, u32 limit_uv, u32 highest_khz)
+/* `reason` is `LoweredReason` of gv100_card_rail.rs. */
+void nv_rs_p0_gpc_lowered_log(u32 gpu_id, u32 reason, u32 asked_min_khz, u32 asked_max_khz, u32 used_khz,
+                              u32 needed_khz, u32 limit_uv, u32 highest_khz)
 {
-    char from[24] = "";
+    char from[24] = "", why[160];
     /* A range, as "750.0-1530.0". */
     if (asked_min_khz != asked_max_khz)
         snprintf(from, sizeof(from), "%u.%u-", asked_min_khz / 1000, (asked_min_khz % 1000) / 100);
-    pr_info("nvidia_rs: GV100 GPC clock lowered gpu=0x%08x: %s%u.%u MHz asked for, %u.%u MHz used; this card needs more than the limit of %u.%02u mV for %u.%u MHz, the highest clock within the limit is %u.%u MHz\n",
+    if (reason == 0)
+        snprintf(why, sizeof(why), "this card needs more than the limit of %u.%02u mV for %u.%u MHz, the highest clock within the limit is %u.%u MHz",
+                 limit_uv / 1000, (limit_uv % 1000) / 10,
+                 needed_khz / 1000, (needed_khz % 1000) / 100,
+                 highest_khz / 1000, (highest_khz % 1000) / 100);
+    else
+        snprintf(why, sizeof(why), "%s", reason == 1 ?
+                 "the driver can't raise the voltage, because the voltage control of the PMU is not loaded or has failed" :
+                 "the PMU has not confirmed a higher voltage");
+    pr_info("nvidia_rs: GV100 GPC clock lowered gpu=0x%08x: %s%u.%u MHz asked for, %u.%u MHz used; %s\n",
             gpu_id, from,
             asked_max_khz / 1000, (asked_max_khz % 1000) / 100,
-            used_khz / 1000, (used_khz % 1000) / 100,
-            limit_uv / 1000, (limit_uv % 1000) / 10,
-            needed_khz / 1000, (needed_khz % 1000) / 100,
-            highest_khz / 1000, (highest_khz % 1000) / 100);
+            used_khz / 1000, (used_khz % 1000) / 100, why);
 }
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
                           u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after)

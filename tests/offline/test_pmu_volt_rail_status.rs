@@ -2553,6 +2553,10 @@ const S: u64 = 1_000_000_000;
 
 /// The start with this boot rail, which 1290 MHz needs raised to 750 mV, as `run_runtime_engines` makes it.
 fn start_up(io: &mut PmuIo<'_, '_>) -> (RuntimeP0State, bool, Option<u32>) {
+    start_up_to(io, 750_000)
+}
+
+fn start_up_to(io: &mut PmuIo<'_, '_>, volt_uv: u32) -> (RuntimeP0State, bool, Option<u32>) {
     let mut st = RuntimeP0State {
         baseline: Some(SavedP0State {
             vid_pwm0: io.registers.pwm0.get(),
@@ -2574,7 +2578,7 @@ fn start_up(io: &mut PmuIo<'_, '_>) -> (RuntimeP0State, bool, Option<u32>) {
         restore: None,
         clamp_notice: P0GpcClampNotice::new(),
     };
-    let (raised, live) = runtime_startup_pmu_volt_and_pmgr(io, 750_000, true, &mut st, &mut Ok(()));
+    let (raised, live) = runtime_startup_pmu_volt_and_pmgr(io, volt_uv, true, &mut st, &mut Ok(()));
     assert!(st.pmu_volt_loaded);
     (st, raised, live)
 }
@@ -2635,6 +2639,35 @@ fn a_rail_that_the_start_did_not_raise_is_raised_later() {
             assert_eq!((io.live_uv, live), (750_000, Some(750_000)), "{silent}");
             // The unload goes back to the boot voltage.
             assert_eq!(st.pending_pmu_volt.unwrap().target_uv, 693_750, "{silent}");
+        });
+    }
+}
+
+/// The start with 1290 MHz as a request, on a card that needs 893.75 mV for it, with a boot rail that is enough for
+/// this clock on other cards. One SET of the start gets no answer, or the PMU refuses it.
+#[test]
+fn a_clock_of_the_boot_rail_gets_the_rail_of_the_card_after_a_lost_command() {
+    for silent in [true, false] {
+        runtime_case(718_750, |io| {
+            *io.state.card_volt_uv.borrow_mut() = 893_750;
+            io.max_limit_uv = 1_050_000;
+            if silent {
+                io.set_fault = Some((768_750, SetFault::Silent));
+            } else {
+                io.fw_on_func = Some((pmu_volt::FUNC_VOLT_SET_VOLTAGE, 1));
+                io.set_lands = Some((718_750, 160));
+            }
+            let (mut st, raised, mut live) = start_up_to(io, 893_750);
+            assert_eq!((raised, st.start_volt_tries), (false, START_VOLT_TRIES), "{silent}");
+            if silent {
+                assert_eq!(retry_at(io, 0, &mut st, &mut live), (false, 0));
+                io.set_fault = None;
+                io.enqueue_reply(io.posts.last().unwrap().seq);
+            }
+            (io.fw_on_func, io.set_lands) = (None, None);
+            assert!(retry_at(io, 100 * S, &mut st, &mut live).0, "{silent}");
+            assert_eq!((io.live_uv, live), (893_750, Some(893_750)), "{silent}");
+            assert_eq!(st.pending_pmu_volt.unwrap().target_uv, 718_750, "{silent}");
         });
     }
 }

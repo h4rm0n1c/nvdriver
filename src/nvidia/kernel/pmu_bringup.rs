@@ -78,7 +78,7 @@ use nv_rs_core::{
 };
 // #136 power path: only built outside the EDU guest, like the code that uses it.
 #[cfg(not(nv_rs_edu_guest))]
-use nv_rs_core::gpu::{fan_cooler, gv100_pmu_tables::{self, card_rail::{CardRequest, CardTick}}, rom, rom_bit, RuntimeVariant};
+use nv_rs_core::gpu::{fan_cooler, gv100_pmu_tables::{self, card_rail::{CardRequest, CardTick, RailControl}}, rom, rom_bit, RuntimeVariant};
 
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -160,8 +160,9 @@ unsafe extern "C" {
         applied_ndiv: u32,
         applied_khz: u32,
     );
-    fn nv_rs_p0_gpc_volt_limit_log(
+    fn nv_rs_p0_gpc_lowered_log(
         gpu_id: u32,
+        reason: u32,
         asked_min_khz: u32,
         asked_max_khz: u32,
         used_khz: u32,
@@ -3118,6 +3119,7 @@ fn run_runtime_engines(
                                     &mut p0_boost_khz,
                                 );
                                 if gpc_step.report_clamp {
+                                    field!(io, card_rail).boot_cap_was_reported();
                                     log_p0_gpc_clamp(
                                         io.registers.pci_token(),
                                         field!(io, card_rail).asked_for(req_gpc),
@@ -3213,8 +3215,10 @@ fn run_runtime_engines(
                                                 vbios_vmax,
                                                 boot_volt_cap,
                                             );
-                                            if ndiv > boot_volt_cap
-                                                && retry_startup_volt(
+                                            let live_uv = tick_aux.live_volt_uv;
+                                            if with_card_rail(parts_ptr, |card| {
+                                                card.needs_start_raise(ndiv, boot_volt_cap, live_uv)
+                                            }) && retry_startup_volt(
                                                     regs,
                                                     parts_ptr,
                                                     (u64::from(vbios_vmin) << 32)
@@ -3477,6 +3481,9 @@ fn run_runtime_engines(
                                         // A skipped write names the live clock, which a hot
                                         // thermal tick may have lowered below the cap.
                                         if gpc_step.report_clamp {
+                                            if !(volt_raised && p0_state.pmu_volt_loaded) {
+                                                with_card_rail(parts_ptr, CardRequest::boot_cap_was_reported);
+                                            }
                                             log_p0_gpc_clamp(
                                                 regs.pci_token(),
                                                 with_card_rail(parts_ptr, |card| card.asked_for(immediate_req_gpc)),
@@ -4609,6 +4616,13 @@ fn run_runtime_engines(
                                     } else {
                                         tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw)
                                     };
+                                    // An idle clock is not a limited one.
+                                    let reasons = if clock_active {
+                                        tick_aux.power_cap_gov
+                                            .clock_reasons(new_gpc, power_cap, thermal_cap)
+                                    } else {
+                                        0
+                                    };
                                     #[cfg(not(nv_rs_edu_guest))]
                                     {
                                         let is_p8_low_power = tick_aux.idle_gov.mode()
@@ -4617,13 +4631,6 @@ fn run_runtime_engines(
                                                 st.cur_gpc_ndiv
                                                     <= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV
                                             });
-                                        // An idle clock is not a limited one.
-                                        let reasons = if clock_active {
-                                            tick_aux.power_cap_gov
-                                                .clock_reasons(new_gpc, power_cap, thermal_cap)
-                                        } else {
-                                            0
-                                        };
                                         crate::rmapi_node::set_live_clock_state(
                                             this_gpu_id,
                                             is_p8_low_power,
@@ -4922,7 +4929,8 @@ fn run_runtime_engines(
                                     // After every limit and step of this tick.
                                     if clock_active && !p0_state.boost_dirty && let Some(st) = &p0_state.restore {
                                         let vmax = vbios_vf_volt_bounds(vbios_vf).1;
-                                        log_card_lowered(regs.pci_token(), parts_ptr, st.cur_gpc_ndiv, vmax);
+                                        let control = (p0_state.pmu_volt_loaded, volt_raised);
+                                        log_card_lowered(regs.pci_token(), parts_ptr, st.cur_gpc_ndiv, control, reasons != 0, vmax);
                                     }
                                     // SAFETY: `regs` retains the live PCI handle. Parked ticks
                                     // use trylock so an RM ioctl waiting for this worker can proceed.
@@ -5574,18 +5582,31 @@ fn card_rail_tick(
     tick
 }
 
-/// Logs a clock that was asked for and is above what this card can run, with `used`, the clock that runs.
+/// Logs a clock that was asked for and does not run, with `used`, the clock that runs, and the reason. `control` is
+/// `pmu_volt_loaded` and `volt_raised`; `limited` as in `CardRequest::take_lowered`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn log_card_lowered(pci: *mut c_void, parts_ptr: *mut Parts<'_>, used: u16, limit_uv: u32) {
+fn log_card_lowered(
+    pci: *mut c_void,
+    parts_ptr: *mut Parts<'_>,
+    used: u16,
+    control: (bool, bool),
+    limited: bool,
+    limit_uv: u32,
+) {
     use nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz;
-    if let Some(lowered) = with_card_rail(parts_ptr, |card| card.take_lowered(used)) {
+    // SAFETY: as in `with_card_rail`; `volt_pacing` is another field of the same live `Persist`.
+    let failed = unsafe { (*(*parts_ptr).persist.as_ptr()).volt_pacing.has_failed() };
+    let rail = RailControl::new(control.0, control.1, failed);
+    if let Some(lowered) = with_card_rail(parts_ptr, |card| card.take_lowered(used, rail, limited)) {
         let (asked_min, asked_max) = lowered.asked_khz;
         let [used, needed, highest] = [used, lowered.wanted, lowered.highest].map(ndiv_to_khz);
         // SAFETY: `pci` is the live handle of this runtime.
         let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
         // SAFETY: the logger consumes only scalar values.
-        unsafe { nv_rs_p0_gpc_volt_limit_log(gpu_id, asked_min, asked_max, used, needed, limit_uv, highest) };
+        unsafe {
+            nv_rs_p0_gpc_lowered_log(gpu_id, lowered.reason as u32, asked_min, asked_max, used, needed, limit_uv, highest)
+        };
     }
 }
 

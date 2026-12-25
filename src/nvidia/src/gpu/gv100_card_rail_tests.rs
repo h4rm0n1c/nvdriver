@@ -289,8 +289,14 @@ fn ask(request: &mut CardRequest, parameter: u32, range: LockedGpcRange, max_uv:
     request.update(parameter, base(parameter), range, max_uv, (0, None))
 }
 
+/// The line for a request, in a tick in which the rail can follow and nothing else holds the clock down.
+fn line(request: &mut CardRequest, running: u16) -> Option<Lowered> {
+    request.take_lowered(running, RailControl::Works, false)
+}
+
 fn lowered(asked_khz: (u32, u32), wanted: u16, highest: u16) -> Option<Lowered> {
     Some(Lowered {
+        reason: LoweredReason::Limit,
         asked_khz,
         wanted,
         highest,
@@ -348,7 +354,9 @@ fn without_a_request_no_clock_and_no_voltage_changes() {
                         raise: false,
                     };
                     assert_eq!(tick, same);
-                    assert_eq!(request.take_lowered(ndiv), None);
+                    for rail in [RailControl::Works, RailControl::NotLoaded] {
+                        assert_eq!(request.take_lowered(ndiv, rail, false), None);
+                    }
                     assert_eq!(request.volt_uv(ndiv), 0);
                     for uv in [0, 750_000, 900_000] {
                         let start = request.startup(
@@ -376,7 +384,7 @@ fn without_a_request_no_clock_and_no_voltage_changes() {
         let range = lgc(1425, 1530);
         let tick = ask(&mut unknown, 204, range, 950_000);
         assert_eq!((tick.lock, tick.ndiv), (range.to_ndiv_lock(), 204));
-        assert_eq!(unknown.take_lowered(204), None);
+        assert_eq!(line(&mut unknown, 204), None);
         let start = unknown.startup(204, 204, (204, 900_000), (650_000, 950_000));
         assert_eq!((start, unknown.volt_uv(204)), ((204, 900_000), 0));
     }
@@ -389,27 +397,36 @@ fn a_request_gets_the_rail_of_the_card_or_a_clock_that_it_can_run() {
         let today = (parameter, today_uv);
         let limits_uv = (MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV);
         let start = request.startup(parameter.into(), parameter, today, limits_uv);
-        (start, request.take_lowered(start.0))
+        (start, line(&mut request, start.0))
     };
     // Never below the line that every card has (`target_volt_uv_for_ndiv`), which wins for the fast die.
-    let line = target_volt_uv_for_ndiv;
+    let fixed_line = target_volt_uv_for_ndiv;
     let lowered_190 = lowered((1_425_000, 1_425_000), 190, 181);
     assert_eq!(start(1700, 172, 0), ((172, 912_500 + 43_750), None));
-    assert_eq!(start(1700, 190, line(190)), ((181, 1_043_750), lowered_190));
-    assert_eq!(start(1949, 190, line(190)), ((190, 868_750 + 43_750), None));
+    assert_eq!(
+        start(1700, 190, fixed_line(190)),
+        ((181, 1_043_750), lowered_190)
+    );
+    assert_eq!(
+        start(1949, 190, fixed_line(190)),
+        ((190, 868_750 + 43_750), None)
+    );
     assert_eq!(
         start(2200, 172, 0),
-        ((172, line(172).max(725_000 + 43_750)), None)
+        ((172, fixed_line(172).max(725_000 + 43_750)), None)
     );
-    assert!(line(160) > 693_750 + 43_750);
-    assert_eq!(start(2200, 160, 0), ((160, line(160)), None));
-    assert_eq!(start(2200, 204, line(204)), ((204, 900_000 + 43_750), None));
+    assert!(fixed_line(160) > 693_750 + 43_750);
+    assert_eq!(start(2200, 160, 0), ((160, fixed_line(160)), None));
+    assert_eq!(
+        start(2200, 204, fixed_line(204)),
+        ((204, 900_000 + 43_750), None)
+    );
     // The line lowers the clock too: 900 mV at NDIV 204.
-    assert_eq!(card(2200).max_ndiv(line(204) + 43_750), 204);
+    assert_eq!(card(2200).max_ndiv(fixed_line(204) + 43_750), 204);
     let mut fast = CardRail::BLANK;
     fast.reach = [u8::MAX; POINTS];
-    assert_eq!(fast.max_ndiv(line(204)), 204);
-    assert_eq!(fast.max_ndiv(line(204) - 1), 203);
+    assert_eq!(fast.max_ndiv(fixed_line(204)), 204);
+    assert_eq!(fast.max_ndiv(fixed_line(204) - 1), 203);
 }
 
 /// What the PMU does with a voltage command.
@@ -1083,7 +1100,7 @@ fn the_clock_that_is_read_back_is_the_one_that_runs() {
             assert_eq!(request.asked_for(tick.ndiv), report.wanted);
         }
         assert_eq!(request.asked_for(100), 100);
-        let taken = request.take_lowered(saved.cur_gpc_ndiv);
+        let taken = line(&mut request, saved.cur_gpc_ndiv);
         assert_eq!(taken, report, "{parameter} {range:?}");
     }
 }
@@ -1098,8 +1115,8 @@ fn a_range_whose_automatic_clock_is_too_high_is_reported() {
     let tick = ask(&mut request, AUTO, lgc(750, 1530), max_uv);
     assert_eq!(tick.ndiv, highest);
     let report = lowered((750_000, 1_530_000), 172, highest);
-    assert_eq!(request.take_lowered(highest), report);
-    assert_eq!(request.take_lowered(highest), None);
+    assert_eq!(line(&mut request, highest), report);
+    assert_eq!(line(&mut request, highest), None);
 }
 
 /// The power limit raises a clock in steps of 200 ms. The line names the clock at the end of that, or the one that
@@ -1110,16 +1127,128 @@ fn a_lowered_clock_is_reported_when_it_is_reached() {
     let report = lowered((1_530_000, 1_530_000), 204, 181);
     ask(&mut request, 204, UNLOCKED, MAX_SAFE_VOLT_UV);
     for running in [172, 178] {
-        assert_eq!(request.take_lowered(running), None);
+        assert_eq!(line(&mut request, running), None);
     }
-    assert_eq!(request.take_lowered(181), report);
+    assert_eq!(line(&mut request, 181), report);
     let other = lowered((1_425_000, 1_425_000), 190, 181);
     let ticks = |request: &mut CardRequest| {
         (0..100).find(|_| {
             ask(request, 190, UNLOCKED, MAX_SAFE_VOLT_UV);
-            request.take_lowered(160) == other
+            line(request, 160) == other
         })
     };
     assert_eq!(ticks(&mut request), Some(25));
     assert_eq!(ticks(&mut request), None);
+}
+
+const EACH_TICK_FOR_20_S: usize = 100;
+
+/// The ticks after which a line comes, and the line, while everything stays as it is.
+fn lines(
+    request: &mut CardRequest,
+    running: u16,
+    rail: RailControl,
+    limited: bool,
+) -> Vec<(usize, LoweredReason)> {
+    (0..EACH_TICK_FOR_20_S)
+        .filter_map(|tick| {
+            let line = request.take_lowered(running, rail, limited)?;
+            Some((tick, line.reason))
+        })
+        .collect()
+}
+
+/// `-lgc` after a default start, where the voltage control of the PMU is not loaded: 1290 MHz runs at the boot rail.
+/// The slowest die can run 1357.5 MHz at most.
+#[test]
+fn the_line_names_the_rail_when_the_rail_is_the_reason() {
+    use LoweredReason::{Limit, NotConfirmed, NotLoaded};
+    for (mhz, wanted) in [(1350, 180), (1425, 190), (1530, 204)] {
+        for (rail, reason) in [
+            (RailControl::NotLoaded, NotLoaded),
+            (RailControl::NotConfirmed, NotConfirmed),
+        ] {
+            let mut request = self::request(1700);
+            ask(&mut request, AUTO, lgc(mhz, mhz), MAX_SAFE_VOLT_UV);
+            assert_eq!(request.wanted, wanted);
+            // The power limit or the thermal guard holds the clock: not the rail, and not the voltage limit.
+            assert_eq!(lines(&mut request, 150, rail, true), []);
+            assert_eq!(lines(&mut request, 172, rail, false), [(25, reason)]);
+            // The rail follows at last. Only then does the voltage limit count.
+            let runs = wanted.min(181);
+            let more: &[_] = if wanted > 181 { &[(0, Limit)] } else { &[] };
+            assert_eq!(lines(&mut request, runs, RailControl::Works, false), more);
+            assert_eq!(lines(&mut request, 172, rail, false), []);
+            // A new request gets its own line.
+            ask(&mut request, AUTO, UNLOCKED, MAX_SAFE_VOLT_UV);
+            assert_eq!(lines(&mut request, 172, rail, false), []);
+            ask(&mut request, AUTO, lgc(mhz, mhz), MAX_SAFE_VOLT_UV);
+            assert_eq!(lines(&mut request, 172, rail, false), [(25, reason)]);
+            // The line of the boot-voltage cap has said it already.
+            ask(&mut request, wanted.into(), UNLOCKED, MAX_SAFE_VOLT_UV);
+            request.asked_khz = (0, 0);
+            ask(&mut request, wanted.into(), UNLOCKED, MAX_SAFE_VOLT_UV);
+            request.boot_cap_was_reported();
+            assert_eq!(lines(&mut request, 172, rail, false), []);
+        }
+    }
+    // The highest clock of the card runs: a command that got no answer since then is no reason.
+    let mut request = self::request(1700);
+    ask(&mut request, 204, UNLOCKED, MAX_SAFE_VOLT_UV);
+    let line = lines(&mut request, 181, RailControl::NotConfirmed, false);
+    assert_eq!(line, [(0, Limit)]);
+    // One command without an answer in between is no reason either. A card whose curve is not known has a line too.
+    let mut request = CardRequest::NONE;
+    ask(&mut request, 190, UNLOCKED, MAX_SAFE_VOLT_UV);
+    for tick in 0..EACH_TICK_FOR_20_S {
+        let rail = RailControl::new(true, true, tick % 20 < 10);
+        assert_eq!(request.take_lowered(172, rail, false), None);
+    }
+    let rail = RailControl::NotLoaded;
+    assert_eq!(lines(&mut request, 172, rail, false), [(25, NotLoaded)]);
+    // A clock that runs as asked for has none.
+    ask(&mut request, 172, UNLOCKED, MAX_SAFE_VOLT_UV);
+    assert_eq!(lines(&mut request, 172, rail, false), []);
+}
+
+#[test]
+fn the_state_of_the_voltage_control() {
+    use RailControl::{NotConfirmed, NotLoaded, Works};
+    for (loaded, raised, failed, control) in [
+        (true, true, false, Works),
+        (true, true, true, NotConfirmed),
+        (true, false, false, NotConfirmed),
+        (false, true, false, NotLoaded),
+        (false, false, true, NotLoaded),
+    ] {
+        assert_eq!(RailControl::new(loaded, raised, failed), control);
+    }
+}
+
+/// The start sent a voltage and did not measure the raise. The next tries are for a clock that needs more than the
+/// boot rail on every card, and for one that needs more on this card. The automatic clock is not one of them.
+#[test]
+fn a_start_raise_is_tried_again_for_each_clock_that_needs_it() {
+    let boot = Some(718_750);
+    for (parameter, ndiv, live_uv, needed) in [
+        (190, 190, boot, true),
+        (172, 172, boot, true),
+        (172, 172, None, true),
+        (160, 160, boot, true),
+        (172, 172, Some(RAIL_1949_NDIV_172 - 1), true),
+        (172, 172, Some(RAIL_1949_NDIV_172), false),
+        (AUTO, 172, boot, false),
+        (AUTO, 172, None, false),
+        (0, 0, None, false),
+    ] {
+        let mut request = self::request(1949);
+        ask(&mut request, parameter, UNLOCKED, MAX_SAFE_VOLT_UV);
+        let tries = |request: &CardRequest| request.needs_start_raise(ndiv, 172, live_uv);
+        assert_eq!(tries(&request), needed, "{parameter} {live_uv:?}");
+        // As before for a card whose curve is not known.
+        request.forget_card();
+        assert_eq!(tries(&request), ndiv > 172, "{parameter} {live_uv:?}");
+    }
+    // The boot rail of some cards is too low for the automatic clock.
+    assert!(self::request(1949).needs_start_raise(172, 124, Some(668_750)));
 }

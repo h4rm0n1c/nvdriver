@@ -17127,6 +17127,25 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
     assert_eq!(gpu_vbios_power_limits(gpu_id), None);
 }
 
+/// A GPU that takes the slot of one that was removed has no clock range. 0 to 0 kHz would hold it at its lowest clock.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_removed_gpu_leaves_no_clock_range_in_its_slot() {
+    use nv_rs_core::gpu::gv100_p0_boost::LockedGpcRange;
+    let _lock = lock_test_engine_pool();
+    let (removed, next) = (0xec00_1db4, 0xec00_1db5);
+    let range = LockedGpcRange { min_khz: Some(1_425_000), max_khz: Some(1_530_000) };
+    assert!(set_gpu_locked_gpc_clocks(removed, range));
+    assert_eq!(gpu_locked_gpc_clocks(removed), (range, 1));
+    let slot = power_limit_slot(removed, false).unwrap();
+    reset_gpu_power_limit_slot(removed);
+    // The first free slot is the one that was released, so the new GPU gets it.
+    signal_gpu_activity(next);
+    assert!(core::ptr::eq(power_limit_slot(next, false).unwrap(), slot));
+    assert_eq!(gpu_locked_gpc_clocks(next), (LockedGpcRange::UNLOCKED, 0));
+    reset_gpu_power_limit_slot(next);
+}
+
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn read_vbios_facts_reads_runtime_perf_spec_without_bios_version() {
