@@ -2063,6 +2063,21 @@ a new entry starts at SD-26.
 - **Status:** open. Card runs on two Quadro GV100 and a Tesla V100 PCIe on 2026-12-24: from 3 s after the start of a
   load no reading was more than 0.4 W above a limit. No load came near the limit of input 0 or the Tesla's input limits.
 
+### SD-155: a power limit is refused on a GPU without a power governor
+- **Stock:** `0x2080e61e` (`nvidia-smi -pl`) stores the limit and applies it (`_nv058597rm`, `_nv051704rm`). A limit
+  outside the board's range gets 0x1f.
+- **nvdriver:** without GSP-RM only the runtime engine of GV100 holds the GPU to the limit. On Maxwell, Pascal and Xavier,
+  and on GV100 while no engine runs (`runtime_engines=0`), every limit and the reset (`0xffffffff`) get `NOT_SUPPORTED`
+  (0x56), also outside the range. A refused request does not change the limit that the queries report.
+- **Why:** an OK told the user of a limit that nothing enforced.
+- **Stock's likely reason:** not applicable: stock has power control on these GPUs.
+- **Suspect it when:** `nvidia-smi -pl` says "Changing power management limit is not supported for GPU" on a board where
+  stock takes the limit.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::has_power_governor`, comment `stock divergence SD-155`).
+- **Status:** open. Add a chip to `has_power_governor` when it gets a governor.
+
+## FIFO and PBDMA
+
 ### SD-176: the rail of an explicit GV100 clock comes from the VBIOS curve plus a fixed margin
 
 - **Stock:** the PMU evaluates the V/F curve of the VBIOS (VFE equations, PERF table `0x20`) for the present voltage,
@@ -2088,21 +2103,6 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/gv100_card_rail.rs`, `src/nvidia/kernel/pmu_bringup.rs` (`card_rail_request`), comments
   `stock divergence SD-176`.
 - **Status:** open. Not run on a card yet.
-
-### SD-155: a power limit is refused on a GPU without a power governor
-- **Stock:** `0x2080e61e` (`nvidia-smi -pl`) stores the limit and applies it (`_nv058597rm`, `_nv051704rm`). A limit
-  outside the board's range gets 0x1f.
-- **nvdriver:** without GSP-RM only the runtime engine of GV100 holds the GPU to the limit. On Maxwell, Pascal and Xavier,
-  and on GV100 while no engine runs (`runtime_engines=0`), every limit and the reset (`0xffffffff`) get `NOT_SUPPORTED`
-  (0x56), also outside the range. A refused request does not change the limit that the queries report.
-- **Why:** an OK told the user of a limit that nothing enforced.
-- **Stock's likely reason:** not applicable: stock has power control on these GPUs.
-- **Suspect it when:** `nvidia-smi -pl` says "Changing power management limit is not supported for GPU" on a board where
-  stock takes the limit.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::has_power_governor`, comment `stock divergence SD-155`).
-- **Status:** open. Add a chip to `has_power_governor` when it gets a governor.
-
-## FIFO and PBDMA
 
 ### SD-80: a PBDMA count readback that is a PRI error addresses no PBDMA
 
