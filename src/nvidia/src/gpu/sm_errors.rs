@@ -133,8 +133,8 @@ impl Slot {
     }
 }
 
-/// The SM errors of one GPU whose context is not stopped yet. The interrupt thread adds, the
-/// recovery takes. Neither side waits: without a free slot the oldest error is dropped.
+/// The SM errors of one GPU whose context is not stopped yet. The interrupt thread adds, and so does
+/// a recovery that clears the engine. The recovery takes. Neither side waits: without a free slot the oldest error is dropped.
 pub struct SmErrors {
     slots: [Slot; SLOTS],
     /// Goes up with each capture and each start of a channel, and never back.
@@ -191,34 +191,56 @@ impl SmErrors {
     /// `clear`.
     #[must_use]
     pub fn add(&self, instance: u64, error: &SmError) -> Option<u32> {
+        self.add_with(instance, error, &|| {})
+    }
+
+    /// [`Self::add`]. A test does the work of the other side in `between`, which runs after each
+    /// choice of a used slot and before its claim.
+    fn add_with(&self, instance: u64, error: &SmError, between: &dyn Fn()) -> Option<u32> {
         let owner = (instance >> 12) as u32;
         let claim = |slot: &&Slot, from: u32| {
             slot.owner
                 .compare_exchange(from, BUSY, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
         };
-        // Relaxed: only this GPU's interrupt service adds, so its own earlier error is in view.
         // Without a `start` between the stamps, both errors are of the same channel.
-        let same = |slot: &&Slot| {
-            slot.owner.load(Ordering::Relaxed) == owner
-                && slot.sm.load(Ordering::Relaxed) == error.sm
+        let same = |slot: &Slot| {
+            slot.sm.load(Ordering::Relaxed) == error.sm
                 && slot.stamp.load(Ordering::Relaxed) / START == error.stamp / START
+        };
+        // A recovery can free a slot between the choice and the claim, and it can add errors
+        // too (it clears the engine). So the slot can have a new error of the same owner: only
+        // what it holds after the claim counts, and a wrong one goes back as it is.
+        let claim_if = |slot: &Slot, owner: u32, right: &dyn Fn(&Slot) -> bool| {
+            between();
+            if !claim(&slot, owner) {
+                return false;
+            }
+            if !right(slot) {
+                slot.owner.store(owner, Ordering::Release);
+                return false;
+            }
+            true
         };
         let slots = || self.slots.iter();
         let mut kept = *error;
         let mut lost = None;
-        let slot = if let Some(slot) = slots().find(|slot| same(slot) && claim(slot, owner)) {
+        let mut used = slots().filter(|slot| slot.owner.load(Ordering::Acquire) == owner);
+        let slot = if let Some(slot) = used.find(|slot| same(slot) && claim_if(slot, owner, &same))
+        {
             kept = slot.error();
             merge(&mut kept, error);
             slot
         } else {
             // In a full table the oldest error makes room: a channel that is gone can leave one.
             let mut oldest = || {
-                let used = slots().map(|slot| (slot, slot.owner.load(Ordering::Relaxed)));
-                let (slot, owner) = used
+                let stamp = |slot: &Slot| slot.stamp.load(Ordering::Relaxed);
+                let (age, slot, owner) = slots()
+                    .map(|slot| (slot, slot.owner.load(Ordering::Acquire)))
                     .filter(|&(_, owner)| owner != 0 && owner != BUSY)
-                    .min_by_key(|(slot, _)| slot.stamp.load(Ordering::Relaxed))?;
-                claim(&slot, owner).then(|| {
+                    .map(|(slot, owner)| (stamp(slot), slot, owner))
+                    .min_by_key(|&(age, ..)| age)?;
+                claim_if(slot, owner, &|slot| stamp(slot) == age).then(|| {
                     lost = self.dropped(slot.sm.load(Ordering::Relaxed));
                     slot
                 })
@@ -297,6 +319,7 @@ mod tests {
     use crate::gpu::gv100_irq_service::clear_pgraph_exceptions;
     use nv_rs_abi::NvStatus;
     use std::{
+        cell::Cell,
         collections::{BTreeMap, BTreeSet},
         vec::Vec,
     };
@@ -486,6 +509,88 @@ mod tests {
         gpu.1.clear();
         assert_eq!(gpu.errors(A), []);
         assert_eq!(overflow(&gpu), [3]);
+    }
+
+    /// What a recovery and a second capture can do between the choice of a slot and its claim.
+    #[test]
+    fn a_slot_that_changes_before_its_claim_is_not_used() {
+        fn once<'a>(work: &'a dyn Fn()) -> impl Fn() + 'a {
+            let done = Cell::new(false);
+            move || {
+                if !done.replace(true) {
+                    work();
+                }
+            }
+        }
+        let left = |errors: &SmErrors, instance| {
+            let mut left = Vec::new();
+            let lost = errors.take(instance, 0, &mut |error| {
+                left.push((error.sm, error.words[1]));
+                true
+            });
+            assert_eq!(lost, None);
+            left
+        };
+
+        // The slot of SM 6 gets an error of SM 7: the error of SM 6 does not go into it.
+        let errors = SmErrors::new();
+        assert_eq!(errors.add(A, &error(errors.stamp(), 6, 1)), None);
+        let reuse = || {
+            assert_eq!(left(&errors, A), [(6, 1)]);
+            assert_eq!(errors.add(A, &error(errors.stamp(), 7, 2)), None);
+        };
+        let late = error(errors.stamp(), 6, 3);
+        assert_eq!(errors.add_with(A, &late, &once(&reuse)), None);
+        assert_eq!(left(&errors, A), [(7, 2), (6, 3)]);
+        // The same with SM 6 of the next channel on this instance block.
+        assert_eq!(errors.add(A, &error(errors.stamp(), 6, 1)), None);
+        let next = Cell::new(0);
+        let restart = || {
+            next.set(errors.start(A));
+            assert_eq!(errors.add(A, &error(errors.stamp(), 6, 2)), None);
+        };
+        let late = error(errors.stamp(), 6, 3);
+        assert_eq!(errors.add_with(A, &late, &once(&restart)), None);
+        let mut kept = Vec::new();
+        let _ = errors.take(A, next.get(), &mut |error| {
+            kept.push(error.words[1]);
+            true
+        });
+        assert_eq!(kept, [2]);
+
+        // A full table: the recovery is done with the oldest slot, which is no loss.
+        let fill = || {
+            errors.clear();
+            for sm in 10..SLOTS as u32 + 10 {
+                assert_eq!(errors.add(A, &error(errors.stamp(), sm, 1)), None);
+            }
+        };
+        fill();
+        let free = || errors.slots[0].owner.store(0, Ordering::Release);
+        let new = error(errors.stamp(), 5, 1);
+        assert_eq!(errors.add_with(B, &new, &once(&free)), None);
+        assert_eq!(left(&errors, B), [(5, 1)]);
+        assert_eq!(left(&errors, A).len(), SLOTS - 1);
+        // Or the oldest slot gets a new error, which stays: the next one goes.
+        fill();
+        let renew = || {
+            errors.slots[0]
+                .stamp
+                .store(errors.stamp(), Ordering::Relaxed)
+        };
+        let new = error(errors.stamp(), 5, 1);
+        assert_eq!(errors.add_with(B, &new, &once(&renew)), Some(11));
+        assert_eq!(left(&errors, A).len(), SLOTS - 1);
+        // The recovery is first each time: the search ends, and the new error is lost.
+        fill();
+        let next = Cell::new(0);
+        let busy = || {
+            errors.slots[next.replace(next.get() + 1)]
+                .owner
+                .store(BUSY, Ordering::Relaxed);
+        };
+        assert_eq!(errors.add_with(B, &new, &busy), Some(5));
+        assert_eq!(next.get(), TRIES);
     }
 
     fn error(stamp: u64, sm: u32, word: u32) -> SmError {
