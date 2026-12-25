@@ -7051,12 +7051,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .is_some_and(|facts| {
                 facts.is_pre_gsp()
-                    && (!facts.display_fuse_read()
-                        || facts.gr_fs.is_none()
-                        || facts.ce == CeState::Unknown
-                        || !facts.vgx_fuse_read
-                            && (facts.maxwell_pascal_chip().is_some() || facts.is_gv100())
-                        || facts.nvenc_caps_words.is_none() && facts.is_gv100())
+                    && (0..ATTACH_REGISTERS.len()).any(|index| facts.lacks_attach_register(index))
             })
     }
 
@@ -7141,12 +7136,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         // `gpu_attach_register` reads the chip's die sensor there instead when it is modelled
-        // (`DieSensor`). No reading is unknown (0), never a stale or low value.
+        // (`DieSensor`). No reading is unknown (0), and does not replace an earlier one.
         let sensor = crate::gpu::thermal_power::DieSensor::for_pmc_boot0(facts.boot0);
-        facts.temp_celsius = crate::gpu::thermal_power::die_temperature_celsius(sensor, |_| {
+        if let Some(celsius) = crate::gpu::thermal_power::die_temperature_celsius(sensor, |_| {
             values[ATTACH_TEMPERATURE]
-        })
-        .unwrap_or(0);
+        }) {
+            facts.temp_celsius = celsius;
+        }
         // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS.
         let mut fb_words = [0u32; super::gpu::FbGeometry::REGISTERS.len()];
         fb_words.copy_from_slice(&values[30..30 + super::gpu::FbGeometry::REGISTERS.len()]);
@@ -7160,19 +7156,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// The BAR0 offset the adapter reads for attach register `index` of the GPU behind
     /// `minor`: [`ATTACH_REGISTERS`]`[index]`, except at [`ATTACH_TEMPERATURE`], where it is
-    /// the temperature sensor of the chip. `None` for an unknown GPU or index.
+    /// the temperature sensor of the chip. `None` for an unknown GPU or index, for a register that this
+    /// chip does not have, and for one that an earlier open has read.
     pub fn gpu_attach_register(&self, minor: u32, index: usize) -> Option<u32> {
         let facts = self
             .gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts(gpu_id))?;
         let register = *ATTACH_REGISTERS.get(index)?;
-        // The last three are of GV100 only.
-        if index >= ATTACH_NVENC - 1 && !facts.is_gv100()
-            || index >= ATTACH_VGX_FUSE
-                && facts.maxwell_pascal_chip().is_none()
-                && !facts.is_gv100()
-        {
+        if !facts.has_attach_register(index) || !facts.lacks_attach_register(index) {
             return None;
         }
         Some(if index == ATTACH_TEMPERATURE {

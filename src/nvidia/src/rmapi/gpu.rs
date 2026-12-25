@@ -3802,6 +3802,31 @@ impl GpuFacts {
         let failed = crate::gpu::bar0_poll::is_pri_fault_word;
         self.display_fuse.is_some_and(|fuse| !failed(fuse.fuse))
     }
+    /// Whether this chip has attach register `index` (`node::ATTACH_REGISTERS`): Maxwell, Pascal and GV100 have the
+    /// branding registers, and only GV100 the Titan fuse and the NVENC words after it.
+    pub(super) fn has_attach_register(&self, index: usize) -> bool {
+        use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
+        index < ATTACH_VGX_FUSE
+            || self.is_gv100()
+            || index < ATTACH_NVENC - 1 && self.maxwell_pascal_chip().is_some()
+    }
+    /// Whether the next open reads attach register `index`. The branding word needs all four branding registers, so
+    /// a failed VGX fuse reads them again. The registers without a fact of their own that shows a good read follow
+    /// the display fuse, the copy engines and the floorsweeping words.
+    pub(super) fn lacks_attach_register(&self, index: usize) -> bool {
+        use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
+        let display = !self.display_fuse_read();
+        let ce = self.ce == CeState::Unknown;
+        let floorsweeping = self.gr_fs.is_none();
+        match index {
+            0..2 => display,
+            2..13 => ce,
+            13..22 => floorsweeping,
+            ATTACH_VGX_FUSE..ATTACH_NVENC if !self.vgx_fuse_read => self.has_attach_register(index),
+            ATTACH_NVENC.. => self.nvenc_caps_words.is_none() && self.is_gv100(),
+            _ => display || ce || floorsweeping,
+        }
+    }
     /// Whether the display engine is known to be unusable: fused off, or its fuse gave a failed read. A
     /// fuse that was not read yet says nothing.
     pub fn display_ruled_out(&self) -> bool {

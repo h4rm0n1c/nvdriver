@@ -3230,24 +3230,27 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
         assert_eq!(node.gpu_attach_register(0, ATTACH_REGISTERS.len()), None);
         assert_eq!(node.gpu_attach_register(1, 0), None);
     }
-    let attach = |boot: u32, word: u32| {
+    let attach_after = |earlier: i32, boot: u32, word: u32| {
         let mut node = open(boot);
-        node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 40;
+        node.gpus.facts_mut(0xb300).unwrap().temp_celsius = earlier;
         let mut values = [0xbadf_5040; ATTACH_REGISTERS.len()];
         values[ATTACH_TEMPERATURE] = word;
         node.gpu_attach_registers(0, &values).unwrap();
         node.gpus.facts(0xb300).unwrap().temp_celsius
     };
+    let attach = |boot, word| attach_after(40, boot, word);
     // [O] GTX 750 Ti: stock read 0x200f8 = 0x20001bf0 (27.94 C); rounded down.
     assert_eq!(attach(0x1170_00a2, 0x2000_1bf0), 27, "GM107: 0x200f8");
     assert_eq!(attach(0x1340_00a1, 0x2000_1f08), 31, "GP104: 0x20460");
     assert_eq!(attach(0x1400_00a1, 0x1d), 29, "GV100: 0x20400");
     // No reading (a failed read is all ones, [O] GM107 0x20460 is 0xbadf5040, bits 30:29
-    // clear) is unknown (0), not the earlier value and not a low temperature.
-    assert_eq!(attach(0x1170_00a2, u32::MAX), 0);
-    assert_eq!(attach(0x1170_00a2, 0xbadf_5040), 0);
-    assert_eq!(attach(0x1170_00a2, 0x0000_1f08), 0);
-    assert_eq!(attach(0x1400_00a1, 0), 0);
+    // clear) is no low temperature: the earlier value stays, and without one it is unknown (0).
+    for earlier in [0, 40] {
+        assert_eq!(attach_after(earlier, 0x1170_00a2, u32::MAX), earlier);
+        assert_eq!(attach_after(earlier, 0x1170_00a2, 0xbadf_5040), earlier);
+        assert_eq!(attach_after(earlier, 0x1170_00a2, 0x0000_1f08), earlier);
+        assert_eq!(attach_after(earlier, 0x1400_00a1, 0), earlier);
+    }
     // Only a failed read of the temperature or of a branding register leaves the rest of the snapshot publishable.
     for index in 0..ATTACH_REGISTERS.len() {
         assert_eq!(
@@ -3518,9 +3521,37 @@ mod failed_attach_reads {
                 node.gpu_attach_registers(0, &words).unwrap();
                 assert_eq!(facts(&node).gr_fs.unwrap().tpc_masks, V100_TPCS);
                 assert!(node.gpu_needs_attach_registers(0), "{word} = {bad:#x}");
-                node.gpu_attach_registers(0, &v100_words()).unwrap();
-                assert_eq!(facts(&node).nvenc_caps_words, Some([0; 2]));
+                // Only the missing registers, and what the first open has read stays.
+                let read = |node: &Node| {
+                    (0..ATTACH_REGISTERS.len())
+                        .filter(|&index| node.gpu_attach_register(0, index).is_some())
+                        .collect::<std::vec::Vec<_>>()
+                };
+                let missing = if word == ATTACH_VGX_FUSE {
+                    ATTACH_VGX_FUSE..ATTACH_NVENC
+                } else {
+                    ATTACH_NVENC..ATTACH_REGISTERS.len()
+                };
+                let missing = missing.collect::<std::vec::Vec<_>>();
+                assert_eq!(read(&node), missing, "{word} = {bad:#x}");
+                node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 45;
+                let before = facts(&node);
+                let mut again = [u32::MAX; ATTACH_REGISTERS.len()];
+                for index in missing {
+                    again[index] = v100_words()[index];
+                }
+                node.gpu_attach_registers(0, &again).unwrap();
+                let after = facts(&node);
+                assert_eq!(after.nvenc_caps_words, Some([0; 2]));
+                assert_eq!(after.temp_celsius, 45);
+                assert_eq!((after.ce, after.gr_fs), (before.ce, before.gr_fs));
+                assert_eq!(
+                    (after.fb_geo, after.gpc_mask),
+                    (before.fb_geo, before.gpc_mask)
+                );
+                assert_eq!(after.active_nvlink_mask, before.active_nvlink_mask);
                 assert!(!node.gpu_needs_attach_registers(0));
+                assert_eq!(read(&node), []);
             }
         }
     }
@@ -35217,6 +35248,8 @@ fn nvenc_caps_v2_of_gv100_come_from_the_fuse_the_strap_and_the_vbios() {
     // Refused, with nothing written, while an input is not read.
     let refused = (status::NOT_SUPPORTED.0, [0xee; 5]);
     assert_eq!(ask(0, 0, None), refused);
+    assert_eq!(ask(0, 0, Some(u32::MAX)), refused);
+    assert_eq!(ask(0, 0, Some(0xbadf_1300)), refused);
     assert_eq!(ask(0xbadf_5040, 0, Some(0)), refused);
     assert_eq!(ask(0, 0xbadf_5040, Some(0)), refused);
 }
