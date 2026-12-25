@@ -4415,8 +4415,9 @@ fn run_runtime_engines(
                                             }
                                         }
                                         if let Some(ref mut st) = p0_state.restore {
+                                            let saved_max = st.max_gpc_ndiv;
                                             let mut eff_max =
-                                                st.max_gpc_ndiv.min(tick_aux.wake_fallback_cap);
+                                                saved_max.min(tick_aux.wake_fallback_cap);
                                             #[cfg(not(nv_rs_edu_guest))]
                                             if tick_aux.wake_fallback_cap < u16::MAX
                                                 && unsafe {
@@ -4437,18 +4438,19 @@ fn run_runtime_engines(
                                             if effective_pl_mw != 0 && tick_aux.applied_gpc_ndiv > 0 {
                                                 eff_max = eff_max.min(tick_aux.applied_gpc_ndiv);
                                             }
+                                            st.max_gpc_ndiv = eff_max;
                                             // The rail goes up before the clock: the power cap or the next
                                             // retune raises both.
                                             p0_state.boost_dirty |=
                                                 nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0_on_rail(
                                                     regs,
                                                     st,
-                                                    eff_max,
                                                     volt_raised,
                                                     tick_aux.live_volt_uv,
                                                     // SAFETY: a busy wait has no memory-safety precondition.
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 );
+                                            st.max_gpc_ndiv = saved_max;
                                         }
                                     }
                                     } // end 1 Hz slow-path tick

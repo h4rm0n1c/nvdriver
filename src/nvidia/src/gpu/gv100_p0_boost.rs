@@ -1341,32 +1341,29 @@ pub fn set_gv100_idle_clocks<R: RegisterIo, D: FnMut(u32)>(
     true
 }
 
-/// One thermal step below the ceiling `max_ndiv`. [`thermal_tick_gv100_p0`] checks the rail only in the VID
-/// registers, and only as far as 1290 MHz needs it. With PMU voltage control in use (`volt_raised`) this step
-/// therefore does not raise the clock when `rail_uv`, the rail that the PMU reported, is too low for a ceiling
-/// above that. Returns true when the clock stays below what the thermal tier allows: the caller then has to
-/// retune, which raises the rail first.
+/// One thermal step. [`thermal_tick_gv100_p0`] checks the rail only in the VID registers, and only as far as
+/// 1290 MHz needs it. With PMU voltage control in use (`volt_raised`) this step therefore does not raise the
+/// clock when `rail_uv`, the rail that the PMU reported, is too low for a ceiling (`state.max_gpc_ndiv`) above
+/// that. Returns true when the clock stays below what the thermal tier allows: the caller then has to retune,
+/// which raises the rail first.
 pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     state: &mut SavedP0State,
-    max_ndiv: u16,
     volt_raised: bool,
     rail_uv: Option<u32>,
     delay_us: D,
 ) -> bool {
-    let saved_max = state.max_gpc_ndiv;
+    let max_ndiv = state.max_gpc_ndiv;
     let need_uv = super::pmu_volt::target_volt_uv_for_ndiv(max_ndiv);
-    let rail_low = volt_raised
+    if volt_raised
         && max_ndiv > AUTO_OPEN_LOOP_MAX_GPC_NDIV
-        && !rail_uv.is_some_and(|uv| uv >= need_uv);
-    state.max_gpc_ndiv = if rail_low {
-        max_ndiv.min(state.cur_gpc_ndiv)
-    } else {
-        max_ndiv
-    };
+        && !rail_uv.is_some_and(|uv| uv >= need_uv)
+    {
+        state.max_gpc_ndiv = max_ndiv.min(state.cur_gpc_ndiv);
+    }
     let _ = thermal_tick_gv100_p0(regs, state, delay_us);
     let held = state.max_gpc_ndiv < max_ndiv.min(state.tier.max_gpc_ndiv());
-    state.max_gpc_ndiv = saved_max;
+    state.max_gpc_ndiv = max_ndiv;
     held
 }
 
@@ -4430,7 +4427,6 @@ mod tests {
             assert!(!thermal_tick_gv100_p0_on_rail(
                 &mut gpu,
                 &mut saved,
-                204,
                 true,
                 hot,
                 |_| {}
@@ -4438,14 +4434,8 @@ mod tests {
             assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
             gpu.set_rail(rail_uv);
             gpu.0.regs.insert(THERM_TEMP_C, 65);
-            let low = thermal_tick_gv100_p0_on_rail(
-                &mut gpu,
-                &mut saved,
-                ceiling,
-                true,
-                reported,
-                |_| {},
-            );
+            saved.max_gpc_ndiv = ceiling;
+            let low = thermal_tick_gv100_p0_on_rail(&mut gpu, &mut saved, true, reported, |_| {});
             let running = (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff;
             assert_eq!(
                 (running, low),
@@ -4453,7 +4443,10 @@ mod tests {
                 "{rail_uv} {ceiling}"
             );
             // The tier is free, so the next retune may raise the rail and then the clock.
-            assert_eq!((saved.tier, saved.max_gpc_ndiv), (ThermalTier::Full, 204));
+            assert_eq!(
+                (saved.tier, saved.max_gpc_ndiv),
+                (ThermalTier::Full, ceiling)
+            );
         }
     }
 
