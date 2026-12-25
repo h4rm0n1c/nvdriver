@@ -2430,7 +2430,7 @@ a new entry starts at SD-26.
 
 ## FIFO and PBDMA
 
-### SD-176: the rail of an explicit GV100 clock comes from the VBIOS curve plus a fixed margin
+### SD-198: the rail of an explicit GV100 clock comes from the VBIOS curve plus a fixed margin
 
 - **Stock:** the PMU evaluates the V/F curve of the VBIOS (VFE equations, PERF table `0x20`) for the present voltage,
   temperature and speed fuse (VFIELD 7, `0x214a8` bits 11:0) every 200 ms. The RM takes the first point of the curve
@@ -2464,7 +2464,7 @@ a new entry starts at SD-26.
   and the clock then goes up to what that voltage allows. The parameter files
   give back what was written; `nvidia-smi --query-gpu=clocks.gr` and hwmon `gpc_clock_mhz` show the clock that is set.
 - **Code:** `src/nvidia/src/gpu/gv100_card_rail.rs`, `src/nvidia/kernel/pmu_bringup.rs` (`card_rail_tick`), comments
-  `stock divergence SD-176`.
+  `stock divergence SD-198`.
 - **Status:** open. Not run on a card yet.
 
 ### SD-80: a PBDMA count readback that is a PRI error addresses no PBDMA

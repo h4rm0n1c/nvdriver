@@ -5530,7 +5530,7 @@ fn read_card_rail(io: &mut PmuIo<'_, '_>, gpu_id: u32) {
     }
 }
 
-/// Runs `f` on the card's own curve and the present request (stock divergence SD-176).
+/// Runs `f` on the card's own curve and the present request (stock divergence SD-198).
 #[cfg(not(nv_rs_edu_guest))]
 fn with_card_rail<T>(parts_ptr: *mut Parts<'_>, f: impl FnOnce(&mut CardRequest) -> T) -> T {
     // SAFETY: `parts_ptr` is the live `Parts` of the runtime, which calls this on its one thread, and `f` can't
