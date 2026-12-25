@@ -5959,21 +5959,20 @@ pub fn gr_global_sm_order_pascal(
 }
 
 /// 0x2080120f `NV2080_CTRL_CMD_GR_GET_SM_TO_GPC_TPC_MAPPINGS` (`_nv058181rm`): GPC and TPC of each SM,
-/// the first two words of each entry of 0x2080121b. The reply has 240 pairs of words (512 from R615), then
+/// the first two words of each entry of 0x2080121b. The reply has 240 pairs of words, then
 /// the SM count and the route. Stock leaves the pairs after the last SM, and answers INVALID_STATE while the
 /// order is not known. So does this, also for GM20x and for a Pascal without PES masks, where 0x2080121b still
 /// answers a round-robin order. GV100 has this driver's own order (stock divergence SD-178).
 #[inline(never)]
 pub fn gr_sm_to_gpc_tpc(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
-    let pairs = match params.len() {
-        1944 => 240,
-        4120 => 512,
-        _ => return status::INVALID_PARAM_STRUCT,
-    };
+    const PAIRS: usize = 240;
+    if params.len() != 8 * PAIRS + 24 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     // Every check comes before the first write.
     let fits = |sms: usize| match sms {
         0 => status::INVALID_STATE,
-        n if n > pairs => status::INVALID_LIMIT,
+        n if n > PAIRS => status::INVALID_LIMIT,
         _ => status::OK,
     };
     let mut count = 0;
@@ -6023,7 +6022,7 @@ pub fn gr_sm_to_gpc_tpc(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         }
         _ => return status::INVALID_STATE,
     }
-    crate::le::idx::put_u32(params, 8 * pairs, count as u32);
+    crate::le::idx::put_u32(params, 8 * PAIRS, count as u32);
     status::OK
 }
 

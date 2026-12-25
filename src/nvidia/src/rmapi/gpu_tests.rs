@@ -31724,7 +31724,7 @@ fn sm_to_gpc_tpc_mapping_is_the_sm_order() {
         let engine = &mut super::channel::NoEngine;
         let object = [owner, subdevice];
         let mut reply = std::vec![0xa5; len];
-        // The dispatcher takes the size of the active driver profile, here 580. R615 and R620 have 4120.
+        // The dispatcher refuses another size than that of 580 itself.
         let st = if len == 1944 {
             capability_control(
                 &mut node,
@@ -31833,10 +31833,9 @@ fn sm_to_gpc_tpc_mapping_is_the_sm_order() {
         expected.extend((0..2 * tpcs).map(|sm| std::format!("{gpc}.{}", sm / 2)));
     }
     assert_eq!(ask(gv100, &v100), ok(&expected.join(" ")));
-    // R615 and later have 512 pairs. Another size has no known place for the count.
-    assert_eq!(ask_len(gv100, 4120, &v100), ok(&expected.join(" ")));
+    // Another size has no known place for the count. 4120 is that of R615, which has no Maxwell to Volta.
     let bad_size = (status::INVALID_PARAM_STRUCT.0, String::new());
-    for len in [1940, 1948, 4116, 4124] {
+    for len in [1940, 1948, 4120] {
         assert_eq!(ask_len(gv100, len, &v100), bad_size, "{len}");
     }
     // More SMs than pairs: stock's INVALID_LIMIT, and nothing written.
