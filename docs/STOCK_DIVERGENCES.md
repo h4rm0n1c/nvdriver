@@ -106,13 +106,34 @@ a new entry starts at SD-26.
 ### SD-67: the GV100 memory idle counter also counts PCIe activity
 
 - **Stock:** the memory counter has mask `0x80` (FB) in a V100 trace of stock (`0x10a544`).
-- **nvdriver:** the mask is `0x20000080`. Bit 29 is PCIe activity.
+- **nvdriver:** the mask was `0x20000080`. Bit 29 is PCIe activity.
 - **Why:** the same counter must be zero before an HBM PLL write. A PCIe transfer can reach the memory, so the wider
   mask is the safer one until a V100 test shows that `0x80` is sufficient.
 - **Stock's likely reason:** guess: stock uses this counter for the memory clock policy only.
 - **Suspect it when:** `utilization.memory` is higher than with stock during PCIe transfers.
 - **Code:** `src/nvidia/src/gpu/pmu_pmgr.rs` (`IDLE_MASK_FB`).
-- **Status:** open.
+- **Status:** **Closed** by the commit that sets the mask to stock's `0x80`. Stock gives its memory counter the memory
+  flag alone (`_nv050822rm`), which becomes `0x80` (`_nv050376rm`). On two Quadro GV100 and a Tesla V100 PCIe, bit 7
+  alone counted 0 to 160 a second on an idle card and 5.6 to 14.6 million during copies from the host, so it does see a
+  PCIe transfer that reaches the memory. Bit 29 counted about 500,000 a second on an idle card, probably from the
+  driver's own register accesses: 64 reads added about 2,000. With it the counter never read zero, so no HBM PLL write
+  passed its check, not even the step down after a double-bit error. Not measured: CPU access through BAR1.
+
+### SD-192: all runlists of a GV100 are paused for a memory clock step, and the pause is read back
+
+- **Stock:** we know of no memory clock step at run time on a GV100 in 580.178.04, so there is nothing to compare the
+  step with. Where stock pauses runlists to serve an MMU fault (`_nv028221rm`), it leaves out the runlist of the
+  faulting engine, takes back the bit of each engine that does not hold the faulted channel, and does not read `0x2630`
+  back. Afterwards it writes the whole saved word (`_nv028122rm`).
+- **nvdriver:** sets the bit of every runlist in the card's device table and goes on only if all of them read back as
+  set. Afterwards it clears only the bits that it set itself.
+- **Why:** the memory PLL is written next, and no runlist may start work on a clock that is changing. Other parts of
+  the driver hold bits in the same register.
+- **Stock's likely reason:** guess: after a fault it only has to keep the faulted channel from running again.
+- **Suspect it when:** a memory clock step is never applied and `0x2630` does not read back as written, or work stands
+  still after a step (note `504d001d`).
+- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`pause_gv100_runlists`), `src/nvidia/kernel/pmu_bringup.rs`
+  (`restore_hbm_pfifo_sched`). **Status:** open.
 
 ### SD-74 — GV100 class 0x28 polling membership comes from the ROM
 
@@ -1321,6 +1342,24 @@ a new entry starts at SD-26.
 - **Suspect it when**: the system draws more power or gets warm in suspend-to-idle on AC power.
 - **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_stays_on`, `nv_rs_pmops_prepare`).
 - **Status**: Open.
+
+### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
+
+- **Stock:** sets the precharge time of the three 16 GB Tesla V100 boards (`_nv045929rm`) with a script for the PMU's
+  sequencer. It posts the script with a completion callback and waits with a limit of its own (`_nv016035rm`; it reads
+  as 10 s, the wait loop was not followed). It compares whatever it read from `0x9a0290`. With a display object the
+  script has more steps (`_nv056276rm`, `0xa488b8` to `0xa48abe`).
+- **nvdriver:** sends the same words for a board without a display object, and waits for the answer with the limit of the
+  PMU transport. A failed read of `0x9a0290` sends nothing, and the step is left out when the start ends anyway. Board
+  `0x1db2` gets the script without the display steps. The older NVLink script goes out with no variables, where stock
+  reserves ten for every script (`_nv056273rm`).
+- **Why:** nothing else can start before the script is through, so there is no use for a callback. The start of a GV100
+  has no display object.
+- **Stock's likely reason:** guess: with a head running, the memory may only stop between two of its fetches.
+- **Suspect it when:** note `504d001f` appears at a start, or a picture on a `0x1db2` board flickers once at the start.
+  No `0x1db2` was tested.
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`run_pmu_sequence`, `runtime_hbm_precharge`),
+  `src/nvidia/src/gpu/hbm_precharge.rs`. **Status:** open.
 
 ### SD-190: `sleep_save_vram=1` saves all video memory during a suspend, only for a GPU that a CUDA program uses
 
