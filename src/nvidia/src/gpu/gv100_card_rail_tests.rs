@@ -97,7 +97,7 @@ fn card(speed: u32) -> CardRail {
 }
 
 /// From the Python evaluator of vbios-lab 0.9.5 with the same tables: the highest first step in uV over 0, 9,
-/// ... 81 C. That evaluator reproduces the 14 points of stock in #534.
+/// ... 81 C. That evaluator reproduces the 14 points of stock in #534 with a fitted fuse value for each card.
 #[test]
 fn curve_follows_the_speed_fuse_and_the_worst_temperature() {
     for (speed, expected) in [
@@ -173,6 +173,7 @@ fn swapped_or_unknown_tables_are_noticed() {
         (equation(3) + 17, 3),   // a compare that is not known
         (variable(0) + 12, 2),   // a signed fuse
         (variable(3) + 9, 3),    // a variable of itself
+        (variable(5) + 8, 0xc2), // a temperature range from 0 to -105
         (0x108 + 27 + 25, 0xff), // the GPC program names no equation
         (VFE + 2, 22),           // variables without a fuse scale
     ] {

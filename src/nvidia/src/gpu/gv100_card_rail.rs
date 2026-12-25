@@ -6,7 +6,8 @@
 //! uses the result for a clock or a voltage yet.
 //!
 //! [O] An equation is clamped to its own range, then its `next` equation is added. These rules
-//! reproduce 14 curve points that stock reported on two Tesla V100 PCIe (#534). Anything else in the tables gives `None`.
+//! reproduce 14 curve points that stock reported on two Tesla V100 PCIe (#534), with one fitted fuse value for each
+//! card. Anything else in the tables gives `None`.
 
 use super::{fuse, parse_clk_prog_master_ratio, vfe, Vbios, Vfe};
 use crate::gpu::bar0_poll::is_pri_fault_word;
@@ -166,8 +167,9 @@ impl<F: FnMut(u32) -> Option<u32>> Curve<'_, '_, F> {
         }
         let at = self.vfe.var(index);
         let (low, high) = (self.float(at + 1)?, self.float(at + 5)?);
-        if low == high {
-            return Some(low);
+        // Equal limits fix the value. A range that is upside down is refused: `clamp` panics on one.
+        if low >= high {
+            return (low == high).then_some(low);
         }
         let value = match self.vb.b(at)? {
             2 => self.uv * ONE,
