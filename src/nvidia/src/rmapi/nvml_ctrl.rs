@@ -6219,8 +6219,26 @@ pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<Vb
 /// failed, or the table is not understood. That is not "no limit".
 pub fn try_read_prom_vbios_no_pwr_limit(rd32: impl FnMut(u64) -> Option<u32>) -> Option<bool> {
     let mut status = PromReadStatus::default();
-    let index = prom_pwr_policy_index(&mut status.reader(rd32));
-    status.finish(index.map(|index| index.is_none()))
+    let mut rd32 = status.reader(rd32);
+    // This comes first: the index lookup ends with the check that the device is still there.
+    let usable = last_perf_token_is_usable(&mut rd32);
+    let no_limit = match prom_pwr_policy_index(&mut rd32) {
+        Some(None) => usable.then_some(true),
+        index => index.map(|_| false),
+    };
+    drop(rd32);
+    status.finish(no_limit)
+}
+
+/// The lookups skip a `BIT 'P'` token that is refused. When that is the last one, it may have
+/// held the table, so an earlier token does not show that there is none.
+fn last_perf_token_is_usable(rd32: &mut impl FnMut(u64) -> u32) -> bool {
+    prom_bit_scan(rd32, true).is_some_and(|header| {
+        let mut read = |at| prom_byte_opt(rd32, at);
+        header
+            .find_last_token(&mut read, PROM_BYTES as usize, PERF_V2)
+            .is_some()
+    })
 }
 
 /// Finds the policy index that NVML takes. `Some(None)`: the VBIOS names no policy. `None`: the
@@ -6229,14 +6247,6 @@ fn prom_pwr_policy_index(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<Pro
     const PWR_POLICY_SLOT: u32 = 0x2c;
     let Some((dptr, image0_end, expansion_delta)) = prom_bit_perf_group(rd32, PWR_POLICY_SLOT + 4)?
     else {
-        // The token is short only if the last 'P' token is usable. A last token that was
-        // refused may have held the table, so that is not "no limit".
-        let header = prom_bit_scan(rd32, true)?;
-        header.find_last_token(
-            &mut |at| prom_byte_opt(rd32, at),
-            PROM_BYTES as usize,
-            PERF_V2,
-        )?;
         return Some(None);
     };
     let pwr_policy_raw = prom_u32(rd32, dptr + PWR_POLICY_SLOT);
@@ -6286,9 +6296,10 @@ fn prom_pwr_policy_index(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<Pro
         nth += 1;
     }
     let Some((nth, idx)) = found else {
-        // `_nv013040rm` refuses a header below 0x1e bytes. A device that is gone also reads
-        // 0xff, so the version must still be there.
-        let refused = family == 0x30 && hdr_sz < 0x1e;
+        // `_nv013040rm` refuses a header below 0x1e bytes. A table that leaves the PROM window
+        // is damaged. A device that is gone also reads 0xff, so the version must still be there.
+        let refused =
+            (family == 0x30 && hdr_sz < 0x1e) || ptr + hdr_sz + ent_cnt * ent_sz > PROM_BYTES;
         return (!refused && prom_u8(rd32, ptr) == ver).then_some(None);
     };
     let entry = ptr + hdr_sz + idx * ent_sz;
@@ -7146,10 +7157,25 @@ mod tests {
         assert_eq!(read(&image(0x9c, 0, NO_INDEX)), Some(true));
         assert_eq!(read(&image(0x2c, 0x300, NO_INDEX)), Some(true));
         // A later full-size token that is refused (null pointer) may have held the table.
-        let mut refused = image(0x2c, 0x300, NO_INDEX);
-        bit_header_at(&mut refused, 0x100, 12, 6, 2, true);
-        refused[0x112..0x118].copy_from_slice(&[b'P', 2, 0x9c, 0x00, 0x00, 0x00]);
-        assert_eq!(read(&refused), None);
+        for mut refused in [
+            image(0x2c, 0x300, NO_INDEX),
+            image(0x9c, 0, NO_INDEX),
+            image(0x9c, 0x300, VERSION_10),
+            no_index,
+        ] {
+            bit_header_at(&mut refused, 0x100, 12, 6, 2, true);
+            refused[0x112..0x118].copy_from_slice(&[b'P', 2, 0x9c, 0x00, 0x00, 0x00]);
+            assert_eq!(read(&refused), None);
+        }
+        // A table whose last entry ends at the end of the PROM window, and one that leaves it.
+        let table = 0x25 + 0x14 * 0x2e;
+        for (start, answer) in [(PROM_BYTES - table, Some(true)), (PROM_BYTES - 0x26, None)] {
+            let mut prom = image(0x9c, start, &[]).to_vec();
+            prom.resize(PROM_BYTES as usize, 0);
+            let start = start as usize;
+            prom[start..start + NO_INDEX.len()].copy_from_slice(NO_INDEX);
+            assert_eq!(read(&prom), answer);
+        }
 
         // An index, also one whose entry is not usable, is not "no limit".
         for off in [0x30a, 0x30d] {
