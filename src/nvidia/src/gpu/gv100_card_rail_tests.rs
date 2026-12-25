@@ -1,11 +1,11 @@
 extern crate std;
 use super::*;
-use std::vec;
+use crate::gpu::pmu_clk_groups::tests as clocks;
 use std::vec::Vec;
 
 // Made-up tables in the shape of a GV100 VBIOS: a guard, clock limits, and a sum of quadratics over the speed
 // fuse, the temperature, the voltage and their products. The numbers of this file are not from a card.
-const VFE: usize = 0x200;
+const VFE: usize = 0x700;
 const EQUATIONS: usize = VFE + 7 + 10 * 25;
 
 fn put(rom: &mut [u8], at: usize, floats: &[f32]) {
@@ -16,19 +16,15 @@ fn put(rom: &mut [u8], at: usize, floats: &[f32]) {
 
 fn rom() -> Vec<u8> {
     const ANY: [f32; 2] = [f32::MIN, f32::MAX];
-    let mut rom = vec![0u8; 0x1000];
-    rom[..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 2, 0]);
+    // The clock tables, whose GPC program is number 0: it gets equation 3. Then a BIT 'P' token.
+    let mut rom = clocks::rom();
+    rom.resize(0x1000, 0);
+    rom[clocks::PROG + 8 + 25] = 3;
+    rom[10] = 2;
     rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
-    rom[12..18].copy_from_slice(&[b'C', 2, 44, 0, 0x20, 0]);
-    rom[18..24].copy_from_slice(&[b'P', 2, 0x74, 0, 0x60, 0]);
-    // Clock Programming: a table program, then the GPC program with equation 3.
-    rom[0x2c..0x2e].copy_from_slice(&[0x00, 0x01]);
-    rom[0x100..0x108].copy_from_slice(&[0x10, 8, 13, 2, 3, 4, 2, 1]);
-    rom[0x108] = 0x01;
-    rom[0x108 + 27..0x108 + 30].copy_from_slice(&[0x20, 0x6c, 0x07]);
-    rom[0x108 + 27 + 25] = 3;
+    rom[18..24].copy_from_slice(&[b'P', 2, 0x74, 0, 0x60, 6]);
     // VFE variables. Fuse 14 with one possible value stands for a correction that is not used.
-    rom[0x60 + 0x20..0x60 + 0x22].copy_from_slice(&[0x00, 0x02]);
+    rom[0x660 + 0x20..0x660 + 0x22].copy_from_slice(&(VFE as u16).to_le_bytes());
     rom[VFE..VFE + 7].copy_from_slice(&[0x30, 7, 25, 10, 24, 18, 200]);
     let mut variable = |index: usize, kind: u8, range: [f32; 2], args: [u8; 3]| {
         let at = VFE + 7 + index * 25;
@@ -96,8 +92,8 @@ fn card(speed: u32) -> CardRail {
     card_of(&rom(), Some(speed), Some(1)).unwrap()
 }
 
-/// From the Python evaluator of vbios-lab 0.9.5 with the same tables: the highest first step in uV over 0, 9,
-/// ... 81 C. That evaluator reproduces the 14 points of stock in #534.
+/// From the Python evaluator of vbios-lab 0.9.5 with the same tables: the highest first step in uV over each
+/// degree from 0 to 81 C. That evaluator reproduces the 14 points of stock in #534 with a fitted fuse value for each card.
 #[test]
 fn curve_follows_the_speed_fuse_and_the_worst_temperature() {
     for (speed, expected) in [
@@ -167,16 +163,72 @@ fn swapped_or_unknown_tables_are_noticed() {
     // A fuse that is not known is one that can't be read.
     assert_eq!(changed(variable(0) + 9, 0x55), Some(card(1700)));
     for (at, value) in [
-        (equation(17) + 2, 9),   // the chain never ends
-        (equation(9) + 2, 18),   // an equation after the last one
-        (equation(9), 4),        // an equation type that is not known
-        (equation(3) + 17, 3),   // a compare that is not known
-        (variable(0) + 12, 2),   // a signed fuse
-        (variable(3) + 9, 3),    // a variable of itself
-        (0x108 + 27 + 25, 0xff), // the GPC program names no equation
-        (VFE + 2, 22),           // variables without a fuse scale
+        (equation(17) + 2, 9),         // the chain never ends
+        (equation(9) + 2, 18),         // an equation after the last one
+        (equation(9), 4),              // an equation type that is not known
+        (equation(3) + 17, 3),         // a compare that is not known
+        (variable(0) + 12, 2),         // a signed fuse
+        (variable(3) + 9, 3),          // a variable of itself
+        (variable(5) + 8, 0xc2),       // a temperature range from 0 to -105
+        (clocks::PROG + 8 + 25, 0xff), // the GPC program names no equation
+        (clocks::DOMAIN + 7, 2),       // a GPC domain without its own programs
+        (equation(17) + 6, 0x43),      // an equation range from 200 to 0
+        (VFE + 2, 22),                 // variables without a fuse scale
     ] {
         assert_eq!(changed(at, value), None, "{at:#x}");
+    }
+}
+
+/// Two programs use the same clock source. The one of the GPC domain counts, not the first one.
+#[test]
+fn the_curve_is_the_one_of_the_gpc_domain() {
+    use clocks::{DOMAIN, PROG};
+    let mut rom = rom();
+    let good = card(1949);
+    rom.copy_within(PROG + 8..PROG + 8 + 5 * 27, PROG + 8 + 27);
+    rom[PROG + 8 + 25] = 4;
+    for domain in [0, 2, 7] {
+        let row = DOMAIN + 7 + 9 * domain;
+        rom[row + 1] += 1;
+        rom[row + 2] += 1;
+    }
+    assert_eq!(card_of(&rom, Some(1949), Some(1)), Some(good));
+}
+
+/// A curve that is low at one temperature only, 40 C.
+#[test]
+fn each_degree_counts() {
+    let mut rom = rom();
+    let at = EQUATIONS + 8 * 24;
+    rom.copy_within(at..at + 24, EQUATIONS + 2 * 24);
+    rom[at..at + 2].copy_from_slice(&[3, 5]);
+    put(&mut rom, at + 11, &[40.0]);
+    rom[at + 15..at + 18].copy_from_slice(&[4, 2, 0]);
+    let low = card_of(&rom, Some(1949), Some(1)).unwrap();
+    assert_eq!((low.curve_uv(54), low.curve_uv(120)), (Some(650_000), None));
+    put(&mut rom, at + 11, &[82.0]);
+    assert_eq!(card_of(&rom, Some(1949), Some(1)), Some(card(1949)));
+}
+
+/// Each equation asks for the next one two times.
+#[test]
+fn tables_with_too_much_work_are_refused() {
+    let mut rom = rom();
+    for index in 10..18 {
+        let at = EQUATIONS + index * 24;
+        let next = if index < 17 { index as u8 + 1 } else { 0 };
+        rom[at] = 2;
+        rom[at + 2] = 0xff;
+        rom[at + 11..at + 14].copy_from_slice(&[next, next, 1]);
+        put(&mut rom, at + 3, &[f32::MIN, f32::MAX]);
+    }
+    for (first, used) in [(17, true), (12, true), (11, false)] {
+        rom[clocks::PROG + 8 + 25] = first;
+        assert_eq!(
+            card_of(&rom, Some(1949), Some(1)).is_some(),
+            used,
+            "{first}"
+        );
     }
 }
 
