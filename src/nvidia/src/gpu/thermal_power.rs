@@ -574,8 +574,7 @@ pub struct PowerCapGovernor {
     /// The next tick may raise the cap to its target in one step ([`Self::follow_late_raise`]).
     late_raise: bool,
     /// The time of the last tick at which the power cap alone held the clock below the rated
-    /// clock, and the cap of that tick
-    /// ([`Self::count_capped_ns`]).
+    /// clock, and the cap of that tick ([`Self::count_capped_ns`]).
     capped: Option<(u64, u16)>,
 }
 

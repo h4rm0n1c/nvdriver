@@ -3455,11 +3455,11 @@ a new entry starts at SD-26.
   `+0x68` counts, from 0 at the start of the runtime worker. It counts the time between two ticks of the worker (5 Hz)
   if at the first only the power held the clock, from a power reading, with a cap below the rated clock, and at the
   second the clock was still not above that cap. So the reason can be active while the time does not move. The number
-  misses some of the time for which the power holds the clock below the rated clock: a thermal step, a missing reading and an idle GPU add nothing (stock's time is
-  inferred to run on at idle while the limit stays set), one interval adds at most 1 s, and the interval that is open
-  when the worker stops is lost. With no rated clock in the VBIOS nothing counts. The sum moves in steps and `+0x10`
-  does not, so a rate over a short window can pass 100 %. `+0x10` is PTIMER, or 0 if it cannot be read. The times from
-  `+0x1c` stay 0.
+  misses some of the time for which the power holds the clock below the rated clock: a thermal step, a missing reading
+  and an idle GPU add nothing (stock's time is inferred to run on at idle while the limit stays set), one interval adds
+  at most 1 s, and the interval that is open when the worker stops is lost. With no rated clock in the VBIOS nothing
+  counts. The sum moves in steps and `+0x10` does not, so a rate over a short window can pass 100 %. `+0x10` is PTIMER,
+  or 0 if it cannot be read. The times from `+0x1c` stay 0.
   Other chips without GSP-RM have no governor here, and always show no reason.
 - **Why:** the reasons must name what lowers the clock, and in nvdriver that is this governor, not a PMU policy.
 - **Stock's likely reason:** not applicable.
