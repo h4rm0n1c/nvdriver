@@ -2718,6 +2718,8 @@ pub struct GpuFacts {
     /// BAR0 0x21510 bit 0, the VGX branding fuse of Maxwell, Pascal and GV100 (`_nv030821rm`,
     /// fuse id `0xff000021`): GPU+0x541d. Unknown or unreadable is false.
     pub is_vgx: bool,
+    /// The attach has read the VGX branding fuse, so a false `is_vgx` is a clear fuse.
+    pub vgx_fuse_read: bool,
     /// BAR0 0x21610 (fuse id `0xff000026`) and 0x22408 as the attach of a GV100 read them.
     pub nvenc_caps_words: Option<[u32; 2]>,
     /// The NVENC capability bits of the VBIOS of a GV100 (`nvml_ctrl::read_prom_nvenc_flags`).
@@ -3178,6 +3180,7 @@ impl GpuFacts {
             pci_subsystem_id: subsystem_id,
             pci_revision: revision as u32,
             is_vgx: false,
+            vgx_fuse_read: false,
             nvenc_caps_words: None,
             vbios_nvenc_flags: None,
             brand_caps: 0,

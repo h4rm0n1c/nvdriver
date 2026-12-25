@@ -7043,7 +7043,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
     /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet
-    /// or cached a PCIe bus-loss / PRI fault word, or whose floorsweeping or copy-engine words failed.
+    /// or cached a PCIe bus-loss / PRI fault word, or whose floorsweeping, copy-engine,
+    /// VGX fuse or (GV100) NVENC words failed.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
@@ -7052,7 +7053,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 facts.is_pre_gsp()
                     && (!facts.display_fuse_read()
                         || facts.gr_fs.is_none()
-                        || facts.ce == CeState::Unknown)
+                        || facts.ce == CeState::Unknown
+                        || !facts.vgx_fuse_read
+                            && (facts.maxwell_pascal_chip().is_some() || facts.is_gv100())
+                        || facts.nvenc_caps_words.is_none() && facts.is_gv100())
             })
     }
 
@@ -7077,6 +7081,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let vgx_fuse = values[ATTACH_VGX_FUSE];
         if !failed(vgx_fuse) {
+            facts.vgx_fuse_read = true;
             facts.is_vgx = (facts.maxwell_pascal_chip().is_some() || facts.is_gv100())
                 && !matches!(facts.pci_device_id, 0x15f0_10de | 0x15c1_10de)
                 && vgx_fuse & 1 != 0;

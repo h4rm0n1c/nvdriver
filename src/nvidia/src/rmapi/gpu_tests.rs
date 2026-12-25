@@ -3183,7 +3183,7 @@ fn p100_pcie_gr_topology_uses_fuse_status() {
 /// A failed read (`0xbadxxxxx` or all ones) of an attach word gives no GPC, TPC, copy-engine or ECC state.
 /// The controls refuse, the next open reads again, and what a good read gave stays.
 mod failed_attach_reads {
-    use super::super::node::ATTACH_REGISTERS;
+    use super::super::node::{ATTACH_NVENC, ATTACH_REGISTERS, ATTACH_VGX_FUSE};
     use super::*;
 
     type Words = [u32; ATTACH_REGISTERS.len()];
@@ -3341,6 +3341,10 @@ mod failed_attach_reads {
             let (first, last) = ((0..count).find(used), (0..count).rfind(used));
             let (first, last) = (first.unwrap(), last.unwrap());
             words[TPC_FUSE + last as usize] = (1 << tpcs) - 1;
+            words[ATTACH_VGX_FUSE] = 0;
+            if chip == V100 {
+                words[ATTACH_NVENC..].fill(0);
+            }
             node.gpu_attach_registers(0, &words).unwrap();
             let fs = facts(&node).gr_fs.expect("no used word failed");
             assert_eq!(fs.gpc_mask, ((1 << count) - 1) & !off, "{chip:x?}");
@@ -3368,6 +3372,24 @@ mod failed_attach_reads {
         node.gpus.facts_mut(0xb300).unwrap().ce = CeState::Invalidated;
         node.gpu_attach_registers(0, &v100_words()).unwrap();
         assert_eq!(facts(&node).ce, CeState::Invalidated);
+    }
+
+    /// The other facts are published, and the next open reads the VGX fuse and the NVENC words again.
+    #[test]
+    fn of_the_vgx_fuse_and_the_nvenc_words_are_read_again() {
+        for word in [ATTACH_VGX_FUSE, ATTACH_NVENC, ATTACH_NVENC + 1] {
+            for bad in BAD {
+                let (mut node, ..) = open(V100);
+                let mut words = v100_words();
+                words[word] = bad;
+                node.gpu_attach_registers(0, &words).unwrap();
+                assert_eq!(facts(&node).gr_fs.unwrap().tpc_masks, V100_TPCS);
+                assert!(node.gpu_needs_attach_registers(0), "{word} = {bad:#x}");
+                node.gpu_attach_registers(0, &v100_words()).unwrap();
+                assert_eq!(facts(&node).nvenc_caps_words, Some([0; 2]));
+                assert!(!node.gpu_needs_attach_registers(0));
+            }
+        }
     }
 
     #[test]
@@ -30873,6 +30895,7 @@ mod pr10_tests {
                 6, 7, 0, 0, 0, 0, 0, 1, 1,
             ]));
             facts.ce = CeState::Loaded(CeMapping::from_present_mask(0x1ff, 0));
+            (facts.vgx_fuse_read, facts.nvenc_caps_words) = (true, Some([0; 2]));
         }
         // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2) or cached
         // a PRI fault word (minor 4), while valid unfused (minor 0) and fused-off (minor 1) stay
