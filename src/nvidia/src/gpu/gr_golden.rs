@@ -678,7 +678,7 @@ fn write_cwd_pd_tables<I: Io>(
 }
 
 /// GPC and TPC register index of each SM id that `program_cwd_floorsweep` writes, from the TPC count
-/// of each GPC. `0x2080121b` reports the same list. It is not stock's order (stock divergence SD-149).
+/// of each GPC. `0x2080121b` reports the same list. It is not stock's order (stock divergence SD-178).
 pub fn cwd_sm_order(tpc_counts: impl Iterator<Item = u32>) -> impl Iterator<Item = (usize, u32)> {
     tpc_counts
         .enumerate()

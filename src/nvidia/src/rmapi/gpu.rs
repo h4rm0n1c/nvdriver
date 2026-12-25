@@ -5788,7 +5788,7 @@ pub fn gr_global_sm_order_for_arch(
 }
 
 /// 0x2080121b on GV100: the SM ids as `program_cwd_floorsweep` writes them to the TPCs, two SMs per
-/// TPC. `localTpcId` is the TPC's register index, `0..n-1` in its GPC. Stock divergence SD-149: stock
+/// TPC. `localTpcId` is the TPC's register index, `0..n-1` in its GPC. Stock divergence SD-178: stock
 /// numbers the SMs in another order, and gives a `virtualTpcId`, which is 0 here.
 #[inline(never)]
 pub fn gr_global_sm_order_gv100(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
