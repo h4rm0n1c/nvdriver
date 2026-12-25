@@ -2374,6 +2374,61 @@ fn runtime_case(uv: u32, run: impl FnOnce(&mut PmuIo<'_, '_>)) {
     run(&mut io);
 }
 
+/// The boot rail is 693.75 mV and 1290 MHz needs 750 mV, but the PMU refuses a SET of the start or does not answer it.
+#[test]
+fn a_rail_that_the_start_did_not_raise_is_raised_later() {
+    for silent in [false, true] {
+        runtime_case(693_750, |io| {
+            let state = io.state;
+            if silent {
+                io.set_fault = Some((743_750, SetFault::Silent));
+            } else {
+                io.fw_on_func = Some((pmu_volt::FUNC_VOLT_SET_VOLTAGE, 1));
+                io.set_lands = Some((693_750, 160));
+            }
+            let start = runtime_pmu_volt_init_and_scale(io, 750_000);
+            assert!(start.loaded && start.volt_ambig_or_changed && !start.raised);
+            let (cur_uv, target_uv) = (start.rollback_uv, start.orig_uv);
+            let mut pending = Some(gpu::PendingPmuVoltRestore { cur_uv, target_uv });
+            let mut live = start.verified_uv;
+            let mut pacing = pmu_volt::VoltAskPacing::new();
+            let mut retry = |io: &mut PmuIo<'_, '_>, pending: &mut _| {
+                let limits = (650_000 << 32) | 1_050_000;
+                retry_startup_volt(io, state, limits, 172, pending, &mut live, &mut pacing)
+            };
+            // Without a record of the boot voltage nothing is sent.
+            let posts = io.posts.len();
+            assert!(!retry(io, &mut None));
+            assert_eq!(io.posts.len(), posts);
+            // The fault stays, and the 1 Hz tick asks for 70 s.
+            let mut tries = Vec::new();
+            for second in 0..70 {
+                clock::NS.set(second * 1_000_000_000);
+                let before = io.posts.len();
+                assert!(!retry(io, &mut pending), "{silent} {second}");
+                if io.posts.len() != before {
+                    tries.push(second);
+                }
+            }
+            if silent {
+                // The lost SET may still act, so nothing is sent before its late reply.
+                assert!(tries.is_empty());
+                io.set_fault = None;
+                io.set_synced_uv(743_750);
+                io.enqueue_reply(io.posts.last().unwrap().seq);
+            } else {
+                assert_eq!(tries, [0, 1, 3, 7, 15, 31, 63]);
+                (io.fw_on_func, io.set_lands) = (None, None);
+            }
+            clock::NS.set(100 * 1_000_000_000);
+            assert!(retry(io, &mut pending), "{silent}");
+            assert_eq!((io.live_uv, live), (750_000, Some(750_000)), "{silent}");
+            // The unload goes back to the boot voltage.
+            assert_eq!(pending.unwrap().target_uv, 693_750, "{silent}");
+        });
+    }
+}
+
 fn ensure_runtime_floor(
     io: &mut PmuIo<'_, '_>,
     floor: u32,

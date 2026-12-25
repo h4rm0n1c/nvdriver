@@ -3065,7 +3065,7 @@ fn run_runtime_engines(
                                     clamp_notice:
                                         nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice::new(),
                                 };
-                                let (volt_raised, live_volt_uv) =
+                                let (mut volt_raised, live_volt_uv) =
                                     runtime_startup_pmu_volt_and_pmgr(
                                         io,
                                         startup_volt_uv,
@@ -3119,6 +3119,8 @@ fn run_runtime_engines(
                                 // through `tick_aux` for the remainder of `run_runtime_engines`.
                                 let tick_aux: &mut TickAux =
                                     unsafe { (*io.parts.persist.as_ptr()).tick_aux.assume_init_mut() };
+                                #[cfg(not(nv_rs_edu_guest))]
+                                let mut start_volt_pacing = pmu_volt::VoltAskPacing::new();
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
                                     let this_gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
                                     let (gpc_lock, cur_lock_epoch) =
@@ -3164,6 +3166,28 @@ fn run_runtime_engines(
                                         let raw_new_req_gpc = gpc_lock.clamp_active_ndiv(
                                             effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf),
                                         );
+                                        #[cfg(not(nv_rs_edu_guest))]
+                                        if is_1hz_tick
+                                            && !volt_raised
+                                            && p0_state.pmu_volt_loaded
+                                            && raw_new_req_gpc > boot_volt_cap
+                                        {
+                                            let ndiv = cap_ndiv_for_pmu_volt_ceiling(
+                                                raw_new_req_gpc,
+                                                override_uv,
+                                                vbios_vmax,
+                                                boot_volt_cap,
+                                            );
+                                            volt_raised = retry_startup_volt(
+                                                regs,
+                                                parts_ptr,
+                                                (u64::from(vbios_vmin) << 32) | u64::from(vbios_vmax),
+                                                (u64::from(override_uv) << 32) | u64::from(ndiv),
+                                                &mut p0_state.pending_pmu_volt,
+                                                &mut tick_aux.live_volt_uv,
+                                                &mut start_volt_pacing,
+                                            );
+                                        }
                                         #[cfg(not(nv_rs_edu_guest))]
                                         if transport_has_failed(parts_ptr) {
                                             if let Some(hw_cap) =
@@ -7839,6 +7863,36 @@ fn vbios_vf_volt_bounds(
         (pmu_volt::MIN_SAFE_VOLT_UV, pmu_volt::MAX_SAFE_VOLT_UV),
         |vf| (vf.volt_min_uv, vf.volt_max_uv),
     )
+}
+
+/// Tries again to raise the rail after a start that sent a voltage and got no good answer. Until it works the
+/// clocks stay at the cap of the boot rail. A refusal waits like a missing answer, so that a PMU that always
+/// refuses is asked every 32 s at most.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn retry_startup_volt(
+    regs: &mut LockedGpuRegisters,
+    parts_ptr: *mut Parts<'_>,
+    vbios_bounds_packed: u64,
+    override_and_ndiv: u64,
+    pending_pmu_volt: &mut Option<crate::gpu::PendingPmuVoltRestore>,
+    live_volt_uv: &mut Option<u32>,
+    pacing: &mut pmu_volt::VoltAskPacing,
+) -> bool {
+    // Without a record of the boot voltage the unload could not restore it.
+    if pending_pmu_volt.is_none() || !pacing.due(crate::clock::LinuxClock.monotonic_ns()) {
+        return false;
+    }
+    let raised = runtime_pmu_volt_ensure_for_ndiv(
+        regs,
+        parts_ptr,
+        vbios_bounds_packed,
+        override_and_ndiv,
+        pending_pmu_volt,
+        live_volt_uv,
+    );
+    pacing.record(crate::clock::LinuxClock.monotonic_ns(), raised);
+    raised
 }
 
 /// Ensures the live LOGIC rail meets the calibrated voltage required for `target_ndiv`,
