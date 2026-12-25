@@ -186,7 +186,9 @@ a new entry starts at SD-26.
   after 4.6 s, and the die was usable again.
 - **Ours.** Waits 4 s (`MAXWELL_PREEMPT_LIMIT_US`) when the client gives no timeout, and only reads
   `0x2634`. Once a group has used that up, each further default wait for it ends after 50 ms
-  (`MAXWELL_PREEMPT_RETRY_US`), until it is seen gone.
+  (`MAXWELL_PREEMPT_RETRY_US`), until it is seen gone. On Pascal the recovery after a GPU fault
+  waits 50 ms from the start (`preempt_faulted_group`): it clears the fault only after this wait,
+  and #2037 reports a GP107 on which a channel behind a fault was never preempted.
 - **Why.** GM107 stops compute only when the running grid has ended. Pascal
   without CILP (nvdriver does not turn it on) stops a kernel between thread blocks only, so a long
   one also holds its group (#996: a GP100 and two GP102 boards). The teardown releases the group's
