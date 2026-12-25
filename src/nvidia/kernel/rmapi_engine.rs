@@ -9167,8 +9167,9 @@ impl LiveEngine {
         let mut capture_refused = false;
         let mut left = false;
         // What this pass can't read may be the error of another channel. The interrupt reads it again
-        // after the recovery, so it is not cleared here.
-        let served_later = !force_all && follow_up.is_some();
+        // after the recovery, so it is not cleared here. With `live_pci_irq=0` nobody comes back: the
+        // last attempt reports what it can read.
+        let served_later = !force_all && follow_up.is_some() && unsafe { nv_rs_live_pci_irq() };
         if follow_up.is_none() {
             let mut summary = PgraphExceptionSummary::default();
             ok = self.sweep_pgraph_exceptions(force_all, served_later, &mut left, &mut summary).is_ok();
@@ -14534,6 +14535,8 @@ mod tests {
         static RUNNING_IRQ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
         /// If the interrupt was marked as serving at each reservation and at each queued fault.
         static SERVING: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+        /// The module parameter `live_pci_irq`.
+        static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
         /// Makes the RC slot reservation fail, as with a full per-GPU ring.
         static RC_RING_FULL: Cell<bool> = const { Cell::new(false) };
         /// The notes that the engine logged, as `(code, value)`.
@@ -14562,7 +14565,7 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {
-        false
+        LIVE_PCI_IRQ.with(Cell::get)
     }
 
     #[unsafe(no_mangle)]
@@ -17007,6 +17010,33 @@ mod tests {
         eng.gpu_id = 0x100;
         eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
         eng
+    }
+
+    /// A recovery leaves an exception that it can't read to the interrupt. With `live_pci_irq=0`
+    /// there is none, and the recovery reports it itself.
+    #[test]
+    fn a_recovery_without_the_live_interrupt_reports_what_it_can_read() {
+        for live in [false, true] {
+            let mock = MockPraminGuard::install();
+            // A front end error, and the context unread.
+            let regs = [
+                (0x40_0100, 0x0020_0000),
+                (0x40_0108, 1),
+                (0x40_4000, 1),
+                (0x40_9b00, 0xbadf_1300),
+            ];
+            let mut eng = pascal_engine_with_mmu_fault(&mock, &regs);
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            LIVE_PCI_IRQ.set(live);
+            let mut batch = FatalFaultBatch::new(0x100);
+            let status = eng.rc_clear_pgraph_exceptions_into(false, 0, Some(&mut batch));
+            LIVE_PCI_IRQ.set(false);
+            assert_eq!(status == PgraphClearStatus::CaptureRefused, live);
+            let xids: Vec<u32> = (0..batch.len())
+                .filter_map(|index| batch.get(index).map(|fault| fault.xid_code))
+                .collect();
+            assert_eq!(xids, if live { vec![] } else { vec![13] });
+        }
     }
 
     /// GP100 loads no NVDEC or NVENC firmware: a bind to one of them is refused, not mapped to the

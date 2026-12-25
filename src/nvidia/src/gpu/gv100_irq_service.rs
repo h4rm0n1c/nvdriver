@@ -140,6 +140,9 @@ const TPC_EX_PE: u32 = 1 << 2;
 /// The TPC units (`TPC + 0x508`) that `_nv032471rm` treats the same: PE (bit 2) and MPC (4).
 /// TEX (0) and bit 3, which it reports on Maxwell and Pascal only, are stock divergence SD-183.
 const TPC_EX_UNITS: u32 = TPC_EX_PE | (1 << 4);
+/// The errors of a PE (`TPC+0x84`), PIF to VSC, as `_nv032471rm` (580.178.04) decodes them. Bits 30
+/// and 31 reset and enable.
+const PE_HWW_ERRORS: u32 = 0x1ff;
 const PMC_BOOT_0: u32 = 0;
 const PMC_BOOT_42: u32 = 0x0a00;
 const PPWR_FALCON_IRQSTAT: u32 = 0x0010_a008;
@@ -621,7 +624,11 @@ pub fn clear_pgraph_exceptions_capturing(
                     lost.tpcs |= place;
                     lost.note(base + 0x508, status, !sm_offsets_known);
                 }
-                let tpc_ex = tpc_word.unwrap_or(0);
+                // Without the word, a PE error is looked for here: the cleanup can reset it.
+                let tpc_ex = tpc_word.unwrap_or_else(|_| {
+                    let pe = read_word(io, base + 0x84);
+                    u32::from(pe.is_ok_and(|esr| esr & PE_HWW_ERRORS != 0)) * TPC_EX_PE
+                });
                 let unit = (tpc_ex & TPC_EX_UNITS) != 0;
                 // The SM registers count only if the TPC names its SM. Maxwell and GP100 have
                 // other SM registers at Volta's ECC offsets (`+0x64c`: the global ESR mask).
@@ -877,23 +884,38 @@ pub fn clear_pgraph_exceptions_capturing(
             };
             for ppc in 0..ppcs {
                 // The GPC has a PPC if its mask of the TPCs is not 0, and the first one for sure.
-                let known = raised
-                    && (ppc == 0
-                        || read_word(io, base + 0xc30 + ppc * 4).is_ok_and(|tpcs| tpcs != 0));
-                let left = reset_hww(io, base + 0x3038 + ppc * 0x200, start.filter(|_| known))
+                // `None`: the mask is unread, so the PPC is not known to be absent.
+                let has = if raised && ppc == 0 {
+                    Some(true)
+                } else {
+                    let mask = read_word(io, base + 0xc30 + ppc * 4);
+                    mask.ok().map(|tpcs| tpcs != 0)
+                };
+                let start = start.filter(|_| raised && has == Some(true));
+                let left = reset_hww(io, base + 0x3038 + ppc * 0x200, start)
                     .map_err(PgraphClearPhaseError::CleanupFailed)?;
-                out.left |= left && known;
+                out.left |= left && has != Some(false);
             }
             let unread = if all {
                 (lost.tpcs >> (gpc * 8)) as u32
             } else {
                 0
             };
+            // The TPCs that the GPC can have: those of its PPCs, any of them if a mask is unread.
+            let has = if unread & 0x7f == 0 {
+                0
+            } else {
+                (0..3)
+                    .try_fold(0, |has, ppc| {
+                        read_word(io, base + 0xc30 + ppc * 4).map(|mask| has | mask)
+                    })
+                    .unwrap_or(u32::MAX)
+            };
             for tpc in (0..7).filter(|tpc| ((tpcs | unread) >> tpc) & 1 != 0) {
                 let known = (tpcs >> tpc) & 1 != 0;
                 let left = reset_hww(io, base + 0x4084 + tpc * 0x800, start.filter(|_| known))
                     .map_err(PgraphClearPhaseError::CleanupFailed)?;
-                out.left |= left && known;
+                out.left |= left && (known || (has >> tpc) & 1 != 0);
             }
         }
     }
@@ -2789,7 +2811,7 @@ mod tests {
                     PGRAPH_EXCEPTION => at >= 0x50_0000,
                     _ if reg == GPC1 + 0x2c90 => at != GPC1 + 0x3038 && at != GPC1 + 0x3238,
                     _ if reg == HERE + 0x508 => {
-                        at & !0x7ff != HERE || offsets_known && at != HERE + 0x84
+                        at & !0x7ff != HERE || offsets_known || at == HERE + 0x84
                     }
                     // What it says does not count, only that the unit has an error.
                     0x40_4000 => true,
@@ -2840,6 +2862,47 @@ mod tests {
                 .collect(),
             reads: 0,
             armed: 0,
+        }
+    }
+
+    /// The PE error behind an unread TPC word is reported before the cleanup of all resets it. The
+    /// reset and enable bits are no error.
+    #[test]
+    fn a_pe_error_behind_an_unread_tpc_word_is_reported() {
+        for answer in ANSWERS {
+            for (esr, xid) in [(0xc000_0100, Some(13)), (0xc000_0000, None)] {
+                let regs = [(HERE + 0x84, esr)];
+                let mut gpu = error_gpu(&regs, &[(HERE + 0x508, u32::MAX)], answer);
+                let mut summary = PgraphExceptionSummary::default();
+                let gpu = &mut gpu;
+                sweep_pgraph_exceptions(gpu, true, false, &mut false, &mut summary, || {}).unwrap();
+                assert_eq!(summary.fatal_xid_code(), xid, "{esr:x} {answer:x?}");
+            }
+        }
+    }
+
+    /// A unit whose mask of TPCs and error register are unread is left. One that its mask says is
+    /// not there is not.
+    #[test]
+    fn an_unread_unit_of_unknown_existence_is_left() {
+        let (mask, ppc1) = (GPC1 + 0xc34, GPC1 + 0x3238);
+        let tpc = [(HERE + 0x508, u32::MAX), (HERE + 0x84, u32::MAX)];
+        let no_word = [(GPC1 + 0x2c90, u32::MAX)];
+        for answer in ANSWERS {
+            // The sweep of all, with these errors and unread registers.
+            let left = |errors: &[(u32, u32)], unread: &[(u32, u32)]| {
+                let mut gpu = error_gpu(errors, unread, answer);
+                let mut summary = PgraphExceptionSummary::default();
+                let gpu = &mut gpu;
+                sweep_pgraph_exceptions(gpu, true, false, &mut false, &mut summary, || {}).unwrap();
+                summary.left
+            };
+            let pes = [(ppc1, 1)];
+            assert!(left(&pes, &[(mask, u32::MAX), (ppc1, u32::MAX)]));
+            assert!(!left(&pes, &[(mask, u32::MAX)]));
+            assert!(left(&[(HERE + 0x730, 0xe)], &tpc));
+            // Without the word of the GPC all seven TPCs are read. The last three are not there.
+            assert!(!left(&[(HERE + 0x730, 0xe)], &no_word));
         }
     }
 
