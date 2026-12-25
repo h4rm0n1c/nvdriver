@@ -2,7 +2,7 @@
 //! clears the registers to the recovery that stops the context.
 use super::{bar0_poll::is_pri_fault_word as bad, registers::RegisterIo};
 use core::array::from_fn;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// `NV83DE_SM_ERROR_STATE_REGISTERS`, 48 bytes: global ESR, warp ESR, PC, the report masks of both
 /// ESRs, 0, address (2 words), PC (2 words), and the two CGA words, which are 0 on these chips.
@@ -12,15 +12,36 @@ pub type SmErrorWords = [u32; 12];
 const SLOTS: usize = 96;
 /// Owner of a slot that one side works on. No instance block has this page number.
 const BUSY: u32 = u32::MAX;
+/// What the start of a channel adds to the clock of the table; a capture adds 1. More captures
+/// than this between two starts carry over, which only keeps two captures of one SM apart.
+const START: u64 = 1 << 24;
 
-/// Adds a later capture of the same SM as stock does (`_nv056697rm`): the global ESR collects its
-/// bits, the report masks are the last ones, and the first warp error stays.
-pub fn merge(kept: &mut SmErrorWords, new: &SmErrorWords) {
-    let global = kept[0] | new[0];
-    if kept[1] & 0xffff == 0 {
-        *kept = *new;
-    }
-    (kept[0], kept[3], kept[4]) = (global, new[3], new[4]);
+/// The error of one SM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmError {
+    /// [`SmErrors::stamp`] of the capture whose warp error this is.
+    pub stamp: u64,
+    pub sm: u32,
+    pub words: SmErrorWords,
+}
+
+/// Adds another capture of the same SM as stock does (`_nv056697rm`): the global ESR collects its
+/// bits, the report masks are the last ones, and the first warp error stays. First and last by
+/// stamp: stock has one record for all channels of a group and writes it in the interrupt, but
+/// here the recovery finds the captures channel by channel.
+pub fn merge(kept: &mut SmError, new: &SmError) {
+    let (first, last) = if new.stamp < kept.stamp {
+        (*new, *kept)
+    } else {
+        (*kept, *new)
+    };
+    *kept = if first.words[1] & 0xffff == 0 {
+        last
+    } else {
+        first
+    };
+    kept.words[0] = first.words[0] | last.words[0];
+    (kept.words[3], kept.words[4]) = (last.words[3], last.words[4]);
 }
 
 /// Reads the registers of one SM as stock does: `_nv032533rm` for SM `sm` of a GV100 TPC and
@@ -77,14 +98,28 @@ pub(super) fn read(
 struct Slot {
     /// `NV_PGRAPH_PRI_FECS_CURRENT_CTX` bits 27:0 (instance block >> 12) of the context; 0 = free.
     owner: AtomicU32,
+    stamp: AtomicU64,
     sm: AtomicU32,
     words: [AtomicU32; 12],
+}
+
+impl Slot {
+    /// For the side that has the slot `BUSY`.
+    fn error(&self) -> SmError {
+        SmError {
+            stamp: self.stamp.load(Ordering::Relaxed),
+            sm: self.sm.load(Ordering::Relaxed),
+            words: from_fn(|i| self.words[i].load(Ordering::Relaxed)),
+        }
+    }
 }
 
 /// The SM errors of one GPU whose context is not stopped yet. The interrupt thread adds, the
 /// recovery takes. Neither side waits: an error that finds no free slot is dropped.
 pub struct SmErrors {
     slots: [Slot; SLOTS],
+    /// Goes up with each capture and each start of a channel, and never back.
+    clock: AtomicU64,
     /// An error was dropped since the last `clear`.
     dropped: AtomicBool,
 }
@@ -95,17 +130,46 @@ impl SmErrors {
             slots: [const {
                 Slot {
                     owner: AtomicU32::new(0),
+                    stamp: AtomicU64::new(0),
                     sm: AtomicU32::new(0),
                     words: [const { AtomicU32::new(0) }; 12],
                 }
             }; SLOTS],
+            clock: AtomicU64::new(0),
             dropped: AtomicBool::new(false),
         }
     }
 
-    /// True when this error is the first since `clear` that finds no free slot: for one log line.
+    /// The time of a capture. The interrupt takes it before it reads which context runs.
+    ///
+    /// The interrupt holds no lock, so the channel of that context can be freed, and its instance
+    /// block given to a new channel, before the error is in the table. The stamp tells the two
+    /// apart. All changes of the clock are read-modify-writes, so they have one order:
+    /// - The stamp comes after the `start` of the new channel: it reads the clock from there or
+    ///   later, and Acquire here with Release there puts the read of the context after `start`. The
+    ///   old channel was off the hardware before that, so the context is the new one.
+    /// - It comes before: it is lower than the value that `start` returned, and `take` drops the
+    ///   error, whenever it gets into the table. The slot hands the stamp over with its owner.
+    pub fn stamp(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Acquire)
+    }
+
+    /// A new channel gets this instance block, and the last one is off the hardware. Forgets what
+    /// is left of the last one. The new channel gives the returned value to `take`.
+    pub fn start(&self, instance: u64) -> u64 {
+        let since = self.clock.fetch_add(START, Ordering::AcqRel) + START;
+        self.forget(instance);
+        since
+    }
+
+    /// True for the first error since `clear` that is dropped: for one log line.
+    fn first_drop(&self) -> bool {
+        !self.dropped.swap(true, Ordering::Relaxed)
+    }
+
+    /// True when this error is the first since `clear` that is dropped, for want of a free slot.
     #[must_use]
-    pub fn add(&self, instance: u64, sm: u32, words: &SmErrorWords) -> bool {
+    pub fn add(&self, instance: u64, error: &SmError) -> bool {
         let owner = (instance >> 12) as u32;
         let claim = |slot: &&Slot, from: u32| {
             slot.owner
@@ -113,30 +177,43 @@ impl SmErrors {
                 .is_ok()
         };
         // Relaxed: only this GPU's interrupt service adds, so its own earlier error is in view.
+        // Without a `start` between the stamps, both errors are of the same channel.
         let same = |slot: &&Slot| {
-            slot.owner.load(Ordering::Relaxed) == owner && slot.sm.load(Ordering::Relaxed) == sm
+            slot.owner.load(Ordering::Relaxed) == owner
+                && slot.sm.load(Ordering::Relaxed) == error.sm
+                && slot.stamp.load(Ordering::Relaxed) / START == error.stamp / START
         };
         let slots = || self.slots.iter();
-        let mut kept = *words;
+        let mut kept = *error;
         let slot = if let Some(slot) = slots().find(|slot| same(slot) && claim(slot, owner)) {
-            kept = from_fn(|i| slot.words[i].load(Ordering::Relaxed));
-            merge(&mut kept, words);
+            kept = slot.error();
+            merge(&mut kept, error);
             slot
         } else if let Some(slot) = slots().find(|slot| claim(slot, 0)) {
             slot
         } else {
-            return !self.dropped.swap(true, Ordering::Relaxed);
+            return self.first_drop();
         };
-        slot.sm.store(sm, Ordering::Relaxed);
-        for (to, word) in slot.words.iter().zip(kept) {
+        slot.stamp.store(kept.stamp, Ordering::Relaxed);
+        slot.sm.store(kept.sm, Ordering::Relaxed);
+        for (to, word) in slot.words.iter().zip(kept.words) {
             to.store(word, Ordering::Relaxed);
         }
         slot.owner.store(owner, Ordering::Release);
         false
     }
 
-    /// Hands out the errors of the context with this instance block and frees their slots.
-    pub fn take(&self, instance: u64, each: &mut dyn FnMut(u32, SmErrorWords)) {
+    /// Hands out the errors of the channel that has this instance block since `start` returned
+    /// `since`, and frees the slots of the block. `each` returns false when it cannot keep the
+    /// error. Returns the SM of that error if it is the first since `clear` that is dropped.
+    #[must_use]
+    pub fn take(
+        &self,
+        instance: u64,
+        since: u64,
+        each: &mut dyn FnMut(SmError) -> bool,
+    ) -> Option<u32> {
+        let mut first = None;
         let owner = (instance >> 12) as u32;
         for slot in &self.slots {
             if owner == 0
@@ -147,11 +224,18 @@ impl SmErrors {
             {
                 continue;
             }
-            let sm = slot.sm.load(Ordering::Relaxed);
-            let words = from_fn(|i| slot.words[i].load(Ordering::Relaxed));
+            let error = slot.error();
             slot.owner.store(0, Ordering::Release);
-            each(sm, words);
+            if error.stamp >= since && !each(error) && self.first_drop() {
+                first = Some(error.sm);
+            }
         }
+        first
+    }
+
+    /// Forgets the errors of this instance block.
+    pub fn forget(&self, instance: u64) {
+        let _ = self.take(instance, u64::MAX, &mut |_| true);
     }
 
     /// Forgets all errors. The interrupt must be off.
@@ -189,8 +273,11 @@ mod tests {
             }
             Ok(())
         }
-        fn sm_error(&mut self, instance: u64, sm: u32, words: &SmErrorWords) {
-            assert!(!self.1.add(instance, sm, words));
+        fn sm_error_stamp(&mut self) -> u64 {
+            self.1.stamp()
+        }
+        fn sm_error(&mut self, instance: u64, error: &SmError) {
+            assert!(!self.1.add(instance, error));
         }
     }
 
@@ -203,6 +290,11 @@ mod tests {
         /// The interrupt for an exception of the context `instance` in TPC `tpc` of GPC 1, whose
         /// registers are `regs` ("offset=value", hexadecimal).
         fn fault(&mut self, boot: u32, instance: u64, tpc: u32, regs: &str) {
+            self.raise(boot, instance, tpc, regs);
+            clear_pgraph_exceptions(self, false).unwrap();
+        }
+        /// The same, before the interrupt runs.
+        fn raise(&mut self, boot: u32, instance: u64, tpc: u32, regs: &str) {
             let base = 0x50_c000 + tpc * 0x800;
             let context = 1 << 31 | (instance >> 12) as u32;
             self.0 = [
@@ -212,18 +304,21 @@ mod tests {
                 (0x40_9b00, context),
             ]
             .into();
+            self.0.insert(0x50_8000 + 0x2c90, 1 << (16 + tpc));
             self.0.insert(base + 0x508, 2);
             for reg in regs.split_whitespace() {
                 let (at, value) = reg.split_once('=').unwrap();
                 let [at, value] = [at, value].map(|hex| u32::from_str_radix(hex, 16).unwrap());
                 self.0.insert(base + at, value);
             }
-            clear_pgraph_exceptions(self, false).unwrap();
         }
         fn errors(&self, instance: u64) -> Vec<(u32, SmErrorWords)> {
             let mut errors = Vec::new();
-            self.1
-                .take(instance, &mut |sm, words| errors.push((sm, words)));
+            let lost = self.1.take(instance, 0, &mut |error| {
+                errors.push((error.sm, error.words));
+                true
+            });
+            assert_eq!(lost, None);
             errors
         }
     }
@@ -327,7 +422,8 @@ mod tests {
         // forgets the errors and tells the next loss again.
         let overflow = |gpu: &Gpu| -> Vec<u32> {
             let all = 0..SLOTS as u32 + 4;
-            all.filter(|&sm| gpu.1.add(A, sm, &[1; 12])).collect()
+            all.filter(|&sm| gpu.1.add(A, &error(gpu.1.stamp(), sm, 1)))
+                .collect()
         };
         assert_eq!(overflow(&gpu), [SLOTS as u32]);
         assert_eq!(gpu.errors(A).len(), SLOTS);
@@ -336,6 +432,90 @@ mod tests {
         assert_eq!(gpu.errors(A), []);
         assert_eq!(overflow(&gpu), [SLOTS as u32]);
     }
+
+    fn error(stamp: u64, sm: u32, word: u32) -> SmError {
+        let words = [word; 12];
+        SmError { stamp, sm, words }
+    }
+
+    /// The channel is freed and its instance block given to a new one while the interrupt works:
+    /// between the read of the context and the write of the table.
+    struct Reused(Gpu, u64);
+    impl RegisterIo for Reused {
+        fn read32(&mut self, at: u32) -> Result<u32, NvStatus> {
+            let value = self.0.read32(at);
+            if at == 0x40_9b00 {
+                self.0 .1.forget(A);
+                self.1 = self.0 .1.start(A);
+            }
+            value
+        }
+        fn write32(&mut self, at: u32, value: u32) -> Result<(), NvStatus> {
+            self.0.write32(at, value)
+        }
+        fn sm_error_stamp(&mut self) -> u64 {
+            self.0.sm_error_stamp()
+        }
+        fn sm_error(&mut self, instance: u64, error: &SmError) {
+            self.0.sm_error(instance, error);
+        }
+    }
+
+    #[test]
+    fn a_new_channel_gets_no_error_of_the_last_one_with_its_instance_block() {
+        let mut gpu = Gpu(BTreeMap::new(), SmErrors::new());
+        gpu.raise(GV100, A, 2, "608=3 730=e 738=1000");
+        let mut late = Reused(gpu, 0);
+        clear_pgraph_exceptions(&mut late, false).unwrap();
+        let Reused(mut gpu, since) = late;
+        // The late error is in the table. The new channel has a different error on the same SM.
+        assert!(gpu.1.slots.iter().any(|slot| slot.error().words[1] == 0xe));
+        gpu.fault(GV100, A, 2, "608=3 730=10 738=2008");
+        let mut errors = Vec::new();
+        let lost = gpu.1.take(A, since, &mut |error| {
+            errors.push((error.sm, error.words[1], error.words[2]));
+            true
+        });
+        assert_eq!((errors, lost), ([(6, 0x10, 0x2008)].into(), None));
+        assert_eq!(gpu.errors(A), []);
+    }
+
+    /// `_nv056697rm` writes one record for all channels of a group, in the order of the
+    /// interrupts. The recovery can find them in another order.
+    #[test]
+    fn the_first_warp_error_stays_in_any_order_of_the_channels() {
+        let words = |global, warp, pc, mask| [global, warp, pc, mask, mask, 0, 0, 0, pc, 0, 0, 0];
+        let [none, first, second] = [
+            (1, words(4, 0, 0x100, 1)),
+            (2, words(1, 0xe, 0x200, 2)),
+            (3, words(0x10, 0xf, 0x300, 3)),
+        ]
+        .map(|(stamp, words)| SmError {
+            stamp,
+            sm: 6,
+            words,
+        });
+        let merged = |all: [SmError; 3]| {
+            let mut kept = all[0];
+            merge(&mut kept, &all[1]);
+            merge(&mut kept, &all[2]);
+            (kept.stamp, kept.words[..3].to_vec())
+        };
+        for all in [
+            [none, first, second],
+            [none, second, first],
+            [first, none, second],
+            [first, second, none],
+            [second, none, first],
+            [second, first, none],
+        ] {
+            assert_eq!(merged(all), (2, [0x15, 0xe, 0x200].to_vec()));
+        }
+        let mut kept = second;
+        merge(&mut kept, &first);
+        assert_eq!(kept.words, words(0x11, 0xe, 0x200, 3));
+    }
+
     /// The GPU stops to answer after `left` more reads.
     struct Lost(Gpu, u32);
     impl RegisterIo for Lost {

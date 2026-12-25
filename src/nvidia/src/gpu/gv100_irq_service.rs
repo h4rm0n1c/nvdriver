@@ -406,11 +406,12 @@ const fn is_pri_error(value: u32) -> bool {
     value >> 16 == 0xbadf
 }
 
-fn keep_sm_error(io: &mut impl RegisterIo, owner: Option<u64>, tpc: u32, sm: Option<u32>) {
-    if let Some(instance) = owner
+/// `owner`: the instance block of the context, and the stamp from before it was read.
+fn keep_sm_error(io: &mut impl RegisterIo, owner: Option<(u64, u64)>, tpc: u32, sm: Option<u32>) {
+    if let Some((instance, stamp)) = owner
         && let Some((sm, words)) = super::sm_errors::read(io, tpc, sm)
     {
-        io.sm_error(instance, sm, &words);
+        io.sm_error(instance, &super::sm_errors::SmError { stamp, sm, words });
     }
 }
 
@@ -440,6 +441,8 @@ fn clear_pgraph_exceptions_impl(
         };
     }
     out.exception = if ex == u32::MAX { 0 } else { ex };
+    // Before the context is read: see `SmErrors::stamp`.
+    let stamp = io.sm_error_stamp();
     if ex != 0 && ex != u32::MAX {
         out.current_ctx = read_required_snapshot_reg(io, FECS_CURRENT_CTX, strict_capture)?;
     }
@@ -456,6 +459,7 @@ fn clear_pgraph_exceptions_impl(
     let sm_owner = if gp10x || boot.boot0_arch == 0x140 {
         out.faulting_inst_ptr()
             .filter(|_| !crate::gpu::bar0_poll::is_pri_fault_word(out.current_ctx))
+            .map(|instance| (instance, stamp))
     } else {
         None
     };
