@@ -2349,6 +2349,29 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`).
 - **Status:** open.
 
+### SD-169: the SM errors of a stopped context go through a table, and some are not kept
+
+- **Stock:** the interrupt writes each SM that a TPC names into the one record of the channel group (`_nv033790rm`,
+  `_nv056697rm`), also for an event that is not fatal. The registers come from `_nv032533rm` (GV100) and `_nv032531rm`
+  (GP102 to GP108).
+- **nvdriver:** the interrupt puts an SM with a fatal error into a table for each GPU (96 entries, by instance block).
+  The recovery moves the entries of each channel into the group, and does it again after it has cleared the engine. It
+  merges by the time of the captures, so the first warp error and the last report masks are the same as in stock's
+  record. These errors are not kept:
+  - an SM without a fatal error;
+  - the oldest error of a full table, or an error of a recovery without memory (log line `bringup note 49520005`);
+  - an error that comes after the recovery, or that the interrupt writes at the moment when the recovery collects it;
+  - an error of a new channel between the stamp of the interrupt and its read of the context.
+- **A late entry** of a channel that is free already keeps its place until a channel starts on the same instance block,
+  until the engine starts again, or until a full table needs the place. The block that was freed last is used first.
+  No later channel gets the error.
+- **Why:** the interrupt holds no lock and cannot reach the groups of the RM API.
+- **Stock's likely reason:** guess: its interrupt service holds the lock of the GPU, so the group is there.
+- **Suspect it when:** a debugger shows no error, or fewer SMs than on stock, after an exception.
+- **Code:** `src/nvidia/src/gpu/sm_errors.rs`, comment `stock divergence SD-169`; `src/nvidia/src/rmapi/channel.rs`
+  (`keep_sm_error`).
+- **Status:** open. Nothing reads the errors yet.
+
 ### SD-160: the CE scrubber's `GP_PUT` goes through the BAR0 window when USERD is not in the BAR1 window, or past Ada
 
 - **Stock:** the scrubber's channel (`CeUtils`, 580.178.04 and 620.85.02) keeps its USERD in video memory by default
@@ -2392,15 +2415,21 @@ a new entry starts at SD-26.
 - **Stock:** on a GTX 750 Ti `0x2080a0a7` gives version `0x20`. NVML then takes the maximum clocks from `0x2080a06b`
   and the applications clocks from `0x2080a026`, with GPC2CLK and SYS2CLK as the domains of `0x20809064`. It shows Max
   Clocks 1293 (graphics) and 1164 (video), and Max Customer Boost N/A. `0x2080a026` reads one VBIOS row for each of
-  the virtual P-states `0x200`, `0x400` and `0x800`.
+  the virtual P-states `0x200`, `0x400` and `0x800`. `0x2080a06b` cuts the P0 limit of the BOOST table to a step of
+  the CSTEP table, and takes a percentage of the result for SYS2CLK. It can raise the SYS limits to the SYS clock of
+  the P-state table.
 - **nvdriver:** version `0x30`, so NVML uses `0x2080a0a8`, `0x2080a0a4` and `0x2080a0a6`. The rated and the boost clock
-  come from the VBIOS. Max Clocks and Max Customer Boost show the boost clock, and the maximum video clock is a
-  constant (1372 MHz). `0x800` gives the clock of `0x200`: the same on all GM107 and GM108 images looked at, different
-  on 5 of 289 GM20x images.
+  come from the VBIOS. Max Customer Boost shows N/A on GM107 when the VBIOS names no virtual P-state for it, and else
+  the boost clock: stock's entry number does not fit our entries. On GM107 the maximum clocks come from the VBIOS as in
+  stock, but the SYS limits are not raised: that changes nothing in the 177 images that have a P0 state. On other
+  chips, and when the tables have another form, Max Clocks shows the boost clock and a constant for video (1372 MHz).
+  `0x800` gives the clock of `0x200`: the same on all GM107 and GM108 images looked at, different on 5 of 289 GM20x
+  images.
 - **Why:** the controls depend on each other. They must change together.
 - **Stock's likely reason:** guess: the P-state table of these boards (4.0) has no clock ranges.
 - **Suspect it when:** `nvidia-smi -q` shows other Max Clocks or a Max Customer Boost on a Maxwell board.
-- **Code:** `prom_vpstate_v10_khz` and `perf_pstates_info` in `src/nvidia/src/rmapi/nvml_ctrl.rs`,
+- **Code:** `prom_vpstate_v10_khz`, `prom_max_clocks`, `prom_no_customer_boost` and `perf_pstates_info` in
+  `src/nvidia/src/rmapi/nvml_ctrl.rs`,
   `CMD_PERF_GET_VIRTUAL_PSTATE_INFO` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.
 
