@@ -1195,6 +1195,8 @@ a new entry starts at SD-26.
   - After that the errors found are reported, and what could not be read is not cleared. Note `0x49520006` gives the
     address of the first such register. If the interrupt comes back for it, everything is cleared, so that the storm
     breaker does not turn the interrupt of the whole GPU off.
+  - The recovery of a channel clears nothing while a register is unread that can hide another error. It leaves that to
+    the interrupt and does not reset the graphics engine then.
   - An unread register is not written back. In that last sweep it gets its start-up value with bit 30, if its unit is
     known to exist.
 - **Why:** the word is an error code of the bus. Taken as it is, it stops a channel that did nothing wrong. Written back,
@@ -1204,6 +1206,8 @@ a new entry starts at SD-26.
   program waits for ever after note `0x49520006`.
 - **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`read_word`, `reset_hww`, `Unread` and
   `clear_pgraph_exceptions_capturing`, comments `Stock divergence SD-184`).
+
+## Timer
 
 ### SD-71: a GPU time that cannot be read is an error, except in the time correlation
 

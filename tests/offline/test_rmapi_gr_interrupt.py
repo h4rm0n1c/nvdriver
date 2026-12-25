@@ -92,6 +92,7 @@ impl LiveEngine {
     fn sweep_pgraph_exceptions(
         &mut self,
         _: bool,
+        _: bool,
         _: &mut bool,
         _: &mut PgraphExceptionSummary,
     ) -> Result<(), NvStatus> {

@@ -9128,10 +9128,11 @@ impl LiveEngine {
     fn sweep_pgraph_exceptions(
         &mut self,
         force_all: bool,
+        served_later: bool,
         left: &mut bool,
         summary: &mut PgraphExceptionSummary,
     ) -> Result<(), PgraphClearPhaseError> {
-        let result = sweep_pgraph_exceptions(self, force_all, left, summary, || {
+        let result = sweep_pgraph_exceptions(self, force_all, served_later, left, summary, || {
             // SAFETY: a busy wait has no memory-safety precondition.
             unsafe { nv_rs_os_busy_us(50) };
         });
@@ -9165,15 +9166,18 @@ impl LiveEngine {
         let mut ok = true;
         let mut capture_refused = false;
         let mut left = false;
+        // What this pass can't read may be the error of another channel. The interrupt reads it again
+        // after the recovery, so it is not cleared here.
+        let served_later = !force_all && follow_up.is_some();
         if follow_up.is_none() {
             let mut summary = PgraphExceptionSummary::default();
-            ok = self.sweep_pgraph_exceptions(force_all, &mut left, &mut summary).is_ok();
+            ok = self.sweep_pgraph_exceptions(force_all, served_later, &mut left, &mut summary).is_ok();
         } else if follow_up.as_deref_mut().is_some_and(|b| b.can_accept()) {
             // Strict-capture PGRAPH exception sweep: separate capture failures
             // (incomplete snapshot -> refuse destructive reset) from cleanup write
             // failures (snapshot complete -> keep GR0 reset gate available).
             let mut summary = PgraphExceptionSummary::default();
-            match self.sweep_pgraph_exceptions(force_all, &mut left, &mut summary) {
+            match self.sweep_pgraph_exceptions(force_all, served_later, &mut left, &mut summary) {
                 Ok(()) => {
                     if let Some(batch) = follow_up.as_deref_mut() {
                         batch.record_distinct(summary, skip_inst_ptr);
@@ -9217,7 +9221,7 @@ impl LiveEngine {
                     ok = false;
                 } else if follow_up.is_some() {
                     let mut iter_summary = PgraphExceptionSummary::default();
-                    match self.sweep_pgraph_exceptions(false, &mut left, &mut iter_summary) {
+                    match self.sweep_pgraph_exceptions(false, served_later, &mut left, &mut iter_summary) {
                         Ok(()) => {
                             if let Some(batch) = follow_up.as_deref_mut() {
                                 batch.record_distinct(iter_summary, skip_inst_ptr);
@@ -9238,7 +9242,7 @@ impl LiveEngine {
                     }
                 } else {
                     let mut iter_summary = PgraphExceptionSummary::default();
-                    if self.sweep_pgraph_exceptions(false, &mut left, &mut iter_summary).is_err() {
+                    if self.sweep_pgraph_exceptions(false, served_later, &mut left, &mut iter_summary).is_err() {
                         ack_mask &= !0x0020_0000;
                         ok = false;
                     }
@@ -9737,7 +9741,7 @@ impl LiveEngine {
                     ack_mask &= !0x0020_0000;
                 } else {
                     let mut summary = PgraphExceptionSummary::default();
-                    let clear_res = self.sweep_pgraph_exceptions(false, &mut left, &mut summary);
+                    let clear_res = self.sweep_pgraph_exceptions(false, false, &mut left, &mut summary);
                     #[cfg(not(nv_rs_edu_guest))]
                     if let Some(xid) = summary.fatal_xid_code() {
                         unsafe {
