@@ -46,6 +46,7 @@ void fixture_gpu_owner_retry(void *owner) { (void)owner; }
 int fixture_gpu_owner_lock(void *owner) { (void)owner; return 0; }
 void fixture_gpu_owner_unlock(void *owner) { (void)owner; }
 
+struct nv_rs_irq_ops;
 struct nv_rs_extent;
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -239,6 +240,7 @@ u64 fixture_ga10x_error_code(void)
     return ga10x_error_code;
 }
 bool nv_rs_ga10x_gsp_enabled(void) { return true; }
+bool nv_rs_ga10x_events_enabled(void) { return false; }
 bool nv_rs_uvm_kchan_enabled(void) { return false; }
 static pthread_mutex_t uvm_kchan_lock = PTHREAD_MUTEX_INITIALIZER;
 void nv_rs_uvm_kchan_lock(void)
@@ -964,8 +966,11 @@ void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status,
     }
     *gpu = *root = *gpu_ctrl_status = *root_ctrl_status = *irq = 0;
 }
+UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
@@ -1216,13 +1221,8 @@ int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
     }
     return 0;
 }
-/* The registers of a test of the live engine (rmapi_engine.rs). */
-bool nv_rs_test_irq_read(void *pci, u64 offset, u32 *value);
-bool nv_rs_test_irq_write(void *pci, u64 offset, u32 value);
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
-    if (nv_rs_test_irq_read(pci, offset, value))
-        return 0;
     if (gsp_regs_refuse(pci) || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
@@ -1249,8 +1249,6 @@ void nv_rs_pci_mmu_invalidate_unlock(void *pci)
 }
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
-    if (nv_rs_test_irq_write(pci, offset, value))
-        return 0;
     if (gsp_regs_refuse(pci))
         abort();
     if (gsp_regs_removed(pci))

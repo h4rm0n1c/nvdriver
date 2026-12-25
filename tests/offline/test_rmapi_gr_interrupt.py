@@ -59,43 +59,25 @@ struct LiveEngine {
     active: bool,
     pci: *mut Pci,
     gpu_id: u32,
-    runtime_gen: u64,
 }
 
-#[derive(Default)]
-struct PgraphExceptionSummary {
-    exception: u32,
-    gpc_detail: u32,
-    warp_esr: u32,
+struct FatalFaultBatch;
+
+#[derive(PartialEq)]
+enum PgraphClearStatus {
+    Cleared,
+    CaptureRefused,
 }
 
-impl PgraphExceptionSummary {
-    fn next(&self) -> Self { Self::default() }
-    fn fatal_xid_code(&self) -> Option<u32> { None }
-    fn faulting_inst_ptr(&self) -> Option<u64> { None }
-}
-
-unsafe fn nv_rs_rmapi_pgraph_rc_reserve_slot(_: u32, _: bool) -> u64 { 1 }
-unsafe fn nv_rs_rmapi_pgraph_rc_release_slots(_: u32, _: u64, _: u32) {}
-
-unsafe fn nv_rs_rmapi_schedule_pgraph_rc_fault(
-    _: u32,
-    _: u64,
-    _: u64,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u64,
-) {}
+unsafe fn nv_rs_rmapi_pgraph_rc_request_poll(_: u32) {}
 
 impl LiveEngine {
     fn sweep_pgraph_exceptions(
         &mut self,
         _: bool,
         _: bool,
-        _: &mut PgraphExceptionSummary,
-    ) -> Result<(), NvStatus> {
+        _: &mut FatalFaultBatch,
+    ) -> PgraphClearStatus {
         panic!("fixture has no PGRAPH exception interrupt");
     }
 
@@ -108,7 +90,7 @@ impl LiveEngine {
 
 fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
     let mut pci = Pci { status: [status, Some(0)].into(), accesses: Vec::new() };
-    LiveEngine { active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }.service_interrupts();
+    LiveEngine { active: true, pci: &mut pci, gpu_id: 0 }.service_interrupts(&mut FatalFaultBatch);
     pci.accesses
 }
 
@@ -144,7 +126,7 @@ class GrInterruptServiceTests(unittest.TestCase):
         engine = ENGINE.read_text()
         live = engine.split("impl LiveEngine {", 1)[1].split("\n}", 1)[0]
         methods = re.findall(
-            r"^    (?:pub )?fn (?:rd32|wr32|pci_read32_checked|read_pci_checked|read_pri_register|"
+            r"^    (?:pub(?:\(crate\))? )?fn (?:rd32|wr32|pci_read32_checked|read_pci_checked|read_pri_register|"
             r"service_interrupts)\(.*?^    \}",
             live, re.MULTILINE | re.DOTALL,
         )

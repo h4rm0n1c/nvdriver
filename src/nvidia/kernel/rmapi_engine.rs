@@ -147,8 +147,6 @@ static GOLDEN_SCRATCH_INST: AtomicU64 = AtomicU64::new(0);
 static NEXT_RUNTIME_GEN: AtomicU64 = AtomicU64::new(1);
 
 const MAX_FATAL_FAULTS_PER_SERVICE: usize = 8;
-/// One place more, for the error that a failed attempt of the same pass kept.
-const FATAL_FAULT_SLOTS: usize = MAX_FATAL_FAULTS_PER_SERVICE + 1;
 
 #[derive(Clone, Copy)]
 struct FatalPgraphFault {
@@ -173,19 +171,19 @@ pub enum PgraphClearStatus {
 /// hardware exception so cleared faults can never be dropped by a racing producer;
 /// [`Drop`] releases any unused reservations on early return or non-fatal/merged clears.
 pub(crate) struct FatalFaultBatch {
-    faults: [core::mem::MaybeUninit<FatalPgraphFault>; FATAL_FAULT_SLOTS],
+    faults: [core::mem::MaybeUninit<FatalPgraphFault>; MAX_FATAL_FAULTS_PER_SERVICE],
     reservation_epoch: u64,
     gpu_id: u32,
     count: u8,
     reserved: u8,
-    detail_valid_mask: u16,
-    detail_fatal_mask: u16,
+    detail_valid_mask: u8,
+    detail_fatal_mask: u8,
 }
 
 impl FatalFaultBatch {
     pub(crate) const fn new(gpu_id: u32) -> Self {
         Self {
-            faults: [const { core::mem::MaybeUninit::uninit() }; FATAL_FAULT_SLOTS],
+            faults: [const { core::mem::MaybeUninit::uninit() }; MAX_FATAL_FAULTS_PER_SERVICE],
             reservation_epoch: 0,
             gpu_id,
             count: 0,
@@ -219,34 +217,26 @@ impl FatalFaultBatch {
         }
     }
 
-    pub(crate) fn record_distinct(
-        &mut self,
-        summary: PgraphExceptionSummary,
-        skip_inst_ptr: u64,
-    ) {
-        if let Some(xid) = summary.fatal_xid_code() {
-            let captured_inst = summary.faulting_inst_ptr().unwrap_or(0);
-            if captured_inst == 0 || captured_inst != skip_inst_ptr {
-                self.record(summary, xid);
-            }
-        }
-    }
-
     pub(crate) fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+        use nv_rs_core::gpu::rc_recovery::xid;
         let inst_ptr = summary.faulting_inst_ptr().unwrap_or(0);
-        let count = usize::from(self.count).min(FATAL_FAULT_SLOTS);
+        let count = usize::from(self.count).min(MAX_FATAL_FAULTS_PER_SERVICE);
         for i in 0..count {
             let slot = unsafe { self.faults[i].assume_init_mut() };
-            if slot.inst_ptr == inst_ptr && slot.xid_code == xid_code {
+            // A later attempt can read an ECC error that the one with the Xid 13 could not.
+            let worse = (slot.xid_code, xid_code) == (xid::GR_EXCEPTION, xid::DOUBLE_BIT_ECC);
+            if slot.inst_ptr == inst_ptr && (slot.xid_code == xid_code || worse) {
+                slot.xid_code = xid_code;
                 slot.ex_mask |= summary.exception;
                 if xid_code == XID_PBDMA_ERROR {
                     slot.detail |= summary.gpc_detail;
                     slot.warp_esr |= summary.warp_esr;
                     return;
                 }
-                let bit = 1u16 << i;
+                let bit = 1u8 << i;
                 let mut valid = (self.detail_valid_mask & bit) != 0;
-                let mut fatal = (self.detail_fatal_mask & bit) != 0;
+                // The place of the ECC error replaces the other one.
+                let mut fatal = !worse && (self.detail_fatal_mask & bit) != 0;
                 nv_rs_core::gpu::gv100_irq_service::merge_gpc_detail(
                     &mut slot.detail,
                     &mut valid,
@@ -265,7 +255,7 @@ impl FatalFaultBatch {
                 return;
             }
         }
-        if count < FATAL_FAULT_SLOTS {
+        if count < MAX_FATAL_FAULTS_PER_SERVICE {
             self.faults[count].write(FatalPgraphFault {
                 inst_ptr,
                 xid_code,
@@ -273,7 +263,7 @@ impl FatalFaultBatch {
                 detail: summary.gpc_detail,
                 warp_esr: summary.warp_esr,
             });
-            let bit = 1u16 << count;
+            let bit = 1u8 << count;
             if summary.gpc_detail_valid {
                 self.detail_valid_mask |= bit;
             } else {
@@ -290,7 +280,7 @@ impl FatalFaultBatch {
 
     #[cfg(not(nv_rs_edu_guest))]
     fn len(&self) -> usize {
-        usize::from(self.count).min(FATAL_FAULT_SLOTS)
+        usize::from(self.count).min(MAX_FATAL_FAULTS_PER_SERVICE)
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -299,6 +289,27 @@ impl FatalFaultBatch {
             Some(unsafe { self.faults[index].assume_init() })
         } else {
             None
+        }
+    }
+}
+
+/// Gives `batch`, if there is one, the faults of all contexts but the one that is recovered now.
+struct OtherContexts<'a> {
+    batch: Option<&'a mut FatalFaultBatch>,
+    skip_inst_ptr: u64,
+}
+
+impl FatalFaultSink for OtherContexts<'_> {
+    fn can_accept(&mut self) -> bool {
+        self.batch.as_deref_mut().is_none_or(FatalFaultSink::can_accept)
+    }
+
+    fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+        let inst = summary.faulting_inst_ptr();
+        if let Some(batch) = self.batch.as_deref_mut()
+            && inst.is_none_or(|inst| inst != self.skip_inst_ptr)
+        {
+            batch.record(summary, xid_code);
         }
     }
 }
@@ -636,9 +647,6 @@ impl LiveIrqContext {
                 }
             }
         }
-        if !succeeded {
-            outcome.give_up(batch);
-        }
         if outcome.should_note_irq_serviced(succeeded) {
             // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
             unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_SERVICED, outcome.pgraph_serviced) };
@@ -921,51 +929,8 @@ pub(crate) unsafe fn rearm_irq_handle(handle: *mut c_void) -> i32 {
     unsafe { nv_rs_irq_arm(handle) }
 }
 
-/// Arms the interrupt of the GPU again after a quiesce. False if nvdriver's own stall interrupt, which
-/// reads the errors, is off after that. On a GV100 the arm alone does not show it: `chain_unmask` also
-/// arms the line for the RM events alone. With `live_pci_irq=0` there is no stall interrupt to wait for.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn rearm_stall_irq(gpu_id: u32, pci: *mut c_void, handle: *mut c_void) -> bool {
-    // SAFETY: the caller has just quiesced this handle, and holds the RMAPI lock, so it is still bound.
-    let err = unsafe { rearm_irq_handle(handle) };
-    if err != 0 {
-        // SAFETY: `pci` is the live handle of the same GPU, or null.
-        unsafe { note_irq_rearm_failure(pci, err) };
-        return false;
-    }
-    // SAFETY: reads a module parameter.
-    let live = unsafe { nv_rs_live_pci_irq() };
-    !live
-        || LIVE_IRQ_CONTEXTS.iter().any(|irq| {
-            irq.gpu_id.load(Ordering::Acquire) == gpu_id && irq.armed.load(Ordering::Acquire)
-        })
-}
-
-/// True if no handle is bound for the stall interrupt of `pci`, but it should be: the GPU has one and
-/// `live_pci_irq` is on. Maxwell and Pascal register none, so there is none to wait for. The caller has
-/// seen that no handle is bound; `pci` is null without a running engine.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn stall_irq_is_missing(pci: *mut c_void) -> bool {
-    // SAFETY: reads a module parameter.
-    let live = unsafe { nv_rs_live_pci_irq() };
-    live && !lookup_cold_irq_handle(pci).0.is_null()
-}
-
-/// A recovery leaves to the interrupt what it can't read. When that interrupt could not be armed, the
-/// worker of the recoveries reads it instead.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn poll_without_irq(gpu_id: u32) {
-    // SAFETY: the first call reads a module parameter; the second takes a GPU number and only sets a
-    // flag of its queue, under the lock of the queues.
-    unsafe {
-        if nv_rs_live_pci_irq() {
-            nv_rs_rmapi_pgraph_rc_request_poll(gpu_id);
-        }
-    }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-unsafe fn note_irq_rearm_failure(pci: *mut c_void, err: i32) {
+pub(crate) unsafe fn note_irq_rearm_failure(pci: *mut c_void, err: i32) {
     if !pci.is_null() {
         unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_STORM, err as u32) };
     }
@@ -9286,47 +9251,24 @@ impl LiveEngine {
     }
 
     /// [`sweep_pgraph_exceptions`] with the waits of the interrupt, and a log line for an unread
-    /// register.
+    /// register. `CaptureRefused`: something is left, because `sink` has no room or a register that is
+    /// left to the interrupt (`served_later`) can't be read.
     fn sweep_pgraph_exceptions(
         &mut self,
         force_all: bool,
         served_later: bool,
-        summary: &mut PgraphExceptionSummary,
-    ) -> Result<(), PgraphClearPhaseError> {
-        let result = sweep_pgraph_exceptions(self, force_all, served_later, summary, || {
+        sink: &mut impl FatalFaultSink,
+    ) -> PgraphClearStatus {
+        let mut unread = 0;
+        let result = sweep_pgraph_exceptions(self, force_all, served_later, sink, &mut unread, || {
             // SAFETY: a busy wait has no memory-safety precondition.
             unsafe { nv_rs_os_busy_us(50) };
         });
-        note_pgraph_unread(self.pci, summary.unread);
-        result
-    }
-
-    /// One sweep of a recovery. A fatal error of a context other than `skip_inst_ptr` goes to
-    /// `follow_up`. `CaptureRefused`: nothing was cleared, because `follow_up` has no room or a register
-    /// that is left to the interrupt (`served_later`) can't be read.
-    fn rc_sweep_pgraph_exceptions(
-        &mut self,
-        force_all: bool,
-        served_later: bool,
-        skip_inst_ptr: u64,
-        summary: &mut PgraphExceptionSummary,
-        mut follow_up: Option<&mut FatalFaultBatch>,
-    ) -> PgraphClearStatus {
-        if follow_up.as_deref_mut().is_some_and(|batch| !batch.can_accept()) {
-            return PgraphClearStatus::CaptureRefused;
-        }
-        *summary = summary.next();
-        let result = self.sweep_pgraph_exceptions(force_all, served_later, summary);
-        if matches!(result, Err(PgraphClearPhaseError::CaptureFailed(_))) {
-            return PgraphClearStatus::CaptureRefused;
-        }
-        if let Some(batch) = follow_up {
-            batch.record_distinct(*summary, skip_inst_ptr);
-        }
-        if result.is_ok() {
-            PgraphClearStatus::Cleared
-        } else {
-            PgraphClearStatus::IoError
+        note_pgraph_unread(self.pci, unread);
+        match result {
+            Ok(()) => PgraphClearStatus::Cleared,
+            Err(PgraphClearPhaseError::CaptureFailed(_)) => PgraphClearStatus::CaptureRefused,
+            Err(PgraphClearPhaseError::CleanupFailed(_)) => PgraphClearStatus::IoError,
         }
     }
 
@@ -9354,18 +9296,13 @@ impl LiveEngine {
             batch.set_gpu_id(self.gpu_id);
         }
         // What this pass can't read may be the error of another channel. The interrupt reads it again
-        // after the recovery, so it is not cleared here. With `live_pci_irq=0` nobody comes back: the
-        // last attempt reports what it can read.
+        // after the recovery, so it is not cleared here. Without a bound interrupt (Maxwell and Pascal
+        // have none, and `live_pci_irq=0`) nobody comes back: the last attempt clears everything.
         // SAFETY: the function only reads a module parameter.
-        let served_later = !force_all && follow_up.is_some() && unsafe { nv_rs_live_pci_irq() };
-        let mut summary = PgraphExceptionSummary::default();
-        let first = self.rc_sweep_pgraph_exceptions(
-            force_all,
-            served_later,
-            skip_inst_ptr,
-            &mut summary,
-            follow_up.as_deref_mut(),
-        );
+        let live = !self.irq_handle.is_null() && unsafe { nv_rs_live_pci_irq() };
+        let served_later = !force_all && follow_up.is_some() && live;
+        let mut others = OtherContexts { batch: follow_up, skip_inst_ptr };
+        let first = self.sweep_pgraph_exceptions(force_all, served_later, &mut others);
         let mut ok = first == PgraphClearStatus::Cleared;
         let mut capture_refused = first == PgraphClearStatus::CaptureRefused;
         // Acknowledge PGRAPH_INTR and ensure PGRAPH_FIFO is enabled.
@@ -9388,13 +9325,7 @@ impl LiveEngine {
                 let swept = if capture_refused {
                     PgraphClearStatus::CaptureRefused
                 } else {
-                    self.rc_sweep_pgraph_exceptions(
-                        false,
-                        served_later,
-                        skip_inst_ptr,
-                        &mut summary,
-                        follow_up.as_deref_mut(),
-                    )
+                    self.sweep_pgraph_exceptions(false, served_later, &mut others)
                 };
                 capture_refused = swept == PgraphClearStatus::CaptureRefused;
                 if swept != PgraphClearStatus::Cleared {
@@ -9808,7 +9739,7 @@ impl LiveEngine {
     /// interrupts/SW methods (`0x400100`, `_nv032696rm` -> `_nv031677rm`:
     /// `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`, `0x0250` `_nv033585rm`).
     #[inline(never)]
-    pub fn service_interrupts(&mut self) {
+    pub(crate) fn service_interrupts(&mut self, faults: &mut FatalFaultBatch) {
         if !self.active || self.pci.is_null() {
             return;
         }
@@ -9825,7 +9756,6 @@ impl LiveEngine {
         if (fifo & !0x4000_0000) != 0 {
             self.clear_pfifo_pbdma_intrs();
         }
-        let mut summary = PgraphExceptionSummary::default();
         for _ in 0..64 {
             // A successful BAR read can still return a PRI error word.
             let Some(gr_intr) = self.read_pri_register(0x40_0100).filter(|&value| value != 0) else {
@@ -9881,41 +9811,15 @@ impl LiveEngine {
             }
             let mut ack_mask = gr_intr & !0x10;
             if (gr_intr & 0x0020_0000) != 0 {
+                let swept = self.sweep_pgraph_exceptions(false, false, faults);
                 #[cfg(not(nv_rs_edu_guest))]
-                let res_epoch = if self.gpu_id != 0 {
-                    unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) }
-                } else {
-                    0
-                };
-                #[cfg(not(nv_rs_edu_guest))]
-                let has_capacity = self.gpu_id == 0 || res_epoch != 0;
-                #[cfg(nv_rs_edu_guest)]
-                let has_capacity = true;
-                if !has_capacity {
+                if swept == PgraphClearStatus::CaptureRefused {
+                    // No room in `faults` or in the queue: the worker polls again.
+                    // SAFETY: only sets a flag of the queue of this GPU, under its own lock.
+                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                }
+                if swept != PgraphClearStatus::Cleared {
                     ack_mask &= !0x0020_0000;
-                } else {
-                    summary = summary.next();
-                    let clear_res = self.sweep_pgraph_exceptions(false, false, &mut summary);
-                    #[cfg(not(nv_rs_edu_guest))]
-                    if let Some(xid) = summary.fatal_xid_code() {
-                        unsafe {
-                            nv_rs_rmapi_schedule_pgraph_rc_fault(
-                                self.gpu_id,
-                                self.runtime_gen,
-                                summary.faulting_inst_ptr().unwrap_or(0),
-                                xid,
-                                summary.exception,
-                                summary.gpc_detail,
-                                summary.warp_esr,
-                                res_epoch,
-                            );
-                        }
-                    } else if res_epoch != 0 {
-                        unsafe { nv_rs_rmapi_pgraph_rc_release_slots(self.gpu_id, res_epoch, 1) };
-                    }
-                    if clear_res.is_err() {
-                        ack_mask &= !0x0020_0000;
-                    }
                 }
             }
             if ack_mask != 0 {
@@ -13218,9 +13122,9 @@ impl LiveEnginePool {
     }
 
     #[inline(never)]
-    pub fn service_interrupts_for_gpu(&mut self, gpu_id: u32) {
+    pub(crate) fn service_interrupts_for_gpu(&mut self, gpu_id: u32, faults: &mut FatalFaultBatch) {
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
-            eng.service_interrupts();
+            eng.service_interrupts(faults);
         }
     }
 
@@ -14784,11 +14688,6 @@ mod tests {
     use core::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
-    unsafe extern "C" {
-        /// A reset of the graphics engine that is running, in the model of the tests (`ffi.c`).
-        fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
-    }
-
     #[test]
     fn eviction_requires_exclusive_scrub_channel() {
         let mut pool = LiveEnginePool::new();
@@ -14875,7 +14774,7 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_pgraph_rc_request_poll(gpu_id: u32) {
-        POLL_REQUESTS.with(|v| v.borrow_mut().push(gpu_id));
+        POLL_REQUESTS.with_borrow_mut(|v| v.push(gpu_id));
     }
 
     #[unsafe(no_mangle)]
@@ -14903,10 +14802,6 @@ mod tests {
         /// The module parameter `live_pci_irq`.
         static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
         static POLL_REQUESTS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
-        /// The module parameter `ga10x_events`.
-        static GA10X_EVENTS: Cell<bool> = const { Cell::new(false) };
-        /// The callbacks of the interrupt and their context.
-        static IRQ_BOUND: Cell<Option<(IrqCallbacks, *mut c_void)>> = const { Cell::new(None) };
         /// Makes the RC slot reservation fail, as with a full per-GPU ring.
         static RC_RING_FULL: Cell<bool> = const { Cell::new(false) };
         /// The notes that the engine logged, as `(code, value)`.
@@ -14942,11 +14837,6 @@ mod tests {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_ga10x_events_enabled() -> bool {
-        GA10X_EVENTS.get()
-    }
-
-    #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_alloc_fault_ring(
         _gpu_id: u32,
         entries: u32,
@@ -14966,42 +14856,6 @@ mod tests {
             }
         }
         error
-    }
-
-    /// The register model of the GPU for the interrupt callbacks. False if the test has none for `pci`.
-    #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_test_irq_read(pci: *mut c_void, offset: u64, value: &mut u32) -> bool {
-        mock_pci_read32(pci, offset).map(|word| *value = word.unwrap_or(u32::MAX)).is_some()
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_test_irq_write(pci: *mut c_void, offset: u64, value: u32) -> bool {
-        mock_pci_write32(pci, offset, value).is_some()
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_irq_bind(_irq: *mut c_void, ops: &IrqCallbacks, context: *mut c_void) -> i32 {
-        IRQ_BOUND.set(Some((*ops, context)));
-        0
-    }
-
-    /// As in `irq_adapter.c`: the callbacks mask again what they refused to unmask.
-    #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_irq_arm(irq: *mut c_void) -> i32 {
-        let (ops, context) = IRQ_BOUND.get().expect("no interrupt is bound");
-        // SAFETY: the callbacks were bound with their own context, a static.
-        let error = unsafe { (ops.unmask)(context) };
-        if error != 0 {
-            nv_rs_irq_quiesce(irq);
-        }
-        error
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_irq_quiesce(_irq: *mut c_void) -> i32 {
-        let (ops, context) = IRQ_BOUND.get().expect("no interrupt is bound");
-        // SAFETY: as in `nv_rs_irq_arm`.
-        unsafe { (ops.mask)(context) }
     }
 
     /// Bus address of the memory that the tests give to a fault ring.
@@ -17753,11 +17607,12 @@ mod tests {
         eng
     }
 
-    /// A recovery leaves an exception that it can't read to the interrupt. With `live_pci_irq=0`
-    /// there is none, and the recovery reports it itself.
+    /// A recovery leaves an exception that it can't read to the interrupt. With `live_pci_irq=0`, or
+    /// without a bound handle, there is none, and the recovery reports it itself.
     #[test]
     fn a_recovery_without_the_live_interrupt_reports_what_it_can_read() {
-        for live in [false, true] {
+        for (param, bound) in [(false, false), (false, true), (true, false), (true, true)] {
+            let live = param && bound;
             let mock = MockPraminGuard::install();
             // A front end error, and the context unread.
             let regs = [
@@ -17768,10 +17623,14 @@ mod tests {
             ];
             let mut eng = pascal_engine_with_mmu_fault(&mock, &regs);
             eng.arch_mode = EngineArchMode::VoltaGv100;
-            LIVE_PCI_IRQ.set(live);
+            LIVE_PCI_IRQ.set(param);
+            if bound {
+                eng.irq_handle = core::ptr::dangling_mut();
+            }
             let mut batch = FatalFaultBatch::new(0x100);
             let status = eng.rc_clear_pgraph_exceptions_into(false, 0, Some(&mut batch));
             LIVE_PCI_IRQ.set(false);
+            eng.irq_handle = core::ptr::null_mut();
             assert_eq!(status == PgraphClearStatus::CaptureRefused, live);
             let xids: Vec<u32> = (0..batch.len())
                 .filter_map(|index| batch.get(index).map(|fault| fault.xid_code))
@@ -17780,10 +17639,82 @@ mod tests {
         }
     }
 
-    /// The first attempt finds an error of the front end and can't read which GPCs have one. Before the
-    /// next one that error goes, and the faults of eight PBDMAs fill the batch. All nine are queued.
+    /// The recovery of a channel clears its error, and queues only the error of another one.
     #[test]
-    fn a_kept_error_is_queued_after_eight_faults_of_pfifo() {
+    fn a_recovery_does_not_queue_the_channel_that_it_stops() {
+        for (skip, expected) in [(0x100 << 12, 0), (0x200 << 12, 1)] {
+            let mock = MockPraminGuard::install();
+            let regs = [
+                (0x40_0100, 0x0020_0000),
+                (0x40_0108, 1),
+                (0x40_4000, 1),
+                (0x40_9b00, 0x8000_0100),
+            ];
+            let mut eng = pascal_engine_with_mmu_fault(&mock, &regs);
+            let mut batch = FatalFaultBatch::new(0x100);
+            eng.rc_clear_pgraph_exceptions_into(false, skip, Some(&mut batch));
+            assert_eq!(batch.len(), expected);
+            assert!(!mock_writes_to(0x40_4000).is_empty());
+        }
+    }
+
+    /// The interrupt thread can never read the context. Its last attempt reports the error without one
+    /// and succeeds, so the interrupt of the GPU stays on. The log names the register.
+    #[test]
+    fn the_interrupt_thread_ends_with_an_attempt_that_succeeds() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.read_seq.insert(0x40_0100, [0x0020_0000; 4].into());
+            m.plain_regs.extend([(0x40_0100, 0), (0x40_0108, 1), (0x40_4000, 1)]);
+            m.plain_regs.extend([(0x40_9b00, 0xbadf_1300), (u64::from(PMC_INTR_0), 0)]);
+        });
+        let irq = LiveIrqContext::new();
+        irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(PMC_BIT_PGRAPH));
+        irq.armed.store(true, Ordering::Release);
+        NOTES.take();
+        let mut batch = FatalFaultBatch::new(0x100);
+        irq.thread_service(&mut batch);
+        let fault = batch.get(0).map(|fault| (fault.inst_ptr, fault.xid_code));
+        assert_eq!((batch.len(), fault), (1, Some((0, 13))));
+        assert_eq!(irq.active_mask.load(Ordering::Acquire), PMC_BIT_PGRAPH);
+        assert!(NOTES.take().contains(&(NOTE_PGRAPH_UNREAD, 0x40_9b00)));
+    }
+
+    /// The poll of a GPU without an interrupt gives a graphics error to the recovery. Without room in
+    /// the queue it clears nothing and asks for another poll.
+    #[test]
+    fn a_poll_reports_a_graphics_error_or_asks_for_another_one() {
+        for full in [false, true] {
+            let mock = MockPraminGuard::install();
+            let regs = [
+                (0x2100, 0),
+                (0x40_0100, 0x0020_0000),
+                (0x40_0108, 1),
+                (0x40_4000, 1),
+                (0x40_9b00, 0x8000_0100),
+            ];
+            let mut eng = pascal_engine_with_mmu_fault(&mock, &regs);
+            POLL_REQUESTS.take();
+            RC_RING_FULL.set(full);
+            let mut batch = FatalFaultBatch::new(eng.gpu_id);
+            eng.service_interrupts(&mut batch);
+            RC_RING_FULL.set(false);
+            assert_eq!(POLL_REQUESTS.take(), if full { vec![eng.gpu_id] } else { vec![] });
+            assert_eq!(mock_writes_to(0x40_4000).is_empty(), full);
+            assert_eq!(mock_writes_to(0x40_0100).is_empty(), full);
+            let faults: Vec<_> = (0..batch.len())
+                .filter_map(|index| batch.get(index).map(|fault| (fault.inst_ptr, fault.xid_code)))
+                .collect();
+            assert_eq!(faults, if full { vec![] } else { vec![(0x100 << 12, 13)] });
+            eng.clear_and_free();
+        }
+    }
+
+    /// The first attempt finds an error of the front end and can't read which GPCs have one. At the next
+    /// one eight PBDMAs have a fault. Each fault that is cleared has a reserved place in the queue, and
+    /// the eighth PBDMA waits for the next interrupt.
+    #[test]
+    fn a_failed_attempt_and_eight_faults_of_pfifo_share_eight_places() {
         let mock = MockPraminGuard::install();
         mock.with(|m| {
             for (reg, first, then) in [
@@ -17807,13 +17738,40 @@ mod tests {
         irq.armed.store(true, Ordering::Release);
         let mut batch = FatalFaultBatch::new(0x100);
         irq.thread_service(&mut batch);
+        assert_eq!(batch.reserved, batch.count);
+        let cleared = |pbdma: u64| !mock_writes_to(0x4_0108 + pbdma * 0x2000).is_empty();
+        assert!((0..7).all(cleared) && !cleared(7));
         SCHEDULED_RC.take();
         // SAFETY: the mock of the queue is a list.
         unsafe { schedule_pgraph_rc_batch(0x100, 1, &mut batch) };
         let queued: Vec<_> = SCHEDULED_RC.take().iter().map(|fault| (fault.0, fault.1)).collect();
-        let mut expected: Vec<_> = (0x200..0x208).map(|inst| (inst << 12, XID_PBDMA_ERROR)).collect();
-        expected.push((0x100 << 12, 13));
+        let mut expected = vec![(0x100 << 12, 13)];
+        expected.extend((0x200..0x207).map(|inst| (inst << 12, XID_PBDMA_ERROR)));
         assert_eq!(queued, expected);
+    }
+
+    /// An ECC error that a later attempt reads takes the place of the Xid 13 of the same context, with
+    /// its own place on the chip. Not of another context, and not of no context.
+    #[test]
+    fn an_ecc_error_replaces_the_xid_13_of_the_same_context() {
+        let fault = |ctx, detail| PgraphExceptionSummary {
+            exception: 1,
+            gpc_detail: detail,
+            gpc_detail_valid: true,
+            gpc_detail_fatal: true,
+            current_ctx: ctx,
+            ..PgraphExceptionSummary::default()
+        };
+        let mut batch = FatalFaultBatch::new(0);
+        for (ctx, xid, detail) in
+            [(0x8000_0100, 13, 1), (0x8000_0200, 13, 2), (0, 13, 3), (0x8000_0100, 48, 4)]
+        {
+            batch.record(fault(ctx, detail), xid);
+        }
+        let faults: Vec<_> = (0..batch.len())
+            .filter_map(|index| batch.get(index).map(|f| (f.inst_ptr >> 12, f.xid_code, f.detail)))
+            .collect();
+        assert_eq!(faults, [(0x100, 48, 4), (0x200, 13, 2), (0, 13, 3)]);
     }
 
     /// The recovery ends with this refresh. It turns PGRAPH on again if the storm breaker had turned it
@@ -17850,267 +17808,6 @@ mod tests {
         // The error is still there for the interrupt.
         assert_eq!(batch.len(), 0);
         mock.with(|m| assert!(!m.reg_writes.iter().any(|w| [0x40_0100, 0x40_4000].contains(&w.0))));
-    }
-
-    /// The same through the whole recovery, on a GPU whose interrupt can't be armed: the worker polls
-    /// what the recovery left to the interrupt.
-    #[test]
-    fn a_recovery_without_an_armed_interrupt_asks_for_a_poll() {
-        let _lock = crate::rmapi_node::lock_test_engine_pool();
-        for live in [false, true] {
-            let mock = MockPraminGuard::install();
-            let node = crate::rmapi_node::test_rmapi_node();
-            // SAFETY: the test holds the pool lock and owns the node. The borrows end before the
-            // recovery runs.
-            let (gpu, instance) = unsafe {
-                let pool = &mut *crate::rmapi_node::test_engine_pool();
-                let table = &mut (*node.node).classes.channels;
-                activate_gv100(pool, &mock, table);
-                // With a second group the recovery may not clear all.
-                for group in [0x100, 0x200] {
-                    let _ = open_tsg(table, pool, group, 2);
-                }
-                (table.channel(1, 0x101).unwrap().gpu, table.channel(1, 0x101).unwrap().instance.address)
-            };
-            // An error of the front end, and the context can't be read.
-            for (reg, value) in
-                [(0x40_0100, 0x0020_0000), (0x40_0108, 1), (0x40_4000, 1), (0x40_9b00, 0xbadf_1300)]
-            {
-                set_reg(reg, value);
-            }
-            SCHEDULED_RC.with(|v| v.borrow_mut().clear());
-            POLL_REQUESTS.with(|v| v.borrow_mut().clear());
-            LIVE_PCI_IRQ.set(live);
-            let null = core::ptr::null_mut;
-            // SAFETY: the test is the only user of the node and the pool; the null pointers are optional.
-            unsafe {
-                crate::rmapi_node::nv_rs_rmapi_rc_recover_fault(
-                    gpu, instance, 13, true, null(), null(), null(), core::ptr::null_mut(),
-                );
-            }
-            LIVE_PCI_IRQ.set(false);
-            let xids = || SCHEDULED_RC.with(|v| v.borrow().iter().map(|f| (f.0, f.1)).collect::<Vec<_>>());
-            assert_eq!(POLL_REQUESTS.with(|v| v.borrow().contains(&gpu)), live);
-            assert_eq!(xids().contains(&(0, 13)), !live, "{live}");
-            if live {
-                // SAFETY: as above.
-                unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu) };
-                assert!(xids().contains(&(0, 13)));
-            }
-            // SAFETY: as above.
-            unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
-        }
-    }
-
-    /// The interrupt of a V100 that was armed when its engine started, as the hardware enables show it.
-    /// With `ga10x_events` it goes through the chain with the RM events, else as on other GPUs.
-    struct IrqLine {
-        gpu: u32,
-        instance: u64,
-        mock: MockPraminGuard,
-        _node: crate::rmapi_node::TestRmapiNode,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl IrqLine {
-        const OWNER: *mut c_void = core::ptr::dangling_mut();
-        const ALL: u32 = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
-        /// The non-stall interrupt of the graphics engine, which makes the RM events.
-        const EVENTS: u32 = 1 << 5;
-
-        fn start(live_pci_irq: bool, ga10x_events: bool) -> Self {
-            let lock = crate::rmapi_node::lock_test_engine_pool();
-            let mock = MockPraminGuard::install();
-            let node = crate::rmapi_node::test_rmapi_node();
-            // `NV_PTOP_DEVICE_INFO`: the graphics engine and its interrupt.
-            set_reg(0x2_2700, 0x8000_0000 | 5 << 15 | 8 | 2);
-            set_reg(0x2_2704, 3);
-            LIVE_PCI_IRQ.set(live_pci_irq);
-            GA10X_EVENTS.set(ga10x_events);
-            set_cold_irq_handle(mock.pci(), Self::OWNER);
-            // SAFETY: the test holds the pool lock and owns the node. The borrows end here.
-            let (gpu, instance) = unsafe {
-                let pool = &mut *crate::rmapi_node::test_engine_pool();
-                let table = &mut (*node.node).classes.channels;
-                activate_gv100(pool, &mock, table);
-                // With a second group the recovery may not reset the graphics engine.
-                for group in [0x100, 0x200] {
-                    let _ = open_tsg(table, pool, group, 2);
-                }
-                let channel = table.channel(1, 0x101).unwrap();
-                (channel.gpu, channel.instance.address)
-            };
-            POLL_REQUESTS.take();
-            let line = Self { gpu, instance, mock, _node: node, _lock: lock };
-            assert_eq!(line.stall(), if live_pci_irq { Self::ALL } else { 0 });
-            assert_eq!(line.events(), if ga10x_events { Self::EVENTS } else { 0 });
-            line
-        }
-
-        /// The enabled interrupts of the bank with these set and clear registers.
-        fn enabled(&self, set: u32, clear: u32) -> u32 {
-            self.mock.with(|m| {
-                m.reg_writes.iter().fold(0, |on, &(reg, value)| match reg {
-                    _ if reg == u64::from(set) => on | value,
-                    _ if reg == u64::from(clear) => on & !value,
-                    _ => on,
-                })
-            })
-        }
-
-        fn stall(&self) -> u32 {
-            self.enabled(PMC_INTR_EN_SET_0, 0x180)
-        }
-
-        fn events(&self) -> u32 {
-            self.enabled(0x164, 0x184)
-        }
-
-        fn servicer(&self) -> StormGuardedServicer {
-            LIVE_IRQ_CONTEXTS[0].load_servicer()
-        }
-
-        /// PGRAPH interrupts, and no register of it shows why: nothing can clear that.
-        fn set_stuck_source(&self, stuck: bool) {
-            set_reg(u64::from(PMC_INTR_0), if stuck { PMC_BIT_PGRAPH } else { 0 });
-        }
-
-        /// The recovery of a channel. True if it asks for a poll.
-        fn recover(&self) -> bool {
-            let null = core::ptr::null_mut;
-            // SAFETY: the test is the only user of the node and the pool; the null pointers are optional.
-            unsafe {
-                crate::rmapi_node::nv_rs_rmapi_rc_recover_fault(
-                    self.gpu, self.instance, 13, true, null(), null(), null(), core::ptr::null_mut(),
-                );
-            }
-            self.asked_for_poll()
-        }
-
-        fn asked_for_poll(&self) -> bool {
-            POLL_REQUESTS.take().contains(&self.gpu)
-        }
-
-        /// The start of the interrupt while it can't work: no handle is bound after it.
-        fn fail_to_arm(&self) {
-            self.set_stuck_source(true);
-            // SAFETY: the test holds the pool lock, and the borrow ends here.
-            unsafe { (*crate::rmapi_node::test_engine_pool()).by_gpu_mut(self.gpu).unwrap().arm_pgraph_irq() };
-            assert!(lookup_live_irq_handle(self.gpu).is_null());
-        }
-
-        /// One pass of the worker's poll. False if the worker has to run it again.
-        fn poll(&self) -> bool {
-            // SAFETY: as in `recover`.
-            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(self.gpu) }
-        }
-    }
-
-    impl Drop for IrqLine {
-        fn drop(&mut self) {
-            // SAFETY: the test still holds the pool lock, and no borrow of the pool is left.
-            unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
-            set_cold_irq_handle(self.mock.pci(), core::ptr::null_mut());
-            LIVE_IRQ_CONTEXTS[0].sync_from_engine(core::ptr::null_mut(), 0, 0, StormGuardedServicer::new(0));
-            crate::ga10x_events::gv100_owner_closed(Self::OWNER);
-            IRQ_BOUND.set(None);
-            LIVE_PCI_IRQ.set(false);
-            GA10X_EVENTS.set(false);
-        }
-    }
-
-    /// The storm breaker has turned the interrupt off. The worker (`nv_rs_pgraph_rc_poll`) gets `false`
-    /// from each of its five passes while the source stays, and the first pass after it is gone turns the
-    /// interrupt on again. The RM events of a V100 stay on all the time, and do not count as that.
-    #[test]
-    fn a_poll_turns_the_interrupt_on_again_when_its_source_is_gone() {
-        for (ga10x_events, events) in [(false, 0), (true, IrqLine::EVENTS)] {
-            let line = IrqLine::start(true, ga10x_events);
-            line.set_stuck_source(true);
-            // PFIFO is not looked at: the servicer turns it on before the chain refuses the rearm.
-            let graphics = || line.stall() & PMC_BIT_PGRAPH;
-            assert!(line.recover(), "{ga10x_events}");
-            assert_eq!((graphics(), line.events()), (0, events));
-            for _ in 0..5 {
-                assert_eq!((line.poll(), graphics(), line.events()), (false, 0, events));
-            }
-            line.set_stuck_source(false);
-            assert_eq!((line.poll(), line.stall(), line.events()), (true, IrqLine::ALL, events));
-            assert!(!line.recover());
-        }
-    }
-
-    /// A GPU whose interrupt works gets no poll, and a poll leaves the count of its storm breaker.
-    #[test]
-    fn a_healthy_interrupt_needs_no_poll() {
-        for ga10x_events in [false, true] {
-            let line = IrqLine::start(true, ga10x_events);
-            assert!(!line.recover());
-            LIVE_IRQ_CONTEXTS[0].total_serviced.store(7, Ordering::Release);
-            assert_eq!((line.poll(), line.stall()), (true, IrqLine::ALL));
-            assert_eq!(line.servicer().total_serviced, 7);
-        }
-    }
-
-    /// With `live_pci_irq=0` the line has only the RM events. A pending error asks for no poll, and a
-    /// poll does not turn the stall interrupt on.
-    #[test]
-    fn a_line_with_the_rm_events_alone_needs_no_poll() {
-        let line = IrqLine::start(false, true);
-        line.set_stuck_source(true);
-        assert!(!line.recover());
-        assert_eq!((line.poll(), line.stall(), line.events()), (true, 0, IrqLine::EVENTS));
-    }
-
-    /// Without a bound handle nothing reads the errors of a V100: each poll asks for another one. Not
-    /// if there is no interrupt to wait for, or no engine (also a GPU with GSP-RM, which has none here).
-    #[test]
-    fn a_poll_of_a_gpu_without_a_bound_interrupt_runs_again() {
-        let line = IrqLine::start(true, false);
-        line.fail_to_arm();
-        assert!(!line.poll() && !line.poll());
-        LIVE_PCI_IRQ.set(false);
-        assert!(line.poll());
-        LIVE_PCI_IRQ.set(true);
-        assert!(!line.poll());
-        // SAFETY: as in `IrqLine::poll`. No engine has this number.
-        assert!(unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(line.gpu + 1) });
-        let pool = crate::rmapi_node::test_engine_pool();
-        // SAFETY: the test holds the pool lock, and the borrow ends here.
-        unsafe { (*pool).by_gpu_mut(line.gpu).unwrap().active = false };
-        assert!(line.poll());
-        // SAFETY: as above.
-        unsafe { (*pool).clear_test_engine() };
-        assert!(line.poll());
-        // A Pascal GPU: its start registers no interrupt.
-        set_cold_irq_handle(line.mock.pci(), core::ptr::null_mut());
-        let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-        // SAFETY: as above.
-        let started = unsafe {
-            (*pool).activate_legacy(line.gpu, line.mock.pci(), profile, 0x1000, 0x1_0000_0000, false)
-        };
-        assert_eq!(started, Ok(()));
-        assert!(line.poll());
-    }
-
-    /// A poll during a reset of the graphics engine touches nothing. It runs again after the reset.
-    #[test]
-    fn a_poll_waits_for_the_reset_of_the_graphics_engine() {
-        let line = IrqLine::start(true, true);
-        line.set_stuck_source(true);
-        assert!(line.recover() && !line.poll());
-        line.set_stuck_source(false);
-        let writes = || line.mock.with(|m| m.reg_writes.len());
-        let before = (writes(), line.servicer());
-        // SAFETY: sets a flag of the test's own model.
-        unsafe { nv_rs_test_gr_reset_set_in_flight(true) };
-        assert!(line.poll());
-        assert_eq!((writes(), line.servicer()), before);
-        // SAFETY: as above.
-        unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
-        notify_gr_reset_complete(line.mock.pci());
-        assert!(line.asked_for_poll());
-        assert_eq!((line.poll(), line.stall()), (true, IrqLine::ALL));
     }
 
     /// The SM order controls get the masks that PGRAPH of a Tesla P100 reports. Nothing is written,
@@ -18265,7 +17962,7 @@ mod tests {
         let mock = MockPraminGuard::install();
         RC_RING_FULL.with(|f| f.set(false));
         let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
-        eng.service_interrupts();
+        eng.service_interrupts(&mut FatalFaultBatch::new(0x100));
         assert_eq!(
             SCHEDULED_RC.with(|v| v.borrow().clone()),
             vec![(0x1234_5000, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 0, 0xdead_0000, 0x80)]
@@ -18281,7 +17978,7 @@ mod tests {
         let mock = MockPraminGuard::install();
         RC_RING_FULL.with(|f| f.set(true));
         let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
-        eng.service_interrupts();
+        eng.service_interrupts(&mut FatalFaultBatch::new(0x100));
         RC_RING_FULL.with(|f| f.set(false));
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         assert!(mock_writes_to(0x259c).iter().all(|&w| w & (1 << 3) == 0));
@@ -18303,7 +18000,7 @@ mod tests {
             let mut eng = pascal_engine_with_mmu_fault(&mock, &regs);
             eng.arch_mode = arch;
             RC_RING_FULL.with(|f| f.set(true));
-            eng.service_interrupts();
+            eng.service_interrupts(&mut FatalFaultBatch::new(0x100));
             RC_RING_FULL.with(|f| f.set(false));
             assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()), "{arch:?}");
             let before = mock_writes_to(0x259c).len();
@@ -18312,7 +18009,7 @@ mod tests {
             let cleared = mock_writes_to(0x259c)[before..].iter().fold(0, |all, w| all | w);
             mock.with(|m| *m.plain_regs.get_mut(&0x259c).unwrap() &= !cleared);
             // The block can have a new owner now. The worker polls again.
-            eng.service_interrupts();
+            eng.service_interrupts(&mut FatalFaultBatch::new(0x100));
             let queued: Vec<u64> = SCHEDULED_RC.with(|v| v.borrow().iter().map(|f| f.0).collect());
             assert_eq!(queued, [OTHER], "{arch:?}");
             eng.clear_and_free();
@@ -18326,7 +18023,7 @@ mod tests {
         let mock = MockPraminGuard::install();
         RC_RING_FULL.with(|f| f.set(false));
         let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2834, 0xbad0_0000), (0x2838, 1)]);
-        eng.service_interrupts();
+        eng.service_interrupts(&mut FatalFaultBatch::new(0x100));
         assert_eq!(
             SCHEDULED_RC.with(|v| v.borrow().clone()),
             vec![(0x1234_5000, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 1, 0xbad0_0000, 0x80)]
@@ -18341,7 +18038,7 @@ mod tests {
         let mock = MockPraminGuard::install();
         RC_RING_FULL.with(|f| f.set(false));
         let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x259c, 0xbadf_5040)]);
-        eng.service_interrupts();
+        eng.service_interrupts(&mut FatalFaultBatch::new(0x100));
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         assert!(mock_writes_to(0x259c).is_empty());
         assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0));
@@ -18367,7 +18064,7 @@ mod tests {
                     p.plain_regs.insert(0x259c, 1 << 7);
                     p.plain_regs.insert(0x10_0e60, 0xbadf_1100);
                 });
-                eng.service_interrupts();
+                eng.service_interrupts(&mut FatalFaultBatch::new(0x100));
                 RC_RING_FULL.with(|f| f.set(false));
                 let queued = SCHEDULED_RC.with(|v| v.borrow().clone());
                 if ring_full {
@@ -28216,6 +27913,7 @@ mod tests {
         use nv_rs_core::rmapi::channel::Engine;
         unsafe extern "C" {
             fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
+            fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
             fn nv_rs_test_gr_reset_calls() -> u32;
         }
 

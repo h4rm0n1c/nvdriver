@@ -10224,7 +10224,6 @@ unsafe fn rc_recover_fault_inner(
             eng_runtime_gen,
             &mut follow_up_faults,
         );
-        let mut armed = true;
         if irq_quiesced {
             if gr_reset_in_flight || crate::rmapi_engine::is_gr_reset_in_flight(pci_for_note) {
                 // Do not rearm PGRAPH IRQs while the runtime kthread still owns GR0; defer
@@ -10236,13 +10235,11 @@ unsafe fn rc_recover_fault_inner(
                     crate::rmapi_engine::notify_gr_reset_complete(pci_for_note);
                 }
             } else {
-                armed = crate::rmapi_engine::rearm_stall_irq(gpu_id, pci_for_note, irq_handle);
+                let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
+                if rearm_err != 0 {
+                    crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
+                }
             }
-        } else {
-            armed = !crate::rmapi_engine::lookup_live_irq_handle(gpu_id).is_null();
-        }
-        if !armed {
-            crate::rmapi_engine::poll_without_irq(gpu_id);
         }
         if stale {
             if !stale_out.is_null() {
@@ -10453,23 +10450,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
 /// worker to drain a polling-mode exception once ring capacity becomes available).
 /// Quiesces any bound live PCI IRQ handle before borrowing `LIVE_ENGINES` and rearms it
 /// only after dropping the mutable borrow so polling and IRQ threads never alias.
-/// Returns `false` if the stall interrupt is still off then, or not bound: the caller has to ask
-/// again. A GPU that has none, or no running engine, gives `true`.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) -> bool {
+pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
     #[cfg(nv_rs_edu_guest)]
     {
         let _ = gpu_id;
-        true
     }
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         if gpu_id == 0 {
-            return true;
+            return;
         }
         let pci_precheck = {
             let engines = &*ptr::addr_of!(LIVE_ENGINES);
@@ -10484,12 +10478,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) -> 
             if !crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
                 crate::rmapi_engine::notify_gr_reset_complete(pci_precheck);
             }
-            return true;
+            return;
         }
         let irq_handle = crate::rmapi_engine::lookup_live_irq_handle(gpu_id);
         let irq_quiesced = if !irq_handle.is_null() {
             if crate::rmapi_engine::quiesce_irq_handle(irq_handle) != 0 {
-                return true;
+                return;
             }
             true
         } else {
@@ -10503,13 +10497,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) -> 
                 if eng.retry_pending_rc_sched_restores() {
                     crate::uvm_interface_ffi::queue_backing_reclaim();
                 }
-                if deferred_rearm || irq_quiesced {
-                    // Also when the storm breaker has turned the interrupt off: the rearm below
-                    // fails until this has seen that the source is gone.
-                    eng.refresh_pgraph_irq_servicer(!deferred_rearm, &mut follow_up_faults);
+                if deferred_rearm {
+                    eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
                 }
             }
-            engines.service_interrupts_for_gpu(gpu_id);
+            engines.service_interrupts_for_gpu(gpu_id, &mut follow_up_faults);
             engines
                 .by_gpu_mut(gpu_id)
                 .map_or((0, core::ptr::null_mut()), |e| (e.runtime_gen, e.pci))
@@ -10520,9 +10512,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) -> 
             &mut follow_up_faults,
         );
         if irq_quiesced {
-            crate::rmapi_engine::rearm_stall_irq(gpu_id, pci_for_note, irq_handle)
-        } else {
-            !crate::rmapi_engine::stall_irq_is_missing(pci_for_note)
+            let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
+            if rearm_err != 0 {
+                crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
+            }
         }
     }
 }
