@@ -1858,7 +1858,11 @@ static bool nv_rs_runtime_engines(void) { return false; }
 /* The references a VA space's mm file holds. The last mmput() runs exit_mmap() and the last fput() runs
  * .release, both of which take nv_rs_uvm_lock themselves: neither may be called with a lock held. */
 static void (*g_exit_mmap)(struct mm_struct *mm);
-static int nv_rs_uvm_release(struct inode *inode, struct file *file);
+static int nv_rs_uvm_release_entry(struct inode *inode, struct file *file);
+/* The entry gate (entry_gate.h): a task may sleep there, so it comes with no lock held. */
+static int g_gate_depth;
+static void nv_rs_gate_enter_release(void) { assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock); g_gate_depth++; }
+static void nv_rs_gate_exit(void) { assert(g_gate_depth > 0); g_gate_depth--; }
 static void mmdrop(struct mm_struct *mm) {
     assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock && mm->mm_count > 0);
     mm->mm_count--;
@@ -1871,7 +1875,7 @@ static void mmput(struct mm_struct *mm) {
 static void fput(struct file *file) {
     assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock && file->f_count > 0);
     if (--file->f_count == 0)
-        assert(nv_rs_uvm_release(NULL, file) == 0);
+        assert(nv_rs_uvm_release_entry(NULL, file) == 0);
 }
 
 static int g_kalloc_live;
@@ -2303,15 +2307,16 @@ static int nv_rs_hmm_vma_check(struct mm_struct *mm, u64 addr, u64 *start, u64 *
     (void)mm; (void)addr; (void)start; (void)end; (void)writable; (void)io_pfnmap; return -EFAULT;
 }
 static int nv_rs_rmapi_node_trylock(void) { if (g_rmapi_lock) return 0; g_rmapi_lock = 1; return 1; }
-bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot) { (void)slot; return false; }
+bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot, u32 gpu_id) { (void)slot; (void)gpu_id; return false; }
 bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id) { (void)gpu_id; return false; }
 bool nv_rs_uvm_hmm_gpu_ending(u32 gpu_id) { (void)gpu_id; return false; }
 void nv_rs_uvm_hmm_prepare(u32 gpu_id, u64 va_space, u64 address) {
     (void)gpu_id; (void)va_space; (void)address;
 }
 void nv_rs_uvm_file_refuse_pageable(void *file) { (void)file; }
-bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write) {
-    (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; return false;
+bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write,
+                        bool *migrations) {
+    (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; (void)migrations; return false;
 }
 u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma, bool video,
                            bool writable, bool requeue, struct nv_rs_hmm_pte_slot *slot) {
@@ -3114,10 +3119,10 @@ int main(void) {
     g_file_init_rc = 0;
 
     reset_trace();
-    assert(nv_rs_uvm_release(&inode, &f1) == 0);
-    assert(nv_rs_uvm_release(&inode, &f2) == 0);
+    assert(nv_rs_uvm_release_entry(&inode, &f1) == 0);
+    assert(nv_rs_uvm_release_entry(&inode, &f2) == 0);
     assert(g_release_calls == 2);
-    assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock);
+    assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock && g_gate_depth == 0);
     assert(g_kalloc_live == 0);
     return 0;
 }
@@ -3185,7 +3190,8 @@ int main(void) {
         macro_defs = "\n".join(
             m.group(0)
             for m in re.finditer(
-                r"^#define\s+NV_RS_UVM_(?:INITIALIZE|MM_INITIALIZE|REGISTER_GPU|MIGRATE|MAP_EXTERNAL_ALLOCATION|EXPORT_DMABUF)\b[^\n]*",
+                r"^#define\s+NV_RS_UVM_(?:INITIALIZE|MM_INITIALIZE|REGISTER_GPU|MIGRATE|MAP_EXTERNAL_ALLOCATION"
+                r"|EXPORT_DMABUF|PAGEABLE_MIGRATE_(?:CPU|GPU))\b[^\n]*",
                 raw_uvm_c,
                 flags=re.M,
             )
@@ -3431,6 +3437,15 @@ static int nv_rs_uvm_file_route_status_offset(void *st, u32 cmd, size_t *off) {{
 }}
 static int nv_rs_uvm_file_tools_copy(void *st, u32 cmd, u8 *buf, size_t sz) {{
     (void)st; (void)cmd; (void)buf; (void)sz; return 0;
+}}
+/* only for a pageable UVM_MIGRATE, which the mock ioctl never defers */
+static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *h, u8 *buf, size_t sz, bool to_gpu, u64 serial) {{
+    (void)h; (void)buf; (void)sz; (void)to_gpu; (void)serial;
+    abort();
+}}
+static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *h, const u8 *buf, size_t sz) {{
+    (void)h; (void)buf; (void)sz;
+    abort();
 }}
 static bool nv_rs_uvm_file_is_mm(void *st) {{ return ((struct mock_state *)st)->kind == 2; }}
 static bool nv_rs_uvm_file_mm_enabled(void *st) {{ return ((struct mock_state *)st)->kind == 1; }}
@@ -5318,7 +5333,6 @@ int main(void) {{
                 errs.extend(publish_helper_errors(fn_bodies, pub_src))
             return errs
 
-        all_funcs = list(rust_functions(rmapi))
         fn_bodies = fn_bodies_map(rmapi)
         self.assertEqual(direct_store_errors(rmapi), [])
 

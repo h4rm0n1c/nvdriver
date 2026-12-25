@@ -2132,6 +2132,7 @@ impl LiveGspSession {
     /// native opens cannot reuse an unvalidated firmware session.
     #[inline(never)]
     fn quarantine_skipped(&mut self) {
+        #[cfg(not(nv_rs_edu_guest))]
         let was_active = self.is_active();
         if let Some(dma) = self.dma.take() {
             dma.retire();
@@ -2187,7 +2188,7 @@ fn release_boot_dma(
 
 struct GspSessionPool {
     sessions: [LiveGspSession; MAX_GSP_SESSIONS],
-    #[cfg(not(nv_rs_edu_guest))]
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     access_bits_retry_cursor: usize,
 }
 
@@ -2195,7 +2196,7 @@ impl GspSessionPool {
     const fn new() -> Self {
         Self {
             sessions: [const { LiveGspSession::empty() }; MAX_GSP_SESSIONS],
-            #[cfg(not(nv_rs_edu_guest))]
+            #[cfg(all(not(test), not(nv_rs_edu_guest)))]
             access_bits_retry_cursor: 0,
         }
     }
@@ -4134,6 +4135,7 @@ pub fn forward_escape(
                     }
                 }
             } else if cmd == 0xa06c_0103 && params.len() >= 8 {
+                #[cfg(not(nv_rs_edu_guest))]
                 let written_us =
                     u64::from(idx::u32(params, 0)) | (u64::from(idx::u32(params, 4)) << 32);
                 #[cfg(not(nv_rs_edu_guest))]

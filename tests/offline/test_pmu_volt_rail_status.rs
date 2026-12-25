@@ -41,10 +41,13 @@ struct State {
     budget: RefCell<Option<u64>>,
     volt_pacing: RefCell<pmu_volt::VoltAskPacing>,
     status_shape: RefCell<Option<(u32, u16)>>,
+    input_limits: RefCell<gv100_pmu_tables::PwrInputLimits>,
+    input_limit_logged: RefCell<bool>,
     power_req_buf: RefCell<Vec<u8>>,
     pmu_vbios: RefCell<Option<PmuVbios>>,
     fan_channel_row: RefCell<Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>>,
     fan: RefCell<Option<FanSession>>,
+    therm_loaded: RefCell<bool>,
     kernel_state: RefCell<u32>,
     events: RefCell<u32>,
     deferred: RefCell<u32>,
@@ -96,7 +99,21 @@ impl PmuVbios {
     }
 }
 
+// The standalone fixture cannot include the kernel GPU state module.
+mod gpu {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PendingPmuVoltRestore {
+        pub cur_uv: u32,
+        pub target_uv: u32,
+    }
+}
+
+fn with_parts_transport<R>(state: &State, f: impl FnOnce(&Transport) -> R) -> R {
+    f(&state.transport.borrow())
+}
+
 struct Reg {
+    retained_volt: Vec<gpu::PendingPmuVoltRestore>,
     cpuctl: Cell<u32>,
     pwm0: Cell<u32>,
     pwm1: Cell<u32>,
@@ -112,6 +129,7 @@ impl RegisterIo for Reg {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.fan_reads += 1;
         Ok(match offset {
+            _ if self.fail_read == Some(offset) => return Err(pmu_fbq::INVALID_STATE),
             0x11_8f10 => self.fan_source,
             0x2_04b0 => 0x60,
             other => panic!("unexpected register read {other:#x}"),
@@ -125,6 +143,7 @@ impl RegisterIo for Reg {
 impl Default for Reg {
     fn default() -> Self {
         Self {
+            retained_volt: Vec::new(),
             cpuctl: Cell::new(0),
             pwm0: Cell::new(0x00a0),
             pwm1: Cell::new(0x0043),
@@ -141,6 +160,10 @@ impl Default for Reg {
 type LockedGpuRegisters = Reg;
 
 impl Reg {
+    fn retain_gv100_pmu_volt(&mut self, pending: gpu::PendingPmuVoltRestore) {
+        self.retained_volt.push(pending);
+    }
+
     fn pci_token(&self) -> u32 {
         0
     }
@@ -330,8 +353,8 @@ enum Mode {
     Fw(u8),
     AutoReply,
     ReplyWithClass(u8),
-    /// An OK reply with these flags and this change to its checksum.
-    Unclean(u8, u8),
+    /// A reply with these flags, this change to its checksum and this firmware status.
+    Unclean(u8, u8, u8),
 }
 
 const NOTE_PMU_UNLOAD: u32 = 0;
@@ -362,8 +385,10 @@ struct Post {
 #[derive(Clone, Copy, Debug)]
 enum SetFault {
     Reject,
+    Ack(NvStatus),
     Short,
     Irregular,
+    Silent,
 }
 
 struct PmuIo<'a, 'b> {
@@ -392,12 +417,22 @@ struct PmuIo<'a, 'b> {
     auto_replied: usize,
     set_rpcs: Vec<u32>,
     set_fault: Option<(u32, SetFault)>,
+    next_ack_error: Option<NvStatus>,
     voltage_gets: usize,
     irregular_voltage_get: bool,
+    /// This GET starts a PWM change, or ends the one that is pending.
+    pwm_pending_on_get: Option<usize>,
+    /// Where the rail ends after a SET, and the PWM period from then on.
+    set_lands: Option<(u32, u32)>,
+    halt_after_get: bool,
+    sync_pwm: bool,
     fail_on_func: Option<u8>,
     fw_on_func: Option<(u8, u8)>,
     number: u16,
-    copy_out_read_fails: bool,
+    /// The channel whose copy-out record cannot be read.
+    copy_out_read_fails: Option<u8>,
+    /// The (channel, mW) that the PMU puts into each copy-out.
+    copy_out_power: Vec<(u8, u32)>,
     claim_loss_on_reply: Option<ClaimLoss>,
 }
 
@@ -487,12 +522,18 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             auto_replied: 0,
             set_rpcs: Vec::new(),
             set_fault: None,
+            next_ack_error: None,
             voltage_gets: 0,
             irregular_voltage_get: false,
+            pwm_pending_on_get: None,
+            set_lands: None,
+            halt_after_get: false,
+            sync_pwm: false,
             fail_on_func: None,
             fw_on_func: None,
             number: 1,
-            copy_out_read_fails: false,
+            copy_out_read_fails: None,
+            copy_out_power: Vec::new(),
             claim_loss_on_reply: None,
         };
         io.map_surface();
@@ -572,7 +613,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
 
     fn bar2_read_bytes(&mut self, off: u32, out: &mut [u8]) -> Result<(), NvStatus> {
         let off = off - self.space.surface_offset().unwrap();
-        if self.copy_out_read_fails && off == gv100_pmu_tables::COPY_OUT.surface + 0x1c {
+        if self.copy_out_read_fails.map(gv100_pmu_tables::copy_out_power_at) == Some(off) {
             return Err(NvStatus(0xffff));
         }
         if off >= BASE && off < BASE + SIZE {
@@ -622,6 +663,25 @@ impl<'a, 'b> PmuIo<'a, 'b> {
                 self.rail_set_posts.len() == *ordinal && self.rail_set_posts.last() == self.posts.last().map(|post| &post.seq)
             })
             .map_or(self.mode, |(_, mode)| mode)
+    }
+
+    fn set_synced_uv(&mut self, uv: u32) {
+        self.live_uv = uv;
+        let period = self.registers.pwm0.get() & 0x0fff;
+        // The PMU rounds up to the next PWM step.
+        let duty = (u64::from(uv - 300_000) * u64::from(period)).div_ceil(1_000_000);
+        self.registers.pwm1.set(duty as u32);
+    }
+
+    fn record_set_reply(&mut self, target: u32) {
+        if let Some((uv, period)) = self.set_lands {
+            self.registers.pwm0.set(period);
+            self.set_synced_uv(uv);
+        } else if self.sync_pwm {
+            self.set_synced_uv(target);
+        } else {
+            self.live_uv = target;
+        }
     }
 
     fn fault_for_set(&self, target: Option<u32>) -> Option<SetFault> {
@@ -687,7 +747,9 @@ impl Io for PmuIo<'_, '_> {
             if self.is_rail_group(req) && self.surface[req + 0x11] == 0 {
                 self.rail_set_posts.push(seq);
             }
-            if matches!(self.posted_reply_mode(), Mode::Silent | Mode::Before) {
+            if matches!(self.posted_reply_mode(), Mode::Silent | Mode::Before)
+                || matches!(set_fault, Some(SetFault::Silent))
+            {
                 self.auto_replied = self.posts.len();
             }
             if let Some(target) = set_target {
@@ -698,6 +760,9 @@ impl Io for PmuIo<'_, '_> {
             return Err(pmu_fbq::INVALID_STATE);
         }
         if r == irq::IRQSCLR {
+            if let Some(error) = self.next_ack_error.take() {
+                return Err(error);
+            }
             let cur = self.regs[&irq::IRQSTAT];
             self.regs.insert(irq::IRQSTAT, cur & !v);
         } else if r == irq::IRQSSET {
@@ -753,9 +818,15 @@ impl Io for PmuIo<'_, '_> {
         let at = (LPQ_OFFSET + idx * COMMAND_ELEMENT + REQUEST_OFFSET) as usize;
         let func = self.surface[at + 2];
         let copy_out = self.surface[at + 0x11];
+        if copy_out == 1 && self.surface[at + 0x10] == gv100_pmu_tables::COPY_OUT.class {
+            for &(channel, mw) in &self.copy_out_power {
+                let row = gv100_pmu_tables::COPY_OUT.surface as usize + 0x10 + 0x60 * usize::from(channel);
+                self.surface[row + 0xc..][..4].copy_from_slice(&mw.to_le_bytes());
+            }
+        }
         self.surface[at + 5] = if let Some((target_func, fw)) = self.fw_on_func {
             if func == target_func { fw } else { 0 }
-        } else if let Mode::Fw(fw) = self.posted_reply_mode() {
+        } else if let Mode::Fw(fw) | Mode::Unclean(_, _, fw) = self.posted_reply_mode() {
             fw
         } else {
             0
@@ -764,8 +835,17 @@ impl Io for PmuIo<'_, '_> {
         let set_target = self.volt_set_target(at);
         if is_voltage_get {
             self.surface[at + 16..at + 20].copy_from_slice(&self.live_uv.to_le_bytes());
+            if self.pwm_pending_on_get == Some(self.voltage_gets) {
+                self.registers
+                    .pwm1
+                    .set(self.registers.pwm1.get() ^ (1 << 31));
+            }
+            if self.halt_after_get {
+                self.fw_on_func = Some((pmu_volt::FUNC_BOARDOBJ_GRP_CMD, 0x41));
+                self.registers.cpuctl.set(0x10);
+            }
         } else if let Some(target) = set_target {
-            self.live_uv = target;
+            self.record_set_reply(target);
         } else if self.is_rail_group(at) && copy_out == 1 {
             let entry = BASE as usize + HDR;
             self.surface[entry + 12..entry + 16].copy_from_slice(&self.live_uv.to_le_bytes());
@@ -778,7 +858,7 @@ impl Io for PmuIo<'_, '_> {
             self.surface[at + 0x10] = reply_class;
         }
         let seq = self.posts.last().unwrap().seq;
-        if let Mode::Unclean(flags, bad_checksum) = self.posted_reply_mode() {
+        if let Mode::Unclean(flags, bad_checksum, _) = self.posted_reply_mode() {
             let mut frame = custom_msg(0x0f, 24, 20, 0x0f, 4, seq, flags, self.number);
             frame[0xe] ^= bad_checksum;
             self.number += 1;
@@ -790,6 +870,9 @@ impl Io for PmuIo<'_, '_> {
                 || (is_voltage_get && self.irregular_voltage_get);
             let mut frame = self.reply_frame_with_flags(seq, if short { 2 } else { 0 });
             frame[0xe] ^= u8::from(irregular);
+            if let Some(SetFault::Ack(error)) = fault {
+                self.next_ack_error = Some(error);
+            }
             self.enqueue_raw(&frame);
         }
         match self.claim_loss_on_reply {
@@ -993,7 +1076,8 @@ fn all_three_callers_block_restaging_and_volt_set_while_held() {
     let state = State::default();
     let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
     let mut io = PmuIo::started(&state, &rpc);
-    io.live_uv = 800_000;
+    io.sync_pwm = true;
+    io.set_synced_uv(800_000);
     io.max_limit_uv = 875_000;
 
     // Seed held owner via silent status call.
@@ -1009,6 +1093,7 @@ fn all_three_callers_block_restaging_and_volt_set_while_held() {
     io.mode = Mode::AutoReply;
     let init = runtime_pmu_volt_init_and_scale(&mut io, 850_000);
     assert!(!init.raised);
+    assert_eq!(init.verified_uv, Some(800_000), "no request went out");
     assert_eq!(io.status_bytes_written(), 0);
     assert!(io.set_rpcs.is_empty());
     let logs = scale_logs();
@@ -1105,8 +1190,10 @@ fn therm_channel_group_takes_only_the_fan_policy_row_from_the_rom() {
         let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
         let io = &mut PmuIo::started(&state, &rpc);
         state.pmu_vbios.replace(image);
-        // The second load is the one at teardown, after the image is dropped.
+        // The second load is the one at teardown, after the image is dropped. It sends the
+        // groups only if the PMU did not accept both before.
         for (sends, load) in [(1, "startup"), (2, "teardown")] {
+            state.therm_loaded.replace(false);
             let at = pmu_volt::SS_OFF_THERM_CHANNEL_SET as usize;
             io.surface[at..at + SIZE].fill(0xa5);
             assert_eq!(runtime_pmu_volt_load(io, None), (0, 0), "{name}, {load}");
@@ -1127,8 +1214,8 @@ fn therm_channel_row_is_logged_only_after_two_clean_replies() {
         (Mode::Fw(1), 0x56),
         (Mode::Silent, 0x65),
         // The load goes on after these two, as before.
-        (Mode::Unclean(2, 0), 0),
-        (Mode::Unclean(0, 1), 0),
+        (Mode::Unclean(2, 0, 0), 0),
+        (Mode::Unclean(0, 1, 0), 0),
     ];
     for (class, (mode, want)) in [pmu_volt::CLASS_THERM_DEVICE, pmu_volt::CLASS_THERM_CHANNEL]
         .into_iter()
@@ -1360,7 +1447,7 @@ fn failed_fan_close_follows_stock_and_never_stops_the_detach() {
     for (command, mode, want_sent, want_log) in [
         (FAN_OFF, Mode::Fw(1), off_only, (0x56, NOT_SENT, NOT_SENT)),
         (FAN_OFF, Mode::Silent, off_only, (LATE, NOT_SENT, NOT_SENT)),
-        (FAN_OFF, Mode::Unclean(0, 1), off_only, (0x8000_0000, NOT_SENT, NOT_SENT)),
+        (FAN_OFF, Mode::Unclean(0, 1, 0), off_only, (0x8000_0000, NOT_SENT, NOT_SENT)),
         (COOLERS, Mode::Fw(1), all, (0, 0x56, 0)),
         (COOLERS, Mode::Silent, all, (0, LATE, 0)),
         (POLICIES, Mode::Fw(1), all, (0, 0, 0x56)),
@@ -1417,24 +1504,134 @@ fn unload_sends_no_fan_command_without_a_fan_session_of_its_own() {
     unload_with_fan(Some(PmuVbios::with_fan()), start, |_, sent, log| {
         assert_eq!((sent, log), (&[DETACH][..], None), "nothing posted");
     });
-    // FAN_LOAD(1) alone is enough for the close.
-    let start = |io: &mut PmuIo<'_, '_>| {
-        pmu_fan_session_open(io).unwrap();
-        let mut fan = io.state.fan.take().unwrap();
-        assert_eq!(fan.cooling.load_pmu_fan(&mut io.state.transport.borrow_mut(), io), pmu_fbq::PmuFanLoadReply::AckOk);
-        io.state.fan.replace(Some(fan));
-    };
-    unload_with_fan(Some(PmuVbios::with_fan()), start, |_, sent, log| {
-        assert_eq!((sent, log), (&[FAN_OFF, COOLERS, POLICIES, DETACH][..], Some((0, 0, 0))));
-    });
+    // FAN_LOAD(1) alone is enough for the close, also if the PMU refused it.
+    for refusal in [None, Some(Mode::Fw(1)), Some(Mode::Fw(2))] {
+        let start = |io: &mut PmuIo<'_, '_>| {
+            pmu_fan_session_open(io).unwrap();
+            io.therm_set_mode = refusal.map(|mode| (FAN_ON[2], mode));
+            let mut fan = io.state.fan.take().unwrap();
+            assert_eq!(pmu_fan_load_on(io, &mut fan) != 0, refusal.is_some());
+            io.state.fan.replace(Some(fan));
+            io.therm_set_mode = None;
+        };
+        unload_with_fan(Some(PmuVbios::with_fan()), start, |_, sent, log| {
+            assert_eq!((sent, log), (&[FAN_OFF, COOLERS, POLICIES, DETACH][..], Some((0, 0, 0))));
+        });
+    }
     // A session that was opened on another transport cannot send here.
     let mut foreign = None;
-    unload_with_fan(Some(PmuVbios::with_fan()), fan_on, |io, _, _| foreign = io.state.fan.take());
+    unload_with_fan(Some(PmuVbios::with_fan()), start, |io, _, _| foreign = io.state.fan.take());
     let start = |io: &mut PmuIo<'_, '_>| drop(io.state.fan.replace(foreign));
     unload_with_fan(Some(PmuVbios::with_fan()), start, |_, sent, log| {
         assert_eq!(sent, [DETACH]);
         assert_eq!(log, Some((pmu_fbq::INVALID_STATE.0, u32::MAX, u32::MAX)));
     });
+}
+
+const THERM: [[u8; 4]; 2] = [[0x14, 0, 0x22, 0], [0x14, 0, 0x23, 0]];
+
+#[test]
+fn fan_start_sends_the_therm_groups_once_and_then_stock_s_three_commands() {
+    for volt_load in [false, true] {
+        let start = |io: &mut PmuIo<'_, '_>| {
+            pmu_fan_session_open(io).unwrap();
+            if volt_load {
+                assert_eq!(runtime_pmu_volt_load(io, None), (0, 0));
+            }
+            let posts = io.posts.len();
+            assert_eq!(pmu_fan_start_commands(io, 0), (6, 0));
+            let sent: Vec<_> = io.posts[posts..].iter().map(|post| post.command).collect();
+            let therm = &THERM[..if volt_load { 0 } else { 2 }];
+            assert_eq!(sent, [therm, &[COOLERS, POLICIES, FAN_ON]].concat());
+            assert_eq!(io.surface[0x1_106c], 1, "ROM v1 byte of the policies");
+            let fan = io.state.fan.borrow();
+            assert!(fan.as_ref().unwrap().cooling.cooling_confirmed(&io.state.transport.borrow(), io));
+            reset_logs();
+        };
+        unload_with_fan(Some(PmuVbios::with_fan()), start, |_, sent, log| {
+            assert_eq!((sent, log), (&[FAN_OFF, COOLERS, POLICIES, DETACH][..], Some((0, 0, 0))));
+        });
+    }
+}
+
+#[test]
+fn a_failed_command_ends_the_fan_start() {
+    let all = [THERM[0], THERM[1], COOLERS, POLICIES, FAN_ON];
+    for (index, step) in [3, 3, 4, 5, 6].into_iter().enumerate() {
+        for (mode, status) in [
+            (Mode::Fw(1), 0x56),
+            (Mode::Fw(0x15), 0x56),
+            (Mode::Fw(2), 0x1f),
+            (Mode::Silent, 0x8000_0065),
+            (Mode::Unclean(0, 1, 0), 0x8000_0000),
+            (Mode::Unclean(0, 1, 1), 0x8000_0056),
+        ] {
+            // An unclean reply for the device does not stop the THERM load before the channels.
+            let sent = if index == 0 && status == 0x8000_0000 { 2 } else { index + 1 };
+            with_fan_image(Some(PmuVbios::with_fan()), |io| {
+                pmu_fan_session_open(io).unwrap();
+                io.therm_set_mode = Some((all[index][2], mode));
+                assert_eq!(pmu_fan_start_commands(io, 0), (step, status), "{index} {mode:?}");
+                let posts: Vec<_> = io.posts.iter().map(|post| post.command).collect();
+                assert_eq!(posts, all[..sent], "{index} {mode:?}");
+                // The session stays, so that the close knows what was posted.
+                assert_eq!(io.state.fan.borrow().as_ref().map(|fan| fan.posted), Some(index >= 2));
+            });
+        }
+    }
+}
+
+#[test]
+fn a_command_that_cannot_be_sent_does_not_count_as_not_supported() {
+    for (therm_loaded, step) in [(false, 3), (true, 4)] {
+        let state = State::default();
+        state.pmu_vbios.replace(Some(PmuVbios::with_fan()));
+        let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        // More command memory than the driver can use: every command is refused with 0x56 before it is sent.
+        let io = &mut PmuIo::started_with_command_bytes(&state, &rpc, 0xf000);
+        pmu_fan_session_open(io).unwrap();
+        state.therm_loaded.replace(therm_loaded);
+        assert_eq!(pmu_fan_start_commands(io, 0), (step, 0x8000_0056));
+        // Nor does such a FAN_LOAD(1) add to what was posted, or take from it.
+        let mut fan = state.fan.take().unwrap();
+        fan.posted = therm_loaded;
+        assert_ne!(pmu_fan_load_on(io, &mut fan), 0);
+        assert_eq!(fan.posted, therm_loaded);
+        assert!(io.posts.is_empty());
+    }
+}
+
+#[test]
+fn a_later_voltage_load_sends_the_therm_groups_only_until_both_are_accepted() {
+    let commands = |io: &PmuIo<'_, '_>, from: usize| -> Vec<_> {
+        io.posts[from..].iter().map(|post| post.command).collect()
+    };
+    let not_accepted = THERM.into_iter().flat_map(|command| {
+        [(Mode::Fw(1), 0x56), (Mode::Unclean(0, 1, 0), 0)].map(|(mode, st)| Some((command[2], mode, st)))
+    });
+    for first in [None].into_iter().chain(not_accepted) {
+        with_fan_image(Some(PmuVbios::with_fan()), |io| {
+            if let Some((class, mode, st)) = first {
+                io.therm_set_mode = Some((class, mode));
+                let diag = if st == 0 { 0 } else { 0x0800_0000 | st };
+                assert_eq!(runtime_pmu_volt_load(io, None), (st, diag), "{first:x?}");
+                io.therm_set_mode = None;
+            }
+            let from = io.posts.len();
+            assert_eq!(runtime_pmu_volt_load(io, None), (0, 0), "{first:x?}");
+            let accepted = commands(io, from);
+            assert_eq!(accepted[..2], THERM, "{first:x?}");
+            // A start-up retry, then the restore at teardown: the same commands without the groups.
+            let from = io.posts.len();
+            assert_eq!(runtime_pmu_volt_load(io, None), (0, 0), "{first:x?}");
+            assert_eq!(commands(io, from), accepted[2..], "{first:x?}");
+            let from = io.posts.len();
+            io.sync_pwm = true;
+            io.set_synced_uv(800_000);
+            assert_eq!(runtime_pmu_volt_restore_to(io, 800_000, 725_000, false), Ok(()), "{first:x?}");
+            assert!(commands(io, from).starts_with(&accepted[2..]), "{first:x?}");
+        });
+    }
 }
 
 #[test]
@@ -1543,7 +1740,7 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
     });
 
     *state.status_shape.borrow_mut() = None;
-    io.copy_out_read_fails = true;
+    io.copy_out_read_fails = Some(0);
     reset_logs();
     runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
 
@@ -1560,6 +1757,53 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
             &[(4, sets + 1, 0, 0), (8, 0xffff, 0, 0), (7, sets, 0, 0)]
         );
     });
+}
+
+#[test]
+fn power_input_limits_use_the_rows_of_the_same_copy_out() {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+    let limit = |channel, limit_mw| gv100_pmu_tables::PwrInputLimit { channel, limit_mw };
+    // Channel 0, 3 and 6: the total, input 0 and inputs 1 and 2. 5 is only a part of 6.
+    let mut read = |mask, limits, rows: &[(u8, u32)], fails| {
+        reset_logs();
+        *state.status_shape.borrow_mut() = Some((mask, 1));
+        *state.input_limits.borrow_mut() = limits;
+        *state.input_limit_logged.borrow_mut() = false;
+        io.copy_out_power = rows.to_vec();
+        io.copy_out_read_fails = fails;
+        let posts = io.posts.len();
+        let total = pmu_power_read(&mut io);
+        assert_eq!(io.posts.len(), posts + 1);
+        // Twice: one line in a session.
+        let limited = total.map(|total| {
+            let first = pmu_check_input_limits(&mut io, 250_000, total);
+            assert_eq!(pmu_check_input_limits(&mut io, 250_000, total), first);
+            first
+        });
+        assert_eq!(io.posts.len(), posts + 1);
+        (limited, POWER_LOGS.with(|logs| logs.borrow().clone()))
+    };
+    let quadro = [limit(3, 66_000), limit(6, 175_000), limit(0, 0), limit(0, 0)];
+    let rows = [(0, 250_000), (3, 50_000), (5, 131_000), (6, 200_000)];
+    // 175 W is 7/8 of 200 W, and 40 W is 4/5 of 50 W.
+    assert_eq!(read(0x83ff, quadro, &rows, None), (Some(218_750), vec![(23, 6, 200_000, 250_000)]));
+    let low = [limit(3, 40_000), quadro[1], limit(0, 0), limit(0, 0)];
+    assert_eq!(read(0x83ff, low, &rows, None), (Some(200_000), vec![(23, 3, 50_000, 250_000)]));
+    // No limits, at the limit, inputs not asked for, not measured or not readable.
+    let at_limit = [(0, 241_000), (3, 66_000), (6, 175_000)];
+    for (mask, limits, rows, fails) in [
+        (0x83ff, Default::default(), &rows[..], None),
+        (0x83ff, quadro, &at_limit[..], None),
+        (0x83b7, quadro, &rows[..], None),
+        (0x83ff, quadro, &rows[..1], None),
+        (0x83ff, quadro, &rows[..], Some(6)),
+    ] {
+        assert_eq!(read(mask, limits, rows, fails), (Some(rows[0].1), vec![]));
+    }
+    assert_eq!(read(0x83ff, quadro, &rows, Some(0)), (None, vec![(8, 0, 0, 0)]));
 }
 
 #[test]
@@ -1678,7 +1922,7 @@ fn silent_rail_sets_refuse_before_staging_until_exact_late_reply() {
 
             let posts_before = io.posts.len();
             assert_eq!(retry(io), (0, 0));
-            assert_eq!(io.posts.len() - posts_before, 7);
+            assert_eq!(io.posts.len() - posts_before, 5, "no THERM group twice");
             assert_eq!(io.rail_set_posts.len(), ordinal + 2);
             assert!(io.rail_set_bytes_written > rail_before);
             assert!(!io.surface_held(RAIL_SET));
@@ -1840,8 +2084,10 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
                 } else {
                     let before = (io.posts.len(), io.interrupt_passes);
                     assert_eq!(load(io), (0, 0));
-                    assert_eq!(io.posts.len() - before.0, 7);
-                    assert_eq!(io.interrupt_passes - before.1, 8);
+                    // The load that got no answer had sent the two THERM groups.
+                    let posts = if live { 7 } else { 5 };
+                    assert_eq!(io.posts.len() - before.0, posts);
+                    assert_eq!(io.interrupt_passes - before.1, posts + 1);
                     // Firmware payload fields for VOLT_DEVICE_PWM.rawPeriod and VOLT_RAIL.bootVoltageuV.
                     let device =
                         pmu_volt::SS_OFF_VOLT_DEVICE_SET as usize + pmu_volt::VOLT_DEVICE_HDR_BYTES;
@@ -1865,12 +2111,50 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
                     io.registers.pwm_reads.clear();
                     let passes = io.interrupt_passes;
                     assert_eq!(load(io), (0, 0));
-                    assert_eq!(io.interrupt_passes - passes, 7);
+                    assert_eq!(io.interrupt_passes - passes, 5);
                     assert_eq!(io.registers.pwm_reads, [VID0_PWM_0, VID0_PWM_1]);
                 }
             });
         }
     }
+}
+
+#[test]
+fn startup_and_restore_preserve_rollback_after_published_error() {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    io.sync_pwm = true;
+    io.set_synced_uv(800_000);
+    io.set_fault = Some((850_000, SetFault::Ack(pmu_fbq::INVALID_STATE)));
+
+    let startup = runtime_pmu_volt_init_and_scale(&mut io, 850_000);
+    assert!(startup.loaded);
+    assert!(!startup.raised);
+    assert_eq!(startup.verified_uv, None);
+    assert!(startup.volt_ambig_or_changed);
+    assert_eq!(startup.rollback_uv, 850_000);
+
+    let original_target = startup.orig_uv;
+    io.set_fault = Some((original_target, SetFault::Ack(pmu_fbq::INVALID_STATE)));
+    assert_eq!(original_target, 800_000);
+    assert_eq!(
+        runtime_pmu_volt_restore_to(&mut io, startup.rollback_uv, original_target, true),
+        Err(850_000)
+    );
+    assert_eq!(io.set_rpcs, [825_000, 850_000, 825_000, original_target]);
+
+    // The fault left the final request ambiguous. Retry from the last settled step.
+    io.set_synced_uv(825_000);
+    io.set_fault = None;
+    assert_eq!(
+        runtime_pmu_volt_restore_to(&mut io, startup.rollback_uv, original_target, true),
+        Ok(())
+    );
+    assert_eq!(
+        io.set_rpcs,
+        [825_000, 850_000, 825_000, original_target, original_target]
+    );
 }
 
 #[test]
@@ -1893,15 +2177,17 @@ fn strict_get_rejects_irregular_full_copy() {
 
 #[test]
 fn startup_requires_clean_set_replies_and_retains_only_published_debt() {
-    for (fault, expected_upper, expected_verified, expected_posts) in [
-        (SetFault::Reject, 825_000, Some(825_000), &[825_000][..]),
-        (SetFault::Short, 850_000, None, &[825_000, 850_000][..]),
-        (SetFault::Irregular, 850_000, None, &[825_000, 850_000][..]),
+    for (fault, expected_upper, expected_posts) in [
+        (SetFault::Reject, 825_000, &[825_000][..]),
+        (SetFault::Short, 850_000, &[825_000, 850_000][..]),
+        (SetFault::Irregular, 850_000, &[825_000, 850_000][..]),
     ] {
         reset_logs();
         let state = State::default();
         let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
         let mut io = PmuIo::started(&state, &rpc);
+        io.sync_pwm = true;
+        io.set_synced_uv(800_000);
         io.set_fault = Some((850_000, fault));
 
         // A mistaken success would post a third SET even though the fixture's PWM stays flat.
@@ -1912,8 +2198,292 @@ fn startup_requires_clean_set_replies_and_retains_only_published_debt() {
         assert!(startup.volt_ambig_or_changed, "{fault:?}");
         assert_eq!(startup.orig_uv, 800_000, "{fault:?}");
         assert_eq!(startup.rollback_uv, expected_upper, "{fault:?}");
-        assert_eq!(startup.verified_uv, expected_verified, "{fault:?}");
+        // Also with `Reject`: the PMU acknowledged 825,000 uV, but nothing measured it.
+        assert_eq!(startup.verified_uv, None, "{fault:?}");
         assert_eq!(io.set_rpcs, expected_posts, "{fault:?}");
         assert_eq!(io.voltage_gets, 1, "{fault:?}");
+    }
+}
+
+#[test]
+fn a_therm_group_that_cannot_be_staged_ends_the_fan_start() {
+    with_fan_image(Some(PmuVbios::with_fan()), |io| {
+        pmu_fan_session_open(io).unwrap();
+        // The surface ends inside the area of the device group, so its staging write fails.
+        io.surface.truncate(pmu_volt::SS_OFF_THERM_DEVICE_SET as usize + 4);
+        assert_eq!(pmu_fan_start_commands(io, 0), (3, 0x86));
+        assert!(io.posts.is_empty() && !*io.state.therm_loaded.borrow());
+    });
+}
+
+#[test]
+fn a_stopped_pmu_gives_0xc0_for_the_first_step_that_is_not_sent() {
+    for (therm_loaded, step) in [(false, 3), (true, 4)] {
+        with_fan_image(Some(PmuVbios::with_fan()), |io| {
+            pmu_fan_session_open(io).unwrap();
+            io.state.therm_loaded.replace(therm_loaded);
+            io.state.transport.borrow_mut().mark_falcon_halted();
+            assert_eq!(pmu_fan_start_commands(io, 0), (step, 0xc0));
+            assert!(io.posts.is_empty());
+        });
+    }
+}
+
+#[test]
+fn loaded_restore_holds_its_target_until_live_set_retires() {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    io.sync_pwm = true;
+    io.set_synced_uv(800_000);
+    io.set_fault = Some((825_000, SetFault::Silent));
+
+    let startup = runtime_pmu_volt_init_and_scale(&mut io, 825_000);
+    assert!(startup.loaded);
+    assert_eq!(startup.orig_uv, 800_000);
+    assert_eq!(startup.rollback_uv, 825_000);
+    assert_eq!(io.set_rpcs, [825_000]);
+    assert!(state.transport.borrow().has_unretired_voltage_set());
+
+    let restore = |io: &mut PmuIo<'_, '_>| {
+        runtime_pmu_volt_restore_to(io, startup.rollback_uv, startup.orig_uv, true)
+    };
+    assert_without_bar2_or_posts(&mut io, restore, Err(825_000), 1);
+    let late = io.posts.last().unwrap().seq;
+    // The unanswered SET did raise the rail, so the restore has to lower it.
+    io.set_synced_uv(825_000);
+    io.enqueue_reply(late);
+    assert_eq!(restore(&mut io), Ok(()));
+    assert!(!state.transport.borrow().has_unretired_voltage_set());
+    assert_eq!((io.set_rpcs.as_slice(), io.live_uv), ([825_000, 800_000].as_slice(), 800_000));
+    // At its target, it has nothing left to send.
+    assert_eq!(restore(&mut io), Ok(()));
+    assert_eq!(io.set_rpcs.len(), 2);
+}
+fn runtime_case(uv: u32, run: impl FnOnce(&mut PmuIo<'_, '_>)) {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    reset_logs();
+    clock::NS.set(0);
+    io.sync_pwm = true;
+    io.set_synced_uv(uv);
+    run(&mut io);
+}
+
+fn ensure_runtime_floor(
+    io: &mut PmuIo<'_, '_>,
+    floor: u32,
+    pending: &mut Option<gpu::PendingPmuVoltRestore>,
+    cached: &mut Option<u32>,
+) -> bool {
+    let state = io.state;
+    runtime_pmu_volt_ensure_for_ndiv(
+        io,
+        state,
+        (725_000u64 << 32) | 1_050_000,
+        (u64::from(floor) << 32) | 100,
+        pending,
+        cached,
+    )
+}
+
+#[test]
+fn runtime_ensure_drops_cached_credit_when_prior_set_retires_before_status_timeout() {
+    runtime_case(750_000, |io| {
+        io.mode = Mode::Silent;
+        assert_eq!(
+            pmu_exec_volt_set_strict(io, 0, 775_000),
+            (Ok(pmu_fbq::TIMEOUT), true, false)
+        );
+        assert!(io.state.transport.borrow().has_unretired_voltage_set());
+
+        let mut cached = Some(850_000);
+        let seq = io.posts[0].seq;
+        assert!(!ensure_runtime_floor(io, 775_000, &mut None, &mut cached));
+        assert_eq!(cached, None);
+        assert_eq!(io.posts.len(), 1);
+
+        io.enqueue_reply(seq);
+        clock::NS.set(1_000_000_000);
+        cached = Some(850_000);
+        assert!(!ensure_runtime_floor(io, 775_000, &mut None, &mut cached));
+        assert_eq!(cached, None);
+        assert!(!io.state.transport.borrow().has_unretired_voltage_set());
+        assert!(io.held());
+        assert_eq!((io.posts.len(), io.voltage_gets), (2, 0));
+        assert_eq!(io.set_rpcs, [775_000]);
+    });
+}
+
+#[test]
+fn runtime_voltage_is_unknown_after_an_unanswered_set_or_a_halt() {
+    let step = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_step_live(io, Some(750_000), 775_000);
+    // The PMU answers the GET after the SET, but the SET may still take effect later.
+    runtime_case(750_000, |io| {
+        io.set_fault = Some((775_000, SetFault::Silent));
+        assert_eq!(runtime_pmu_volt_ask(io, 0, Some(750_000), 775_000), (None, true));
+        assert_eq!((io.set_rpcs.as_slice(), io.voltage_gets), ([775_000].as_slice(), 1));
+        // Nor does an older value count, before the next request is due or once the late answer is there.
+        io.state.volt_pacing.borrow_mut().record(0, false);
+        assert_without_bar2_or_posts(io, step, None, 0);
+        io.enqueue_reply(io.posts[1].seq);
+        io.mode = Mode::Silent;
+        assert_eq!(runtime_pmu_volt_ask(io, 0, Some(750_000), 775_000), (None, false));
+        assert!(!io.state.transport.borrow().has_unretired_voltage_set());
+    });
+    // The PMU halts during the status request.
+    runtime_case(750_000, |io| {
+        io.mode = Mode::Fw(0x41);
+        io.registers.cpuctl.set(0x10);
+        assert_eq!(runtime_pmu_volt_ask(io, 0, Some(750_000), 775_000), (None, false));
+        // The failure stays recorded, also when CPUCTL no longer shows the halt.
+        io.registers.cpuctl.set(0);
+        io.state.volt_pacing.borrow_mut().record(0, false);
+        assert_without_bar2_or_posts(io, step, None, 0);
+    });
+}
+
+#[test]
+fn loaded_restore_sends_nothing_to_a_halted_pmu() {
+    runtime_case(825_000, |io| {
+        io.registers.cpuctl.set(0x10);
+        let restore = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_restore_to(io, 825_000, 800_000, true);
+        assert_without_bar2_or_posts(io, restore, Err(825_000), 0);
+    });
+}
+
+#[test]
+fn final_measurement_must_corroborate_both_startup_and_restore() {
+    // 808,000 uV lies between two PWM steps: the PWM shows 812,500, only 808,000 is proven.
+    for (target, upper, pending_pwm) in [
+        (825_000, 825_000, false),
+        (825_000, 825_000, true),
+        (808_000, 812_500, false),
+    ] {
+        let state = State::default();
+        let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let mut io = PmuIo::started(&state, &rpc);
+        io.sync_pwm = true;
+        io.set_synced_uv(800_000);
+        io.pwm_pending_on_get = pending_pwm.then_some(2);
+
+        let startup = runtime_pmu_volt_init_and_scale(&mut io, target);
+        assert_eq!(io.set_rpcs, [target]);
+        assert_eq!(startup.raised, !pending_pwm);
+        assert_eq!(startup.verified_uv, (!pending_pwm).then_some(target));
+        assert_eq!(startup.orig_uv, 800_000);
+        assert_eq!(startup.rollback_uv, upper);
+
+        io.set_synced_uv(target);
+        io.pwm_pending_on_get = pending_pwm.then_some(4);
+        assert_eq!(
+            runtime_pmu_volt_restore_to(&mut io, startup.rollback_uv, startup.orig_uv, true),
+            if pending_pwm { Err(upper) } else { Ok(()) }
+        );
+        assert_eq!(io.voltage_gets, 4);
+        assert_eq!(io.set_rpcs, [target, startup.orig_uv]);
+    }
+}
+
+#[test]
+fn startup_reports_no_raise_unless_the_rail_reached_the_target() {
+    // Boot voltage, target, (voltage, PWM period) after the SET; confirmed voltage, restore start.
+    for (boot, target, lands, verified, rollback) in [
+        // The rail stops within one PWM step below the target, or goes too far.
+        (800_000, 825_000, Some((820_000, 160)), Some(820_000), 825_000),
+        (800_000, 825_000, Some((850_000, 160)), Some(850_000), 850_000),
+        // The PWM stays where it was, or its period changes.
+        (803_000, 806_250, Some((806_250, 160)), Some(806_250), 806_250),
+        (800_000, 825_000, Some((850_000, 80)), None, 850_000),
+        // No SET: the target lies between the PMU's value and the PWM's, or only the PWM's is in the range.
+        (803_000, 805_000, None, Some(803_000), 803_000),
+        (648_000, 825_000, None, None, pmu_volt::BOOT_VOLT_UV),
+    ] {
+        runtime_case(boot, |io| {
+            io.set_lands = lands;
+            let startup = runtime_pmu_volt_init_and_scale(io, target);
+            assert!(startup.loaded && !startup.raised, "{boot} -> {target}");
+            assert_eq!(io.set_rpcs.len(), usize::from(lands.is_some()), "{boot} -> {target}");
+            assert_eq!((startup.verified_uv, startup.rollback_uv), (verified, rollback), "{boot} -> {target}");
+        });
+    }
+    // The PWM change ends only while the PMU reads the boot voltage.
+    runtime_case(800_000, |io| {
+        io.registers.pwm1.set(io.registers.pwm1.get() | (1 << 31));
+        io.pwm_pending_on_get = Some(1);
+        let startup = runtime_pmu_volt_init_and_scale(io, 825_000);
+        assert_eq!((startup.raised, startup.verified_uv, io.set_rpcs.len()), (false, None, 0));
+    });
+    // The PMU halts after the boot reading, before a SET. The reading still counts.
+    runtime_case(800_000, |io| {
+        io.halt_after_get = true;
+        let startup = runtime_pmu_volt_init_and_scale(io, 825_000);
+        assert!(io.state.transport.borrow().has_failed());
+        assert_eq!((startup.raised, startup.verified_uv, io.set_rpcs.len()), (false, Some(800_000), 0));
+    });
+    // The PMU refuses the boot reading.
+    runtime_case(pmu_volt::BOOT_VOLT_UV, |io| {
+        io.fw_on_func = Some((pmu_volt::FUNC_VOLT_RAIL_GET_VOLTAGE, 0x41));
+        let startup = runtime_pmu_volt_init_and_scale(io, 825_000);
+        assert_eq!((startup.raised, startup.verified_uv, io.set_rpcs.len()), (false, None, 0));
+    });
+}
+
+#[test]
+fn startup_keeps_no_restore_if_a_rail_set_is_unanswered() {
+    for (ordinal, _) in RAIL_SET_TIMEOUTS {
+        with_rail_set_mode(ordinal, Mode::Silent, |io| {
+            let startup = runtime_pmu_volt_init_and_scale(io, 825_000);
+            assert!(io.surface_held(RAIL_SET), "SET {ordinal}");
+            assert!(!startup.loaded && !startup.volt_ambig_or_changed, "SET {ordinal}");
+        });
+    }
+}
+
+#[test]
+fn restore_succeeds_only_if_the_rail_is_measured_at_its_target() {
+    // Rail, kept voltage, target, (voltage, PWM period) after a SET; the SETs sent, the result.
+    for (rail, kept, target, lands, sets, result) in [
+        // The rail ends elsewhere, or the PWM period changes. The highest voltage is kept.
+        (825_000, 850_000, 800_000, Some((812_500, 160)), &[800_000][..], Err(850_000)),
+        (823_000, 800_000, 800_000, Some((812_500, 160)), &[800_000], Err(825_000)),
+        (825_000, 825_000, 800_000, Some((846_000, 160)), &[800_000], Err(850_000)),
+        (825_000, 800_000, 800_000, Some((800_000, 80)), &[800_000], Err(825_000)),
+        (825_000, 825_000, 800_000, Some((846_000, 80)), &[800_000], Err(846_000)),
+        // Only the PMU's value, or only the PWM's, is within one step of the target.
+        (825_000, 825_000, 800_000, Some((804_000, 160)), &[800_000], Err(825_000)),
+        (825_000, 825_000, 801_000, Some((794_000, 160)), &[801_000], Err(825_000)),
+        // The PWM is up to one step above the PMU's value. The value farther from the target counts.
+        (823_000, 825_000, 793_750, None, &[800_000, 793_750], Ok(())),
+        (803_000, 806_250, 831_250, None, &[828_000], Ok(())),
+        (803_000, 806_250, 800_000, None, &[800_000], Ok(())),
+    ] {
+        runtime_case(rail, |io| {
+            io.set_lands = lands;
+            assert_eq!(runtime_pmu_volt_restore_to(io, kept, target, true), result, "{rail} -> {target}");
+            assert_eq!(io.set_rpcs, sets, "{rail} -> {target}");
+        });
+    }
+    // At its target, one reading is all it needs, also if the PMU would refuse the rail status.
+    runtime_case(800_000, |io| {
+        io.fw_on_func = Some((pmu_volt::FUNC_BOARDOBJ_GRP_CMD, 0x41));
+        assert_eq!(runtime_pmu_volt_restore_to(io, 800_000, 800_000, true), Ok(()));
+        assert_eq!((io.posts.len(), io.voltage_gets), (1, 1));
+    });
+    // A SET upwards without an answer may still raise the rail.
+    runtime_case(650_000, |io| {
+        io.set_fault = Some((675_000, SetFault::Silent));
+        assert_eq!(runtime_pmu_volt_restore_to(io, 650_000, 700_000, true), Err(675_000));
+    });
+    // No SET: it would exceed the rail's limit, or the PMU and the PWM disagree at the start.
+    for (limit, pmu_uv, kept) in
+        [(820_000, 850_000, 850_000), (875_000, 800_000, 850_000), (875_000, 860_000, 860_000)]
+    {
+        runtime_case(850_000, |io| {
+            (io.max_limit_uv, io.live_uv) = (limit, pmu_uv);
+            assert_eq!(runtime_pmu_volt_restore_to(io, 850_000, 800_000, true), Err(kept));
+            assert!(io.set_rpcs.is_empty());
+        });
     }
 }
