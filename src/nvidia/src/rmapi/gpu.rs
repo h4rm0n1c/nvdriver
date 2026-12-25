@@ -2726,6 +2726,9 @@ pub struct GpuFacts {
     pub vbios_nvenc_flags: Option<u32>,
     /// A PROM read of those bits failed and none has given them since: the next open reads again.
     pub vbios_nvenc_flags_failed: bool,
+    /// Bit i: attach register i came unread the last time that it was asked for, and the chip takes a value
+    /// from it. The next open reads it again (`lacks_attach_register`).
+    pub attach_unread: u64,
     /// The answer of `0x00800294`, from the branding registers (`brand_caps::from_attach`).
     pub brand_caps: u32,
     /// PCI class code (base class, sub class, programming interface; config dword 8 >> 8) as the
@@ -3191,6 +3194,7 @@ impl GpuFacts {
             nvenc_caps_words: None,
             vbios_nvenc_flags: None,
             vbios_nvenc_flags_failed: false,
+            attach_unread: 0,
             brand_caps: 0,
             pci_class: 0,
             display_fuse: None,
@@ -3823,21 +3827,54 @@ impl GpuFacts {
             || self.is_gv100()
             || index < ATTACH_NVENC - 1 && self.maxwell_pascal_chip().is_some()
     }
-    /// Whether the next open reads attach register `index`. The branding word needs all four branding registers, so
-    /// a failed VGX fuse reads them again. The registers without a fact of their own that shows a good read follow
-    /// the display fuse, the copy engines and the floorsweeping words.
+    /// Whether the next open reads attach register `index`: what it gives is not there, or it came unread. A
+    /// value that needs more than one register reads all of them again. The registers without a fact of their own
+    /// that shows a good read are also read with the first read of the display fuse, the copy engines and the
+    /// floorsweeping words.
     pub(super) fn lacks_attach_register(&self, index: usize) -> bool {
-        use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
+        use super::node::{ATTACH_FB, ATTACH_NVENC, ATTACH_VGX_FUSE};
         let display = !self.display_fuse_read();
         let ce = self.ce == CeState::Unknown;
         let floorsweeping = self.gr_fs.is_none();
+        let bits = |from: usize, to: usize| (1u64 << to) - (1u64 << from);
+        let group = match index {
+            0..2 => bits(0, 2),
+            2..13 => bits(2, 13),
+            ATTACH_FB..ATTACH_VGX_FUSE => bits(ATTACH_FB, ATTACH_VGX_FUSE),
+            ATTACH_VGX_FUSE..ATTACH_NVENC => bits(ATTACH_VGX_FUSE, ATTACH_NVENC),
+            _ => 1 << index,
+        };
+        let unread = self.attach_unread & group != 0;
         match index {
             0..2 => display,
-            2..13 => ce,
+            2..13 => ce || unread,
             13..22 => floorsweeping,
-            ATTACH_VGX_FUSE..ATTACH_NVENC if !self.vgx_fuse_read => self.has_attach_register(index),
-            ATTACH_NVENC.. => self.nvenc_caps_words.is_none() && self.is_gv100(),
-            _ => display || ce || floorsweeping,
+            ATTACH_VGX_FUSE..ATTACH_NVENC => {
+                (!self.vgx_fuse_read || unread) && self.has_attach_register(index)
+            }
+            ATTACH_NVENC..47 => self.nvenc_caps_words.is_none() && self.is_gv100(),
+            _ => display || ce || floorsweeping || unread,
+        }
+    }
+    /// Whether an unread attach register `index` leaves a value of this chip missing that no fact of its own
+    /// shows. The others: nothing reads the JTAG word 0; the display fuse, the floorsweeping words and the NVENC
+    /// words have their own facts; a chip does not take the copy-engine map from words outside its window, the
+    /// NVLink state from a chip without NVLink, or the geometry from the words of the other generation.
+    pub(super) fn attach_word_decides(&self, index: usize) -> bool {
+        use super::node::{ATTACH_FB, ATTACH_NVENC, ATTACH_VGX_FUSE};
+        let arch = self.arch();
+        let maxwell = matches!(arch[0], 0x110 | 0x120);
+        match index {
+            0..=1 | 13..=21 => false,
+            2..13 => CeMapping::words_used(arch) >> (index - 2) & 1 != 0,
+            23..=28 => arch[0] == 0x140 || arch[..2] == [0x130, 0],
+            ATTACH_FB..ATTACH_VGX_FUSE => match index - ATTACH_FB {
+                6 | 10 => maxwell,
+                7..=9 => !maxwell,
+                _ => true,
+            },
+            ATTACH_NVENC..47 => false,
+            _ => self.has_attach_register(index),
         }
     }
     /// Whether the display engine is known to be unusable: fused off, or its fuse gave a failed read. A

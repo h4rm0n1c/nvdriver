@@ -14282,7 +14282,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
             if ecc_report_disabled() {
                 // Dynamic zero-reboot ECC disable: clear the ECC-enabled status bit
                 // without flashing InfoROM so RMAPI / NVML reports ECC off.
-                words[22] &= !1;
+                // An unread word stays one, so that the next open reads it again.
+                if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(words[22]) {
+                    words[22] &= !1;
+                }
             }
             words
         };

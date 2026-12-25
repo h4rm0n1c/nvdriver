@@ -117,6 +117,8 @@ pub const ATTACH_REGISTERS: [u32; 47] = [
 /// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
 /// there, the sensor stock reads for it (`thermal_power::temperature_register`).
 pub const ATTACH_TEMPERATURE: usize = 29;
+/// The first of the `FbGeometry::REGISTERS`, which end before [`ATTACH_VGX_FUSE`].
+pub const ATTACH_FB: usize = 30;
 /// Optional VGX branding fuse, the first of the four branding registers. Only Maxwell, Pascal and GV100 read them, and
 /// only GV100 the last one and the two words from [`ATTACH_NVENC`] on.
 pub const ATTACH_VGX_FUSE: usize = 41;
@@ -7041,10 +7043,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         Ok(())
     }
 
-    /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
-    /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet
-    /// or cached a PCIe bus-loss / PRI fault word, or whose floorsweeping, copy-engine,
-    /// VGX fuse or (GV100) NVENC words or VBIOS NVENC flags failed.
+    /// Whether something of the GPU's attach-time reads is still missing: a pre-GSP GPU (Maxwell, Pascal, Volta)
+    /// with a register that the next open reads (`lacks_attach_register`), or with VBIOS NVENC flags that a
+    /// failed PROM read left out.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
@@ -7083,9 +7084,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .ok_or(system::ENOENT)?;
         // A failed read gives no value: what an earlier read gave stays, and the next open reads again.
         let failed = crate::gpu::bar0_poll::is_pri_fault_word;
+        // What the adapter was told to read, before the facts change.
+        let asked = (0..ATTACH_REGISTERS.len())
+            .filter(|&index| facts.has_attach_register(index) && facts.lacks_attach_register(index))
+            .fold(0u64, |mask, index| mask | 1 << index);
+        // Whether each word of `from..to` that the chip takes a value from is there.
+        let complete = |facts: &super::gpu::GpuFacts, from: usize, to: usize| {
+            (from..to).all(|i| !facts.attach_word_decides(i) || !failed(values[i]))
+        };
         if !failed(values[1]) || !facts.display_fuse_read() {
+            let jtag = facts
+                .display_fuse
+                .filter(|_| failed(values[0]))
+                .map(|old| old.jtag);
             facts.display_fuse = Some(DisplayFuse {
-                jtag: values[0],
+                jtag: jtag.unwrap_or(values[0]),
                 fuse: values[1],
             });
         }
@@ -7142,13 +7155,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             CeMapping::from_registers_for_arch(arch, &words)
         };
-        // All words are failed ones when the adapter did not read this group: the mapping is then
-        // a default, and does not replace one that an earlier open gave.
-        let ce_read = !words.iter().all(|&word| failed(word));
+        // With a word of the chip's window unread, or not asked for, the map is partly or wholly a default:
+        // it does not replace one that an earlier open gave.
+        let ce_complete = complete(facts, 2, 2 + kernel_ce::REGISTERS.len());
         facts.ce = match mapping {
             // `refresh_invalidated_ce` reads the map again when the topology change is complete.
             _ if facts.ce == CeState::Invalidated => facts.ce,
-            _ if !ce_read && matches!(facts.ce, CeState::Loaded(_)) => facts.ce,
+            _ if !ce_complete && matches!(facts.ce, CeState::Loaded(_)) => facts.ce,
             Some(mapping) => CeState::Loaded(mapping),
             None if facts.ce == CeState::NotLoaded => CeState::Unknown, // `gpu_open` did this before
             None => facts.ce,
@@ -7162,12 +7175,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }) {
             facts.temp_celsius = celsius;
         }
-        // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS.
-        let mut fb_words = [0u32; super::gpu::FbGeometry::REGISTERS.len()];
-        fb_words.copy_from_slice(&values[30..30 + super::gpu::FbGeometry::REGISTERS.len()]);
-        if let Some(geo) = super::gpu::FbGeometry::from_registers(facts.boot0, &fb_words) {
+        // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS. `from_registers` puts a default in place of some
+        // unread words, so such a result does not replace an earlier one.
+        let fb_words: [u32; super::gpu::FbGeometry::REGISTERS.len()] =
+            core::array::from_fn(|i| values[ATTACH_FB + i]);
+        if let Some(geo) = super::gpu::FbGeometry::from_registers(facts.boot0, &fb_words)
+            && (facts.fb_geo.is_none() || complete(facts, ATTACH_FB, ATTACH_VGX_FUSE))
+        {
             facts.fb_geo = Some(geo);
             facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
+        }
+        for (index, &value) in values.iter().enumerate() {
+            if !failed(value) {
+                facts.attach_unread &= !(1 << index);
+            } else if asked >> index & 1 != 0 && facts.attach_word_decides(index) {
+                facts.attach_unread |= 1 << index;
+            }
         }
         facts.gpu_initialized = true;
         Ok(())
