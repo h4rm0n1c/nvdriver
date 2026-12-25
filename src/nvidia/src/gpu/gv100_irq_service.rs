@@ -1633,6 +1633,17 @@ impl StormGuardedServicer {
                 return Err(NvStatus(0x0000_0065));
             }
             if gr_intr == 0 {
+                if outcome.pgraph_unread == 0 {
+                    // Of a failed attempt, which can have hidden an error.
+                    outcome.pgraph_unread = outcome.pgraph_sweep.unread;
+                }
+                // An error that a failed attempt kept: no sweep will read it now.
+                if outcome.pgraph_sweep.fatal_xid_code().is_some() {
+                    // Takes a slot for it. A full sink still merges it with the same channel.
+                    let _ = sink.can_accept();
+                    outcome.give_up(sink);
+                    outcome.pgraph_sweep = outcome.pgraph_sweep.next();
+                }
                 outcome.pgraph_incomplete = incomplete;
                 return Ok((true, false));
             }
@@ -3265,6 +3276,41 @@ mod tests {
                 assert_eq!(summary.sm_ecc_uncorrected, SM_ECC_UNIT_LRF);
                 assert_eq!(summary.gpc_detail, detail, "{warp:x} {answer:x?}");
             }
+        }
+    }
+
+    /// An attempt fails and keeps a fatal error, and the interrupt is gone at the next one. The
+    /// error is reported once. The log names the register that the attempt could not read, also if
+    /// that hid the error.
+    #[test]
+    fn a_kept_error_is_reported_when_the_interrupt_is_gone() {
+        for answer in ANSWERS {
+            let unread = [(HERE + 0x358, 1)];
+            let mut gpu = error_gpu(&[(0x40_4000, 1), (HERE + 0x730, 0xe)], &unread, answer);
+            let mut outcome = ServiceOutcome::default();
+            let mut faults = std::vec::Vec::new();
+            let mut servicer = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+            let first = servicer.thread_service_into_with_sink(&mut gpu, &mut outcome, &mut faults);
+            assert!(first.is_err() && faults.is_empty(), "{answer:x?}");
+            gpu.errors.clear();
+            for _ in 0..2 {
+                let next =
+                    servicer.thread_service_into_with_sink(&mut gpu, &mut outcome, &mut faults);
+                assert_eq!(next, Ok(()));
+                assert_eq!(faults, [(13, ErrorGpu::CONTEXT)], "{answer:x?}");
+            }
+            outcome.give_up(&mut faults);
+            assert_eq!(faults.len(), 1);
+            assert_eq!(outcome.pgraph_unread, HERE + 0x358);
+
+            let mut gpu = error_gpu(&[(HERE + 0x730, 0xe)], &[(HERE + 0x730, 1)], answer);
+            let mut outcome = ServiceOutcome::default();
+            let first = servicer.thread_service_into_with_sink(&mut gpu, &mut outcome, &mut ());
+            assert!(first.is_err());
+            gpu.errors.clear();
+            let next = servicer.thread_service_into_with_sink(&mut gpu, &mut outcome, &mut ());
+            assert_eq!((next, outcome.fatal_xid), (Ok(()), 0));
+            assert_eq!(outcome.pgraph_unread, HERE + 0x730, "{answer:x?}");
         }
     }
 
