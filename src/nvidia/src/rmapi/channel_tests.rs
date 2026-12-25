@@ -10503,6 +10503,9 @@ fn a_debugger_reads_and_clears_the_sm_errors_of_its_context() {
         assert_eq!(read(&mut world, 0, 1, 2), (0, at_first(0xf)));
         assert_eq!(read(&mut world, 0, 1, last), (0, at_first(0x10)));
         assert_eq!(read(&mut world, 0, 1, 0), (0, Vec::new()));
+        // A range that wraps to the first SMs: OK without an error, as stock.
+        assert_eq!(read(&mut world, 0, 2, u32::MAX), (0, Vec::new()));
+        assert_eq!(read(&mut world, 0, 60, u32::MAX - 50), (0, Vec::new()));
 
         // One SM too many, a first SM past the end, more than 100, no channel, no object.
         for (target, count, first, status) in [

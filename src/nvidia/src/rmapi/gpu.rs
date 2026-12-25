@@ -14574,6 +14574,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 clear(&mut params[8..0x12c8]);
                 if let Some(sm_count) = debugger_sm_count(gpu) {
                     let first = get(params, 0x12d4);
+                    // Stock adds without a carry check too (`_nv056718rm`). A range that wraps passes the
+                    // check below there, copies no SM (`_nv056696rm`) and returns OK. The empty range
+                    // `first..=last` does the same here.
                     let last = first.wrapping_add(num_sms - 1);
                     if last >= sm_count {
                         return status::INVALID_ARGUMENT;
