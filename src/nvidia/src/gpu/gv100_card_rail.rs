@@ -121,10 +121,25 @@ impl<F: FnMut(u32) -> Option<u32>> Curve<'_, '_, F> {
         Some(scale(self.vb.u32(at)?, i128::from(ONE), 0))
     }
 
-    /// Limits `value` to the two `f32` at `at`. A range that is upside down is refused.
+    /// The range that the two `f32` at `at` give. One that is upside down is refused (`clamp` panics on it), by
+    /// the size in the bits: two limits above [`LIMIT`] give the same value.
+    fn range(&self, at: usize) -> Option<(i64, i64)> {
+        let order = |float: u32| {
+            let size = (float & 0x7fff_ffff) as i32;
+            if float >> 31 != 0 {
+                -size
+            } else {
+                size
+            }
+        };
+        (order(self.vb.u32(at)?) <= order(self.vb.u32(at + 4)?))
+            .then_some((self.float(at)?, self.float(at + 4)?))
+    }
+
+    /// Limits `value` to the range at `at`.
     fn within(&self, at: usize, value: i64) -> Option<i64> {
-        let (low, high) = (self.float(at)?, self.float(at + 4)?);
-        (low <= high).then(|| value.clamp(low, high))
+        let (low, high) = self.range(at)?;
+        Some(value.clamp(low, high))
     }
 
     /// Counts one equation or variable.
@@ -172,10 +187,10 @@ impl<F: FnMut(u32) -> Option<u32>> Curve<'_, '_, F> {
             return None;
         }
         let at = self.vfe.var(index);
-        let (low, high) = (self.float(at + 1)?, self.float(at + 5)?);
-        // Equal limits fix the value. A range that is upside down is refused: `clamp` panics on one.
-        if low >= high {
-            return (low == high).then_some(low);
+        let (low, high) = self.range(at + 1)?;
+        // Equal limits fix the value.
+        if low == high {
+            return Some(low);
         }
         let value = match self.vb.b(at)? {
             2 => self.uv * ONE,
