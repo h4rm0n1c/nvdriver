@@ -52,6 +52,12 @@ struct State {
     events: RefCell<u32>,
     deferred: RefCell<u32>,
     reset_pending: RefCell<bool>,
+    card_volt_uv: RefCell<u32>,
+}
+
+/// The rail of the card's own curve. `nv_rs_core::gpu::gv100_pmu_tables::card_rail` has its tests.
+fn card_volt_uv(state: &State, _ndiv: u16) -> u32 {
+    *state.card_volt_uv.borrow()
 }
 
 struct PmuVbios(Vec<u8>);
@@ -2314,6 +2320,27 @@ fn runtime_ensure_drops_cached_credit_when_prior_set_retires_before_status_timeo
         assert_eq!((io.posts.len(), io.voltage_gets), (2, 0));
         assert_eq!(io.set_rpcs, [775_000]);
     });
+}
+
+#[test]
+fn runtime_ensure_raises_the_rail_to_the_need_of_the_card() {
+    // The card's curve only adds to the line that every card has, up to the limit.
+    let line = pmu_volt::target_volt_uv_for_ndiv(100);
+    let more = line + 3 * pmu_volt::VOLT_STEP_UV;
+    for (card_uv, reached) in [
+        (0, Some(line)),
+        (line - 1, Some(line)),
+        (more, Some(more)),
+        (1_050_001, None),
+        (u32::MAX, None),
+    ] {
+        runtime_case(line, |io| {
+            *io.state.card_volt_uv.borrow_mut() = card_uv;
+            let mut cached = Some(line);
+            assert_eq!(ensure_runtime_floor(io, 0, &mut None, &mut cached), reached.is_some());
+            assert_eq!((cached, io.live_uv), (Some(reached.unwrap_or(line)), reached.unwrap_or(line)));
+        });
+    }
 }
 
 #[test]

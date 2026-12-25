@@ -2063,6 +2063,32 @@ a new entry starts at SD-26.
 - **Status:** open. Card runs on two Quadro GV100 and a Tesla V100 PCIe on 2026-12-24: from 3 s after the start of a
   load no reading was more than 0.4 W above a limit. No load came near the limit of input 0 or the Tesla's input limits.
 
+### SD-176: the rail of an explicit GV100 clock comes from the VBIOS curve plus a fixed margin
+
+- **Stock:** the PMU evaluates the V/F curve of the VBIOS (VFE equations, PERF table `0x20`) for the present voltage,
+  temperature and speed fuse (VFIELD 7, `0x214a8` bits 11:0) every 200 ms. The RM takes the first point of the curve
+  that reaches a clock (`_nv012733rm` `0x6319090`). The hardware lowers the clock when the rail droops.
+- **nvdriver:** the CPU evaluates the same curve once at the start (`CardRail`). For a clock that somebody asked for
+  (`v100_p0_gpc_ndiv`, its map, or a minimum of `nvidia-smi -lgc` above 555 MHz) the rail is the highest of
+  `target_volt_uv_for_ndiv` and the curve plus 43.75 mV. The curve is taken at its worst temperature from 0 to 81 C.
+  If that is above the limit (1,050 mV or the VBIOS maximum of the rail), the highest clock within the limit runs.
+  The automatic clock keeps its voltage. So does a fixed `v100_p0_volt_uv`. Only the GPC clock is looked at, not
+  XBAR, SYS and NVD.
+- **The fuse:** a value that can't be read, a blank one or another fuse version (VFIELD 8) gives the default of the
+  VBIOS, the slowest die. Whether stock compares the version for equality is not known. Tables of another shape give
+  no curve, and an explicit clock then has the voltage of `target_volt_uv_for_ndiv` as before.
+- **Why:** the fixed line was made on V100-SXM2 cards. The slowest die that the VBIOS of a V100 PCIe allows needs
+  937.5 mV for 1425 MHz, where the line has 837.5 mV. The margin stands for the missing reaction to droop: it is what
+  the line has above stock at 1425 MHz (793.75 mV). It is not measured for other cards or clocks.
+- **Stock's likely reason:** guess: with a clock that follows the rail, no margin for the worst temperature or for
+  droop is needed.
+- **Suspect it when:** a V100 with an explicit clock uses more power than before or reaches less than was asked for.
+  The PMU power log has the speed fuse with what the curve asks for at 1290 and 1530 MHz (stage 24), and each
+  refused clock (stage 25).
+- **Code:** `src/nvidia/src/gpu/gv100_card_rail.rs`, `src/nvidia/kernel/pmu_bringup.rs` (`card_rail_request`), comments
+  `stock divergence SD-176`.
+- **Status:** open. Not run on a card yet.
+
 ### SD-155: a power limit is refused on a GPU without a power governor
 - **Stock:** `0x2080e61e` (`nvidia-smi -pl`) stores the limit and applies it (`_nv058597rm`, `_nv051704rm`). A limit
   outside the board's range gets 0x1f.

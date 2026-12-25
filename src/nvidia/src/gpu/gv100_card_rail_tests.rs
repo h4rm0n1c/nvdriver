@@ -179,3 +179,126 @@ fn swapped_or_unknown_tables_are_noticed() {
         assert_eq!(changed(at, value), None, "{at:#x}");
     }
 }
+
+const AUTO: u32 = AUTO_VBIOS_GPC_NDIV as u32;
+
+fn request(speed: u32) -> CardRequest {
+    CardRequest {
+        card: Some(card(speed)),
+        ..CardRequest::NONE
+    }
+}
+
+fn lock(min_ndiv: u16, max_ndiv: u16) -> GpcClockLock {
+    GpcClockLock { min_ndiv, max_ndiv }
+}
+
+#[test]
+fn a_card_runs_what_its_curve_and_the_margin_allow() {
+    for (speed, highest) in [
+        (1700, 181),
+        (1800, 191),
+        (1949, 202),
+        (2100, 204),
+        (2200, 204),
+    ] {
+        assert_eq!(card(speed).max_ndiv(MAX_SAFE_VOLT_UV), highest, "{speed}");
+    }
+    // A lower limit of the VBIOS lowers the clock further: 1949 needs 868.75 + 43.75 mV for NDIV 190.
+    assert_eq!(card(1949).max_ndiv(912_500), 190);
+    assert_eq!(card(1949).max_ndiv(912_499), 189);
+    let mut unusable = CardRequest::NONE;
+    let rom = rom();
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(unusable.read_card(&vb, |_| Some(1949)).unwrap().speed, 1700); // no valid version
+    let broken = rom[..VFE + 2].to_vec();
+    let vb = Vbios::new(&broken, 0, broken.len() as u32, 0).unwrap();
+    assert!(unusable.read_card(&vb, |_| Some(1949)).is_none() && unusable.card.is_none());
+}
+
+#[test]
+fn without_a_request_no_clock_and_no_voltage_changes() {
+    for speed in [1700, 1949, 2200] {
+        for max_uv in [800_000, 950_000, MAX_SAFE_VOLT_UV] {
+            // Automatic with no lock, an upper limit only, or a minimum that the boot clock meets; a parameter
+            // of 0, with a lock too; one that the driver does not take.
+            for (parameter, lock) in [
+                (AUTO, lock(0, 0)),
+                (AUTO, lock(0, 160)),
+                (AUTO, lock(40, 204)),
+                (AUTO, lock(74, 204)),
+                (0, lock(0, 0)),
+                (0, lock(190, 190)),
+                (205, lock(0, 0)),
+            ] {
+                let mut request = self::request(speed);
+                // Also after a request that ended.
+                request.update(204, GpcClockLock::UNLOCKED, max_uv);
+                assert_eq!(request.update(parameter, lock, max_uv), (lock, None));
+                for ndiv in 0..=MAX_SAFE_GPC_NDIV {
+                    assert_eq!(request.volt_uv(ndiv), 0);
+                    for uv in [0, 750_000, 900_000] {
+                        assert_eq!(request.startup((ndiv, uv), lock, 825_000), (ndiv, uv));
+                    }
+                }
+            }
+        }
+    }
+    // A card whose tables are not known keeps today's clock and voltage for a request too.
+    let mut unknown = CardRequest::NONE;
+    assert_eq!(
+        unknown.update(204, lock(190, 204), 950_000),
+        (lock(190, 204), None)
+    );
+    assert_eq!(
+        unknown.startup((204, 900_000), lock(0, 0), 650_000),
+        (204, 900_000)
+    );
+}
+
+#[test]
+fn a_request_gets_the_rail_of_the_card_or_a_clock_that_it_can_run() {
+    let unlocked = GpcClockLock::UNLOCKED;
+    let start = |speed: u32, parameter: u16, today_uv: u32| {
+        let mut request = self::request(speed);
+        let (lock, refusal) = request.update(parameter.into(), unlocked, MAX_SAFE_VOLT_UV);
+        (
+            request.startup((parameter, today_uv), lock, MIN_SAFE_VOLT_UV),
+            refusal,
+        )
+    };
+    // Never below the line that every card has (`target_volt_uv_for_ndiv`), which wins for the fast die.
+    let line = target_volt_uv_for_ndiv;
+    let refused_190 = Some((190, 181, u32::MAX));
+    assert_eq!(start(1700, 172, 0), ((172, 912_500 + 43_750), None));
+    assert_eq!(start(1700, 190, line(190)), ((181, 1_043_750), refused_190));
+    assert_eq!(start(1949, 190, line(190)), ((190, 868_750 + 43_750), None));
+    assert_eq!(
+        start(2200, 172, 0),
+        ((172, line(172).max(725_000 + 43_750)), None)
+    );
+    assert!(line(160) > 693_750 + 43_750);
+    assert_eq!(start(2200, 160, 0), ((160, line(160)), None));
+    assert_eq!(start(2200, 204, line(204)), ((204, 900_000 + 43_750), None));
+
+    // The same for `-lgc`: the refusal is reported once, and again after another request.
+    let mut request = self::request(1700);
+    assert_eq!(
+        request.update(AUTO, lock(190, 204), MAX_SAFE_VOLT_UV),
+        (lock(181, 181), refused_190)
+    );
+    assert_eq!(
+        request.update(AUTO, lock(190, 204), MAX_SAFE_VOLT_UV),
+        (lock(181, 181), None)
+    );
+    assert_eq!(
+        request.update(AUTO, lock(160, 170), MAX_SAFE_VOLT_UV),
+        (lock(160, 170), None)
+    );
+    assert_eq!(request.volt_uv(160), 843_750 + 43_750);
+    assert_eq!(
+        request.update(190, unlocked, MAX_SAFE_VOLT_UV),
+        (lock(0, 181), refused_190)
+    );
+    assert_eq!(lock(0, 181).clamp_active_ndiv(190), 181);
+}

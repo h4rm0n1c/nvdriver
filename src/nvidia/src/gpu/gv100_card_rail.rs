@@ -2,16 +2,25 @@
 //!
 //! Stock gets a clock's voltage from the VBIOS V/F curve: a chain of VFE equations (PERF table `0x20`) that
 //! the GPC program of the Clock Programming table names. The curve depends on the voltage, the temperature
-//! and a speed fuse of the die. The PMU evaluates it in stock; here the CPU does, with integers. Nothing
-//! uses the result for a clock or a voltage yet.
+//! and a speed fuse of the die. The PMU evaluates it in stock; here the CPU does, with integers, for a clock
+//! that somebody asked for (stock divergence SD-176).
 //!
 //! [O] An equation is clamped to its own range, then its `next` equation is added. These rules
 //! reproduce 14 curve points that stock reported on two Tesla V100 PCIe (#534). Anything else in the tables gives `None`.
 
 use super::{fuse, parse_clk_prog_master_ratio, vfe, Vbios, Vfe};
 use crate::gpu::bar0_poll::is_pri_fault_word;
-use crate::gpu::gv100_p0_boost::TEMP_HOT_ENTER_C;
-use crate::gpu::pmu_volt::{MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV, VOLT_STEP_UV};
+use crate::gpu::gv100_p0_boost::{
+    GpcClockLock, AUTO_VBIOS_GPC_NDIV, MAX_SAFE_GPC_NDIV, MIN_SAFE_GPC_NDIV, TEMP_HOT_ENTER_C,
+};
+use crate::gpu::pmu_volt::{
+    target_volt_uv_for_ndiv, MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV, VOLT_STEP_UV,
+};
+
+/// Added to the curve. Stock lowers a clock in hardware when the rail droops; a clock of this driver is fixed
+/// (`SW_OVERRIDE_NDIV`). `target_volt_uv_for_ndiv` has this much above stock's voltage of the same Tesla V100
+/// SXM2 at 1425 MHz (837.5 against 793.75 mV), the point that ran on four of them.
+pub const FIXED_CLOCK_MARGIN_UV: u32 = 43_750;
 
 const POINTS: usize = ((MAX_SAFE_VOLT_UV - MIN_SAFE_VOLT_UV) / VOLT_STEP_UV) as usize + 1;
 /// Between two temperatures at which the curve is read, from 0 C to [`TEMP_HOT_ENTER_C`]. Above that the
@@ -83,6 +92,120 @@ impl CardRail {
         let reached = |&reach: &u8| u16::from(reach) >= ndiv;
         let step = self.reach.iter().position(reached)?;
         Some(MIN_SAFE_VOLT_UV + step as u32 * VOLT_STEP_UV)
+    }
+
+    /// The rail for `ndiv` with the margin, `u32::MAX` if no step reaches it. 0 for the boot clock and below,
+    /// which need no more than today.
+    fn volt_uv(&self, ndiv: u16) -> u32 {
+        if ndiv <= MIN_SAFE_GPC_NDIV {
+            return 0;
+        }
+        self.curve_uv(ndiv)
+            .map_or(u32::MAX, |uv| uv + FIXED_CLOCK_MARGIN_UV)
+    }
+
+    /// The highest GPC NDIV that this card may run with a rail of at most `max_uv`.
+    fn max_ndiv(&self, max_uv: u32) -> u16 {
+        (MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV)
+            .rev()
+            .find(|&ndiv| self.volt_uv(ndiv) <= max_uv)
+            .unwrap_or(MIN_SAFE_GPC_NDIV)
+    }
+}
+
+/// Whether [`CardRail`] applies to one GPU now. Until somebody asks for a clock it changes nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct CardRequest {
+    card: Option<CardRail>,
+    asked: bool,
+    refused: u16,
+}
+
+impl CardRequest {
+    pub const NONE: Self = Self {
+        card: None,
+        asked: false,
+        refused: 0,
+    };
+
+    /// Reads the card's curve as [`CardRail::read`] does. `None` if this driver can't use it.
+    pub fn read_card(
+        &mut self,
+        vb: &Vbios<'_>,
+        read: impl FnMut(u32) -> Option<u32>,
+    ) -> Option<&CardRail> {
+        if self.card.insert(CardRail::BLANK).read(vb, read).is_none() {
+            self.card = None;
+        }
+        self.card.as_ref()
+    }
+
+    /// Takes the present request: `parameter` is `v100_p0_gpc_ndiv` or its map entry, `lock` is
+    /// `nvidia-smi -lgc`. Returns `lock` with the clocks that this card can run at `max_uv` or less, and an NDIV
+    /// that is newly refused, with the one that replaces it and the rail that it would need.
+    ///
+    /// The automatic parameter with a minimum of `lock` at or below the boot clock asks for nothing.
+    pub fn update(
+        &mut self,
+        parameter: u32,
+        lock: GpcClockLock,
+        max_uv: u32,
+    ) -> (GpcClockLock, Option<(u16, u16, u32)>) {
+        let asked = if parameter == u32::from(AUTO_VBIOS_GPC_NDIV) {
+            lock.min_ndiv
+        } else if parameter <= u32::from(MAX_SAFE_GPC_NDIV) {
+            lock.clamp_active_ndiv(parameter as u16)
+        } else {
+            0 // refused as a whole
+        };
+        self.asked = asked > MIN_SAFE_GPC_NDIV;
+        let Some(card) = self.card.as_ref().filter(|_| self.asked) else {
+            return (lock, None);
+        };
+        let cap = card.max_ndiv(max_uv);
+        if asked <= cap {
+            self.refused = 0;
+        }
+        if cap >= MAX_SAFE_GPC_NDIV {
+            return (lock, None);
+        }
+        let refusal =
+            (asked > cap && asked != self.refused).then(|| (asked, cap, card.volt_uv(asked)));
+        if refusal.is_some() {
+            self.refused = asked;
+        }
+        let limited = GpcClockLock {
+            min_ndiv: lock.min_ndiv.min(cap),
+            max_ndiv: if lock.max_ndiv == 0 {
+                cap
+            } else {
+                lock.max_ndiv.min(cap)
+            },
+        };
+        (limited, refusal)
+    }
+
+    /// The rail that the card's own curve needs for a clock that was asked for, else 0.
+    pub fn volt_uv(&self, ndiv: u16) -> u32 {
+        match &self.card {
+            Some(card) if self.asked => card.volt_uv(ndiv),
+            _ => 0,
+        }
+    }
+
+    /// The start-up clock and rail (0: leave the boot rail): `today`, limited to `lock` and with the rail raised
+    /// to the need of the card.
+    pub fn startup(&self, today: (u16, u32), lock: GpcClockLock, min_uv: u32) -> (u16, u32) {
+        let ndiv = lock.clamp_active_ndiv(today.0);
+        match self.volt_uv(ndiv) {
+            0 => today,
+            card => (
+                ndiv,
+                card.max(today.1)
+                    .max(target_volt_uv_for_ndiv(ndiv))
+                    .max(min_uv),
+            ),
+        }
     }
 }
 
