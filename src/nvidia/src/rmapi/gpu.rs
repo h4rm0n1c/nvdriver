@@ -10469,6 +10469,17 @@ pub fn grant_client_video<A: RmAlloc>(
 }
 
 impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+    /// Whether the GPU of the group (client, handle) has the SM number `sm`. A debugger may name a channel
+    /// on another GPU than that of its session: `_nv056696rm` and `_nv056661rm` check the SM table of the
+    /// target too, after the check against the session's GPU.
+    fn debug_group_has_sm(&self, group: (u32, u32), sm: u32) -> bool {
+        let mut groups = self.classes.channels.groups.iter().flatten();
+        groups
+            .find(|kept| (kept.client, kept.handle) == group)
+            .and_then(|group| debugger_sm_count(self.gpus.facts(group.gpu)?))
+            .is_none_or(|count| sm < count)
+    }
+
     /// Device: the allocation prologue `_nv054074rm`, then the constructor `_nv022139rm`.
     fn device(&mut self, object: &ObjectRef, params: &[u8], scope: &Scope) -> NvStatus {
         // Prologue: the device class needs its parameter block and a GPU that
@@ -14585,6 +14596,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         Ok(groups) => groups,
                         Err(status) => return status,
                     };
+                    if groups.is_some_and(|[_, target]| !self.debug_group_has_sm(target, last)) {
+                        return status::OBJECT_NOT_FOUND;
+                    }
                     let channels = &self.classes.channels;
                     let errors = groups.map(|[_, target]| channels.sm_errors(target));
                     for (sm, words) in errors.into_iter().flatten() {
@@ -14619,9 +14633,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 match self.classes.debug_groups(&entry, get(params, 0)) {
                     Ok(Some([session, target])) => {
+                        // Stock forgets the MMU fault of the session also when it then refuses.
+                        let (sms, status) = if self.debug_group_has_sm(target, num_sms - 1) {
+                            (num_sms, status::OK)
+                        } else {
+                            (0, status::OBJECT_NOT_FOUND)
+                        };
                         let channels = &mut self.classes.channels;
-                        channels.clear_errors(session, target, num_sms);
-                        status::OK
+                        channels.clear_errors(session, target, sms);
+                        status
                     }
                     Ok(None) => status::OK,
                     Err(status) => status,

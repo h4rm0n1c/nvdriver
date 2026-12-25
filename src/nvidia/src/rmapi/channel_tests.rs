@@ -10525,6 +10525,41 @@ fn a_debugger_reads_and_clears_the_sm_errors_of_its_context() {
         assert_eq!(clear(&mut world, 0, 0), 0);
         assert_eq!(mmu_fault_of(&mut world, SESSION)[1], 1);
 
+        // A target on a GPU with fewer SMs: its own number of SMs counts too. A clear that is refused
+        // for that has already cleared the MMU fault.
+        let mut other_gpu = v100();
+        other_gpu.card.gpu_id = GPU + 0x100;
+        other_gpu.card.minor_number = 1;
+        other_gpu.card.pci_info.bus += 1;
+        let other_facts = other_gpu.facts.as_mut().unwrap();
+        other_facts.boot0 = boot0;
+        other_facts.gr_fs = Some(gpu::GrFloorsweeping {
+            gpc_mask: 1,
+            tpc_masks,
+        });
+        world.node.gpus.add(other_gpu).unwrap();
+        let few = sms / 6;
+        let move_group = |world: &mut World, gpu: u32| {
+            let groups = world.node.classes.channels.groups.iter_mut().flatten();
+            let mut groups = groups.filter(|group| group.client == second.0);
+            groups.next().unwrap().gpu = gpu;
+            assert!(groups.next().is_none());
+        };
+        let at_sm_2 = Vec::from([
+            (8 + 0x60, 4),
+            (12 + 0x60, 0xf),
+            (16 + 0x60, 0x1000),
+            (40 + 0x60, 0x1000),
+        ]);
+        move_group(&mut world, GPU + 0x100);
+        assert_eq!(read(&mut world, 0, few + 1, 0).0, 0x57);
+        assert_eq!(read(&mut world, 0, few, 0), (0, at_sm_2.clone()));
+        assert_eq!(read(&mut world, 0, sms + 1, 0).0, 0x1f);
+        assert_eq!(clear(&mut world, 0, few + 1), 0x57);
+        assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+        assert_eq!(read(&mut world, 0, few, 0), (0, at_sm_2.clone()));
+        move_group(&mut world, GPU);
+
         // SMs 0 to last - 1, and the MMU fault; the other context keeps its own.
         assert_eq!(clear(&mut world, 0, last), 0);
         assert_eq!(read(&mut world, 0, 1, 2), (0, Vec::new()));
