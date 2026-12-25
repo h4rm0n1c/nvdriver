@@ -3110,7 +3110,7 @@ fn gsp_vf_voltage_control(cmd: u32) -> bool {
 ///
 /// Also `NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT` (`0x2080_0157`): its flags (`0x48`) carry
 /// `ROUTE_TO_PHYSICAL`, and stock answers `NOT_SUPPORTED` on a TU117 and a GA104 without
-/// ECC. The pre-GSP answer without an InfoROM record is OK.
+/// ECC. The pre-GSP answer is OK unless a closed VBIOS gate was read.
 ///
 /// Also `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x2080_2a02`): its flags (`0x30349`) carry
 /// `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL`, so stock serializes it to GSP-RM on a firmware client
@@ -22496,7 +22496,8 @@ mod tests {
 
     #[test]
     fn gsp_not_supported_for_inforom_ecc_support_is_final() {
-        // Stock sends it to GSP-RM (flag 0x40) and answers 0x56 on boards without ECC; no local OK.
+        // Stock sends it to GSP-RM (flag 0x40) and answers 0x56 on boards without ECC.
+        // The local answer must not replace that.
         let m = nv_rs_core::rmapi::server::control_info(0x2080_0157).expect("in 580 table");
         assert_eq!((m.param_size, m.flags), (0, 0x48));
         assert!(!nv_rs_core::rmapi::server::gsp_host_side_control(0x2080_0157));

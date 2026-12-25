@@ -1496,10 +1496,11 @@ a new entry starts at SD-26.
   graphics unit is on with its own bit (12, 13, 14 and 17: `_nv033918rm`, `_nv033911rm`, `_nv033914rm`, `_nv033905rm`)
   or with its override byte, which `_nv044618rm` sets for all four once bit 15 or 16 is set and the checks pass: a VBIOS
   gate that is missing or open and, with bit 16 set, bit 4 of `0x9a050c` (`_nv044317rm`). `0x20800133` answers from the
-  `EEN` object and a VBIOS bit (`_nv057868rm`), and `0x20800157` is OK or NOT_SUPPORTED by the same function
-  (`_nv057879rm`). UVM is told ECC is on only if `0x2080012f` shows a supported unit and
-  all of those enabled (`_nv046795rm`). No stock test of bit 0 of `0x9a050c` was found. `0x20800133` is NOT_SUPPORTED
-  without `EEN`. On a virtual GPU (`_nv057869rm`) it is NOT_SUPPORTED, or the ECC state set for the guest and 1.
+  `EEN` object and a VBIOS bit (`_nv057868rm`). `0x20800157` (`_nv057879rm`) tests that bit first, then asks the same
+  function for `EEN` (`_nv037256rm`), and every error becomes NOT_SUPPORTED. UVM is told ECC is on only if
+  `0x2080012f` shows a supported unit and all of those enabled (`_nv046795rm`). No stock test of bit 0 of `0x9a050c` was
+  found. `0x20800133` is NOT_SUPPORTED without `EEN`. On a virtual GPU (`_nv057869rm`) it is NOT_SUPPORTED, or the ECC
+  state set for the guest and 1.
 - **nvdriver:** only `0x2080012f` and, for units 8 and 9, `0x2080b402` use `0x409660`:
   all six units on if all six bits are set and those checks pass, or
   all off if none is set, the gate is open and `EEN` is valid. `EEN` is put together from its blocks like `IMG` and
@@ -1523,8 +1524,9 @@ a new entry starts at SD-26.
   directly to the caller. Only the local fallback uses bit 0 for both words before
   activation (`runtime_engines=0`), with `disable_ecc=1`, on a virtual GPU, on a Pascal board without a mounted InfoROM
   (no free slot, or a state that the mount refuses and stock may accept, SD-97) and on every other chip.
-  Where `0x20800133` uses bit 0, `0x20800157` is NOT_SUPPORTED if the VBIOS gate was read and is closed, else OK. On all
-  other boards without GSP-RM it has the status of `0x20800133`. GSP-RM's NOT_SUPPORTED for it is final.
+  Where `0x20800133` uses bit 0, `0x20800157` is NOT_SUPPORTED if the VBIOS gate was taken as closed, else OK. If only
+  the read of the gate byte fails, it gives 0, so the gate counts as closed, also for `0x2080012f`. On all other boards
+  without GSP-RM `0x20800157` has the status of `0x20800133`. GSP-RM's NOT_SUPPORTED for it is final.
 - **Why:** the scrub-done byte of a mixed state depends on the hardware scrub, which is not modelled, and no mixed state
   was ever recorded. On 2026-12-24 three GV100 had ECC off, every unit off and bit 0 set. With two switched to ECC on,
   bit 0 stayed set, and stock's `0x20800133` gave 1, 0 on one and 1, 1 on the other, where the VBIOS bit is set. No

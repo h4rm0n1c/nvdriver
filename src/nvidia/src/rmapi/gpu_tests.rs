@@ -4132,8 +4132,9 @@ fn ecc_configuration_follows_the_flash_and_not_the_stored_bit() {
     }
 }
 
-/// `0x20800157` has no parameters: stock `_nv057879rm` answers OK with a valid `EEN` object and an open VBIOS gate, else
-/// NOT_SUPPORTED, by the same function as `0x20800133` [D]. If the InfoROM was not read, a closed gate still refuses.
+/// `0x20800157` has no parameters. Stock `_nv057879rm` refuses with a closed VBIOS gate, then asks `_nv037256rm` for a
+/// valid `EEN` object, as `0x20800133` does [D]. Here it is OK when the stored InfoROM answer is valid. Without a stored
+/// answer a closed gate still refuses.
 #[test]
 fn inforom_ecc_support_follows_the_inforom_and_the_vbios_gate() {
     use crate::{gpu::gp100_inforom::Gp100InfoRom, rmapi::nvml_ctrl::read_ecc_modes};
