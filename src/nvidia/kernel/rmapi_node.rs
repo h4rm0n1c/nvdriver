@@ -6032,8 +6032,7 @@ pub(crate) unsafe fn update_live_telemetry(
             }
             sample
         };
-        // Both clocks of this call, never a seeded one. A GV100's memory clock is the one that
-        // its runtime worker passes in from the HBM session.
+        // Clocks of this call, never seeded ones (GV100: the HBM session's memory clock).
         let mclk = (mclk_state == nv_rs_core::gpu::telemetry_validity::State::Valid)
             .then_some(f.live_mclk_khz);
         if let (Some(gpc_khz), Some(mclk_khz)) = (cur_gpc_khz, mclk)

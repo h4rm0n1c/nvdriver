@@ -16600,6 +16600,11 @@ fn clock_samples_answer_like_the_stock_captures() {
         );
         assert_eq!(ask(&[]), [0; 1201]);
     }
+    for boot0 in [0x1400_00a1, 0x15b0_00a2, 0x1300_00a1] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, 0x15f8_10de);
+        let mut params = std::vec![0; 4808];
+        assert_eq!(sub.control(0x2080_9040, &mut params), 0x40, "{boot0:#x}");
+    }
 }
 
 /// Expected replies: stock 580.178.04 `_nv057612rm` executed offline on GM107, GP102 and GV100: status 0x56

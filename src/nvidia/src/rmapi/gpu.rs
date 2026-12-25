@@ -14085,9 +14085,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 self.gpus.pbl_status(entry.gpu_id)
             }
-            // GP100 is left to #2277 and #1792.
-            ctrl_ext7::CMD_SUBDEV_9040 if gpu.is_pre_gsp() && !gpu.is_gp100() => {
-                // The domain and rate that `0x20809064` gives NVML for the graphics clock.
+            ctrl_ext7::CMD_SUBDEV_9040
+                if gpu.maxwell_pascal_chip().is_some() && !gpu.is_gp100() =>
+            {
+                // The domain and rate of `0x20809064`. GP100 is left to #2277 and #1792.
                 let (domain, scale) = if uses_2x_clock_domains(gpu) {
                     (GP100_GPC2CLK, 2)
                 } else {
