@@ -3635,7 +3635,7 @@ fn a_held_boost_comes_back_after_the_retune_at_the_capped_clock() {
 }
 
 /// After a missed raise a tick has one deadline. A power reading that it cuts short, and that would have come in the
-/// normal time of a PMU command, does not turn power polling off.
+/// normal time of a PMU command, does not turn power polling off. A PMU that no longer answers does.
 #[test]
 fn a_power_reading_cut_short_by_the_tick_deadline_does_not_end_power_polling() {
     runtime_case(693_750, |io| {
@@ -3656,5 +3656,10 @@ fn a_power_reading_cut_short_by_the_tick_deadline_does_not_end_power_polling() {
         seconds(io, &mut run, 5);
         let reads = io.posts[posts..].iter().filter(|post| is_power_read(post)).count();
         assert!(reads > 0 && io.state.status_shape.borrow().is_some(), "power reads in the next 5 s: {reads}");
+        // Now the PMU is silent for good. A tick without voltage work gives the reading its full time, and that turns
+        // polling off.
+        (io.reply_ns, io.silent_after) = (Some(1), Some(io.posts.len()));
+        seconds(io, &mut run, 1);
+        assert_eq!(*io.state.status_shape.borrow(), None);
     });
 }
