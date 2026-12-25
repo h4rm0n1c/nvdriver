@@ -232,9 +232,6 @@ pub struct PgraphExceptionSummary {
     pub sm_global_esr: u32,
     /// Snapshot of `NV_PGRAPH_PRI_FECS_CURRENT_CTX` (`0x409b00`) before clearing.
     pub current_ctx: u32,
-    /// [`super::sm_errors::SmErrors::stamp`] from before `current_ctx` was read. The instance block
-    /// can have a new channel when the recovery runs, and that channel must not be stopped.
-    pub stamp: u64,
     /// Non-zero fatal SM0/SM1 `HWW_GLOBAL_ESR` bits (`MULTIPLE_WARP_ERRORS | ERROR_IN_TRAP`)
     /// captured on a faulting TPC (strictly excludes TPC summary `+0x614` bits).
     pub sm_global_esr_fatal: u32,
@@ -413,20 +410,22 @@ fn read_required_snapshot_reg(
     Ok(v)
 }
 
-/// Reads an optional fault-classification/diagnostic register. I/O errors and bus-error
-/// all-ones words (`0xffff_ffff`) map to `0` so auxiliary SM ECC/global-ESR sampling never
-/// turns a usable snapshot into `CaptureFailed` or suppresses GR0 reset eligibility.
+/// Reads an optional fault-classification/diagnostic register. I/O errors, bus-error
+/// all-ones words (`0xffff_ffff`) and PRI fault words map to `0`, so auxiliary SM ECC/global-ESR
+/// sampling never turns a usable snapshot into `CaptureFailed`, suppresses GR0 reset eligibility
+/// or takes the bits of a fault word for an error.
 fn read_optional_snapshot_reg(io: &mut impl RegisterIo, reg: u32) -> u32 {
-    let v = io.read32(reg).unwrap_or(0);
-    if v == u32::MAX {
-        0
-    } else {
-        v
-    }
+    no_fault_word(io.read32(reg).unwrap_or(0))
 }
 
-const fn is_pri_error(value: u32) -> bool {
-    value >> 16 == 0xbadf
+/// A PRI fault word has no error bits. The SM can answer with one after an MMU fault
+/// (`0xbadf1300`), and so does a TPC that the chip does not have.
+const fn no_fault_word(value: u32) -> u32 {
+    if is_pri_fault_word(value) {
+        0
+    } else {
+        value
+    }
 }
 
 /// `owner`: the instance block of the context, and the stamp from before it was read.
@@ -466,7 +465,6 @@ fn clear_pgraph_exceptions_impl(
     out.exception = if ex == u32::MAX { 0 } else { ex };
     // Before the context is read: see `SmErrors::stamp`.
     let stamp = io.sm_error_stamp();
-    out.stamp = stamp;
     if ex != 0 && ex != u32::MAX {
         out.current_ctx = read_required_snapshot_reg(io, FECS_CURRENT_CTX, strict_capture)?;
     }
@@ -490,10 +488,11 @@ fn clear_pgraph_exceptions_impl(
     let mut pes = 0u32;
     let mut pe = [0u32; 6];
     // The first required register that can't be read. The capture then fails, but only after the
-    // scan and only without a fatal error: the next register can still show one.
+    // scan and only without a fatal error: the next register can still show one. A PRI fault word
+    // fails no capture, because an SM can give it at each read.
     let mut lost = None;
     let mut required = |io: &mut _, reg| match read_required_snapshot_reg(io, reg, strict_capture) {
-        Ok(value) => value,
+        Ok(value) => no_fault_word(value),
         Err(error) => {
             lost.get_or_insert(error);
             0
@@ -527,13 +526,11 @@ fn clear_pgraph_exceptions_impl(
                         true,
                     );
                 }
-                // The TPCs that the GPC names, as `_nv032471rm`. A TPC that this chip does not have
-                // answers with a fault word, whose bits are no errors.
+                // The TPCs that the GPC names, as `_nv032471rm`.
                 let tpcs = if unread { 0x7f } else { gpc_ex >> 16 };
                 for tpc in (0..7u32).filter(|tpc| (tpcs >> tpc) & 1 != 0) {
                     let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
                     let tpc_ex = required(io, base + 0x508);
-                    let tpc_ex = if is_pri_fault_word(tpc_ex) { 0 } else { tpc_ex };
                     let unit = (tpc_ex & TPC_EX_UNITS) != 0;
                     // The SM registers count only if the TPC names its SM. Maxwell and GP100 have
                     // other SM registers at Volta's ECC offsets (`+0x64c`: the global ESR mask).
@@ -556,9 +553,6 @@ fn clear_pgraph_exceptions_impl(
                     if sm && gp10x {
                         let warp = required(io, base + GP10X_SM_HWW_WARP_ESR);
                         let global = read_optional_snapshot_reg(io, base + GP10X_SM_HWW_GLOBAL_ESR);
-                        // After an MMU fault the SM can answer with a PRI error (`0xbadf1300`).
-                        let warp = if is_pri_error(warp) { 0 } else { warp };
-                        let global = if is_pri_error(global) { 0 } else { global };
                         let detail = ((gpc & 0xf) << 28) | ((tpc & 0xf) << 24);
                         let fatal_here = (warp & 0xffff) != 0
                             || (global & GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0;
@@ -1379,8 +1373,6 @@ impl StormGuardedServicer {
                                 pfifo_deferred_for_batch = true;
                                 break;
                             }
-                            // Before the context is read: see `SmErrors::stamp`.
-                            let stamp = io.sm_error_stamp();
                             let pbdma_ctx = if is_fatal {
                                 read_pbdma_faulting_ctx(io, p)?
                             } else {
@@ -1411,7 +1403,6 @@ impl StormGuardedServicer {
                                     gpc_detail: valid_i1,
                                     warp_esr: 1u32 << p,
                                     current_ctx: pbdma_ctx,
-                                    stamp,
                                     ..PgraphExceptionSummary::default()
                                 };
                                 if outcome.fatal_xid == 0 {
@@ -1447,11 +1438,9 @@ impl StormGuardedServicer {
                         } else {
                             // Only a candidate: any engine can have timed out. The recovery
                             // worker checks it with `gr_switch_is_stuck_on`.
-                            let stamp = io.sm_error_stamp();
                             let cur_ctx = io.read32(FECS_CURRENT_CTX)?;
                             let summary = PgraphExceptionSummary {
                                 current_ctx: if cur_ctx == u32::MAX { 0 } else { cur_ctx },
-                                stamp,
                                 ..PgraphExceptionSummary::default()
                             };
                             if outcome.fatal_xid == 0 {
@@ -1626,9 +1615,6 @@ mod tests {
         }
     }
 
-    /// The recovery would not stop the channel for a record without it.
-    const STAMP: u64 = 7;
-
     impl RegisterIo for FakeGpu {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             if offset == PMC_INTR_0 {
@@ -1642,10 +1628,6 @@ mod tests {
                 return Ok(pmc);
             }
             Ok(answer(&self.regs, offset))
-        }
-
-        fn sm_error_stamp(&mut self) -> u64 {
-            STAMP
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
@@ -2198,6 +2180,30 @@ mod tests {
             // Without another error it does fail the capture.
             let regs = [(TPC3 + 0x508, 2), (sm_error.0, u32::MAX)];
             assert!(sweep(&regs, false).0.is_err());
+            // A fault word in a register of the SM is no error of it, also next to one that can't be
+            // read: the capture then fails as without the word. A real error still counts.
+            let sm_regs: &[u32] = if gp10x {
+                &[GP10X_SM_HWW_WARP_ESR, GP10X_SM_HWW_GLOBAL_ESR]
+            } else {
+                &[
+                    0x730, 0x7b0, 0x734, 0x7b4, 0x358, 0x36c, 0x614, 0x624, 0x638, 0x64c,
+                ]
+            };
+            for word in [0xbadf_1300, 0xbadf_5040, 0xbad0_ffff] {
+                for &reg in sm_regs {
+                    let regs = [(TPC3 + 0x508, 2), (TPC3 + reg, word)];
+                    assert_eq!(xid(&regs), (None, 0x2300_0000), "{reg:x} {word:x}");
+                    let other = if reg == sm_regs[0] { 1 } else { 0 };
+                    let error = if gp10x && other == 1 { 1 << 2 } else { 0xd };
+                    let at = TPC3 + sm_regs[other];
+                    let found = xid(&[regs[0], regs[1], (at, error)]).0;
+                    assert_eq!(found, Some(GR_EXCEPTION), "{reg:x} {word:x}");
+                    if !gp10x || other == 0 {
+                        let (result, ..) = sweep(&[regs[0], regs[1], (at, u32::MAX)], false);
+                        assert!(result.is_err(), "{reg:x} {word:x}");
+                    }
+                }
+            }
             // The mask of the GPCs can be the lost one, next to an error of the front end.
             let regs = [
                 (PGRAPH_EXCEPTION, PGRAPH_EX_GPC | PGRAPH_EX_FE),
@@ -2544,7 +2550,6 @@ mod tests {
                 true
             }
             fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
-                assert_eq!(summary.stamp, STAMP);
                 self.seen.push((summary, xid_code));
             }
         }
@@ -3175,7 +3180,6 @@ mod tests {
                 self.0.is_none()
             }
             fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
-                assert_eq!(summary.stamp, STAMP);
                 self.0 = Some((xid_code, summary.faulting_inst_ptr().unwrap_or(0)));
             }
         }
@@ -3320,9 +3324,6 @@ mod tests {
             }
         }
         impl RegisterIo for OrderedPbdmaGpu {
-            fn sm_error_stamp(&mut self) -> u64 {
-                STAMP
-            }
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
                 if offset == PMC_INTR_0 {
                     return Ok(if self.pbdma_mask() != 0 {
@@ -3401,7 +3402,6 @@ mod tests {
                 self.seen.len() < self.cap
             }
             fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
-                assert_eq!(summary.stamp, STAMP);
                 self.seen.push((
                     xid_code,
                     summary.faulting_inst_ptr(),

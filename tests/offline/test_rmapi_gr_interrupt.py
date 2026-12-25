@@ -67,7 +67,6 @@ struct PgraphExceptionSummary {
     exception: u32,
     gpc_detail: u32,
     warp_esr: u32,
-    stamp: u64,
 }
 
 impl PgraphExceptionSummary {
@@ -86,7 +85,6 @@ unsafe fn nv_rs_rmapi_schedule_pgraph_rc_fault(
     _: u32,
     _: u32,
     _: u32,
-    _: u64,
     _: u64,
 ) {}
 
