@@ -3145,9 +3145,10 @@ fn started(io: &mut PmuIo<'_, '_>, target_uv: u32) -> Runtime {
     let boot_volt_cap = gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(pwm0, pwm1);
     let (mut p0_state, volt_raised, live_volt_uv) = start_up_to(io, target_uv);
     let ndiv = 172;
-    let supported = rail_supports_ndiv(volt_raised, live_volt_uv, ndiv);
+    let start_ndiv = startup_gpc_within_power_cap(io, false, ndiv);
+    let supported = rail_supports_ndiv(volt_raised, live_volt_uv, start_ndiv);
     let regs = &mut io.registers;
-    let step = runtime_startup_p0_boost(regs, ndiv, supported, boot_volt_cap, &mut p0_state, &mut None);
+    let step = runtime_startup_p0_boost(regs, start_ndiv, supported, boot_volt_cap, &mut p0_state, &mut None);
     let tick_aux = TickAux {
         slow_tick_div: 0,
         wake_pending: false,
@@ -3635,6 +3636,95 @@ fn a_tick_that_asks_nothing_finds_a_halted_pmu() {
             assert_eq!(io.interrupt_passes > passes, !failed);
         });
     }
+}
+
+/// On a board with input limits a start without a power reading does not raise the clock (SD-186). The ticks do, once
+/// they have one. A board without such limits starts at the full clock, and so does one whose power the CPU reads.
+#[test]
+fn a_start_without_a_power_reading_stays_at_the_floor() {
+    runtime_case(693_750, |io| {
+        watch_an_input(io);
+        assert_eq!(startup_gpc_within_power_cap(io, true, 172), 172);
+        assert_eq!(startup_gpc_within_power_cap(io, false, 40), 40);
+        io.copy_out_power = vec![(0, 100_000)];
+        io.copy_out_read_fails = Some(0);
+        let mut run = started(io, 750_000);
+        assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.applied_gpc_ndiv), (74, 74));
+        seconds(io, &mut run, 1);
+        assert_eq!(io.registers.gpc_ndiv(), 74);
+        io.copy_out_read_fails = None;
+        seconds(io, &mut run, 10);
+        assert_eq!(io.registers.gpc_ndiv(), 172);
+    });
+    runtime_case(693_750, |io| {
+        started(io, 750_000);
+        assert_eq!(io.registers.gpc_ndiv(), 172);
+    });
+}
+
+/// The idle clock set above the floor follows the cap (SD-186), and rises again only with the next load.
+#[test]
+fn an_idle_clock_above_the_floor_goes_down_without_a_power_reading() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        watch_an_input(io);
+        io.copy_out_power = vec![(0, 100_000)];
+        ask(|asked| (asked.gpu_pct, asked.idle_khz) = (0, 1_200_000));
+        seconds(io, &mut run, 3);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+        assert_eq!(io.registers.gpc_ndiv(), 160);
+        io.copy_out_read_fails = Some(0);
+        seconds(io, &mut run, 2);
+        assert_eq!(io.registers.gpc_ndiv(), 74);
+        io.copy_out_read_fails = None;
+        seconds(io, &mut run, 10);
+        assert_eq!(io.registers.gpc_ndiv(), 74);
+        ask(|asked| (asked.gpu_pct, asked.activity) = (100, asked.activity + 1));
+        seconds(io, &mut run, 10);
+        assert_eq!(io.registers.gpc_ndiv(), 172);
+    });
+}
+
+/// The rail carries the full clock and the PMU answers. Only the kept power cap holds the clock in a tick that skips
+/// the power read.
+#[test]
+fn a_skipped_power_reading_does_not_raise_the_clock() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        run.p0_state.start_volt_missed = true;
+        io.copy_out_power = vec![(0, 320_000)];
+        seconds(io, &mut run, 1);
+        let ceiling = run.tick_aux.power_cap_gov.ceiling(300_000);
+        assert!(74 < ceiling && ceiling < 148);
+        // The next 1 Hz tick has to measure the rail, and its two answers leave too little time for the read.
+        run.tick_aux.wake_fallback_cap = 148;
+        run.tick_aux.live_volt_uv = None;
+        io.copy_out_power = vec![(0, 100_000)];
+        io.reply_ns = Some(6 * S / 5);
+        let posts = io.posts.len();
+        tick_once(io, &mut run);
+        assert_eq!((io.posts.len(), run.tick_aux.wake_fallback_cap), (posts + 2, u16::MAX));
+        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (750_000, ceiling));
+        assert!(!io.state.power_pacing.borrow().has_failed());
+        tick_once(io, &mut run);
+        assert!(io.registers.gpc_ndiv() > ceiling);
+    });
+}
+
+/// Without input limits a power read that failed leaves no ceiling behind: the clock goes back to the target.
+#[test]
+fn a_failed_power_reading_ends_the_ceiling_of_a_board_without_input_limits() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        io.copy_out_power = vec![(0, 320_000)];
+        seconds(io, &mut run, 1);
+        assert!(io.registers.gpc_ndiv() < 172);
+        io.copy_out_read_fails = Some(0);
+        tick_once(io, &mut run);
+        assert!(io.state.power_pacing.borrow().has_failed() && !io.state.power_pacing.borrow().is_cut());
+        seconds(io, &mut run, 1);
+        assert_eq!(io.registers.gpc_ndiv(), 172);
+    });
 }
 
 #[test]

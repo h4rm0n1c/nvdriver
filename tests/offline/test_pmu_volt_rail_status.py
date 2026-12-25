@@ -23,7 +23,9 @@ FUNCTIONS = [
     "pmu_power_read_blocked",
     "pmu_power_read",
     "pmu_check_input_limits",
+    "pmu_has_input_limits",
     "pmu_inputs_unwatched",
+    "startup_gpc_within_power_cap",
     "pmu_log_halt_icd",
     "pmu_handle_halted_cpuctl",
     "pmu_handle_if_halted",
@@ -191,7 +193,7 @@ def extract_production(bringup_path: Path) -> str:
     assert "(&raw mut (*place).therm_loaded).write(false);" in source
     # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
     for check in ("if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
-                  "if runtime_result.is_ok() { req_gpc } else { 0 },", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",
+                  "if runtime_result.is_ok() { start_gpc } else { 0 },", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",
                   "if goes_on && precharged {\n            init_hbm_snap.ndiv\n        } else {\n            0\n        },"):
         assert source.count(check) == 1, check
     chunks.extend(re.findall(r"^const (?:START_VOLT_TRIES|TICK_PMU_US|POWER_READ_US): \w+ = \w+;$", source, re.M))
@@ -256,7 +258,9 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
         check = "tick_limit_mw = pmu_check_input_limits(&mut pio, tick_limit_mw, mw);"
-        # Without a reading, a board with input limits gets the floor, also while it is idle.
+        # Without a reading, a board with input limits gets the floor, at the start and also while it is idle.
+        start = "let start_gpc = startup_gpc_within_power_cap(io, ina3221_loc.is_some(), req_gpc);"
+        self.assertIn(start, source)
         unwatched = (
             "power_not_asked = pmu_power_read_has_no_time(&mut pio); "
             "let reading = if power_not_asked { None } else { pmu_power_read(&mut pio) }; "

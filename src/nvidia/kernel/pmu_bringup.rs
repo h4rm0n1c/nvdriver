@@ -3099,16 +3099,18 @@ fn run_runtime_engines(
                                         runtime_result,
                                     );
                                 // Gate the initial boost above `boot_volt_cap` on the verified
-                                // live voltage meeting `req_gpc`'s full V/F requirement, matching
+                                // live voltage meeting `start_gpc`'s full V/F requirement, matching
                                 // the slow retune path so a lower voltage override cannot admit
                                 // an unsupported high NDIV at startup.
+                                let start_gpc =
+                                    startup_gpc_within_power_cap(io, ina3221_loc.is_some(), req_gpc);
                                 let startup_volt_supports_req =
-                                    rail_supports_ndiv(volt_raised, live_volt_uv, req_gpc);
+                                    rail_supports_ndiv(volt_raised, live_volt_uv, start_gpc);
                                 let mut p0_boost_khz = None;
                                 let gpc_step = runtime_startup_p0_boost(
                                     io.registers,
                                     // 0 writes no clock: a failed fan start ends in the teardown.
-                                    if runtime_result.is_ok() { req_gpc } else { 0 },
+                                    if runtime_result.is_ok() { start_gpc } else { 0 },
                                     startup_volt_supports_req,
                                     boot_volt_cap,
                                     &mut p0_state,
@@ -3933,8 +3935,12 @@ fn run_runtime_engines(
                                         unsafe { nv_rs_idle_pstate_gpc_khz() },
                                         vf_active,
                                     );
-                                    let idle_ndiv =
-                                        gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active);
+                                    // The parameter or a clock lock may ask for more than the cap
+                                    // allows (SD-186).
+                                    let idle_ndiv = tick_aux.power_cap_gov.power_capped_idle_ndiv(
+                                        effective_pl_mw,
+                                        gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active),
+                                    );
                                     let wake_cap = active_safety_ndiv_cap(
                                         tick_aux.power_cap_gov.ceiling(effective_pl_mw),
                                         p0_state.restore.as_ref(),
@@ -5652,7 +5658,7 @@ fn publish_vbios_limits_and_vf(
         .unwrap_or((None, None, Default::default()));
     *field!(io, input_limits) = input_limits;
     *field!(io, input_limit_logged) = false;
-    for input in input_limits.iter().filter(|input| input.limit_mw != 0) {
+    for input in input_limits.iter().filter(|input| input.is_set()) {
         // SAFETY: the logger consumes only scalar values.
         unsafe { nv_rs_pmu_power_log(pwr_gpu_id, 22, u32::from(input.channel), input.limit_mw, 0) };
     }
@@ -7004,7 +7010,7 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>, channel: u8) -> Result<(u32, u32), 
 #[inline(never)]
 fn pmu_power_record(io: &mut PmuIo<'_, '_>, mask: u32) -> Result<(u32, u32), NvStatus> {
     let limits = *field!(io, input_limits);
-    for (i, input) in limits.iter().enumerate().filter(|(_, input)| input.limit_mw != 0) {
+    for (i, input) in limits.iter().enumerate().filter(|(_, input)| input.is_set()) {
         let asked = gv100_pmu_tables::e32_contains(mask, input.channel);
         let mw = if asked { pmu_status_record(io, input.channel)?.0 } else { 0 };
         field!(io, input_power_mw)[i] = mw;
@@ -7080,7 +7086,7 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         && io.budget_spent()
         && st == pmu_fbq::TIMEOUT.0
         && cpuctl & 0x10 == 0
-        && field!(io, input_limits)[0].limit_mw == 0;
+        && !pmu_has_input_limits(io);
     if cut {
         field!(io, power_pacing).record_cut(now_ns);
     } else {
@@ -7102,11 +7108,27 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     record.map(|(mw, _)| mw)
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn pmu_has_input_limits(io: &mut PmuIo<'_, '_>) -> bool {
+    // The limits fill the array from its front.
+    field!(io, input_limits)[0].is_set()
+}
+
 /// Whether nothing watches the input limits of this board (stock divergence SD-186).
 #[cfg(not(nv_rs_edu_guest))]
 fn pmu_inputs_unwatched(io: &mut PmuIo<'_, '_>) -> bool {
-    // The limits fill the array from its front.
-    field!(io, power_pacing).is_unwatched() && field!(io, input_limits)[0].limit_mw != 0
+    field!(io, power_pacing).is_unwatched() && pmu_has_input_limits(io)
+}
+
+/// The GPC clock for the start: `req_gpc`, or the floor of the power cap if the start got no reading on a board with
+/// input limits (stock divergence SD-186). From there the ticks raise it.
+#[cfg(not(nv_rs_edu_guest))]
+fn startup_gpc_within_power_cap(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool, req_gpc: u16) -> u16 {
+    if !cpu_reads_power && pmu_inputs_unwatched(io) {
+        req_gpc.min(nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV)
+    } else {
+        req_gpc
+    }
 }
 
 /// The limit on the total for this tick: `limit_mw`, or less so that no power input stays above its
@@ -7120,7 +7142,7 @@ fn pmu_check_input_limits(io: &mut PmuIo<'_, '_>, mut limit_mw: u32, total_mw: u
     let inputs = *field!(io, input_limits);
     let power_mw = *field!(io, input_power_mw);
     for (input, mw) in inputs.into_iter().zip(power_mw) {
-        if input.limit_mw != 0 {
+        if input.is_set() {
             limit_mw = nv_rs_core::gpu::thermal_power::PowerCapGovernor::limit_with_input(
                 limit_mw,
                 total_mw,
@@ -7257,7 +7279,7 @@ fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, 
     let saved = *field!(io, budget);
     *field!(io, budget) = None;
     let target = k.saturating_add(3);
-    for input in field!(io, input_limits).iter().filter(|input| input.limit_mw != 0) {
+    for input in field!(io, input_limits).iter().filter(|input| input.is_set()) {
         if !gv100_pmu_tables::e32_contains(mask, input.channel) {
             log(22, u32::from(input.channel), input.limit_mw, 1);
         }
