@@ -478,6 +478,7 @@ pub const fn next_safe_rollback_step_uv(current_uv: u32, target_uv: u32) -> Opti
 /// requesters give up after 5 s. So after each unanswered request the next one waits
 /// 1, 2, 4, 8, 16 and then every 32 s: at the ceiling the thread is blocked 4 s out of
 /// 36, and a PMU that answers again is noticed within about 32 s. An answer resets it.
+/// The power reads have a pacing of their own, by the same rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoltAskPacing {
     wait_s: u32,
@@ -492,6 +493,11 @@ impl VoltAskPacing {
             wait_s: 0,
             next_ns: 0,
         }
+    }
+
+    /// Whether the last request failed.
+    pub const fn has_failed(&self) -> bool {
+        self.wait_s != 0
     }
 
     /// Whether a request may be sent at `now_ns`.

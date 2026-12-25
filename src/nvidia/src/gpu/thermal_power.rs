@@ -558,6 +558,8 @@ impl PowerPolicyState {
 /// - When no live power sensor is present (`hw_power_mw: None`, e.g., third-party SXM2-to-PCIe
 ///   adapters), proportionally caps GPC NAFLL between boot floor (`74` = 555 MHz) and `target_ndiv`
 ///   according to `limit_mw / max_tdp_mw`.
+/// - A board with limits on single power inputs that has no reading gets the floor
+///   ([`Self::tick_without_reading`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PowerCapGovernor {
     max_tdp_mw: u32,
@@ -615,6 +617,17 @@ impl PowerCapGovernor {
         self.holding = cap < target_ndiv
             && hw_power_mw.is_some_and(|mw| mw.saturating_add(Self::HOLD_BAND_MW) >= limit_mw);
         cap
+    }
+
+    /// The cap for a tick without a power reading on a board that has limits on its power inputs
+    /// (stock divergence SD-186): the floor. Without a reading nothing shows that a higher clock
+    /// keeps the limits, and no reading makes this governor go lower. With the next reading the
+    /// cap rises from there in the usual steps.
+    pub fn tick_without_reading(&mut self, target_ndiv: u16) -> u16 {
+        self.closed_loop_cap = self.floor_ndiv.min(target_ndiv);
+        self.limiting = self.closed_loop_cap < target_ndiv;
+        self.holding = false;
+        self.closed_loop_cap
     }
 
     /// Why the GPC clock is below `target_ndiv`, as `CLOCK_REASON_*` bits. `power_cap` is what
@@ -1338,6 +1351,33 @@ mod tests {
             PowerCapGovernor::limit_with_input(250_000, 1, 1, u32::MAX),
             1
         );
+    }
+
+    #[test]
+    fn without_a_reading_the_cap_is_the_floor_until_readings_return() {
+        // The cap was held for an input, or was at the target (idle, light load).
+        for before in [150, 172] {
+            let mut gov = PowerCapGovernor::new(250_000, 74, before);
+            for _ in 0..3 {
+                assert_eq!(gov.tick_without_reading(172), 74);
+                // What a wake or a new clock lock may use at once.
+                assert_eq!(gov.closed_loop_cap(), 74);
+                let reasons = gov.clock_reasons(172, 74, u16::MAX);
+                assert_eq!(reasons, CLOCK_REASON_SW_POWER_CAP);
+            }
+            // The first readings lift it step by step, and only below the limit.
+            assert_eq!(gov.tick(223_000, 172, Some(224_000)), 74);
+            assert_eq!(gov.tick(223_000, 172, Some(100_000)), 80);
+            let reasons = gov.clock_reasons(172, 80, u16::MAX);
+            assert_eq!(reasons, CLOCK_REASON_SW_POWER_CAP);
+            let caps: [u16; 16] = core::array::from_fn(|_| gov.tick(223_000, 172, Some(100_000)));
+            assert_eq!((caps[14], caps[15]), (170, 172));
+            assert_eq!(gov.clock_reasons(172, 172, u16::MAX), 0);
+        }
+        // A target at or below the floor stays, and is not limited.
+        let mut gov = PowerCapGovernor::new(250_000, 74, 172);
+        assert_eq!(gov.tick_without_reading(40), 40);
+        assert_eq!(gov.clock_reasons(40, 40, u16::MAX), 0);
     }
 
     #[test]
