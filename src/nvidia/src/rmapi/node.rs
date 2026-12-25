@@ -7157,12 +7157,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             CeMapping::from_registers_for_arch(arch, &words)
         };
-        // Whether `new` holds each word of `old`, and more.
-        let reads_more = |new: u32, old: u32| new & old == old && new != old;
         // With a word of the chip's window unread, or not asked for, the map is partly or wholly a default:
         // it replaces one that an earlier open gave only if it has each word of that one, and more.
+        let ce_read = CeMapping::words_read(arch, &words);
         let ce_better = complete(facts, 2, 2 + kernel_ce::REGISTERS.len())
-            || reads_more(CeMapping::words_read(arch, &words), facts.ce_words);
+            || (ce_read & facts.ce_words == facts.ce_words && ce_read != facts.ce_words);
         match mapping {
             // `refresh_invalidated_ce` reads the map again when the topology change is complete.
             _ if facts.ce == CeState::Invalidated => {}
@@ -7181,13 +7180,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             facts.temp_celsius = celsius;
         }
         // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS. The decoder puts a default or a fallback word in
-        // place of some unread words, so such a result replaces an earlier one only if it rests on more.
+        // place of some words, so a result replaces an earlier one only if it rests on each word of that one, and
+        // on more or on a complete read.
         let fb_words: [u32; super::gpu::FbGeometry::REGISTERS.len()] =
             core::array::from_fn(|i| values[ATTACH_FB + i]);
         if let Some((geo, rests_on)) = super::gpu::FbGeometry::decode(facts.boot0, &fb_words)
             && (facts.fb_geo.is_none()
-                || complete(facts, ATTACH_FB, ATTACH_VGX_FUSE)
-                || reads_more(rests_on.into(), facts.fb_words.into()))
+                || (rests_on & facts.fb_words == facts.fb_words
+                    && (complete(facts, ATTACH_FB, ATTACH_VGX_FUSE) || rests_on != facts.fb_words)))
         {
             facts.publish_fb_geo(geo, rests_on);
         }

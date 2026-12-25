@@ -3915,6 +3915,11 @@ mod failed_attach_reads {
             // The other way: the fallback does not replace it.
             attach_again(&mut node, &without(UNICAST));
             assert_eq!(slices(&node), 4, "{case}");
+            // Nor does it when the unicast word answers, but with 0.
+            let mut zero = good;
+            zero[UNICAST] = 0;
+            attach_again(&mut node, &zero);
+            assert_eq!(slices(&node), 4, "{case}");
             // Each geometry word failing with the retry: the unicast geometry is published when the decoder
             // still has it, which is without the broadcast word and the two Maxwell words.
             for word in 0..11 {
