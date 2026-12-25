@@ -3061,6 +3061,8 @@ fn run_runtime_engines(
                                     boost_dirty: retained_p0.is_some(),
                                     pending_pmu_volt: io.registers.retained_gv100_pmu_volt(),
                                     pmu_volt_loaded: false,
+                                    start_volt_tries: 0,
+                                    start_volt_pacing: pmu_volt::VoltAskPacing::new(),
                                     restore: None,
                                     clamp_notice:
                                         nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice::new(),
@@ -3119,8 +3121,6 @@ fn run_runtime_engines(
                                 // through `tick_aux` for the remainder of `run_runtime_engines`.
                                 let tick_aux: &mut TickAux =
                                     unsafe { (*io.parts.persist.as_ptr()).tick_aux.assume_init_mut() };
-                                #[cfg(not(nv_rs_edu_guest))]
-                                let mut start_volt_pacing = pmu_volt::VoltAskPacing::new();
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
                                     let this_gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
                                     let (gpc_lock, cur_lock_epoch) =
@@ -3170,7 +3170,6 @@ fn run_runtime_engines(
                                         if is_1hz_tick
                                             && !volt_raised
                                             && p0_state.pmu_volt_loaded
-                                            && raw_new_req_gpc > boot_volt_cap
                                         {
                                             let ndiv = cap_ndiv_for_pmu_volt_ceiling(
                                                 raw_new_req_gpc,
@@ -3178,15 +3177,23 @@ fn run_runtime_engines(
                                                 vbios_vmax,
                                                 boot_volt_cap,
                                             );
-                                            volt_raised = retry_startup_volt(
-                                                regs,
-                                                parts_ptr,
-                                                (u64::from(vbios_vmin) << 32) | u64::from(vbios_vmax),
-                                                (u64::from(override_uv) << 32) | u64::from(ndiv),
-                                                &mut p0_state.pending_pmu_volt,
-                                                &mut tick_aux.live_volt_uv,
-                                                &mut start_volt_pacing,
-                                            );
+                                            if ndiv > boot_volt_cap
+                                                && retry_startup_volt(
+                                                    regs,
+                                                    parts_ptr,
+                                                    (u64::from(vbios_vmin) << 32)
+                                                        | u64::from(vbios_vmax),
+                                                    (u64::from(override_uv) << 32)
+                                                        | u64::from(ndiv),
+                                                    &mut p0_state,
+                                                    &mut tick_aux.live_volt_uv,
+                                                )
+                                            {
+                                                volt_raised = true;
+                                                tick_aux
+                                                    .power_cap_gov
+                                                    .follow_late_raise(boot_volt_cap);
+                                            }
                                         }
                                         #[cfg(not(nv_rs_edu_guest))]
                                         if transport_has_failed(parts_ptr) {
@@ -5050,6 +5057,10 @@ struct RuntimeP0State {
     boost_dirty: bool,
     pending_pmu_volt: Option<crate::gpu::PendingPmuVoltRestore>,
     pmu_volt_loaded: bool,
+    /// How often `retry_startup_volt` may still try the voltage raise of this start. Above 0 only if this start sent
+    /// a voltage and did not measure the raise. `pending_pmu_volt` does not show that: it can come from an earlier open.
+    start_volt_tries: u8,
+    start_volt_pacing: pmu_volt::VoltAskPacing,
     restore: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     clamp_notice: nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice,
 }
@@ -5094,6 +5105,9 @@ fn runtime_startup_pmu_volt_and_pmgr(
             };
             st.pending_pmu_volt = Some(pending);
             io.registers.retain_gv100_pmu_volt(pending);
+            if !outcome.raised {
+                st.start_volt_tries = START_VOLT_TRIES;
+            }
         } else if !st.touched && st.pending_pmu_volt.is_none() {
             io.registers.release_clean_gv100_recovery_slot();
         }
@@ -7903,9 +7917,27 @@ fn vbios_vf_volt_bounds(
     )
 }
 
-/// Tries again to raise the rail after a start that sent a voltage and got no good answer. Until it works the
-/// clocks stay at the cap of the boot rail. A refusal waits like a missing answer, so that a PMU that always
-/// refuses is asked every 32 s at most.
+/// The tries of `retry_startup_volt` in one session. With its pauses the last one is about 95 s after the first.
+#[cfg(not(nv_rs_edu_guest))]
+const START_VOLT_TRIES: u8 = 8;
+/// All PMU waits of one try of `retry_startup_volt` together. The thread also serves GR resets and HSHUB updates,
+/// whose requesters give up after 5 s, and one power reading in the same tick can wait for 4 s.
+#[cfg(not(nv_rs_edu_guest))]
+const START_VOLT_TRY_US: u64 = 500_000;
+
+/// Limits all PMU waits together until it is set to `None`, as it is between the calls of a runtime tick.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn set_parts_budget(parts_ptr: *mut Parts<'_>, budget: Option<level_guard::Budget>) {
+    // SAFETY: `parts_ptr` points to the live `Parts` of the enclosing runtime tick and its `persist` stays
+    // initialized for the full session. Only this thread uses `budget`, and no reference to it is held here.
+    unsafe { (*(*parts_ptr).persist.as_ptr()).budget = budget };
+}
+
+/// Tries again to raise the rail after a start that sent a voltage but did not measure the raise. Returns `true`
+/// only if the rail, measured in this call, is high enough for the clock (stock divergence SD-47). Until then the
+/// clocks stay at the cap of the boot rail. A refusal waits like a missing answer. A try that ran out of time
+/// goes on in the next one, which starts from the voltage that it measures.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn retry_startup_volt(
@@ -7913,23 +7945,27 @@ fn retry_startup_volt(
     parts_ptr: *mut Parts<'_>,
     vbios_bounds_packed: u64,
     override_and_ndiv: u64,
-    pending_pmu_volt: &mut Option<crate::gpu::PendingPmuVoltRestore>,
+    st: &mut RuntimeP0State,
     live_volt_uv: &mut Option<u32>,
-    pacing: &mut pmu_volt::VoltAskPacing,
 ) -> bool {
-    // Without a record of the boot voltage the unload could not restore it.
-    if pending_pmu_volt.is_none() || !pacing.due(crate::clock::LinuxClock.monotonic_ns()) {
+    let now_ns = crate::clock::LinuxClock.monotonic_ns();
+    if st.start_volt_tries == 0 || !st.start_volt_pacing.due(now_ns) {
         return false;
     }
+    st.start_volt_tries -= 1;
+    // With a voltage from before, the call below could return without a measurement.
+    *live_volt_uv = None;
+    set_parts_budget(parts_ptr, Some(level_guard::Budget::lasting(now_ns, START_VOLT_TRY_US)));
     let raised = runtime_pmu_volt_ensure_for_ndiv(
         regs,
         parts_ptr,
         vbios_bounds_packed,
         override_and_ndiv,
-        pending_pmu_volt,
+        &mut st.pending_pmu_volt,
         live_volt_uv,
     );
-    pacing.record(crate::clock::LinuxClock.monotonic_ns(), raised);
+    set_parts_budget(parts_ptr, None);
+    st.start_volt_pacing.record(crate::clock::LinuxClock.monotonic_ns(), raised);
     raised
 }
 
@@ -8028,11 +8064,8 @@ fn runtime_pmu_volt_step_dir(
         // while a live voltage SET or VOLT_RAIL group SET remains unretired.
         return ((!has_debt).then_some(cur_uv).flatten(), None);
     }
-    let saved_budget = *field!(io, budget);
-    *field!(io, budget) = None;
     let (result, upper_debt_uv, answered) =
         runtime_pmu_volt_ask(io, gpu_id, cur_uv, target_uv, raise_only);
-    *field!(io, budget) = saved_budget;
     field!(io, volt_pacing).record(crate::clock::LinuxClock.monotonic_ns(), answered);
     (result, upper_debt_uv)
 }
@@ -8126,6 +8159,8 @@ fn runtime_pmu_volt_ask(
         } else {
             encoded_uv >= cur_uv
         }) || !pmu_volt::volt_rail_max_limit_allows(max_limit_uv, encoded_uv)
+            // No time is left to wait for the answer, and a SET without an answer blocks the next one.
+            || io.budget_spent()
         {
             break;
         }

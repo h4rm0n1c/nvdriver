@@ -56,6 +56,7 @@ FUNCTIONS = [
     "pmu_volt_report_verified_rail",
     "pmu_volt_cached_uv_eligible",
     "retry_startup_volt",
+    "runtime_startup_pmu_volt_and_pmgr",
     "runtime_pmu_volt_ensure_for_ndiv",
     "runtime_pmu_volt_step_dir",
     "runtime_pmu_volt_step_live",
@@ -94,7 +95,9 @@ def extract_production(bringup_path: Path) -> str:
             body = body.replace("parts_ptr: *mut Parts<'_>", "parts_ptr: &State")
         if name == "retry_startup_volt":
             body = body.replace("regs: &mut LockedGpuRegisters", "io: &mut PmuIo<'_, '_>")
-            body = body.replace("crate::gpu::", "gpu::").replace("        regs,\n", "        io,\n")
+            body = body.replace("        regs,\n", "        io,\n")
+        if name == "runtime_startup_pmu_volt_and_pmgr":
+            body = body.replace("crate::gpu::", "gpu::").replace("nv_rs_v100_pmu_power()", "true")
         if name == "runtime_pmu_volt_ensure_for_ndiv":
             # The host fixture owns the session IO. Replace the kernel projection
             # while exercising the caller's cache and retained-voltage decisions.
@@ -123,6 +126,10 @@ def extract_production(bringup_path: Path) -> str:
                   "if runtime_result.is_ok() { req_gpc } else { 0 },", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",
                   "if goes_on { init_hbm_snap.ndiv } else { 0 },"):
         assert source.count(check) == 1, check
+    chunks.extend(re.findall(r"^const START_VOLT_\w+: \w+ = \w+;$", source, re.M))
+    start = source.index("struct RuntimeP0State {")
+    state = source[start:source.index("\n}", start) + 2].replace("crate::gpu::", "gpu::")
+    chunks.append("#[allow(dead_code)]\n" + state)
     no_fan = "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum NoFanSession {"
     for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {", no_fan):
         start = source.index(marker)
@@ -135,7 +142,7 @@ def extract_production(bringup_path: Path) -> str:
     tail = source[start:source.index("    if let Some((mask", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
     chunks.append(
         "fn startup_fan(io: &mut PmuIo<'_, '_>, has_ina3221: bool, st: &mut StartP0,\n"
-        "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, usize)> {\n" + tail + "power }"
+        "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "power }"
     )
 
     # Reuse the core's BAR2 model to exercise real map/release/claim state.
@@ -152,10 +159,17 @@ class VoltRailStatusCallerTests(unittest.TestCase):
     def test_volt_rail_status_callers(self):
         production = extract_production(BRINGUP_RS)
         source = " ".join(BRINGUP_RS.read_text(encoding="utf-8").split())
-        # The 1 Hz tick tries a failed voltage raise of the start again, only below the clock that needs it.
-        self.assertIn("if is_1hz_tick && !volt_raised && p0_state.pmu_volt_loaded && raw_new_req_gpc > boot_volt_cap {",
-                      source)
-        self.assertEqual(source.count("volt_raised = retry_startup_volt( regs, parts_ptr, "), 1)
+        # The 1 Hz tick tries a failed voltage raise of the start again, only for a clock that needs it. Only a
+        # measured raise lifts the cap of the boot rail, and the ceiling of the power limit follows it.
+        self.assertIn("if is_1hz_tick && !volt_raised && p0_state.pmu_volt_loaded { let ndiv = ", source)
+        self.assertIn(
+            "if ndiv > boot_volt_cap && retry_startup_volt( regs, parts_ptr, (u64::from(vbios_vmin) << 32) | "
+            "u64::from(vbios_vmax), (u64::from(override_uv) << 32) | u64::from(ndiv), &mut p0_state, "
+            "&mut tick_aux.live_volt_uv, ) { volt_raised = true; "
+            "tick_aux .power_cap_gov .follow_late_raise(boot_volt_cap); } }",
+            source,
+        )
+        self.assertEqual(source.count("volt_raised = true;"), 1)
         # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
         check = "tick_limit_mw = pmu_check_input_limits(&mut pio, tick_limit_mw, mw);"
