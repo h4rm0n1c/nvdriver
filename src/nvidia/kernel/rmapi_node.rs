@@ -6198,6 +6198,7 @@ unsafe fn read_vbios_facts(
         let mut acpi_boost_caps = None;
         let mut acpi_max_clocks = None;
         let mut acpi_no_customer_boost = None;
+        let mut acpi_perf_points = None;
         let mut acpi_no_pwr_limit = None;
         let [arch, implementation, _] = facts.arch();
         // Maxwell and Pascal only: the GV100 governor needs a limit, and it keeps the fallback.
@@ -6443,6 +6444,12 @@ unsafe fn read_vbios_facts(
                             [arch, implementation],
                             |addr| acpi_cache.read32_checked(addr, acpi_fetch),
                         );
+                    acpi_cache.clear_failed_page();
+                    // Last: this scan can replace the page that the clock and power limit reads above need.
+                    acpi_perf_points = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_points(
+                        [arch, implementation],
+                        |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                    );
                 }
             }
             if bios.is_none() {
@@ -6497,6 +6504,13 @@ unsafe fn read_vbios_facts(
             nv_rs_core::rmapi::nvml_ctrl::read_prom_no_customer_boost([arch, implementation], try_rd)
         });
         facts.vbios_no_customer_boost = no_customer_boost == Some(true);
+        facts.vbios_perf_points = acpi_perf_points.or_else(|| {
+            nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_points([arch, implementation], try_rd)
+        });
+        facts.thermal_events = nv_rs_core::rmapi::nvml_ctrl::gm107_thermal_events(
+            [arch, implementation],
+            try_rd,
+        );
         facts.vbios_pwr_limits_not_tgp = vbios_pwr.is_some_and(|policy| !policy.tgp);
         facts.vbios_no_pwr_limit = no_pwr_limit_applies
             && vbios_pwr.is_none()
@@ -17493,6 +17507,8 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
     unsafe extern "C" {
         fn nv_rs_test_rom_acpi_set_image(image: *const u8, image_len: usize);
         fn nv_rs_test_rom_acpi_fail_once(offset: u32);
+        fn nv_rs_test_rom_acpi_fail_call(call: u32);
+        fn nv_rs_test_rom_acpi_stats(calls: *mut u32, offset: *mut u32, bytes: *mut u32, pci: *mut *mut core::ffi::c_void);
         fn nv_rs_test_rom_acpi_reset();
     }
     let mut rom = [0u8; 0x2000];
@@ -17525,11 +17541,12 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
         unsafe {
             nv_rs_test_rom_acpi_set_image(rom.as_ptr(), rom.len());
             nv_rs_test_rom_acpi_fail_once(fail);
+            let therm = |at| (at == 0x2_0798).then_some(0x1a8);
             read_vbios_facts(
                 ptr::null_mut(),
                 &mut facts,
                 |_| 0,
-                |_| None,
+                therm,
                 false,
                 None,
                 None,
@@ -17538,6 +17555,9 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
             nv_rs_test_rom_acpi_reset();
         }
         assert_eq!(facts.vbios_no_customer_boost, boot0 == 0x1170_00a2);
+        assert_eq!(facts.thermal_events, (boot0 == 0x1170_00a2).then_some(0x1a8));
+        // The image's table names a row with a P-state for none of the header bytes.
+        assert_eq!(facts.vbios_perf_points, (boot0 == 0x1170_00a2).then_some(1));
         (
             facts.vbios_boost_caps,
             facts.vbios_max_clocks.map(|clocks| (clocks.gpc_khz, clocks.video_khz)),
@@ -17553,6 +17573,37 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
         (None, None, None),
         "the clock read is the first to fetch it"
     );
+
+    // The page of the BIT header also has row 0 with the rated clock (1000 MHz); row 2 is on the next page. The
+    // clock and the "no power limit" reads find their page in the cache then. The reference points read row 2:
+    // on a GM107 no more fetches may cost one of these facts than on a GM204, which has no reference points.
+    prom_token(&mut rom, 0x112, b'i', 2, 0x46, 0xe00);
+    put_u32(&mut rom, 0x338, 0xfdc);
+    rom[0xfdc..0xfe2].copy_from_slice(&[0x10, 0x17, 5, 2, 1, 3]);
+    (rom[0xfdc + 15], rom[0xfdc + 16], rom[0xfdc + 17]) = (0, 2, 2);
+    (rom[0xff3], rom[0x1001]) = (0x0f, 0x0f);
+    rom[0xff8..0xffa].copy_from_slice(&2000u16.to_le_bytes());
+    let read = |boot0: u32, fail_call: u32| {
+        let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, 0x1380_10de, 0, 0xa1);
+        let mut calls = 0;
+        // SAFETY: no PCI handle is used; the `_ROM` image outlives its use by the reader.
+        unsafe {
+            nv_rs_test_rom_acpi_set_image(rom.as_ptr(), rom.len());
+            nv_rs_test_rom_acpi_fail_call(fail_call);
+            read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None, None);
+            nv_rs_test_rom_acpi_stats(&mut calls, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            nv_rs_test_rom_acpi_reset();
+        }
+        let clock = facts.vbios_clocks.map(|clocks| clocks.base_gpc_khz);
+        ((clock, facts.vbios_no_pwr_limit), facts.vbios_perf_points, calls)
+    };
+    let costly = |boot0: u32, points: Option<u32>| {
+        let good = read(boot0, 0);
+        assert_eq!((good.0, good.1), ((Some(1_000_000), true), points));
+        let lost = |fact: fn((Option<u32>, bool)) -> bool| (1..=good.2).filter(|&call| !fact(read(boot0, call).0)).count();
+        (lost(|(clock, _)| clock == Some(1_000_000)), lost(|(_, no_limit)| no_limit))
+    };
+    assert_eq!(costly(0x1170_00a2, Some(0xf)), costly(0x1240_00a1, None));
 }
 
 /// The power policy table and the voltage rail table are on the second page of the `_ROM` image,
@@ -17680,20 +17731,21 @@ fn acpi_rated_and_boost_clocks_do_not_cost_each_other() {
         rom
     };
     // (rated MHz, boost MHz, memory MHz, power policy), then whether the maximum clocks and "no Max
-    // Customer Boost" were found, and the number of `_ROM` reads.
+    // Customer Boost" were found, whether the reference points were, and the number of `_ROM` reads.
     let read = |gsp: bool, acpi: &[u8], fail_call: u32, prom: &[u8]| {
         let rd = |addr: u64| {
-            let at = (addr - 0x30_0000) as usize;
+            // Registers below the PROM window read 0 here.
+            let at = addr.wrapping_sub(0x30_0000) as usize;
             prom.get(at..at + 4).map_or(0, |word| u32::from_le_bytes(word.try_into().unwrap()))
         };
         let mut calls = 0;
         // SAFETY: no PCI handle is used; the `_ROM` image outlives its use by the reader.
-        let (clocks, policy, others) = unsafe {
+        let (clocks, policy, others, points) = unsafe {
             nv_rs_test_rom_acpi_set_image(acpi.as_ptr(), acpi.len());
             nv_rs_test_rom_acpi_fail_call(fail_call);
             let read = if gsp {
                 let facts = read_ga10x_vbios_facts_from(ptr::null_mut(), rd);
-                (facts.clocks, facts.pwr_limits, [false; 2])
+                (facts.clocks, facts.pwr_limits, [false; 2], false)
             } else {
                 let mut facts = GpuFacts::new(0x1170_00a2, 0x1380_10de, 0, 0xa1);
                 let (_, limits) = read_vbios_facts(
@@ -17713,6 +17765,7 @@ fn acpi_rated_and_boost_clocks_do_not_cost_each_other() {
                         facts.vbios_max_clocks.is_some(),
                         facts.vbios_no_customer_boost,
                     ],
+                    facts.vbios_perf_points.is_some(),
                 )
             };
             nv_rs_test_rom_acpi_stats(&mut calls, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
@@ -17720,7 +17773,7 @@ fn acpi_rated_and_boost_clocks_do_not_cost_each_other() {
             read
         };
         let mhz = clocks.map(|c| [c.base_gpc_khz, c.boost_gpc_khz, c.p0_mclk_khz].map(|khz| khz / 1000));
-        ((mhz, policy.map(|limits| limits.max_mw)), others, calls)
+        ((mhz, policy.map(|limits| limits.max_mw)), others, points, calls)
     };
     const VERSION: u32 = 0x8200_0000;
     // Row 6 of a table at 0xfc0 is at 0x1001. A `_ROM` of one page cannot give that page.
@@ -17740,7 +17793,7 @@ fn acpi_rated_and_boost_clocks_do_not_cost_each_other() {
             ("no rated row in `_ROM`", 0x500, 0xff, 2, &prom, [1010, 1100]),
         ] {
             let acpi = image(VERSION, vpstate, 0x700, rated, boost);
-            let (got, others, _) = read(gsp, &acpi[..0x1000], 0, prom);
+            let (got, others, ..) = read(gsp, &acpi[..0x1000], 0, prom);
             assert_eq!(got, (Some([want[0], want[1], 2700]), Some(38_500)), "{what}, gsp {gsp}");
             // This `_ROM` has no table of the maximum clocks, and may lack the clock table's header.
             let from_prom = !prom.is_empty();
@@ -17749,24 +17802,27 @@ fn acpi_rated_and_boost_clocks_do_not_cost_each_other() {
         }
 
         // The usual board: the PROM window has the version, so `_ROM` is not read.
-        let (got, others, calls) = read(gsp, &none, 0, &image(VERSION, 0x500, 0x700, 3, 4));
+        let (got, others, _, calls) = read(gsp, &none, 0, &image(VERSION, 0x500, 0x700, 3, 4));
         assert_eq!((got.0, others, calls), (Some([1000, 1100, 2700]), [!gsp; 2], 0));
 
         // The power policy is on the page of the clock tables. Whichever read of `_ROM` fails: the
-        // rated clock, the maximum clocks and "no Max Customer Boost" are lost only with one of the
-        // last reads, and then one of them alone.
+        // rated clock, the maximum clocks, "no Max Customer Boost" and the reference points are lost only
+        // with one of the last reads, and then one of them alone.
         let acpi = image(VERSION, 0x1000, 0x1f00, 0, 1);
-        let (all, others, calls) = read(gsp, &acpi, 0, &none);
-        assert_eq!((all, others), ((Some([1000, 1100, 2700]), Some(38_500)), [!gsp; 2]));
+        let (all, others, points, calls) = read(gsp, &acpi, 0, &none);
+        assert_eq!((all, others, points), ((Some([1000, 1100, 2700]), Some(38_500)), [!gsp; 2], !gsp));
         let (mut last, mut rated_lost) = (false, false);
         for call in 1..=calls {
-            let (got, found, _) = read(gsp, &acpi, call, &none);
+            let (got, found, found_points, _) = read(gsp, &acpi, call, &none);
             let Some([rated, ..]) = got.0 else {
                 assert!(!last, "read {call} of {calls}: no version");
                 continue;
             };
             let rated = rated != 0;
-            let lost = u32::from(!rated) + u32::from(found[0] != others[0]) + u32::from(found[1] != others[1]);
+            let lost = u32::from(!rated)
+                + u32::from(found[0] != others[0])
+                + u32::from(found[1] != others[1])
+                + u32::from(found_points != points);
             last |= lost != 0;
             rated_lost |= !rated;
             let want = if rated { all } else { (Some([0, 1100, 2700]), Some(38_500)) };
