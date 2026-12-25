@@ -179,6 +179,30 @@ fn swapped_or_unknown_tables_are_noticed() {
     }
 }
 
+/// Limits above the largest number of the calculation have the same value there. Their order still counts.
+#[test]
+fn an_upside_down_range_of_large_or_equal_limits_is_noticed() {
+    // The ranges of the temperature x voltage variable and of the equation of the guard.
+    for at in [VFE + 7 + 8 * 25 + 1, EQUATIONS + 3 * 24 + 3] {
+        for (range, good) in [
+            ([f32::MIN, 3e10], true),
+            ([-3e10, 2e10], true),
+            ([3e10, 2e10], false),
+            ([-2e10, -3e10], false),
+            ([f32::MAX, f32::MIN], false),
+            ([3e10, 3e10], true),
+            ([0.0, -0.0], true),
+            ([-0.0, 0.0], true),
+            ([1e-9, 0.0], false),
+        ] {
+            let mut rom = rom();
+            put(&mut rom, at, &range);
+            let card = card_of(&rom, Some(1949), Some(1));
+            assert_eq!(card.is_some(), good, "{at:#x} {range:?}");
+        }
+    }
+}
+
 /// Two programs use the same clock source. The one of the GPC domain counts, not the first one.
 #[test]
 fn the_curve_is_the_one_of_the_gpc_domain() {
