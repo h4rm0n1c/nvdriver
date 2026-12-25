@@ -5479,21 +5479,21 @@ fn prom_max_clocks(rd32: &mut impl FnMut(u64) -> u32) -> Option<MaxClocks> {
     if u32::from(last) >= steps {
         return None;
     }
-    let mut max = 0;
+    let (mut max, mut before) = (0, 0);
     for step in first..=last {
         let at = first_step + 5 * u32::from(step);
         let mhz = prom_u16(rd32, at);
-        if mhz <= max {
+        // All steps must be in order, also those above the limit.
+        if mhz <= before {
             return None;
         }
-        if mhz > limit {
+        if mhz <= limit {
+            max = mhz;
+        } else if before < limit && prom_u8(rd32, at + 2) != 0 {
             // Stock takes the step before only when this byte is 0, else it calculates a clock.
-            if max < limit && prom_u8(rd32, at + 2) != 0 {
-                return None;
-            }
-            break;
+            return None;
         }
-        max = mhz;
+        before = mhz;
     }
 
     // The part with selector 4 is SYS2CLK, the clock that NVML shows as the video clock.
@@ -5578,15 +5578,17 @@ fn prom_no_customer_boost(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
         tables.image0_end,
         tables.expansion_delta,
     )?;
-    if table > PROM_BYTES - 0x18 {
+    if table > PROM_BYTES - 0x17 {
         return None;
     }
-    let header = [0, 1, 2, 3, 4, 5, 23].map(|i| prom_u8(rd32, table + i));
-    let (rows, row) = match header {
-        [0x10, 0x17, 5, 2, 1, _, _] => return Some(true),
-        [0x10, 0x18, 5, 2, 1, rows, row] => (rows, row),
+    let header = [0, 1, 2, 3, 4, 5].map(|i| prom_u8(rd32, table + i));
+    let rows = match header {
+        // This header ends before byte 23.
+        [0x10, 0x17, 5, 2, 1, _] => return Some(true),
+        [0x10, 0x18, 5, 2, 1, rows] if table <= PROM_BYTES - 0x18 => rows,
         _ => return None,
     };
+    let row = prom_u8(rd32, table + 23);
     let at = table + 0x18 + 7 * u32::from(row);
     Some(row >= rows || at >= PROM_BYTES || !(1..=0x0f).contains(&prom_u8(rd32, at)))
 }
@@ -8541,6 +8543,8 @@ mod tests {
             ("range past the last step", 0x709, 5 << 8 | 1),
             ("empty range", 0x709, 1 << 8 | 3),
             ("steps not in order", 0x714 + 5 * 2, 2561),
+            // 2535, 2700, 2587: the second step is already above the limit.
+            ("steps above the limit not in order", 0x714 + 5, 2700),
             ("limit below the first step", LIMIT, 2500),
             ("minimum above the maximum", 0x61a, 2600),
             ("no SYS part", SYS_PART, 90 << 8 | 16),
@@ -8593,6 +8597,18 @@ mod tests {
             let mut header = vpstate_v10_header_0x18(16);
             header[23] = row;
             assert_eq!(read(&header, GM107), Some(none), "{row:#x}");
+        }
+        // Byte 23 is read only when the header has it: here its word, 0x514, cannot be read.
+        for (header, none) in [
+            (&VPSTATE_V10_HEADER[..], Some(true)),
+            (&vpstate_v10_header_0x18(16)[..], None),
+        ] {
+            let prom = prom_with_vpstate_v10(header, &[]);
+            let mut rd = prom_reader(&prom);
+            let answer = read_prom_no_customer_boost(GM107, |at| {
+                (at != PROM_BASE + 0x514).then(|| rd(at))
+            });
+            assert_eq!(answer, none, "{:#x}", header[1]);
         }
         // Another header, another chip and a failed read keep the old answer.
         let mut header = VPSTATE_V10_HEADER;
