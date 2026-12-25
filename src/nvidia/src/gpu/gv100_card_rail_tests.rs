@@ -1,0 +1,181 @@
+extern crate std;
+use super::*;
+use std::vec;
+use std::vec::Vec;
+
+// Made-up tables in the shape of a GV100 VBIOS: a guard, clock limits, and a sum of quadratics over the speed
+// fuse, the temperature, the voltage and their products. The numbers of this file are not from a card.
+const VFE: usize = 0x200;
+const EQUATIONS: usize = VFE + 7 + 10 * 25;
+
+fn put(rom: &mut [u8], at: usize, floats: &[f32]) {
+    for (i, value) in floats.iter().enumerate() {
+        rom[at + 4 * i..at + 4 * i + 4].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn rom() -> Vec<u8> {
+    const ANY: [f32; 2] = [f32::MIN, f32::MAX];
+    let mut rom = vec![0u8; 0x1000];
+    rom[..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 2, 0]);
+    rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
+    rom[12..18].copy_from_slice(&[b'C', 2, 44, 0, 0x20, 0]);
+    rom[18..24].copy_from_slice(&[b'P', 2, 0x74, 0, 0x60, 0]);
+    // Clock Programming: a table program, then the GPC program with equation 3.
+    rom[0x2c..0x2e].copy_from_slice(&[0x00, 0x01]);
+    rom[0x100..0x108].copy_from_slice(&[0x10, 8, 13, 2, 3, 4, 2, 1]);
+    rom[0x108] = 0x01;
+    rom[0x108 + 27..0x108 + 30].copy_from_slice(&[0x20, 0x6c, 0x07]);
+    rom[0x108 + 27 + 25] = 3;
+    // VFE variables. Fuse 14 with one possible value stands for a correction that is not used.
+    rom[0x60 + 0x20..0x60 + 0x22].copy_from_slice(&[0x00, 0x02]);
+    rom[VFE..VFE + 7].copy_from_slice(&[0x30, 7, 25, 10, 24, 18, 200]);
+    let mut variable = |index: usize, kind: u8, range: [f32; 2], args: [u8; 3]| {
+        let at = VFE + 7 + index * 25;
+        rom[at] = kind;
+        put(&mut rom, at + 1, &range);
+        rom[at + 9..at + 12].copy_from_slice(&args);
+        if kind == 4 {
+            rom[at + 13..at + 17].copy_from_slice(&1700u32.to_le_bytes());
+            rom[at + 17..at + 21].copy_from_slice(&4096u32.to_le_bytes());
+        }
+    };
+    variable(0, 4, [1700.0, 2200.0], [7, 8, 1]);
+    variable(1, 4, [60.0, 60.0], [14, 15, 0]);
+    variable(2, 4, [0.0, 0.0], [14, 15, 0]);
+    variable(3, 5, ANY, [1, 2, 0]);
+    variable(4, 6, ANY, [0, 3, 0]);
+    variable(5, 3, [0.0, 105.0], [0; 3]);
+    variable(6, 2, [450_000.0, 1_175_000.0], [0; 3]);
+    variable(7, 5, ANY, [4, 5, 0]);
+    variable(8, 5, ANY, [5, 6, 0]);
+    variable(9, 5, ANY, [4, 6, 0]);
+    let mut equation =
+        |index: usize, head: [u8; 3], range: [f32; 2], floats: &[f32], tail: &[u8]| {
+            let at = EQUATIONS + index * 24;
+            rom[at..at + 3].copy_from_slice(&head);
+            put(&mut rom, at + 3, &range);
+            put(&mut rom, at + 11, floats);
+            let tail_at = at + 11 + 4 * floats.len();
+            rom[tail_at..tail_at + tail.len()].copy_from_slice(tail);
+        };
+    let end = 0xff;
+    for unused in 0..3 {
+        equation(unused, [1, 0, end], ANY, &[1.0, 0.0, 0.0], &[]);
+    }
+    equation(3, [3, 6, end], ANY, &[500_000.0], &[5, 4, 1]);
+    equation(4, [1, 6, end], ANY, &[405.0, 0.0, 0.0], &[]);
+    equation(5, [2, 0, end], ANY, &[], &[6, 7, 1]);
+    equation(6, [1, 0, end], ANY, &[405.0, 0.0, 0.0], &[]);
+    equation(7, [2, 0, end], ANY, &[], &[8, 9, 0]);
+    equation(8, [1, 0, end], ANY, &[1900.0, 0.0, 0.0], &[]);
+    equation(9, [1, 4, 10], ANY, &[-9250.0, 5.0, -0.0009], &[]);
+    equation(10, [1, 5, 11], ANY, &[0.0, 6.0, -0.005], &[]);
+    equation(11, [1, 6, 12], ANY, &[0.0, 0.0105, -4e-9], &[]);
+    equation(12, [1, 7, 13], ANY, &[0.0, -0.001, 0.0], &[]);
+    equation(13, [1, 8, 14], ANY, &[0.0, -5e-6, 0.0], &[]);
+    equation(14, [1, 9, 15], ANY, &[0.0, -1e-6, 0.0], &[]);
+    equation(15, [3, 6, end], ANY, &[700_000.0], &[16, 17, 2]);
+    equation(16, [1, 5, end], [0.0, 0.0], &[0.0, 0.0, 0.0], &[]);
+    equation(17, [1, 6, end], [-200.0, 0.0], &[-630.0, 0.0009, 0.0], &[]);
+    rom
+}
+
+fn card_of(rom: &[u8], speed: Option<u32>, version: Option<u32>) -> Option<CardRail> {
+    let vb = Vbios::new(rom, 0, rom.len() as u32, 0).unwrap();
+    let mut card = CardRail::BLANK;
+    card.read(&vb, |register| match register {
+        0x214a8 => speed,
+        0x214a0 => version,
+        other => panic!("unexpected register {other:#x}"),
+    })?;
+    Some(card)
+}
+
+fn card(speed: u32) -> CardRail {
+    card_of(&rom(), Some(speed), Some(1)).unwrap()
+}
+
+/// From the Python evaluator of vbios-lab 0.9.5 with the same tables: the highest first step in uV over 0, 9,
+/// ... 81 C. That evaluator reproduces the 14 points of stock in #534.
+#[test]
+fn curve_follows_the_speed_fuse_and_the_worst_temperature() {
+    for (speed, expected) in [
+        (1700, [718_750, 843_750, 912_500, 0, 0, 0]),
+        (1800, [687_500, 793_750, 843_750, 918_750, 975_000, 0]),
+        (1949, [656_250, 737_500, 781_250, 837_500, 868_750, 0]),
+        (2100, [650_000, 700_000, 743_750, 793_750, 818_750, 918_750]),
+        (2200, [650_000, 693_750, 725_000, 775_000, 806_250, 900_000]),
+    ] {
+        let card = card(speed);
+        assert_eq!(u32::from(card.speed), speed);
+        let curve = [120, 160, 172, 184, 190, 204].map(|ndiv| card.curve_uv(ndiv).unwrap_or(0));
+        assert_eq!(curve, expected, "{speed}");
+    }
+}
+
+#[test]
+fn a_fuse_that_can_not_be_used_counts_as_the_slowest_die() {
+    let slow = card(1700);
+    for (speed, version) in [
+        (None, Some(1)),
+        (Some(0), Some(1)),
+        (Some(0xffff_ffff), Some(1)),
+        (Some(0x0fff), Some(1)),
+        (Some(0xbadf_1100), Some(1)),
+        (Some(2100), None),
+        (Some(2100), Some(0)),
+        (Some(2100), Some(0xbadf_1100)),
+        // The two registers swapped.
+        (Some(1), Some(2100)),
+        // Below the range of the VBIOS.
+        (Some(1500), Some(1)),
+    ] {
+        assert_eq!(
+            card_of(&rom(), speed, version),
+            Some(slow),
+            "{speed:x?} {version:x?}"
+        );
+    }
+    // The fuse field is 12 bits wide: 2100 needs the highest one.
+    assert_eq!(
+        card_of(&rom(), Some(0xabcd_e000 | 2100), Some(0xf9)),
+        Some(card(2100))
+    );
+}
+
+#[test]
+fn swapped_or_unknown_tables_are_noticed() {
+    let changed = |at: usize, value: u8| {
+        let mut rom = rom();
+        assert_ne!(rom[at], value);
+        rom[at] = value;
+        card_of(&rom, Some(1949), Some(1))
+    };
+    let equation = |index: usize| EQUATIONS + index * 24;
+    let variable = |index: usize| VFE + 7 + index * 25;
+    let good = Some(card(1949));
+    // Voltage x temperature in the place of voltage x speed, a constant in the place of the temperature, min for max.
+    for (at, value) in [
+        (equation(14) + 1, 8),
+        (equation(10) + 1, 1),
+        (equation(5) + 13, 0),
+    ] {
+        let other = changed(at, value);
+        assert!(other.is_some() && other != good, "{at:#x}");
+    }
+    // A fuse that is not known is one that can't be read.
+    assert_eq!(changed(variable(0) + 9, 0x55), Some(card(1700)));
+    for (at, value) in [
+        (equation(17) + 2, 9),   // the chain never ends
+        (equation(9) + 2, 18),   // an equation after the last one
+        (equation(9), 4),        // an equation type that is not known
+        (equation(3) + 17, 3),   // a compare that is not known
+        (variable(0) + 12, 2),   // a signed fuse
+        (variable(3) + 9, 3),    // a variable of itself
+        (0x108 + 27 + 25, 0xff), // the GPC program names no equation
+        (VFE + 2, 22),           // variables without a fuse scale
+    ] {
+        assert_eq!(changed(at, value), None, "{at:#x}");
+    }
+}
