@@ -857,6 +857,34 @@ pub struct VbiosFactoryOcOverlay {
     pub preserve_cuda_max: bool,
 }
 
+impl VbiosFactoryOcOverlay {
+    /// Nothing but the graphics delta: no factory Base or Boost target and no memory delta.
+    fn is_graphics_delta_only(&self) -> bool {
+        self.base_gpc_khz.is_none()
+            && self.boost_gpc_khz.is_none()
+            && self.mclk_delta_khz == 0
+            && self.gpc2_delta_khz != 0
+    }
+}
+
+/// The Factory OC overlay of an ACPI `_ROM` page, with the BAR0 PROM as its fallback. A graphics
+/// delta alone does not stand for the memory, Base and Boost values: BAR0 is still asked for them.
+pub fn acpi_factory_oc_or(
+    acpi: Option<VbiosFactoryOcOverlay>,
+    bar0: impl FnOnce() -> Option<VbiosFactoryOcOverlay>,
+) -> Option<VbiosFactoryOcOverlay> {
+    let Some(acpi) = acpi else {
+        return bar0();
+    };
+    if !acpi.is_graphics_delta_only() {
+        return Some(acpi);
+    }
+    Some(bar0().map_or(acpi, |bar0| VbiosFactoryOcOverlay {
+        gpc2_delta_khz: acpi.gpc2_delta_khz,
+        ..bar0
+    }))
+}
+
 /// Checks whether Virtual P-state 2.0 defines a distinct valid `CUDA_MAX` entry (`cuda_idx !=
 /// turbo_idx`), so overlaying `TURBO_BOOST` does not clobber an independent `CUDA_MAX` rating.
 #[inline(never)]
@@ -1096,7 +1124,18 @@ pub fn with_factory_oc(
         let max = gp10x_gpc_max_with_delta(merged.p0_gpc_max_khz, oc.gpc2_delta_khz);
         if VBIOS_GPC_KHZ_RANGE.contains(&max) {
             merged.p0_gpc_max_khz = max;
+            // Stock applies the delta to the P0 maximum whatever the Boost clock is. The clamps
+            // below and the replies take the highest of these clocks, so they go down with it.
+            if oc.gpc2_delta_khz < 0 {
+                merged.base_gpc_khz = merged.base_gpc_khz.min(max);
+                merged.boost_gpc_khz = merged.boost_gpc_khz.min(max);
+                merged.cuda_max_gpc_khz = merged.cuda_max_gpc_khz.min(max);
+            }
         }
+    }
+    // A graphics delta alone that moved nothing leaves the record as it was.
+    if oc.is_graphics_delta_only() && merged.p0_gpc_max_khz == orig.p0_gpc_max_khz {
+        return clocks;
     }
     merged.boost_gpc_khz = merged.boost_gpc_khz.max(merged.base_gpc_khz);
     merged.cuda_max_gpc_khz = merged.cuda_max_gpc_khz.max(merged.base_gpc_khz);
@@ -7668,6 +7707,76 @@ mod tests {
             assert_eq!(clocks.p0_gpc_max_khz, 1_911_000, "{kind} {delta_khz}");
             assert_eq!(clocks.p0_mclk_khz, 4_104_000);
         }
+
+        // A negative delta lowers the maximum also with no Virtual P-state Boost row, where
+        // Boost is the P0 maximum, and with a Boost row at that maximum. 3796 is stock's result
+        // above.
+        for boost_row in [None, Some(3822)] {
+            let mut rom = build_rom(2, 1139, 3822, 4004, None, None);
+            if let Some(boost) = boost_row {
+                let mut vpstates = zotac_vpstates;
+                vpstates[2].1 = boost;
+                put_vpstate(&mut rom, &zotac_vpstate, 15, &vpstates);
+            }
+            let mut oc = zotac_oc;
+            oc[7..11].copy_from_slice(&(-26_000i32).to_le_bytes());
+            (oc[16], oc[21]) = (0, 0);
+            put_factory_oc(&mut rom, &zotac_domains, &oc);
+            let clocks = read_full_rom(&rom).unwrap();
+            assert_eq!(clocks.p0_gpc_max_khz, 1_898_000, "{boost_row:?}");
+            let mut status_params = std::vec![0u8; 19724];
+            assert_eq!(
+                perf_pstates_status_with_clocks(Some(clocks), &mut status_params),
+                status::OK
+            );
+            assert_eq!(get(&status_params, 0x758), 1_898_000, "{boost_row:?}");
+        }
+        // A refused graphics delta alone leaves the record as it was, also where the Boost clock
+        // is above the P0 maximum. With a memory delta beside it, that one still applies.
+        let above = VbiosP0Clocks {
+            base_gpc_khz: 1_500_000,
+            boost_gpc_khz: 3_100_000,
+            cuda_max_gpc_khz: 3_100_000,
+            p0_gpc_max_khz: 3_000_000,
+            p0_mclk_khz: 4_004_000,
+        };
+        let refused = VbiosFactoryOcOverlay {
+            gpc2_delta_khz: 2_400_000,
+            ..VbiosFactoryOcOverlay::default()
+        };
+        assert_eq!(with_factory_oc(Some(above), Some(refused)), Some(above));
+        let with_mclk = VbiosFactoryOcOverlay {
+            mclk_delta_khz: 100_000,
+            ..refused
+        };
+        assert_eq!(
+            with_factory_oc(Some(above), Some(with_mclk)).map(|c| c.p0_mclk_khz),
+            Some(4_104_000)
+        );
+        // A graphics delta alone in the ACPI page does not hide the other values of BAR0.
+        let acpi = VbiosFactoryOcOverlay {
+            gpc2_delta_khz: 152_000,
+            ..VbiosFactoryOcOverlay::default()
+        };
+        let bar0 = VbiosFactoryOcOverlay {
+            boost_gpc_khz: Some(1_835_000),
+            gpc2_delta_khz: 254_000,
+            mclk_delta_khz: 100_000,
+            ..VbiosFactoryOcOverlay::default()
+        };
+        assert_eq!(
+            acpi_factory_oc_or(Some(acpi), || Some(bar0)),
+            Some(VbiosFactoryOcOverlay {
+                gpc2_delta_khz: 152_000,
+                ..bar0
+            })
+        );
+        assert_eq!(acpi_factory_oc_or(Some(acpi), || None), Some(acpi));
+        assert_eq!(
+            acpi_factory_oc_or(Some(with_mclk), || Some(bar0)),
+            Some(with_mclk)
+        );
+        assert_eq!(acpi_factory_oc_or(None, || Some(bar0)), Some(bar0));
 
         // 11. Factory-overclocked GTX 1080 Ti (#631: raw VPSTATE TURBO_BOOST 3164 MHz GPC2,
         // BIT 'P'+0x98 sec2[1] = 3214000 kHz -> 1607000 kHz SM, MCLK untouched when disabled).
