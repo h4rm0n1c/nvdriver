@@ -10692,9 +10692,10 @@ fn clock_event_reasons_are_those_of_the_runtime_worker() {
     }
 }
 
-/// The reply of `0x2080a081` has the power capping time in ns where NVML 580.178.04 reads it: for
-/// reason bit 0 at `+0x1c` and for policy 0 (power) at `+0x68` (`0xdc450`, and `0xda2d0` for
-/// `+0x68`), as a `u64` each. The other reasons and policies have no time.
+/// The reply of `0x2080a081` has the power capping time in ns, as a `u64`, for policy 0 (power) at
+/// `+0x68`, where NVML 580.178.04 reads it (`0xda2d0`). The other policies have no time. Stock's
+/// times from `+0x1c` on are the time below each reference point, not one for each reason, so they
+/// stay 0.
 #[test]
 fn clock_event_counters_have_the_power_capping_time() {
     let ns: u64 = 0x0000_0012_3456_789a;
@@ -10710,11 +10711,7 @@ fn clock_event_counters_have_the_power_capping_time() {
     assert_eq!(st, 0);
     let time = |at: usize| u64::from(word(&reply, at)) | u64::from(word(&reply, at + 4)) << 32;
     for bit in 0..6 {
-        assert_eq!(
-            time(0x1c + 8 * bit),
-            if bit == 0 { ns } else { 0 },
-            "reason {bit}"
-        );
+        assert_eq!(time(0x1c + 8 * bit), 0, "reference point {bit}");
     }
     for policy in 0..7 {
         assert_eq!(

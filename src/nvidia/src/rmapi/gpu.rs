@@ -3220,7 +3220,8 @@ pub struct GpuFacts {
     /// Why the runtime worker holds the GPC clock below its target
     /// (`thermal_power::CLOCK_REASON_*`); 0 without a worker.
     pub clock_reasons: u32,
-    /// Time for which the power limit held the GPC clock down, in ns, since the driver was loaded.
+    /// Time for which the power limit held the GPC clock below the rated clock, in ns, since the
+    /// runtime worker started.
     pub power_cap_time_ns: u64,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,

@@ -573,7 +573,8 @@ pub struct PowerCapGovernor {
     lowered: bool,
     /// The next tick may raise the cap to its target in one step ([`Self::follow_late_raise`]).
     late_raise: bool,
-    /// The time of the last tick at which only the power held the clock, and the cap of that tick
+    /// The time of the last tick at which the power cap alone held the clock below the rated
+    /// clock, and the cap of that tick
     /// ([`Self::count_capped_ns`]).
     capped: Option<(u64, u16)>,
 }
@@ -602,7 +603,8 @@ impl PowerCapGovernor {
 
     /// The time to count for SW Power Capping (stock divergence SD-136), in ns, for the interval
     /// from the last call to `now_ns`. The interval counts only if at its start the power alone
-    /// held the clock (`reasons`, from a power reading) and if at its end the programmed clock
+    /// held the clock (`reasons`, from a power reading) with a cap below `rated_gpc_mhz` (stock's
+    /// reference point; 0 if unknown, then nothing counts), and if at its end the programmed clock
     /// (`live_ndiv`, `u16::MAX` for a clock that is not active) is still not above that cap, so
     /// a step that failed adds nothing. One interval adds at most 1 s.
     pub fn count_capped_ns(
@@ -612,6 +614,7 @@ impl PowerCapGovernor {
         power_cap: u16,
         reasons: u32,
         power_read: bool,
+        rated_gpc_mhz: u32,
     ) -> u64 {
         let counted = match self.capped {
             Some((since, cap)) if live_ndiv <= cap => {
@@ -619,8 +622,10 @@ impl PowerCapGovernor {
             }
             _ => 0,
         };
-        self.capped =
-            (reasons == CLOCK_REASON_SW_POWER_CAP && power_read).then_some((now_ns, power_cap));
+        // An NDIV step is 7.5 MHz.
+        let below_rated = u32::from(power_cap) * 15 < rated_gpc_mhz.saturating_mul(2);
+        self.capped = (reasons == CLOCK_REASON_SW_POWER_CAP && power_read && below_rated)
+            .then_some((now_ns, power_cap));
         counted
     }
 
@@ -951,8 +956,33 @@ mod tests {
         }
     }
 
-    /// SW Power Capping is, by `nvidia-smi --help-query-gpu` (read on 575.57.08), the time for which the
-    /// clocks were below the requested clocks because the GPU used too much power.
+    /// Stock 580.178.04 run offline on the V100-PCIe VBIOS 88.00.48.00.02 (rated clock 1230 MHz): a
+    /// power limit at 1400, 1300, 1240 or 1230 MHz does not run the time of that reference point,
+    /// one at 1200 or 1100 MHz does.
+    #[test]
+    fn capped_time_starts_only_below_the_rated_clock_as_stock_does() {
+        const P: u32 = CLOCK_REASON_SW_POWER_CAP;
+        for (limit_mhz, rated_mhz, runs) in [
+            (1400_u16, 1230, false),
+            (1300, 1230, false),
+            (1240, 1230, false),
+            (1230, 1230, false),
+            (1200, 1230, true),
+            (1100, 1230, true),
+            // A target raised to 1530 MHz: a cap under it and over the rated clock does not count.
+            (1350, 1290, false),
+            // The VBIOS gave no rated clock.
+            (1100, 0, false),
+        ] {
+            let ndiv = limit_mhz * 2 / 15;
+            let mut gov = PowerCapGovernor::new(300_000, 74, 204);
+            assert_eq!(gov.count_capped_ns(0, ndiv, ndiv, P, true, rated_mhz), 0);
+            let got = gov.count_capped_ns(200_000_000, ndiv, ndiv, P, true, rated_mhz);
+            let want = if runs { 200_000_000 } else { 0 };
+            assert_eq!(got, want, "limit {limit_mhz} MHz, rated {rated_mhz} MHz");
+        }
+    }
+
     #[test]
     fn capped_time_counts_only_while_the_power_holds_the_clock_down() {
         const P: u32 = CLOCK_REASON_SW_POWER_CAP;
@@ -976,7 +1006,7 @@ mod tests {
             (2000, 150, 150, P, true, 0),
             (9000, 150, 150, P, true, 1000),
         ] {
-            let got = gov.count_capped_ns(at * MS, live, cap, reasons, read);
+            let got = gov.count_capped_ns(at * MS, live, cap, reasons, read, 1290);
             assert_eq!(got, counted * MS, "at {at} ms");
         }
     }
