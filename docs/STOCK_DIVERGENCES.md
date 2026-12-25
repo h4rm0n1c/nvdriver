@@ -1244,6 +1244,36 @@ a new entry starts at SD-26.
 - **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_stays_on`).
 - **Status**: Open.
 
+### SD-190: `sleep_save_vram=1` saves all video memory during a suspend, only for a GPU that a CUDA program uses
+
+- **Stock**: 580.178.04 always keeps the programs' objects in a suspend. What of their video memory is saved follows
+  `NVreg_PreserveVideoMemoryAllocations` (`kernel-open/nvidia/nv-reg.h`); only allocated memory is copied
+  (`memmgrSavePowerMgmtState_KERNEL` in `mem_mgr_pwr_mgmt.c`). `nv_preempt_user_channels` in `kernel-open/nvidia/nv.c`
+  revokes the programs' mappings and stops their channels at once, without a wait for running kernels.
+- **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM) the
+  programs are paused, all video memory is copied to system memory, allocated or not, and GSP-RM saves itself. If any
+  step fails the GPU is torn down as before. Hibernation still ends the programs, and one GPU at a time is saved.
+  A GPU without a CUDA program is torn down as before, also when a graphics program uses it, and so is every GPU while
+  video memory is exported to another device as a dma-buf (RM exports; not the PRIME path of the DRM driver). A GPU
+  with the replayable fault service (`uvm_r620_faults`) is not saved either: unless `s2idle_keep_gpu` keeps it powered, it
+  is torn down. The entry gate (SD-39) stays closed while a GPU is asleep. When it does not power on, that is until the
+  second try after the sleep; an open of the per-GPU misc node gets `EAGAIN` meanwhile, and the ioctls, releases,
+  other opens and procfs files that enter the gate wait. It is one gate, so this holds for the other GPUs too. The control node's
+  open, `mmap` and `poll` do not enter it. Before the kernel
+  freezes the programs it takes their BAR mappings away and waits up to 5 s until GR0 is quiet for 20 ms, so that no
+  running kernel is interrupted, not even one that spins until its program's CPU side writes a flag.
+  A restore that fails restarts the GPU without its programs. While an open of the diagnostic node holds the GPU
+  that is refused, so it is tried again every 5 s and the programs stay blocked until then.
+  A GPU that does not get quiet before the freeze, or is busy again after it, is torn down instead of saved. The page list of GSP-RM's own video memory
+  has to fit four RPC records (about 127 MiB); a GPU with more is torn down too.
+- **Stock's likely reason** (a guess): it tracks every allocation, so it can copy less, and it has to serve systems with
+  less free memory than video memory.
+- **Why**: a program with a GPU VA space in UVM is what cannot start over by itself.
+- **Suspect it when**: a suspend fails or takes long with little free system memory, or a program computes wrong results
+  after a sleep. A kernel of about 5 ms that the pause does interrupt never ends, with stock 580.196.07 neither.
+- **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_saved`), `src/nvidia/kernel/ga10x_scrub/sleep_copy.rs`.
+- **Status**: Open.
+
 ### SD-56: programs are told of a lost GPU only on the quarantine paths, and not all of them
 
 - **Stock**: `osHandleGpuLost` (580.178.04 `osinit.c`) runs wherever a register read finds the GPU gone. It logs
@@ -1991,6 +2021,27 @@ a new entry starts at SD-26.
 - **Status**: Open. Its caller `pmu_fan_session_open` is not called yet.
 
 ## VBIOS thermal channel admission
+
+### SD-168: the clock samples of Maxwell and GP102 to GP108 are clocks that were read, not programmed
+
+- **Stock:** 580.178.04 adds a record to a ring of 100 for each clock change that it programs (`_nv021137rm`, called
+  from `_nv050280rm`). `0x20809040` (`_nv057543rm`) returns the ring. A record has the PTIMER time, and flags and a
+  source for each clock. A started card has at least the record of its first change.
+- **nvdriver:** the live telemetry (`update_live_telemetry`) adds a record when the clocks that it reads differ from the
+  last record. It runs at the end of the start and then about five times per second (every 200 ms). A shorter change can
+  be missed, and the time is the time of the reading. The flags and the source are 0. There is no record if one of the
+  two clocks cannot be read, so GP104 and GP108, whose memory clock nvdriver cannot read, have an empty log. The log
+  starts empty at each activation. The graphics clock has the domain of `0x20809064`: plain on GM107, where stock's captures (Tesla M10, Quadro K1200) have the doubled one.
+  GP100 (left to #2277 and #1792), GV100 and GV11B keep `INVALID_STATE`; the telemetry still fills a log for GP100 and
+  GV100 that no control returns.
+- **Why:** nvdriver does not program the clocks of Maxwell and Pascal, so there is no change to log. The samples are what
+  the driver reads: on Maxwell the graphics clock of the PLL, on Pascal the graphics clock that is requested (`0x132a58`).
+  The clock that a Pascal card runs at can be lower than the request.
+- **Stock's likely reason:** guess: the log is for changes that the driver decides.
+- **Suspect it when:** `nvidia-smi -q -d CLOCK` shows one clock sample and a duration of 0.00 sec, or "Not Found".
+- **Code:** `src/nvidia/src/rmapi/clock_log.rs` (`ClockLog`, comment `stock divergence SD-168`),
+  `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`).
+- **Status:** open.
 
 ### SD-140: GP102 to GP108 answer the video clock as NVDCLK, from the requested SYS clock
 - **Stock:** `0x20809064` gives SYS2CLK at 50 % for the public video clock (recorded on GP102, GP104 and GP106), and
