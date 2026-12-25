@@ -2355,6 +2355,39 @@ fn power_reads_wait_for_an_open_voltage_request() {
 }
 
 #[test]
+fn an_open_request_does_not_hide_a_halted_pmu() {
+    // The PMU halts before the first read that is held back, or later.
+    for later in [false, true] {
+        let state = State::default();
+        let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let mut io = PmuIo::started(&state, &rpc);
+        io.mode = Mode::Silent;
+        assert_eq!(runtime_pmu_volt_rail_status(&mut io, 0).0, pmu_fbq::TIMEOUT.0);
+        let posts = io.posts.len();
+        reset_logs();
+        if later {
+            for _ in 0..3 {
+                clock::NS.set(clock::NS.get() + 1_000_000_000);
+                assert_eq!(pmu_power_read(&mut io), None);
+            }
+            // While the PMU runs, the held-back tries change nothing: each tick may ask.
+            assert!(state.power_pacing.borrow().due(clock::NS.get()));
+            assert!(state.status_shape.borrow().is_some());
+        }
+        io.registers.cpuctl.set(0x10);
+        assert_eq!(pmu_power_read(&mut io), None);
+        assert!(state.transport.borrow().is_falcon_halted(), "later: {later}");
+        assert!(state.status_shape.borrow().is_none());
+        assert_eq!(io.posts.len(), posts);
+        // One line in a series, from its first read.
+        let first = (8, pmu_fbq::STATE_IN_USE.0, if later { 0 } else { 0x10 }, 0);
+        POWER_LOGS.with(|logs| {
+            assert_eq!(logs.borrow().iter().filter(|log| log.0 == 8).collect::<Vec<_>>(), [&first]);
+        });
+    }
+}
+
+#[test]
 fn power_input_limits_use_the_rows_of_the_same_copy_out() {
     let state = State::default();
     let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);

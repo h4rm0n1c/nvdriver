@@ -7035,12 +7035,13 @@ fn pmu_power_read_blocked(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
 /// session's groups.
 ///
 /// A read is sent only once the PMU has answered every request that timed out (`pmu_power_read_blocked`).
-/// So a PMU that is silent or known to have halted, or a failed transport, gets nothing more. A halt
-/// that nobody has seen yet is seen after one read. A read that is not sent has failed like any
-/// other. One that only the deadline of the tick cut short (`RuntimeP0State::tick_budget`: less than
-/// the time of one PMU command was left) has not, on a board without input limits. After either the next one waits (`PowerReadPacing`). The
-/// first failure of a series is logged (stage 8: status, CPUCTL). What the clock does meanwhile:
-/// stock divergence SD-186.
+/// So a PMU that is silent or known to have halted, or a failed transport, gets nothing more. A
+/// halt that nobody has seen yet is seen after one read, or at the next try if none may be sent. A
+/// read that is not sent has failed like any other. One that only the deadline of the tick cut
+/// short (`RuntimeP0State::tick_budget`: less than the time of one PMU command was left) has not,
+/// on a board without input limits. After either the next one waits (`PowerReadPacing`). The first
+/// failure of a series is logged (stage 8: status, CPUCTL). What the clock does meanwhile: stock
+/// divergence SD-186.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
@@ -7050,8 +7051,12 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     }
     let retry = field!(io, power_pacing).has_failed() && !field!(io, power_pacing).is_cut();
     let blocked = pmu_power_read_blocked(io);
-    if retry && blocked.is_some() {
-        // Not recorded: the wait does not grow, and the first due tick after the late reply reads.
+    if let (true, Some((_, cpuctl))) = (retry, blocked) {
+        // Not recorded: the wait does not grow, and the first due tick after the late reply reads. But
+        // the PMU can have halted since the last try.
+        // SAFETY: the locked GPU registers provide the live PCI token.
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+        pmu_handle_halted_cpuctl(io, gpu_id, cpuctl);
         return None;
     }
     let full_ns = crate::clock::LinuxClock.monotonic_ns() + (TICK_PMU_US - 100_000) * 1000;

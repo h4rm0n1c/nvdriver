@@ -2936,11 +2936,11 @@ a new entry starts at SD-26.
   voltage or the fan: that counts as a failed read at once. The driver reads again after 1, 2, 4 and at most 32 s, but
   only once all of them are answered; then the cap rises in the usual steps. A PMU that stays silent, is known to have
   halted or refused the power tables gets no request, and the cap stays until the runtime starts again. A halt that no
-  earlier request has shown is seen after one power request. A board without input limits has no cap at the default
-  limit without a reading, as before, but its readings can come back too. After a start that missed its voltage raise, a
-  tick has one deadline for all PMU waits (SD-47). A read that no longer fits is skipped and is not a failed one: the
-  cap stays, and the next tick reads. On a board with input limits a failure from before still counts: then the cap is
-  the lowest one, also in a tick that skips its read.
+  earlier request has shown is seen after one power request, or at the next try if none may be sent. A board without
+  input limits has no cap at the default limit without a reading, as before, but its readings can come back too. After a
+  start that missed its voltage raise, a tick has one deadline for all PMU waits (SD-47). A read that no longer fits is
+  skipped and is not a failed one: the cap stays, and the next tick reads. On a board with input limits a failure from
+  before still counts: then the cap is the lowest one, also in a tick that skips its read.
 - **A late reply that is irregular**, with a wrong frame number or a bad checksum, still ends the wait for a power
   request that timed out, as in stock, where any matched reply does (`_nv052433rm` `0xa07689`). Only the voltage SET,
   the VF status and the group SETs of the thermal unit and the fan refuse it (SD-36, SD-107, SD-142). Such a reply is no
