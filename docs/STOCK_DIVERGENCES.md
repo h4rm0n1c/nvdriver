@@ -1556,7 +1556,8 @@ a new entry starts at SD-26.
     the interrupt and does not reset the graphics engine then. If that interrupt can't be armed, the worker of the
     recoveries polls the GPU. A poll turns the interrupt on again if nothing is pending any more. If it can't, it runs
     again, up to five times 100 ms apart, and then the log says that the errors are no longer read. With
-    `live_pci_irq=0` no interrupt comes: the recovery then reports what it can read in its last attempt.
+    `live_pci_irq=0` no interrupt comes: the recovery then reports what it can read in its last attempt. The RM events
+    of a GV100 (`ga10x_events=1`) stay on without that interrupt.
   - An unread register is not written back. In that last sweep it gets its start-up value with bit 30, if its unit is
     known to exist. The two ECC status words of a GP100's TPC (`TPC+0x6b8`, `TPC+0x4a0`) are the exception: only their
     own bits are known to clear them, so an unread one gets no write. If it can never be read and keeps the exception

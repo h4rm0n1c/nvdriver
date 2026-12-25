@@ -919,6 +919,26 @@ pub(crate) unsafe fn rearm_irq_handle(handle: *mut c_void) -> i32 {
     unsafe { nv_rs_irq_arm(handle) }
 }
 
+/// Arms the interrupt of the GPU again after a quiesce. False if nvdriver's own stall interrupt, which
+/// reads the errors, is off after that. On a GV100 the arm alone does not show it: `chain_unmask` also
+/// arms the line for the RM events alone. With `live_pci_irq=0` there is no stall interrupt to wait for.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn rearm_stall_irq(gpu_id: u32, pci: *mut c_void, handle: *mut c_void) -> bool {
+    // SAFETY: the caller has just quiesced this handle, and holds the RMAPI lock, so it is still bound.
+    let err = unsafe { rearm_irq_handle(handle) };
+    if err != 0 {
+        // SAFETY: `pci` is the live handle of the same GPU, or null.
+        unsafe { note_irq_rearm_failure(pci, err) };
+        return false;
+    }
+    // SAFETY: reads a module parameter.
+    let live = unsafe { nv_rs_live_pci_irq() };
+    !live
+        || LIVE_IRQ_CONTEXTS.iter().any(|irq| {
+            irq.gpu_id.load(Ordering::Acquire) == gpu_id && irq.armed.load(Ordering::Acquire)
+        })
+}
+
 /// A recovery leaves to the interrupt what it can't read. When that interrupt could not be armed, the
 /// worker of the recoveries reads it instead.
 #[cfg(not(nv_rs_edu_guest))]
@@ -933,7 +953,7 @@ pub(crate) fn poll_without_irq(gpu_id: u32) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn note_irq_rearm_failure(pci: *mut c_void, err: i32) {
+unsafe fn note_irq_rearm_failure(pci: *mut c_void, err: i32) {
     if !pci.is_null() {
         unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_STORM, err as u32) };
     }
@@ -14866,6 +14886,8 @@ mod tests {
         /// The module parameter `live_pci_irq`.
         static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
         static POLL_REQUESTS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        /// The module parameter `ga10x_events`.
+        static GA10X_EVENTS: Cell<bool> = const { Cell::new(false) };
         /// The callbacks of the interrupt and their context.
         static IRQ_BOUND: Cell<Option<(IrqCallbacks, *mut c_void)>> = const { Cell::new(None) };
         /// Makes the RC slot reservation fail, as with a full per-GPU ring.
@@ -14900,6 +14922,11 @@ mod tests {
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {
         LIVE_PCI_IRQ.with(Cell::get)
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_ga10x_events_enabled() -> bool {
+        GA10X_EVENTS.get()
     }
 
     #[unsafe(no_mangle)]
@@ -17823,6 +17850,7 @@ mod tests {
     }
 
     /// The interrupt of a V100 that was armed when its engine started, as the hardware enables show it.
+    /// With `ga10x_events` it goes through the chain with the RM events, else as on other GPUs.
     struct IrqLine {
         gpu: u32,
         instance: u64,
@@ -17834,12 +17862,18 @@ mod tests {
     impl IrqLine {
         const OWNER: *mut c_void = core::ptr::dangling_mut();
         const ALL: u32 = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+        /// The non-stall interrupt of the graphics engine, which makes the RM events.
+        const EVENTS: u32 = 1 << 5;
 
-        fn start() -> Self {
+        fn start(live_pci_irq: bool, ga10x_events: bool) -> Self {
             let lock = crate::rmapi_node::lock_test_engine_pool();
             let mock = MockPraminGuard::install();
             let node = crate::rmapi_node::test_rmapi_node();
-            LIVE_PCI_IRQ.set(true);
+            // `NV_PTOP_DEVICE_INFO`: the graphics engine and its interrupt.
+            set_reg(0x2_2700, 0x8000_0000 | 5 << 15 | 8 | 2);
+            set_reg(0x2_2704, 3);
+            LIVE_PCI_IRQ.set(live_pci_irq);
+            GA10X_EVENTS.set(ga10x_events);
             set_cold_irq_handle(mock.pci(), Self::OWNER);
             // SAFETY: the test holds the pool lock and owns the node. The borrows end here.
             let (gpu, instance) = unsafe {
@@ -17855,7 +17889,8 @@ mod tests {
             };
             POLL_REQUESTS.take();
             let line = Self { gpu, instance, mock, _node: node, _lock: lock };
-            assert_eq!(line.stall(), Self::ALL);
+            assert_eq!(line.stall(), if live_pci_irq { Self::ALL } else { 0 });
+            assert_eq!(line.events(), if ga10x_events { Self::EVENTS } else { 0 });
             line
         }
 
@@ -17872,6 +17907,10 @@ mod tests {
 
         fn stall(&self) -> u32 {
             self.enabled(PMC_INTR_EN_SET_0, 0x180)
+        }
+
+        fn events(&self) -> u32 {
+            self.enabled(0x164, 0x184)
         }
 
         fn servicer(&self) -> StormGuardedServicer {
@@ -17912,35 +17951,54 @@ mod tests {
             unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
             set_cold_irq_handle(self.mock.pci(), core::ptr::null_mut());
             LIVE_IRQ_CONTEXTS[0].sync_from_engine(core::ptr::null_mut(), 0, 0, StormGuardedServicer::new(0));
+            crate::ga10x_events::gv100_owner_closed(Self::OWNER);
             IRQ_BOUND.set(None);
             LIVE_PCI_IRQ.set(false);
+            GA10X_EVENTS.set(false);
         }
     }
 
     /// The storm breaker has turned the interrupt off. The worker (`nv_rs_pgraph_rc_poll`) gets `false`
     /// from each of its five passes while the source stays, and the first pass after it is gone turns the
-    /// interrupt on again.
+    /// interrupt on again. The RM events of a V100 stay on all the time, and do not count as that.
     #[test]
     fn a_poll_turns_the_interrupt_on_again_when_its_source_is_gone() {
-        let line = IrqLine::start();
-        line.set_stuck_source(true);
-        assert!(line.recover());
-        for _ in 0..5 {
-            assert_eq!((line.poll(), line.stall()), (false, 0));
+        for (ga10x_events, events) in [(false, 0), (true, IrqLine::EVENTS)] {
+            let line = IrqLine::start(true, ga10x_events);
+            line.set_stuck_source(true);
+            // PFIFO is not looked at: the servicer turns it on before the chain refuses the rearm.
+            let graphics = || line.stall() & PMC_BIT_PGRAPH;
+            assert!(line.recover(), "{ga10x_events}");
+            assert_eq!((graphics(), line.events()), (0, events));
+            for _ in 0..5 {
+                assert_eq!((line.poll(), graphics(), line.events()), (false, 0, events));
+            }
+            line.set_stuck_source(false);
+            assert_eq!((line.poll(), line.stall(), line.events()), (true, IrqLine::ALL, events));
+            assert!(!line.recover());
         }
-        line.set_stuck_source(false);
-        assert_eq!((line.poll(), line.stall()), (true, IrqLine::ALL));
-        assert!(!line.recover());
     }
 
     /// A GPU whose interrupt works gets no poll, and a poll leaves the count of its storm breaker.
     #[test]
     fn a_healthy_interrupt_needs_no_poll() {
-        let line = IrqLine::start();
+        for ga10x_events in [false, true] {
+            let line = IrqLine::start(true, ga10x_events);
+            assert!(!line.recover());
+            LIVE_IRQ_CONTEXTS[0].total_serviced.store(7, Ordering::Release);
+            assert_eq!((line.poll(), line.stall()), (true, IrqLine::ALL));
+            assert_eq!(line.servicer().total_serviced, 7);
+        }
+    }
+
+    /// With `live_pci_irq=0` the line has only the RM events. A pending error asks for no poll, and a
+    /// poll does not turn the stall interrupt on.
+    #[test]
+    fn a_line_with_the_rm_events_alone_needs_no_poll() {
+        let line = IrqLine::start(false, true);
+        line.set_stuck_source(true);
         assert!(!line.recover());
-        LIVE_IRQ_CONTEXTS[0].total_serviced.store(7, Ordering::Release);
-        assert_eq!((line.poll(), line.stall()), (true, IrqLine::ALL));
-        assert_eq!(line.servicer().total_serviced, 7);
+        assert_eq!((line.poll(), line.stall(), line.events()), (true, 0, IrqLine::EVENTS));
     }
 
     /// A poll during a reset of the graphics engine touches nothing. It runs again after the reset.
@@ -17949,7 +18007,7 @@ mod tests {
         unsafe extern "C" {
             fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
         }
-        let line = IrqLine::start();
+        let line = IrqLine::start(true, true);
         line.set_stuck_source(true);
         assert!(line.recover() && !line.poll());
         line.set_stuck_source(false);

@@ -10236,11 +10236,7 @@ unsafe fn rc_recover_fault_inner(
                     crate::rmapi_engine::notify_gr_reset_complete(pci_for_note);
                 }
             } else {
-                let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
-                if rearm_err != 0 {
-                    crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
-                    armed = false;
-                }
+                armed = crate::rmapi_engine::rearm_stall_irq(gpu_id, pci_for_note, irq_handle);
             }
         } else {
             armed = !crate::rmapi_engine::lookup_live_irq_handle(gpu_id).is_null();
@@ -10457,7 +10453,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
 /// worker to drain a polling-mode exception once ring capacity becomes available).
 /// Quiesces any bound live PCI IRQ handle before borrowing `LIVE_ENGINES` and rearms it
 /// only after dropping the mutable borrow so polling and IRQ threads never alias.
-/// Returns `false` if it could not rearm the handle: the caller has to ask again.
+/// Returns `false` if the stall interrupt is still off then: the caller has to ask again.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock`.
@@ -10522,14 +10518,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) -> 
             eng_runtime_gen,
             &mut follow_up_faults,
         );
-        if irq_quiesced {
-            let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
-            if rearm_err != 0 {
-                crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
-                return false;
-            }
-        }
-        true
+        !irq_quiesced
+            || crate::rmapi_engine::rearm_stall_irq(gpu_id, pci_for_note, irq_handle)
     }
 }
 

@@ -239,7 +239,6 @@ u64 fixture_ga10x_error_code(void)
     return ga10x_error_code;
 }
 bool nv_rs_ga10x_gsp_enabled(void) { return true; }
-bool nv_rs_ga10x_events_enabled(void) { return false; }
 bool nv_rs_uvm_kchan_enabled(void) { return false; }
 static pthread_mutex_t uvm_kchan_lock = PTHREAD_MUTEX_INITIALIZER;
 void nv_rs_uvm_kchan_lock(void)
