@@ -3172,7 +3172,7 @@ a new entry starts at SD-26.
 - **nvdriver:** the same bytes. NOT_SUPPORTED if a register could not be read at attach, if the PROM could not be read,
   or if the PROM has no BIT `'B'` version 2 token.
 - **Why:** nvdriver does not answer from an input that it did not read.
-- **Stock's likely reason:** its own VBIOS image is a condition of its start.
+- **Stock's likely reason:** Guess: its own VBIOS image is a condition of its start.
 - **Suspect it when:** a program on a GV100 gets NOT_SUPPORTED from `0x00801b02`.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (comment `stock divergence SD-194`).
 - **Status:** open.
