@@ -573,6 +573,9 @@ pub struct PowerCapGovernor {
     lowered: bool,
     /// The next tick may raise the cap to its target in one step ([`Self::follow_late_raise`]).
     late_raise: bool,
+    /// The time of the last tick at which only the power held the clock, and the cap of that tick
+    /// ([`Self::count_capped_ns`]).
+    capped: Option<(u64, u16)>,
 }
 
 /// Bit of the active clock event reasons (`0x2080a081` `+0x4c`) that NVML shows as SW Power Cap.
@@ -593,7 +596,32 @@ impl PowerCapGovernor {
             holding: false,
             lowered: false,
             late_raise: false,
+            capped: None,
         }
+    }
+
+    /// The time to count for SW Power Capping (stock divergence SD-136), in ns, for the interval
+    /// from the last call to `now_ns`. The interval counts only if at its start the power alone
+    /// held the clock (`reasons`, from a power reading) and if at its end the programmed clock
+    /// (`live_ndiv`, `u16::MAX` for a clock that is not active) is still not above that cap, so
+    /// a step that failed adds nothing. One interval adds at most 1 s.
+    pub fn count_capped_ns(
+        &mut self,
+        now_ns: u64,
+        live_ndiv: u16,
+        power_cap: u16,
+        reasons: u32,
+        power_read: bool,
+    ) -> u64 {
+        let counted = match self.capped {
+            Some((since, cap)) if live_ndiv <= cap => {
+                now_ns.saturating_sub(since).min(1_000_000_000)
+            }
+            _ => 0,
+        };
+        self.capped =
+            (reasons == CLOCK_REASON_SW_POWER_CAP && power_read).then_some((now_ns, power_cap));
+        counted
     }
 
     /// The limit on the total power that also keeps one power input within its own limit (stock
@@ -920,6 +948,36 @@ mod tests {
             "_nv059302rm" | "_nv059303rm" => Some(DieSensor::Indexed),
             "_nv059300rm" => Some(DieSensor::Gsp),
             _ => None,
+        }
+    }
+
+    /// SW Power Capping is, by `nvidia-smi --help-query-gpu` (read on 575.57.08), the time for which the
+    /// clocks were below the requested clocks because the GPU used too much power.
+    #[test]
+    fn capped_time_counts_only_while_the_power_holds_the_clock_down() {
+        const P: u32 = CLOCK_REASON_SW_POWER_CAP;
+        const T: u32 = CLOCK_REASON_SW_THERMAL;
+        const MS: u64 = 1_000_000;
+        let mut gov = PowerCapGovernor::new(300_000, 74, 172);
+        // (time in ms, clock that ran until now, cap, reasons, power read, counted ms)
+        for (at, live, cap, reasons, read, counted) in [
+            (0, 172, 150, P, true, 0),
+            (200, 150, 150, P, true, 200),
+            (400, 140, 150, 0, true, 200),
+            (600, 172, 150, P, true, 0),
+            // The step to the cap failed: the clock stayed at the target.
+            (800, 172, 150, P, true, 0),
+            (1000, 150, 150, P | T, true, 200),
+            (1200, 150, 150, T, true, 0),
+            (1400, 150, 150, P, false, 0),
+            (1600, 150, 150, P, true, 0),
+            // An idle clock.
+            (1800, u16::MAX, u16::MAX, 0, true, 0),
+            (2000, 150, 150, P, true, 0),
+            (9000, 150, 150, P, true, 1000),
+        ] {
+            let got = gov.count_capped_ns(at * MS, live, cap, reasons, read);
+            assert_eq!(got, counted * MS, "at {at} ms");
         }
     }
 

@@ -4625,6 +4625,24 @@ fn run_runtime_engines(
                                         } else {
                                             0
                                         };
+                                        // The clock of the interval that ends now.
+                                        let live_gpc = if clock_active {
+                                            p0_state.restore
+                                                .as_ref()
+                                                .map_or(tick_aux.applied_gpc_ndiv, |st| st.cur_gpc_ndiv)
+                                        } else {
+                                            u16::MAX
+                                        };
+                                        crate::rmapi_node::add_live_power_cap_time(
+                                            this_gpu_id,
+                                            tick_aux.power_cap_gov.count_capped_ns(
+                                                crate::clock::LinuxClock.monotonic_ns(),
+                                                live_gpc,
+                                                power_cap,
+                                                reasons,
+                                                hw_power_mw.is_some(),
+                                            ),
+                                        );
                                         crate::rmapi_node::set_live_clock_state(
                                             this_gpu_id,
                                             is_p8_low_power,
