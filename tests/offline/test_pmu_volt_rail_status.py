@@ -26,6 +26,7 @@ FUNCTIONS = [
     "pmu_has_input_limits",
     "pmu_inputs_unwatched",
     "startup_gpc_within_power_cap",
+    "board_inputs_unwatched", "seed_power_cap_gov", "pmu_upload_groups_sequence",
     "pmu_log_halt_icd",
     "pmu_handle_halted_cpuctl",
     "pmu_handle_if_halted",
@@ -264,16 +265,21 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         unwatched = (
             "power_not_asked = pmu_power_read_has_no_time(&mut pio); "
             "let reading = if power_not_asked { None } else { pmu_power_read(&mut pio) }; "
-            "inputs_unwatched = ina3221_loc.is_none() "
-            "&& pmu_inputs_unwatched(&mut pio); let Some(mw) = reading else { "
+            "inputs_unwatched = board_inputs_unwatched(&mut pio, ina3221_loc.is_some()); let Some(mw) = reading else { "
             "// Nor is a read that the deadline of the tick cut short, until // the next one (SD-47). "
             "power_not_asked |= field!(pio, power_pacing).is_cut(); return None; }; "
         )
-        # Asked from the first group on. Each runtime start begins without a failure.
-        asked = "field!(io, power_pacing).ask(); let sets ="
+        # Asked from the first group on, even if the transport already failed. Each runtime start begins clean.
+        asked = (
+            "field!(io, power_pacing).ask(); if !field!(io, transport).is_ready() "
+            "|| field!(io, transport).has_failed() { log(7, 0, 0, 0); return None; } let sets ="
+        )
         self.assertIn(asked, source)
         self.assertIn("(&raw mut (*place).power_pacing).write(Default::default());", source)
         self.assertIn(unwatched + check, source)
+        init_aux = source.split("fn runtime_init_tick_aux(", 1)[1].split("struct RuntimeP0State", 1)[0]
+        seed = "seed_power_cap_gov(io, ina3221_loc.is_some(), &mut aux.power_cap_gov, applied_gpc_ndiv);"
+        self.assertLess(init_aux.index(".or_else(|| pmu_power_read(io))"), init_aux.index(seed))
         # A floor that was set while idle also holds for the thermal restoration in the tick of the wake.
         restore = (
             "eff_max = eff_max.min( tick_aux.power_cap_gov.ceiling(effective_pl_mw), ); "

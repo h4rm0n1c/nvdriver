@@ -561,6 +561,8 @@ fn nv_rs_rmapi_update_power_telemetry(_: u32, _: u8, _: u64, _: u64, _: u32) {}
 
 fn nv_rs_p0_boost_log(_: u32, _: u32, _: u32) {}
 
+fn pmu_open_sample_rings(_: &mut PmuIo<'_, '_>, _: u32) {}
+
 fn log_p0_gpc_clamp(_: u32, requested: u16, applied: u16) {
     CLAMP_LOGS.with(|v| v.borrow_mut().push((requested, applied)));
 }
@@ -3650,6 +3652,16 @@ fn a_start_without_a_power_reading_stays_at_the_floor() {
         io.copy_out_read_fails = Some(0);
         let mut run = started(io, 750_000);
         assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.applied_gpc_ndiv), (74, 74));
+        // A start that applied no clock without a reading still caps tick 0 at 74; INA3221 leaves it uncapped.
+        let mut g = nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(300_000, 74, 0);
+        seed_power_cap_gov(io, true, &mut g, 0);
+        assert_eq!(g.ceiling(300_000), u16::MAX);
+        seed_power_cap_gov(io, false, &mut g, 0);
+        assert_eq!(g.ceiling(300_000), 74);
+        (run.tick_aux.power_cap_gov, run.tick_aux.applied_gpc_ndiv, run.tick_aux.last_req_gpc) = (g, 0, 0);
+        io.registers.gpc_writes.clear();
+        tick_once(io, &mut run);
+        assert!(io.registers.gpc_writes.iter().all(|(n, _)| *n <= 74), "{:?}", io.registers.gpc_writes);
         seconds(io, &mut run, 1);
         assert_eq!(io.registers.gpc_ndiv(), 74);
         io.copy_out_read_fails = None;
@@ -3660,6 +3672,44 @@ fn a_start_without_a_power_reading_stays_at_the_floor() {
         started(io, 750_000);
         assert_eq!(io.registers.gpc_ndiv(), 172);
     });
+    // A PMU that is dead or not ready before the first group still marks understood tables as asked
+    // (with no false stage-3 log); tables the driver does not understand leave before asking.
+    let mut rom = vec![0u8; 0x400];
+    for (at, b) in [
+        (8, &[12u8, 6, 1, 0, b'P', 2, 0x70, 0, 0x40, 0][..]), (0x36, &[0, 1]), (0x237, &[0xcb]),
+        (0x100, &[0x41, 35, 0, 0, 0x40, 1, 0xcb, 0xbd, 0xdc, 0x4e, 0x60, 1, 0, 0, 0, 0, 0, 0, 0x80, 1]),
+        (0x140, &[0x41, 6, 2, 4, 0, 1, 0xe2, 3, 0, 0x30, 0xe4, 3, 0, 0x10]),
+        (0x160, &[0x41, 6, 2, 5, 0, 0, 28, 0xcb, 0, 0x16, 0, 29, 0xff]), (0x180, &[0x40, 4, 1, 4, 0x4e, 0x80]),
+    ] {
+        rom[at..at + b.len()].copy_from_slice(b);
+    }
+    for (slot, at, b) in [
+        (0x00, 0x200usize, &[0x50u8, 6, 3, 0, 6, 0][..]), (0x20, 0x210, &[0x30, 8, 22, 0, 24, 0]),
+        (0x28, 0x220, &[0x20, 8, 21, 1, 0, 0, 0, 0, 0x11, 0, 1]), (0x2c, 0x250, &[0x30, 39, 54, 0]),
+        (0x38, 0x280, &[0x10, 8, 4, 0, 4, 0]), (0x3c, 0x290, &[0x20, 10, 16, 1, 0, 0, 0, 0, 0, 0, 1]),
+        (0x40, 0x2b0, &[0x20, 6, 25, 0]), (0x4c, 0x2d0, &[0x10, 4, 3, 0]), (0x6c, 0x2c0, &[0x50, 4]),
+    ] {
+        rom[0x40 + slot..0x44 + slot].copy_from_slice(&(at as u32).to_le_bytes());
+        rom[at..at + b.len()].copy_from_slice(b);
+    }
+    for (dead, bad) in [(true, false), (false, false), (false, true)] {
+        runtime_case(693_750, |io| {
+            io.state.input_limits.borrow_mut()[0] = gv100_pmu_tables::PwrInputLimit { channel: 3, limit_mw: 66_000 };
+            if dead {
+                io.state.transport.borrow_mut().mark_falcon_halted();
+            } else if !bad {
+                *io.state.transport.borrow_mut() = Transport::default();
+            }
+            rom[0x220] = if bad { 0x10 } else { 0x20 };
+            reset_logs();
+            let vb = gv100_pmu_tables::Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+            assert_eq!(pmu_upload_groups_sequence(io, 1, &vb), None);
+            let logs = if bad { vec![(3, 7, 4, 0), (7, 0, 0, 0)] } else { vec![(2, 1, 0, 0), (7, 0, 0, 0)] };
+            POWER_LOGS.with(|l| assert_eq!(*l.borrow(), logs));
+            let want = (!bad, if bad { 172 } else { 74 });
+            assert_eq!((pmu_inputs_unwatched(io), startup_gpc_within_power_cap(io, false, 172)), want);
+        });
+    }
 }
 
 /// The idle clock set above the floor follows the cap (SD-186), and rises again only with the next load.

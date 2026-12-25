@@ -4592,8 +4592,8 @@ fn run_runtime_engines(
                                                 power_not_asked = pmu_power_read_has_no_time(&mut pio);
                                                 let reading =
                                                     if power_not_asked { None } else { pmu_power_read(&mut pio) };
-                                                inputs_unwatched = ina3221_loc.is_none()
-                                                    && pmu_inputs_unwatched(&mut pio);
+                                                inputs_unwatched =
+                                                    board_inputs_unwatched(&mut pio, ina3221_loc.is_some());
                                                 let Some(mw) = reading else {
                                                     // Nor is a read that the deadline of the tick cut short, until
                                                     // the next one (SD-47).
@@ -5156,6 +5156,8 @@ fn runtime_init_tick_aux(
         applied_gpc_ndiv,
         pending_volt_drop_uv: None,
     });
+    // Seed the floor after startup's first power read if no sensor watches input limits (SD-186).
+    seed_power_cap_gov(io, ina3221_loc.is_some(), &mut aux.power_cap_gov, applied_gpc_ndiv);
     // In place: a local of this size would be moved with a `memcpy` call, which the module gate refuses.
     (aux.prev_ecc_sbe, aux.prev_ecc_dbe, _) = poll_and_publish_ecc(io.registers, 0, &mut aux.known_subp_dbe);
 }
@@ -7120,14 +7122,31 @@ fn pmu_inputs_unwatched(io: &mut PmuIo<'_, '_>) -> bool {
     field!(io, power_pacing).is_unwatched() && pmu_has_input_limits(io)
 }
 
+/// Whether no sensor watches this board's input limits (stock divergence SD-186).
+#[cfg(not(nv_rs_edu_guest))]
+fn board_inputs_unwatched(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool) -> bool {
+    !cpu_reads_power && pmu_inputs_unwatched(io)
+}
+
 /// The GPC clock for the start: `req_gpc`, or the floor of the power cap if the start got no reading on a board with
 /// input limits (stock divergence SD-186). From there the ticks raise it.
 #[cfg(not(nv_rs_edu_guest))]
 fn startup_gpc_within_power_cap(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool, req_gpc: u16) -> u16 {
-    if !cpu_reads_power && pmu_inputs_unwatched(io) {
+    if board_inputs_unwatched(io, cpu_reads_power) {
         req_gpc.min(nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV)
     } else {
         req_gpc
+    }
+}
+
+/// Seeds the governor at its floor if startup got no reading on an input-limited board (SD-186).
+#[cfg(not(nv_rs_edu_guest))]
+fn seed_power_cap_gov(
+    io: &mut PmuIo<'_, '_>, cpu_reads_power: bool,
+    gov: &mut nv_rs_core::gpu::thermal_power::PowerCapGovernor, applied: u16,
+) {
+    if board_inputs_unwatched(io, cpu_reads_power) {
+        gov.tick_without_reading(applied);
     }
 }
 
@@ -7182,9 +7201,7 @@ fn pmu_upload_groups_sequence(
     };
     // Use the initialized GV100 HAL sensor capabilities for the active
     // transport (stock divergence SD-54).
-    let transport = field!(io, transport);
-    let support = (transport.is_ready() && !transport.has_failed())
-        .then_some(gv100_pmu_tables::PmgrSensorSupport::GV100);
+    let support = Some(gv100_pmu_tables::PmgrSensorSupport::GV100);
     if let Err(bad_group) = gv100_pmu_tables::validate_groups(vb, support) {
         log(3, bad_group, 4, 0);
         log(7, 0, 0, 0);
@@ -7193,6 +7210,10 @@ fn pmu_upload_groups_sequence(
     log(2, mask, u32::from(count), 0);
     // The PMU is asked from here on: until a reading succeeds, nothing watches the input limits.
     field!(io, power_pacing).ask();
+    if !field!(io, transport).is_ready() || field!(io, transport).has_failed() {
+        log(7, 0, 0, 0);
+        return None;
+    }
     let sets = gv100_pmu_tables::GROUPS.len() as u32;
     let mut k = 0u32;
     while k < sets {
