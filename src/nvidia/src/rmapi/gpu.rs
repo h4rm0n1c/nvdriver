@@ -13983,7 +13983,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ),
             // Stock answers from the InfoROM and a VBIOS bit (stock divergence SD-113).
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
-                let modes = (gpu.ecc_modes).unwrap_or(Ok((gpu.ecc_enabled, gpu.ecc_enabled)));
+                let modes = (gpu.ecc_modes).unwrap_or(Ok((gpu.ecc_enabled, Some(gpu.ecc_enabled))));
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(modes, params)
             }
             // Pascal and GV100: board info, InfoROM image and object versions from the InfoROM
@@ -14069,7 +14069,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             // Stock `_nv057879rm`: NOT_SUPPORTED with a closed VBIOS gate or without a valid `EEN`, as in
-            // `0x20800133`. Without a stored InfoROM answer only the gate decides (stock divergence SD-113).
+            // `0x20800133`, which also needs the default mode. Without a stored InfoROM answer only the gate
+            // decides (stock divergence SD-113).
             CMD_GPU_QUERY_INFOROM_ECC_SUPPORT => match gpu.ecc_modes {
                 Some(Err(refused)) => refused,
                 None if gpu.vbios_ecc_capable == Some(false) => status::NOT_SUPPORTED,

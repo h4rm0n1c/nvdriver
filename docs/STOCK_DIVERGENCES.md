@@ -1561,13 +1561,14 @@ a new entry starts at SD-26.
   resume with `rtd3_enable`, open after a PCIe error) stores it as read; then only UVM is told off.
   `0x20800133` answers as stock on GV100 and on a Pascal board with a mounted InfoROM (Pascal: static reading only).
   Overlapping `EEN` blocks can change this answer too. A failed read, all ones or `0xbadxxxxx` in the word of either
-  VBIOS byte, and on GV100 a full InfoROM slot table also give NOT_SUPPORTED. A successful GSP-RM reply goes
-  directly to the caller. Only the local fallback uses bit 0 for both words before
+  VBIOS byte (gate or default mode), and on GV100 a full InfoROM slot table also give NOT_SUPPORTED. A successful
+  GSP-RM reply goes directly to the caller. Only the local fallback uses bit 0 for both words before
   activation (`runtime_engines=0`), with `disable_ecc=1`, on a virtual GPU, on a Pascal board without a mounted InfoROM
   (no free slot, or a state that the mount refuses and stock may accept, SD-97) and on every other chip.
   Where `0x20800133` uses bit 0, `0x20800157` is NOT_SUPPORTED if the VBIOS gate was taken as closed, else OK. If only
   the read of the gate byte fails, it gives 0, so the gate counts as closed, also for `0x2080012f`. On all other boards
-  without GSP-RM `0x20800157` has the status of `0x20800133`. GSP-RM's NOT_SUPPORTED for it is final.
+  without GSP-RM `0x20800157` has the status of `0x20800133`, but it stays OK when only the read of the default mode
+  fails. GSP-RM's NOT_SUPPORTED for it is final.
 - **Why:** the scrub-done byte of a mixed state depends on the hardware scrub, which is not modelled, and no mixed state
   was ever recorded. On 2026-12-24 three GV100 had ECC off, every unit off and bit 0 set. With two switched to ECC on,
   bit 0 stayed set, and stock's `0x20800133` gave 1, 0 on one and 1, 1 on the other, where the VBIOS bit is set. No

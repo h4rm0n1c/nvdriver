@@ -4141,6 +4141,7 @@ fn inforom_ecc_support_follows_the_inforom_and_the_vbios_gate() {
     const CMD: u32 = CMD_GPU_QUERY_INFOROM_ECC_SUPPORT;
     // The answer that an activation stores for a mounted InfoROM without `EEN`.
     let refused = Some(read_ecc_modes(Some(&Gp100InfoRom::EMPTY), |_| Some(0)));
+    let default_unread = Some(Ok((true, None)));
     for (boot0, device) in [
         (0x1400_00a1, 0x1db5), // Tesla V100
         (0x1320_00a1, 0x1b38), // Tesla P40
@@ -4148,8 +4149,9 @@ fn inforom_ecc_support_follows_the_inforom_and_the_vbios_gate() {
         (0x1170_00a1, 0x1380), // GTX 750 Ti
     ] {
         for (modes, gate, want) in [
-            (Some(Ok((false, false))), Some(true), 0),
-            (Some(Ok((true, true))), None, 0),
+            (Some(Ok((false, Some(false)))), Some(true), 0),
+            (Some(Ok((true, Some(true)))), None, 0),
+            (default_unread, Some(true), 0),
             (refused, Some(false), 0x56),
             (refused, Some(true), 0x56),
             (refused, None, 0x56),
@@ -4160,6 +4162,13 @@ fn inforom_ecc_support_follows_the_inforom_and_the_vbios_gate() {
             let set = |f: &mut GpuFacts| (f.ecc_modes, f.vbios_ecc_capable) = (modes, gate);
             let (st, _) = subdevice_control_with(boot0, device, set, CMD, std::vec![]);
             assert_eq!(st, want, "{boot0:#x} {modes:?} {gate:?}");
+            if modes == default_unread {
+                let (cmd, params) = (CMD_GPU_QUERY_ECC_CONFIGURATION, std::vec![0; 8]);
+                assert_eq!(
+                    subdevice_control_with(boot0, device, set, cmd, params).0,
+                    0x56
+                );
+            }
         }
     }
 }
