@@ -3569,3 +3569,64 @@ fn runtime_ask_requires_clean_initial_final_and_reconciled_gets() {
         });
     }
 }
+
+/// Heat lowers an overclock, and ends while the rail evidence is missing (`None`) or too low. The next ordinary
+/// retune writes the capped clock and keeps it as the ceiling. The clock must still come back.
+#[test]
+fn a_held_boost_comes_back_after_the_retune_at_the_capped_clock() {
+    for (rail, silent_s) in [(None, 0), (Some(750_000), 0), (None, 10), (Some(750_000), 10)] {
+        runtime_case(693_750, |io| {
+            let case = format!("rail {rail:?}, silent {silent_s} s");
+            let mut run = started(io, 750_000);
+            ask(|asked| asked.gpc_ndiv = 190);
+            io.copy_out_power = vec![(0, 100_000)];
+            seconds(io, &mut run, 10);
+            assert_eq!(io.registers.gpc_ndiv(), 190, "{case}");
+            // The power limit has lowered it a little: the retune then leaves it alone, also while hot.
+            io.copy_out_power = vec![(0, 320_000)];
+            tick_once(io, &mut run);
+            io.copy_out_power = vec![(0, 295_000)];
+            seconds(io, &mut run, 1);
+            assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.applied_gpc_ndiv), (185, 185), "{case}");
+            io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 78);
+            seconds(io, &mut run, 2);
+            assert_eq!(io.registers.gpc_ndiv(), 180, "{case}");
+            // Close to the limit: the power governor raises nothing, so the retune comes first.
+            io.copy_out_power = vec![(0, 295_000)];
+            seconds(io, &mut run, 1);
+            match rail {
+                Some(uv) => {
+                    io.set_synced_uv(uv);
+                    run.tick_aux.live_volt_uv = Some(uv);
+                }
+                None => run.tick_aux.live_volt_uv = None,
+            }
+            io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 50);
+            while run.p0_state.restore.as_ref().unwrap().tier != ThermalTier::Full {
+                tick_once(io, &mut run);
+            }
+            // The thermal step released the tier and holds the clock below the saved ceiling.
+            let max = run.p0_state.restore.as_ref().unwrap().max_gpc_ndiv;
+            assert_eq!((run.p0_state.boost_dirty, io.registers.gpc_ndiv(), max), (true, 180, 190), "{case}");
+            io.registers.gpc_writes.clear();
+            while run.p0_state.boost_dirty {
+                tick_once(io, &mut run);
+            }
+            // The retune went down to the capped clock and replaced the saved ceiling. The power step of the same tick
+            // measures the rail and goes up again, within the power ceiling of the hot spell. The target is kept.
+            let max = run.p0_state.restore.as_ref().unwrap().max_gpc_ndiv;
+            assert!(io.registers.gpc_writes.iter().any(|w| w.0 <= 172), "{case}");
+            assert_eq!((io.registers.gpc_ndiv(), max, run.tick_aux.last_target_gpc), (180, 180, 190), "{case}");
+            io.copy_out_power = vec![(0, 100_000)];
+            if silent_s != 0 {
+                io.silent_after = Some(io.posts.len());
+                seconds(io, &mut run, silent_s);
+                io.silent_after = None;
+                io.enqueue_reply(io.posts.last().unwrap().seq);
+            }
+            seconds(io, &mut run, 70);
+            assert_eq!(io.registers.gpc_ndiv(), 190, "{case}");
+            assert!(io.registers.rail_uv() >= pmu_volt::target_volt_uv_for_ndiv(190), "{case}");
+        });
+    }
+}
