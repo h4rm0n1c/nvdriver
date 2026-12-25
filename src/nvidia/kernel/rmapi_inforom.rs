@@ -190,7 +190,7 @@ pub(super) unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
     }
 }
 
-/// Reads the Tesla P40 VBIOS clock tables into the slot shared with this registration's
+/// Reads the Tesla P40 and P4 VBIOS clock tables into the slot shared with this registration's
 /// InfoROM, and publishes them. After a failed read nothing is published, also when an earlier
 /// activation had published the clocks, and the slot is released unless it holds this card's
 /// InfoROM record.
@@ -206,7 +206,7 @@ pub(super) unsafe fn activate_tesla_clocks(
     try_rd: impl FnMut(u64) -> Option<u32>,
 ) {
     facts.vbios_tesla_clocks = None;
-    if !facts.is_tesla_p40() {
+    if !facts.has_tesla_clocks() {
         return;
     }
     let Some(function) = function else {
@@ -1224,6 +1224,10 @@ mod gp100_inforom_lifetime_tests {
             le32(&mut rom, 0x208, Self::CLOCKS);
             le32(&mut rom, Self::PERF_TOKEN, Self::PSTATES);
             le32(&mut rom, Self::PERF_TOKEN + 0x38, Self::VPSTATES);
+            // The voltage rail table: one rail.
+            le32(&mut rom, Self::PERF_TOKEN + 0x68, 0xb00);
+            // hygiene-allow: test fixture
+            rom[0xb00..0xb05].copy_from_slice(&[0x10, 5, 11, 1, 0]);
 
             rom[Self::CLOCKS..Self::CLOCKS + 7].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xe8, 3]);
             for (i, usage) in [1u8, 2, 1, 2, 2, 0, 0, 1, 2].into_iter().enumerate() {
@@ -1273,10 +1277,10 @@ mod gp100_inforom_lifetime_tests {
         }
     }
 
-    /// A factory graphics delta does not cost a P40 its clock tables: none of them holds it.
+    /// The P40 ignores a graphics delta for P0. Its captured Tesla tables require an unused OC table.
     #[test]
-    fn tesla_clocks_survive_a_factory_graphics_delta() {
-        for delta_khz in [-26_000i32, 26_000] {
+    fn p40_graphics_delta_keeps_the_tesla_clock_fallback() {
+        for delta_khz in [-26_000i32, 0, 26_000] {
             let mut rom = P40_ROM.prom();
             // The image header and its PCIR, with the device id of a Tesla P40.
             rom[..2].copy_from_slice(&[0x55, 0xaa]);
@@ -1292,9 +1296,14 @@ mod gp100_inforom_lifetime_tests {
                 .copy_from_slice(&(oc as u16).to_le_bytes());
             rom[oc..oc + 7].copy_from_slice(&[0x10, 6, 5, 1, 5, 0, 1]);
             rom[oc + 7..oc + 11].copy_from_slice(&delta_khz.to_le_bytes());
+            let mut read = p40_reading(&rom);
+            let overlay = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(|addr| {
+                read(addr).expect("P40 fixture read")
+            });
+            assert!(overlay.is_none(), "{delta_khz}");
             let mut tables = VbiosTeslaClocks::EMPTY;
             read_prom_vbios_tesla_clocks(p40_reading(&rom), &mut tables);
-            assert!(tables.read, "{delta_khz}");
+            assert_eq!(tables.read, delta_khz == 0, "{delta_khz}");
         }
     }
 
@@ -1307,7 +1316,7 @@ mod gp100_inforom_lifetime_tests {
         unsafe {
             let _node_guard = RmapiNodeLockGuard::acquire();
             let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
-            assert!(facts.is_tesla_p40());
+            assert!(facts.has_tesla_clocks());
             activate_tesla_clocks(facts, gpu_id, Some(0), |_| None);
             assert!(facts.vbios_tesla_clocks.is_none());
             assert!(!(&*ptr::addr_of!(GP100_INFOROM_OWNER)).contains(&gpu_id));
