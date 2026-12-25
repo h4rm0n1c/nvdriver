@@ -1777,8 +1777,9 @@ a new entry starts at SD-26.
   starts empty at each activation. The graphics clock has the domain of `0x20809064`: plain on GM107, where stock's captures (Tesla M10, Quadro K1200) have the doubled one.
   GP100 (left to #2277 and #1792), GV100 and GV11B keep `INVALID_STATE`; the telemetry still fills a log for GP100 and
   GV100 that no control returns.
-- **Why:** nvdriver does not program the clocks of Maxwell and Pascal, so there is no change to log. The clocks that the
-  card runs at are true samples.
+- **Why:** nvdriver does not program the clocks of Maxwell and Pascal, so there is no change to log. The samples are what
+  the driver reads: on Maxwell the graphics clock of the PLL, on Pascal the graphics clock that is requested (`0x132a58`).
+  The clock that a Pascal card runs at can be lower than the request.
 - **Stock's likely reason:** guess: the log is for changes that the driver decides.
 - **Suspect it when:** `nvidia-smi -q -d CLOCK` shows one clock sample and a duration of 0.00 sec, or "Not Found".
 - **Code:** `src/nvidia/src/rmapi/clock_log.rs` (`ClockLog`, comment `stock divergence SD-168`),
