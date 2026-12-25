@@ -941,6 +941,16 @@ pub(crate) unsafe fn rearm_stall_irq(gpu_id: u32, pci: *mut c_void, handle: *mut
         })
 }
 
+/// True if no handle is bound for the stall interrupt of `pci`, but it should be: the GPU has one and
+/// `live_pci_irq` is on. Maxwell and Pascal register none, so there is none to wait for. The caller has
+/// seen that no handle is bound; `pci` is null without a running engine.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn stall_irq_is_missing(pci: *mut c_void) -> bool {
+    // SAFETY: reads a module parameter.
+    let live = unsafe { nv_rs_live_pci_irq() };
+    live && !lookup_cold_irq_handle(pci).0.is_null()
+}
+
 /// A recovery leaves to the interrupt what it can't read. When that interrupt could not be armed, the
 /// worker of the recoveries reads it instead.
 #[cfg(not(nv_rs_edu_guest))]
@@ -17981,6 +17991,14 @@ mod tests {
             POLL_REQUESTS.take().contains(&self.gpu)
         }
 
+        /// The start of the interrupt while it can't work: no handle is bound after it.
+        fn fail_to_arm(&self) {
+            self.set_stuck_source(true);
+            // SAFETY: the test holds the pool lock, and the borrow ends here.
+            unsafe { (*crate::rmapi_node::test_engine_pool()).by_gpu_mut(self.gpu).unwrap().arm_pgraph_irq() };
+            assert!(lookup_live_irq_handle(self.gpu).is_null());
+        }
+
         /// One pass of the worker's poll. False if the worker has to run it again.
         fn poll(&self) -> bool {
             // SAFETY: as in `recover`.
@@ -18042,6 +18060,37 @@ mod tests {
         line.set_stuck_source(true);
         assert!(!line.recover());
         assert_eq!((line.poll(), line.stall(), line.events()), (true, 0, IrqLine::EVENTS));
+    }
+
+    /// Without a bound handle nothing reads the errors of a V100: each poll asks for another one. Not
+    /// if there is no interrupt to wait for, or no engine (also a GPU with GSP-RM, which has none here).
+    #[test]
+    fn a_poll_of_a_gpu_without_a_bound_interrupt_runs_again() {
+        let line = IrqLine::start(true, false);
+        line.fail_to_arm();
+        assert!(!line.poll() && !line.poll());
+        LIVE_PCI_IRQ.set(false);
+        assert!(line.poll());
+        LIVE_PCI_IRQ.set(true);
+        assert!(!line.poll());
+        // SAFETY: as in `IrqLine::poll`. No engine has this number.
+        assert!(unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(line.gpu + 1) });
+        let pool = crate::rmapi_node::test_engine_pool();
+        // SAFETY: the test holds the pool lock, and the borrow ends here.
+        unsafe { (*pool).by_gpu_mut(line.gpu).unwrap().active = false };
+        assert!(line.poll());
+        // SAFETY: as above.
+        unsafe { (*pool).clear_test_engine() };
+        assert!(line.poll());
+        // A Pascal GPU: its start registers no interrupt.
+        set_cold_irq_handle(line.mock.pci(), core::ptr::null_mut());
+        let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        // SAFETY: as above.
+        let started = unsafe {
+            (*pool).activate_legacy(line.gpu, line.mock.pci(), profile, 0x1000, 0x1_0000_0000, false)
+        };
+        assert_eq!(started, Ok(()));
+        assert!(line.poll());
     }
 
     /// A poll during a reset of the graphics engine touches nothing. It runs again after the reset.

@@ -10453,7 +10453,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
 /// worker to drain a polling-mode exception once ring capacity becomes available).
 /// Quiesces any bound live PCI IRQ handle before borrowing `LIVE_ENGINES` and rearms it
 /// only after dropping the mutable borrow so polling and IRQ threads never alias.
-/// Returns `false` if the stall interrupt is still off then: the caller has to ask again.
+/// Returns `false` if the stall interrupt is still off then, or not bound: the caller has to ask
+/// again. A GPU that has none, or no running engine, gives `true`.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock`.
@@ -10518,8 +10519,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) -> 
             eng_runtime_gen,
             &mut follow_up_faults,
         );
-        !irq_quiesced
-            || crate::rmapi_engine::rearm_stall_irq(gpu_id, pci_for_note, irq_handle)
+        if irq_quiesced {
+            crate::rmapi_engine::rearm_stall_irq(gpu_id, pci_for_note, irq_handle)
+        } else {
+            !crate::rmapi_engine::stall_irq_is_missing(pci_for_note)
+        }
     }
 }
 
