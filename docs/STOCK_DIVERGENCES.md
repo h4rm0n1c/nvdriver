@@ -2608,7 +2608,7 @@ a new entry starts at SD-26.
   (runtime tick), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`perf_clocks_throttle_reasons_counters`).
 - **Status:** open.
 
-### SD-162: a GPC or TPC fuse word that cannot be read gives no answer
+### SD-179: a GPC or TPC fuse word that cannot be read gives no answer
 - **Stock:** `_nv018499rm` and `_nv018518rm` make the GPC and TPC masks from the fuse words `0x21c1c` and
   `0x21c38 + 4 * GPC` without a check of the value. With `0xbadf1100` in `0x21c38` the GPC gets all its TPCs, and with
   all ones it gets none (GV100, run offline).

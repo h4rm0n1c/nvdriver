@@ -3251,6 +3251,22 @@ mod failed_attach_reads {
         assert!(!facts(&node).is_vgx);
     }
 
+    /// Bit 16 of 0x22400 makes a professional board a Quadro (`_nv031116rm`).
+    #[test]
+    fn of_the_branding_words_do_not_clear_the_brand() {
+        let (mut node, ..) = open((0x1340_00a1, 0x1bb0_10de));
+        assert_eq!(ATTACH_REGISTERS[43], 0x2_2400);
+        let mut words = [0; ATTACH_REGISTERS.len()];
+        words[43] = 1 << 16;
+        node.gpu_attach_registers(0, &words).unwrap();
+        assert_eq!(facts(&node).brand_caps, 1);
+        for bad in BAD {
+            words[43] = bad;
+            node.gpu_attach_registers(0, &words).unwrap();
+            assert_eq!(facts(&node).brand_caps, 1, "{bad:#x}");
+        }
+    }
+
     /// A GPU with GSP-RM never reads these words, and keeps the answers that it had.
     #[test]
     fn do_not_concern_a_gpu_with_gsp_rm() {
