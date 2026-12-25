@@ -490,22 +490,26 @@ fn clear_pgraph_exceptions_impl(
     let mut pe = [0u32; 6];
     // The first required register that can't be read. The capture then fails, but only after the
     // scan and only without a fatal error: the next register can still show one. A PRI fault word
-    // fails no capture, because an SM can give it at each read.
+    // fails no capture, because an SM can give it at each read. `None`: no usable word.
     let mut lost = None;
-    let mut required = |io: &mut _, reg| match read_required_snapshot_reg(io, reg, strict_capture) {
-        Ok(value) => value,
+    let mut required = |io: &mut _, reg| match read_required_snapshot_reg(io, reg, true) {
+        Ok(value) => (!is_pri_fault_word(value)).then_some(value),
         Err(error) => {
-            lost.get_or_insert(error);
-            0
+            if strict_capture {
+                lost.get_or_insert(error);
+            }
+            None
         }
     };
+    // The detail is the one of a unit. An uncorrectable ECC error of an SM decides the Xid, so its place
+    // replaces that one.
+    let mut unit_detail = false;
     if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
-        let mut gpc_mask = required(io, PGRAPH_EXCEPTION1);
-        if is_pri_fault_word(gpc_mask) {
-            // It names no GPC, and the clears below would hide an error: read each of them.
+        let gpc_mask = required(io, PGRAPH_EXCEPTION1).unwrap_or_else(|| {
+            // No GPC is named, and the clears below would hide an error: read each of them.
             io.gpc_exception_unread(0xff);
-            gpc_mask = 0x3f;
-        }
+            0x3f
+        });
         if gpc_mask != 0 {
             let mut rem = gpc_mask & 0x3f;
             while rem != 0 {
@@ -524,6 +528,7 @@ fn clear_pgraph_exceptions_impl(
                 if !unread && (gpc_ex & GPC_EX_UNITS) != 0 {
                     out.unit_error = true;
                     pes |= u32::from((gpc_ex & GPC_EX_PES) != 0) << gpc;
+                    unit_detail |= !out.gpc_detail_fatal;
                     merge_gpc_detail_fields(
                         &mut out.gpc_detail,
                         &mut out.gpc_detail_valid,
@@ -537,8 +542,8 @@ fn clear_pgraph_exceptions_impl(
                 for tpc in (0..7u32).filter(|tpc| (tpcs >> tpc) & 1 != 0) {
                     let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
                     let word = required(io, base + 0x508);
-                    let tpc_unread = is_pri_fault_word(word);
-                    let tpc_ex = no_fault_word(word);
+                    let tpc_unread = word.is_none();
+                    let tpc_ex = word.unwrap_or(0);
                     let unit = (tpc_ex & TPC_EX_UNITS) != 0;
                     // The SM registers count only if the TPC names its SM. Maxwell and GP100 have
                     // other SM registers at Volta's ECC offsets (`+0x64c`: the global ESR mask).
@@ -551,6 +556,7 @@ fn clear_pgraph_exceptions_impl(
                     }
                     if unit || (tpc_ex != 0 && !sm) {
                         out.unit_error |= unit;
+                        unit_detail |= unit && !out.gpc_detail_fatal;
                         if (tpc_ex & TPC_EX_PE) != 0
                             && let Some(tpcs) = pe.get_mut(gpc as usize)
                         {
@@ -565,7 +571,7 @@ fn clear_pgraph_exceptions_impl(
                         );
                     }
                     if sm && gp10x {
-                        let warp = no_fault_word(required(io, base + GP10X_SM_HWW_WARP_ESR));
+                        let warp = required(io, base + GP10X_SM_HWW_WARP_ESR).unwrap_or(0);
                         let global = read_optional_snapshot_reg(io, base + GP10X_SM_HWW_GLOBAL_ESR);
                         let detail = ((gpc & 0xf) << 28) | ((tpc & 0xf) << 24);
                         let fatal_here = (warp & 0xffff) != 0
@@ -629,6 +635,9 @@ fn clear_pgraph_exceptions_impl(
                             uncorr |= SM_ECC_UNIT_TPC_SUMMARY;
                         }
                         if uncorr != 0 {
+                            if core::mem::take(&mut unit_detail) {
+                                out.gpc_detail_fatal = false;
+                            }
                             merge_gpc_detail_fields(
                                 &mut out.gpc_detail,
                                 &mut out.gpc_detail_valid,
@@ -638,8 +647,8 @@ fn clear_pgraph_exceptions_impl(
                             );
                             out.sm_ecc_uncorrected |= uncorr;
                         }
-                        let sm0_warp = no_fault_word(required(io, base + 0x730));
-                        let sm1_warp = no_fault_word(required(io, base + 0x7b0));
+                        let sm0_warp = required(io, base + 0x730).unwrap_or(0);
+                        let sm1_warp = required(io, base + 0x7b0).unwrap_or(0);
                         let w0 = sm0_warp & 0x0000_ffff;
                         let w1 = sm1_warp & 0x0000_ffff;
                         let w = if w0 != 0 { w0 } else { w1 };
@@ -2248,11 +2257,39 @@ mod tests {
                 }
             }
             // The mask of the GPCs can be the lost one, next to an error of the front end.
-            let regs = [
-                (PGRAPH_EXCEPTION, PGRAPH_EX_GPC | PGRAPH_EX_FE),
-                (PGRAPH_EXCEPTION1, u32::MAX),
-            ];
-            assert_eq!(xid(&regs).0, Some(GR_EXCEPTION));
+            let front_end = (PGRAPH_EXCEPTION, PGRAPH_EX_GPC | PGRAPH_EX_FE);
+            let no_mask = (PGRAPH_EXCEPTION1, u32::MAX);
+            assert_eq!(xid(&[front_end, no_mask]).0, Some(GR_EXCEPTION));
+            // An SM error is found all the same, also with the word of its TPC lost, and before the
+            // registers are cleared.
+            assert_eq!(
+                sweep(&[front_end, no_mask, (TPC3 + 0x508, 2), sm_error], false)
+                    .1
+                    .warp_esr,
+                0xe
+            );
+            let no_word = (TPC3 + 0x508, u32::MAX);
+            let warp = if found.is_some() { 0xe } else { 0 };
+            for force_all in [false, true] {
+                for mask in [no_mask, (PGRAPH_EXCEPTION1, 1 << 2)] {
+                    let (result, summary, _) =
+                        sweep(&[front_end, mask, no_word, sm_error], force_all);
+                    assert_eq!((result, summary.warp_esr), (Ok(()), warp), "{mask:x?}");
+                }
+            }
+            if boot0 == 0x1400_00a1 {
+                // The ECC error decides the Xid, so the detail names its TPC and not the unit.
+                let ecc = (TPC3 + 0x358, SM_LRF_ECC_UNCORRECTED_MASK);
+                let place = 0x2300_0000 | (ecc.1 & 0xffff);
+                assert_eq!(
+                    xid(&[front_end, no_mask, no_word, ecc]).0,
+                    Some(DOUBLE_BIT_ECC)
+                );
+                for unit in [(GPC2 + 0x2c90, 1 << 19 | 1), (TPC3 + 0x508, 6)] {
+                    let regs = [(TPC3 + 0x508, 2), ecc, unit];
+                    assert_eq!(xid(&regs), (Some(DOUBLE_BIT_ECC), place), "{unit:x?}");
+                }
+            }
 
             // A fault word in place of the context names no channel.
             let regs = [(GPC2 + 0x2c90, 1), (FECS_CURRENT_CTX, 0xbadf_5040)];

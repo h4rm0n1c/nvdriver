@@ -15154,9 +15154,18 @@ static inline bool nv_rs_pgraph_rc_inflight_is_stale(void)
 /* For a fault that was queued and whose channel, or start of the GPU, went before the recovery. */
 static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 fault_info, u32 warp_esr)
 {
-    pr_err_ratelimited("NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, the channel was gone before its recovery, ExDetail 0x%llx warp_esr=0x%x\n",
-                       (gpu_id >> 16) & 0xffffu, (gpu_id >> 8) & 0xffu, gpu_id & 0xffu, xid_code,
-                       (unsigned long long)fault_info, warp_esr);
+    char fault[64];
+
+    /* What the request holds for each Xid: see nv_rs_pgraph_rc_merge_slot. */
+    if (xid_code == 32u)
+        snprintf(fault, sizeof(fault), "pbdma_mask=0x%x intr0=0x%x intr1=0x%x", warp_esr,
+                 (u32)(fault_info >> 32), (u32)fault_info);
+    else
+        snprintf(fault, sizeof(fault), xid_code == 31u ? "VA 0x%llx INFO 0x%x"
+                                                       : "ExDetail 0x%llx warp_esr=0x%x",
+                 (unsigned long long)fault_info, warp_esr);
+    pr_err_ratelimited("NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, the channel was gone before its recovery, %s\n",
+                       (gpu_id >> 16) & 0xffffu, (gpu_id >> 8) & 0xffu, gpu_id & 0xffu, xid_code, fault);
 }
 
 static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime_gen, u64 inst_ptr,
