@@ -2150,15 +2150,16 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
         ctrl(&mut node, CMD_BUS_SET_KBIF_PCIE_GEN, &mut b1),
         status::NOT_SUPPORTED.0
     );
+    // An empty list on GV100: the handler's own refusal (`powergating_parameter_list_matches_stock` has the rest).
     let mut pg_q = std::vec![0u8; 16];
     assert_eq!(
         ctrl(&mut node, CMD_MC_QUERY_POWERGATING_PARAMETER, &mut pg_q),
-        status::NOT_SUPPORTED.0
+        status::INVALID_ARGUMENT.0
     );
     let mut pg_s = std::vec![0u8; 24];
     assert_eq!(
         ctrl(&mut node, CMD_MC_SET_POWERGATING_PARAMETER, &mut pg_s),
-        status::NOT_SUPPORTED.0
+        status::INVALID_ARGUMENT.0
     );
 
     // 16. Controls 0x20800189, 0x20800183, 0x20800190, 0x20800192, 0x2080206e,
@@ -17102,6 +17103,38 @@ fn no_repair_is_pending_on_maxwell_pascal_and_volta() {
     assert_eq!(ask(&mut gsp, 2), refused);
 }
 
+/// `0x2080880a` (`_nv057392rm`) copies the 624-byte VBIOS load record the GPU keeps; without one the
+/// zero reply stays (stock divergence SD-167).
+#[test]
+fn vbios_load_record_is_the_block_the_gpu_keeps() {
+    use crate::gpu::rom_acquire::{LoadRecord, State, LOAD_RECORD_BYTES};
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut params = std::vec![0xa5u8; LOAD_RECORD_BYTES];
+    assert_eq!(
+        sub.control(super::ctrl_ext::CMD_BIOS_GET_TABLE_880A, &mut params),
+        0
+    );
+    assert_eq!(params, std::vec![0u8; LOAD_RECORD_BYTES]);
+    let mut state = State::<4>::default();
+    state.diagnostics[0] = 7;
+    state.diagnostics[0x10c + 1] = 1;
+    state.diagnostics[0x26c] = 0x34;
+    state.tail.descriptor_diagnostic_1248 = 0x24;
+    let mut record = LoadRecord::EMPTY;
+    record.capture(&state);
+    sub.facts().vbios_load_record = Some(record);
+    let mut params = std::vec![0xa5u8; LOAD_RECORD_BYTES];
+    assert_eq!(
+        sub.control(super::ctrl_ext::CMD_BIOS_GET_TABLE_880A, &mut params),
+        0
+    );
+    let mut expected = std::vec![0u8; LOAD_RECORD_BYTES];
+    expected[0] = 7;
+    expected[0x10c + 1] = 1;
+    expected[0x26c] = 0x24;
+    assert_eq!(params, expected);
+}
+
 /// Expected replies: stock 580.178.04 executed offline after its start of a GM107, a GP102 and a GV100.
 /// It answers AC (0), then what `0x2080205b` set; it refuses 2 with 0x1f and keeps the state.
 #[test]
@@ -18177,6 +18210,75 @@ fn p106_090_thermal_thresholds_match_stock_and_gv100_is_unchanged() {
 /// Expected replies: stock 580.178.04 (`_nv016237rm`) executed offline for GM107 with the register
 /// words of a stock trace of a GTX 750 Ti. Its `nvidia-smi` shows 101 C (shutdown, event 3) and
 /// 96 C (slowdown, the lowest of events 5 and 6).
+/// `0x20801706` / `0x20801707` (`_nv058223rm` / `_nv058225rm`): stock refuses a list its copy refuses and an empty one
+/// with INVALID_ARGUMENT on Maxwell, Pascal and GV100; a list that passes would be answered from the power-gating
+/// controller, NOT_SUPPORTED here (SD-166). Turing and later answer NOT_SUPPORTED to everything (GSP-RM and the
+/// kernel-open RM have no such control). No reply writes a byte of the parameters.
+#[test]
+fn powergating_parameter_list_matches_stock() {
+    use crate::rmapi::gpu::{CMD_MC_QUERY_POWERGATING_PARAMETER, CMD_MC_SET_POWERGATING_PARAMETER};
+    const LIST: u64 = 0x7f00_1234_5000;
+    const INV: u32 = status::INVALID_ARGUMENT.0;
+    const NS: u32 = status::NOT_SUPPORTED.0;
+    // (listSize, parameterList, pre-GSP status)
+    let cases: [(u32, u64, u32); 10] = [
+        (0, 0, INV),              // the handler: NULL list
+        (1, 0, INV),              // the copy: a size without a pointer
+        (0, LIST, INV),           // the copy: a pointer without a size
+        (1, LIST, NS),            // reaches the controller (SD-166)
+        (87_381, LIST, NS),       // 0xffffc bytes, the longest list the copy takes
+        (87_382, LIST, INV),      // 0x100008 bytes, above 1 MiB
+        (0x1555_5555, LIST, INV), // 0xfffffffc bytes
+        (0x1555_5556, LIST, INV), // wraps to 8 bytes: not 12 per entry
+        (0x4000_0000, LIST, INV), // wraps to 0 bytes
+        (u32::MAX, LIST, INV),
+    ];
+    let ask = |sub: &mut Gp100Subdevice, cmd: u32, count: u32, list: u64| {
+        let mut params =
+            std::vec![0xa5u8; if cmd == CMD_MC_SET_POWERGATING_PARAMETER { 24 } else { 16 }];
+        params[0..4].copy_from_slice(&count.to_le_bytes());
+        params[4..8].copy_from_slice(&[0; 4]);
+        params[8..16].copy_from_slice(&list.to_le_bytes());
+        let sent = params.clone();
+        let rc = sub.control(cmd, &mut params);
+        assert_eq!(
+            params, sent,
+            "{cmd:#x} {count:#x} {list:#x}: parameters written"
+        );
+        rc
+    };
+    let pre_gsp = [
+        (0x1170_00a2, 0x1380_10de), // GM107
+        (0x1240_00a1, 0x13f2_10de), // GM204
+        (0x1300_00a1, 0x15f8_10de), // GP100
+        (0x1340_00a1, 0x1bb3_10de), // GP104
+        (0x1400_00a1, 0x1db5_10de), // GV100
+    ];
+    let gsp = [
+        (0x1620_00a1, 0x1e07_10de), // TU102
+        (0x1720_00a1, 0x2204_10de), // GA102
+        (0x1920_00a1, 0x2684_10de), // AD102
+        (0x1b20_00a1, 0x2b85_10de), // GB202
+    ];
+    for (boot0, pci) in pre_gsp.into_iter().chain(gsp) {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let native = (boot0 >> 20) < 0x160;
+        for cmd in [
+            CMD_MC_QUERY_POWERGATING_PARAMETER,
+            CMD_MC_SET_POWERGATING_PARAMETER,
+        ] {
+            for (count, list, want) in cases {
+                let want = if native { want } else { NS };
+                assert_eq!(
+                    ask(&mut sub, cmd, count, list),
+                    want,
+                    "{boot0:#x} {cmd:#x} {count:#x} {list:#x}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn maxwell_thermal_limits_match_stock() {
     use crate::rmapi::{gpu::CMD_THERMAL_EVENT_TEMP, maxwell_therm::MaxwellThermalLimits};
@@ -18530,6 +18632,57 @@ fn boost_caps_come_from_the_vbios() {
         assert_eq!(gtx.control(CMD_PERF_GET_CAPS, &mut params), status::OK.0);
         assert_eq!(word(&params, 0), expected);
     }
+}
+
+/// The maximum clocks of a GTX 750 Ti, half of stock's 2587000 and 2328300 kHz, reach both P-state
+/// replies at the graphics and the video maximum and nothing else.
+#[test]
+fn gm107_max_clocks_reach_the_nvml_replies() {
+    use crate::rmapi::nvml_ctrl::MaxClocks;
+    let mut gpu = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    let (gpc_khz, video_khz) = (1_293_500, 1_164_150);
+    for (cmd, size, gpc, video) in [
+        (CMD_PERF_PSTATES_GET_INFO, 14988, 0x5a8, 0x634),
+        (CMD_PERF_PSTATES_GET_STATUS, 19724, 0x758, 0x7e4),
+    ] {
+        let mut read = |clocks| {
+            gpu.facts().vbios_max_clocks = clocks;
+            let mut params = std::vec![0u8; size];
+            assert_eq!(gpu.control(cmd, &mut params), status::OK.0);
+            params
+        };
+        let mut want = read(None);
+        assert_eq!(word(&want, video), 1_372_000);
+        for (at, khz) in [
+            (gpc, gpc_khz),
+            (gpc + 4, gpc_khz),
+            (video, video_khz),
+            (video + 4, video_khz),
+        ] {
+            want[at..at + 4].copy_from_slice(&u32::to_le_bytes(khz));
+        }
+        assert!(read(Some(MaxClocks { gpc_khz, video_khz })) == want);
+    }
+}
+
+/// `0x2080a0a4` names no virtual P-state for "Max Customer Boost" (byte 0x3f) when the VBIOS has
+/// none, as stock on a Tesla M10 and a Quadro K1200 [O]. The rest of the reply is as before.
+#[test]
+fn no_customer_boost_changes_one_byte() {
+    let mut gpu = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    let mut read = |none| {
+        gpu.facts().vbios_no_customer_boost = none;
+        let mut params = std::vec![0u8; 67396];
+        assert_eq!(
+            gpu.control(CMD_PERF_VPSTATES_GET_INFO, &mut params),
+            status::OK.0
+        );
+        params
+    };
+    let mut want = read(false);
+    assert_eq!(want[0x3f], 1);
+    want[0x3f] = 0xff;
+    assert!(read(true) == want);
 }
 
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
@@ -31092,6 +31245,63 @@ fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
         (0x1320_00a1, 0x1b38, 0x11d9, fused_off),
     ] {
         assert_eq!(ask(boot0, id, subsystem, fuse), refused, "{id:#x}");
+    }
+}
+
+/// Stock's PreInit deletes class 0xa083 unless the board has virtual heads. The GTX 750 Ti and Tesla P40 (greg-a-atkinson,
+/// #2573) rows are from recordings of stock 580.178.04 on the cards, the V100 and TITAN V rows from stock run offline.
+#[test]
+fn class_a083_is_listed_only_for_a_board_with_virtual_heads() {
+    const ABSENT: DisplayFuse = DisplayFuse { jtag: 0, fuse: 1 };
+    const PRESENT: DisplayFuse = DisplayFuse { jtag: 0, fuse: 0 };
+    for (boot0, id, subsystem, fuse, listed) in [
+        (0x1170_00a2, 0x1380, 0, PRESENT, false),     // GTX 750 Ti
+        (0x1320_00a1, 0x1b38, 0x11d9, ABSENT, false), // Tesla P40
+        (0x1400_00a1, 0x1db5, 0x1249, ABSENT, true),  // Tesla V100
+        (0x1400_00a1, 0x1d81, 0, PRESENT, false),     // TITAN V
+        (0x1170_00a2, 0x13bd, 0x1160, PRESENT, true), // Tesla M10: not settled, unchanged
+        (0x1660_00a1, 0x2182, 0, PRESENT, true),      // GTX 1660 Ti: GSP-RM, unchanged
+    ] {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot0, id << 16 | 0x10de);
+        let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
+        facts.pci_subsystem_id = subsystem << 16 | 0x10de;
+        facts.swept = true;
+        facts.display_fuse = Some(fuse);
+        let (arch, stage) = (facts.arch(), facts.class_stage().unwrap());
+        let mut table = [0; 800];
+        let count = class_db::class_list_for_arch(arch, stage, 200, &mut table).unwrap();
+        let words = |bytes: &[u8], count: u32| -> Vec<u32> {
+            let words = bytes.as_chunks().0.iter().take(count as usize);
+            words.map(|&word| u32::from_le_bytes(word)).collect()
+        };
+        let u32 = |bytes: &[u8]| words(bytes, 1)[0];
+        let mut expected = words(&table, count);
+        assert!(expected.contains(&0xa083));
+        expected.retain(|&class| listed || class != 0xa083);
+
+        let mut ask = |cmd, params: &mut [u8], nested: &mut [u8]| {
+            let engine = &mut super::channel::NoEngine;
+            capability_control(
+                &mut node,
+                engine,
+                &call,
+                [owner, device],
+                cmd,
+                params,
+                nested,
+            )
+        };
+        let mut v2 = [0; 804];
+        assert_eq!(ask(0x80_0292, &mut v2, &mut []), 0);
+        assert_eq!(words(&v2[4..], u32(&v2)), expected, "{id:#x}");
+        // the older control: first the count without a list, then the list
+        let mut v1 = [0; 16];
+        assert_eq!(ask(0x80_0201, &mut v1, &mut []), 0);
+        assert_eq!(u32(&v1) as usize, expected.len(), "{id:#x}");
+        v1[8] = 1;
+        let mut list = [0; 800];
+        assert_eq!(ask(0x80_0201, &mut v1, &mut list), 0);
+        assert_eq!(words(&list, u32(&v1)), expected, "{id:#x}");
     }
 }
 

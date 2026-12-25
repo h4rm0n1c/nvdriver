@@ -2784,6 +2784,10 @@ pub struct GpuFacts {
     /// The VBIOS PERF TEST SPEC record (`nvml_ctrl::read_prom_perf_test_spec`) that
     /// `0x2080a034` returns; `None` keeps the zero fields.
     pub perf_test_spec: Option<crate::rmapi::nvml_ctrl::PerfTestSpec>,
+    /// The final VBIOS load record (OBJVBIOS+0xfdc..+0x124c) that `0x2080880a` returns, kept when
+    /// this GPU's acquisition ran stock's source sequence (`rom_acquire`). `None`: no such
+    /// acquisition ran, and the control keeps its zero reply (stock divergence SD-167).
+    pub vbios_load_record: Option<crate::gpu::rom_acquire::LoadRecord>,
     /// The VBIOS ECC gate (OBJVBIOS+0x2c2 / +0x53c bit 0 in 580.178.04): `Some(bit)` from
     /// PROM BIT `'i'` v2 data byte `0x43` (`nvml_ctrl::read_prom_vbios_ecc_capable`), `None`
     /// where stock leaves the gate unset or it was not read. `Some(false)` makes
@@ -2807,6 +2811,12 @@ pub struct GpuFacts {
     /// Maxwell to GV100: the answer of `0x2080a084` (`nvml_ctrl::read_prom_boost_caps`). `None`
     /// elsewhere or when not read (stock divergence SD-137).
     pub vbios_boost_caps: Option<u32>,
+    /// GM107: the maximum clocks (`nvml_ctrl::read_prom_max_clocks`), for the replies only. `None`
+    /// elsewhere or when not read: the replies then keep the boost clock and a constant.
+    pub vbios_max_clocks: Option<crate::rmapi::nvml_ctrl::MaxClocks>,
+    /// GM107: the VBIOS names no virtual P-state for NVML's "Max Customer Boost"
+    /// (`nvml_ctrl::read_prom_no_customer_boost`). `false` elsewhere or when not read.
+    pub vbios_no_customer_boost: bool,
     /// Live clock frequencies (kHz), GPU utilization (%), and board power (mW) refreshed at 1 Hz.
     pub live_gpc_khz: u32,
     pub live_xbar_khz: u32,
@@ -3184,12 +3194,15 @@ impl GpuFacts {
             thermal_event_regs: None,
             maxwell_thermal_limits: None,
             perf_test_spec: None,
+            vbios_load_record: None,
             vbios_ecc_capable: None,
             vbios_thermal_device: None,
             vbios_thermal_policy: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             vbios_boost_caps: None,
+            vbios_max_clocks: None,
+            vbios_no_customer_boost: false,
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
             live_sys_khz: if Self::video_clock_is_sys(boot0, device_id) {
@@ -3760,6 +3773,27 @@ impl GpuFacts {
             && (matches!(device, 0x1db1 | 0x1db3..=0x1db6)
                 || (device, subsystem) == (0x1df6, 0x13d6))
     }
+    /// Whether the class list has `NVA083_GRID_DISPLAYLESS`. Stock's PreInit deletes the class unless the board has
+    /// virtual heads (`_nv030928rm`). Not settled, so still listed: the Tesla M10 (`10de:13bd`, subsystem `1160`), which is on
+    /// stock's board list but may have a display engine, and the chips that this rule was not read for.
+    fn lists_displayless_class(&self) -> bool {
+        !self.swept
+            || !matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140)
+            || self.has_virtual_heads()
+            || (self.pci_device_id >> 16, self.pci_subsystem_id >> 16) == (0x13bd, 0x1160)
+    }
+    /// `gpuGetClassList` of this board: [`class_db::write_class_list`] without the classes that stock deletes for it.
+    fn write_classes(
+        &self,
+        stage: Stage,
+        capacity: u32,
+        list: Option<&mut [u8]>,
+    ) -> Result<u32, NvStatus> {
+        let displayless = self.lists_displayless_class();
+        let records = class_db::records_for_arch(self.arch(), stage)
+            .filter(|&(class, _)| displayless || class != CLASS_GRID_DISPLAYLESS);
+        class_db::write_class_list(records, capacity, list)
+    }
     /// Architecture `DisplayProfile` for this GPU, when `boot0` resolves to a known family.
     pub fn display_profile(&self) -> Option<crate::gpu::display::DisplayProfile> {
         let [architecture, implementation, _] = self.arch();
@@ -3923,6 +3957,39 @@ fn fb_get_offlined_pages(
     }
     put(params, 0x800, count as u32);
     status::OK
+}
+/// Bytes of one `parameterList` entry of `0x20801706` / `0x20801707` (`parameter`, `parameterExtended`,
+/// `parameterValue`): the size stock's list copy multiplies `listSize` by (`_nv026822rm`).
+const POWERGATING_PARAMETER_BYTES: u32 = 12;
+
+/// `NV2080_CTRL_CMD_MC_QUERY_POWERGATING_PARAMETER` (`0x20801706`, `_nv058223rm`, 16 bytes) and
+/// `..._SET_POWERGATING_PARAMETER` (`0x20801707`, `_nv058225rm`, 24 bytes): `listSize` at +0, the `parameterList`
+/// pointer at +8, SET's flags at +0x10. Both are `ROUTE_TO_PHYSICAL` (flags `0x48`) [A].
+///
+/// - Turing and later: GSP-RM has no such method (`gsp_tu10x.bin`, `gsp_ga10x.bin` of 580.178.04 and 620.85.02), and
+///   neither has the kernel-open RM, so stock answers NOT_SUPPORTED; GSP-RM's own NOT_SUPPORTED falls back to here.
+/// - Maxwell, Pascal and GV100 (580.178.04 only; 620 has no ChipHal before Turing): the user list is copied first
+///   (`_nv026822rm` -> `rmapiParamsAcquire`, [`abi::embedded_entries_refused`], skipped for a kernel or serialized
+///   caller), then the handler needs the Lpwr object (`GPU+0x22c8`, present on all of them) with byte `+0x275` set.
+///   The Lpwr property initializer `_nv005803rm` sets it on every one of these ChipHals (GM107 0x18 .. GV100 0x23,
+///   `0xf1f0ffef` at `0xc71b78` for GP106..GV100, an unconditional 1 at `0xc71cd7` for the others) [A, E].
+///   A NULL list or a zero count is then INVALID_ARGUMENT (`0x1f`).
+/// - A list that passes reaches `_nv043115rm` / `_nv043147rm` (Lpwr slots `+0x1b8` / `+0x1c0`, monolithic RM only),
+///   which answer from the power-gating controller at `Lpwr+0x11c0`: stock divergence SD-166.
+fn powergating_parameter_list(architecture: u32, params: &[u8]) -> NvStatus {
+    if !matches!(architecture, 0x110 | 0x120 | 0x130 | 0x140) {
+        return status::NOT_SUPPORTED;
+    }
+    let count = get(params, 0);
+    let list = quad(params, 8);
+    // The copy refuses a count without a list and the reverse; the handler then refuses the empty list.
+    if crate::rmapi::abi::embedded_entries_refused(count, list, POWERGATING_PARAMETER_BYTES)
+        || count == 0
+    {
+        return status::INVALID_ARGUMENT;
+    }
+    // stock divergence SD-166: the power-gating controller's state is not modelled.
+    status::NOT_SUPPORTED
 }
 fn get(params: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap())
@@ -6290,14 +6357,10 @@ pub fn release_reservation(gpu: &mut GpuProps, client: u32) -> NvStatus {
 /// 0x800292 `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (804 bytes): the handler stores the
 /// capacity 200 in the count word, then `gpuGetClassList` writes the classes and the count.
 /// With more classes than the capacity the status is 0x3a and the count word keeps 200.
-pub fn class_list(stage: Stage, params: &mut [u8]) -> NvStatus {
-    class_list_for_arch([0x140, 0, 0], stage, params)
-}
-
-pub fn class_list_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvStatus {
+pub fn class_list(gpu: &GpuFacts, stage: Stage, params: &mut [u8]) -> NvStatus {
     put(params, 0, class_db::CLASS_LIST_CAPACITY);
     let (head, list) = params.split_at_mut(4);
-    match class_db::class_list_for_arch(arch, stage, class_db::CLASS_LIST_CAPACITY, list) {
+    match gpu.write_classes(stage, class_db::CLASS_LIST_CAPACITY, Some(list)) {
         Ok(count) => {
             head.copy_from_slice(&count.to_le_bytes());
             status::OK
@@ -14417,6 +14480,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::perf_pstates_status_gp100(params)
             }
+            CMD_PERF_VPSTATES_GET_INFO if gpu.vbios_no_customer_boost => {
+                use crate::rmapi::nvml_ctrl as nvml;
+                nvml::perf_vpstates_info_no_customer_boost(gpu.vbios_clocks, params)
+            }
             CMD_PERF_VPSTATES_GET_INFO => {
                 crate::rmapi::nvml_ctrl::perf_vpstates_info_with_clocks(gpu.vbios_clocks, params)
             }
@@ -14424,10 +14491,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::perf_vpstates_control_with_clocks(gpu.vbios_clocks, params)
             }
             CMD_PERF_PSTATES_GET_INFO => {
-                crate::rmapi::nvml_ctrl::perf_pstates_info_with_clocks(gpu.vbios_clocks, params)
+                use crate::rmapi::nvml_ctrl as nvml;
+                let st = nvml::perf_pstates_info_with_clocks(gpu.vbios_clocks, params);
+                nvml::with_max_clocks(st, gpu.vbios_max_clocks, 0x5a0, params)
             }
             CMD_PERF_PSTATES_GET_STATUS => {
-                crate::rmapi::nvml_ctrl::perf_pstates_status_with_clocks(gpu.vbios_clocks, params)
+                use crate::rmapi::nvml_ctrl as nvml;
+                let st = nvml::perf_pstates_status_with_clocks(gpu.vbios_clocks, params);
+                nvml::with_max_clocks(st, gpu.vbios_max_clocks, 0x750, params)
             }
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
@@ -15373,9 +15444,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // 0x20801341 `_nv057683rm` [A]: sets MemorySystem+0x8c49 byte and returns NV_OK.
             CMD_FB_SET_MEMSYS_8C49 => status::OK,
-            // 0x20801706 `_nv058223rm` & 0x20801707 `_nv058225rm` [A]: Lpwr+0x275 == 0 on GV100 -> NOT_SUPPORTED.
             CMD_MC_QUERY_POWERGATING_PARAMETER | CMD_MC_SET_POWERGATING_PARAMETER => {
-                status::NOT_SUPPORTED
+                powergating_parameter_list(gpu.arch()[0], params)
             }
             // 0x2080170c `_nv058217rm` [A]: calls OBJGMMU+0x200 and returns NV_OK.
             CMD_MC_SET_GMMU_200 => status::OK,
@@ -15469,34 +15539,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_CLASS_LIST => match gpu.class_stage() {
-                Some(stage) => class_list_for_arch(gpu.arch(), stage, params),
+                Some(stage) => class_list(gpu, stage, params),
                 // The sweep ran but the display fuse was never read from the GPU.
                 None => status::NOT_SUPPORTED,
             },
             0x80_0201 => match gpu.class_stage() {
                 Some(stage) => {
-                    let arch = gpu.arch();
-                    let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
-                    if list_ptr == 0 {
-                        let mut count = 0u32;
-                        let mut prev = 0u32;
-                        for (cls, _) in class_db::records_for_arch(arch, stage) {
-                            if cls != prev {
-                                count += 1;
-                                prev = cls;
-                            }
+                    // Without a list the reply is only the count.
+                    let list = (quad(params, 8) != 0).then_some(&mut *self.nested);
+                    match gpu.write_classes(stage, get(params, 0), list) {
+                        Ok(count) => {
+                            put(params, 0, count);
+                            status::OK
                         }
-                        put(params, 0, count);
-                        status::OK
-                    } else {
-                        let cap = get(params, 0);
-                        match class_db::class_list_for_arch(arch, stage, cap, self.nested) {
-                            Ok(count) => {
-                                put(params, 0, count);
-                                status::OK
-                            }
-                            Err(st) => st,
-                        }
+                        Err(st) => st,
                     }
                 }
                 None => status::NOT_SUPPORTED,
@@ -16059,6 +16115,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
                 ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())
             }
+            // `_nv057392rm` (`0x2080880a`, 624 bytes): the VBIOS load record this GPU keeps.
+            ctrl_ext::CMD_BIOS_GET_TABLE_880A => match gpu.vbios_load_record.as_ref() {
+                Some(record) => record.reply(params),
+                None => {
+                    super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED)
+                }
+            },
             // `_nv057886rm` (`0x20808163`, 4 bytes) / `_nv057887rm` (`0x20808164`, 4 bytes):
             // resource lock acquire/release (`kind <= 2`, else 0x1f).
             CMD_GPU_ACQUIRE_RESOURCE_LOCK => resource_lock_control(
