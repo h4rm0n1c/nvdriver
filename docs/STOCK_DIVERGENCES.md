@@ -2200,11 +2200,12 @@ a new entry starts at SD-26.
   merges by the time of the captures, so the first warp error and the last report masks are the same as in stock's
   record. These errors are not kept:
   - an SM without a fatal error;
-  - an error that finds the table full, or a recovery without memory (log line `bringup note 49520005`);
-  - an error that comes after the recovery;
+  - the oldest error of a full table, or an error of a recovery without memory (log line `bringup note 49520005`);
+  - an error that comes after the recovery, or that the interrupt writes at the moment when the recovery collects it;
   - an error of a new channel between the stamp of the interrupt and its read of the context.
 - **A late entry** of a channel that is free already keeps its place until a channel starts on the same instance block,
-  or until the engine starts again. The block that was freed last is used first. No later channel gets the error.
+  until the engine starts again, or until a full table needs the place. The block that was freed last is used first.
+  No later channel gets the error.
 - **Why:** the interrupt holds no lock and cannot reach the groups of the RM API.
 - **Stock's likely reason:** guess: its interrupt service holds the lock of the GPU, so the group is there.
 - **Suspect it when:** a debugger shows no error, or fewer SMs than on stock, after an exception.

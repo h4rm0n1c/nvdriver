@@ -133,7 +133,7 @@ impl Slot {
 }
 
 /// The SM errors of one GPU whose context is not stopped yet. The interrupt thread adds, the
-/// recovery takes. Neither side waits: an error that finds no free slot is dropped.
+/// recovery takes. Neither side waits: without a free slot the oldest error is dropped.
 pub struct SmErrors {
     slots: [Slot; SLOTS],
     /// Goes up with each capture and each start of a channel, and never back.
@@ -186,7 +186,7 @@ impl SmErrors {
         !self.dropped.swap(true, Ordering::Relaxed)
     }
 
-    /// True when this error is the first since `clear` that is dropped, for want of a free slot.
+    /// True when an error, the first since `clear`, is dropped for want of a free slot.
     #[must_use]
     pub fn add(&self, instance: u64, error: &SmError) -> bool {
         let owner = (instance >> 12) as u32;
@@ -204,6 +204,7 @@ impl SmErrors {
         };
         let slots = || self.slots.iter();
         let mut kept = *error;
+        let mut lost = false;
         let slot = if let Some(slot) = slots().find(|slot| same(slot) && claim(slot, owner)) {
             kept = slot.error();
             merge(&mut kept, error);
@@ -211,7 +212,17 @@ impl SmErrors {
         } else if let Some(slot) = slots().find(|slot| claim(slot, 0)) {
             slot
         } else {
-            return self.first_drop();
+            // The table is full, so the oldest error makes room: a channel that is gone can leave one.
+            lost = self.first_drop();
+            let owned =
+                |slot: &Slot| Some(slot.owner.load(Ordering::Relaxed)).filter(|&at| at != BUSY);
+            let oldest = slots()
+                .filter(|slot| owned(slot).is_some())
+                .min_by_key(|slot| slot.stamp.load(Ordering::Relaxed));
+            match oldest.filter(|slot| owned(slot).is_some_and(|at| claim(slot, at))) {
+                Some(slot) => slot,
+                None => return lost,
+            }
         };
         slot.stamp.store(kept.stamp, Ordering::Relaxed);
         slot.masks.store(kept.masks, Ordering::Relaxed);
@@ -220,7 +231,7 @@ impl SmErrors {
             to.store(word, Ordering::Relaxed);
         }
         slot.owner.store(owner, Ordering::Release);
-        false
+        lost
     }
 
     /// Hands out the errors of the channel that has this instance block since `start` returned
@@ -279,7 +290,10 @@ mod tests {
     use super::*;
     use crate::gpu::gv100_irq_service::clear_pgraph_exceptions;
     use nv_rs_abi::NvStatus;
-    use std::{collections::BTreeMap, vec::Vec};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        vec::Vec,
+    };
 
     /// A broadcast write clears the SM registers of all TPCs.
     struct Gpu(BTreeMap<u32, u32>, SmErrors);
@@ -438,7 +452,7 @@ mod tests {
             gpu.fault(boot, A, 2, regs);
             assert_eq!(gpu.errors(A), [], "{boot:#x} {regs}");
         }
-        // More errors than slots: the first ones stay, and only the first loss is told. `clear`
+        // More errors than slots: the last ones stay, and only the first loss is told. `clear`
         // forgets the errors and tells the next loss again.
         let overflow = |gpu: &Gpu| -> Vec<u32> {
             let all = 0..SLOTS as u32 + 4;
@@ -446,8 +460,15 @@ mod tests {
                 .collect()
         };
         assert_eq!(overflow(&gpu), [SLOTS as u32]);
-        assert_eq!(gpu.errors(A).len(), SLOTS);
+        let kept: BTreeSet<_> = gpu.errors(A).iter().map(|error| error.0).collect();
+        assert_eq!(kept, (4..SLOTS as u32 + 4).collect());
         assert_eq!(overflow(&gpu), []);
+        // They are of a channel that is gone. The slot that the recovery works on is not touched.
+        gpu.1.slots[4].stamp.store(0, Ordering::Relaxed);
+        gpu.1.slots[4].owner.store(BUSY, Ordering::Relaxed);
+        assert!(!gpu.1.add(B, &error(gpu.1.stamp(), 7, 1)));
+        assert_eq!(gpu.1.slots[4].owner.load(Ordering::Relaxed), BUSY);
+        assert_eq!(gpu.errors(B).len(), 1);
         gpu.1.clear();
         assert_eq!(gpu.errors(A), []);
         assert_eq!(overflow(&gpu), [SLOTS as u32]);
