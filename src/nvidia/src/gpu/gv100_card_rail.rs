@@ -17,8 +17,8 @@ use crate::gpu::gv100_p0_boost::{
 };
 use crate::gpu::pmu_clk_groups::ClkTables;
 use crate::gpu::pmu_volt::{
-    rail_may_go_first, required_volt_uv_for_ndiv, target_volt_uv_for_ndiv, MAX_SAFE_VOLT_UV,
-    MIN_SAFE_VOLT_UV, VOLT_STEP_UV,
+    required_volt_uv_for_ndiv, target_volt_uv_for_ndiv, MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV,
+    VOLT_STEP_UV,
 };
 
 /// Added to the curve. Stock lowers a clock in hardware when the rail droops; a clock of this driver is fixed
@@ -284,16 +284,9 @@ impl CardRequest {
         required_volt_uv_for_ndiv(ndiv, floor, max_uv)
     }
 
-    /// Whether a retune to `ndiv` sets the rail before the clock. `applied` is the clock and the rail that are set,
-    /// `running` the clock that runs, which the thermal guard can hold lower.
-    pub fn retune_sets_rail(
-        &self,
-        ndiv: u16,
-        applied: (u16, Option<u32>),
-        running: Option<u16>,
-    ) -> bool {
-        rail_may_go_first(applied.1, ndiv, running.unwrap_or(applied.0))
-            && (ndiv > applied.0 || self.volt_uv(ndiv) > applied.1.unwrap_or(0))
+    /// Whether a retune to `ndiv` raises the rail before the clock. `applied` is the clock and the rail that are set.
+    pub fn retune_sets_rail(&self, ndiv: u16, applied: (u16, Option<u32>)) -> bool {
+        ndiv > applied.0 || self.volt_uv(ndiv) > applied.1.unwrap_or(0)
     }
 
     /// Whether the rail may go down to `drop_uv` while `ndiv` runs.

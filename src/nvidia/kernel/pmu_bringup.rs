@@ -3225,14 +3225,7 @@ fn run_runtime_engines(
                                                 tick_aux.power_cap_gov.closed_loop_cap(),
                                                 p0_state.restore.as_ref(),
                                             ));
-                                            let running = p0_state.restore.map_or(0, |st| st.cur_gpc_ndiv);
-                                            // 0 leaves the clock that runs.
-                                            let full_ndiv = if full_ndiv == 0 { running } else { full_ndiv };
-                                            if pmu_volt::rail_may_go_first(
-                                                tick_aux.live_volt_uv,
-                                                full_ndiv,
-                                                running,
-                                            ) && runtime_pmu_volt_ensure_for_ndiv(
+                                            if runtime_pmu_volt_ensure_for_ndiv(
                                                 regs,
                                                 parts_ptr,
                                                 (u64::from(vbios_vmin) << 32)
@@ -3346,7 +3339,6 @@ fn run_runtime_engines(
                                                         card.retune_sets_rail(
                                                             ndiv,
                                                             (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv),
-                                                            p0_state.restore.map(|st| st.cur_gpc_ndiv),
                                                         )
                                                     })
                                                 {
@@ -4061,11 +4053,6 @@ fn run_runtime_engines(
                                                                 #[cfg(not(nv_rs_edu_guest))]
                                                                 if tick_aux.live_volt_uv
                                                                     .is_none_or(|cur_v| p0_idle_v.max(card_uv) > cur_v)
-                                                                    && pmu_volt::rail_may_go_first(
-                                                                        tick_aux.live_volt_uv,
-                                                                        capped_ndiv,
-                                                                        idle_state_copy.map_or(0, |st| st.cur_gpc_ndiv),
-                                                                    )
                                                                 {
                                                                     idle_volt_up_ok =
                                                                         runtime_pmu_volt_ensure_for_ndiv(
@@ -4296,14 +4283,7 @@ fn run_runtime_engines(
                                                         let mut wake_unconfirmed = false;
                                                         #[cfg(not(nv_rs_edu_guest))]
                                                         {
-                                                            if volt_raised
-                                                                && p0_state.pmu_volt_loaded
-                                                                && pmu_volt::rail_may_go_first(
-                                                                    tick_aux.live_volt_uv,
-                                                                    wake_ndiv,
-                                                                    idle_state_copy.map_or(0, |st| st.cur_gpc_ndiv),
-                                                                )
-                                                            {
+                                                            if volt_raised && p0_state.pmu_volt_loaded {
                                                                 wake_volt_ok = runtime_pmu_volt_ensure_for_ndiv(
                                                                     regs,
                                                                     parts_ptr,
@@ -4530,16 +4510,16 @@ fn run_runtime_engines(
                                             } else {
                                                 eff_max
                                             };
-                                            if st.max_gpc_ndiv < eff_max {
-                                                // The power cap or the next retune raises the rail first.
-                                                p0_state.boost_dirty = true;
-                                            }
                                             let _ =
                                                 nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0(
                                                     regs,
                                                     st,
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 );
+                                            if st.max_gpc_ndiv < eff_max.min(st.tier.max_gpc_ndiv()) {
+                                                // The power cap or the next retune raises the rail first.
+                                                p0_state.boost_dirty = true;
+                                            }
                                             st.max_gpc_ndiv = saved_max;
                                         }
                                     }
@@ -4777,6 +4757,10 @@ fn run_runtime_engines(
                                                 {
                                                     tick_aux.power_cap_gov.clamp_closed_loop_cap(boost_target);
                                                 }
+                                                if !volt_up_ok && !p0_state.boost_dirty && !transport_has_failed(parts_ptr) {
+                                                    // The clock that runs stays: no write in every tick of a silent PMU.
+                                                    tick_aux.applied_gpc_ndiv = prev_gpc;
+                                                } else {
                                                 match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0_capped(
                                                     regs,
                                                     boost_target,
@@ -4869,6 +4853,7 @@ fn run_runtime_engines(
                                                             st.sync_after_failed_boost(regs);
                                                         }
                                                     }
+                                                }
                                                 }
                                             }
                                         } else if let Some(drop_v) = tick_aux.pending_volt_drop_uv {
@@ -5529,10 +5514,10 @@ fn card_rail_tick(
     let base = effective_v100_p0_gpc_ndiv(parameter, vbios_vf);
     let vmax = vbios_vf_volt_bounds(vbios_vf).1;
     let mut tick = with_card_rail(parts_ptr, |card| card.update(parameter, base, range, vmax, applied));
-    // Each try for a rail that is not known writes the clock again, so it waits for the pace of the PMU requests.
+    // Each try for the rail writes the clock again, so it waits for the pace of the PMU requests.
     // SAFETY: as in `with_card_rail`; `volt_pacing` is another field of the same live `Persist`.
     let pacing = unsafe { &(*(*parts_ptr).persist.as_ptr()).volt_pacing };
-    tick.raise &= applied.1.is_some() || pacing.due(crate::clock::LinuxClock.monotonic_ns());
+    tick.raise &= pacing.due(crate::clock::LinuxClock.monotonic_ns());
     tick
 }
 
@@ -5742,7 +5727,10 @@ fn retry_pending_idle_volt_drop(
     idle_v: u32,
     live_volt_uv: &mut Option<u32>,
 ) -> bool {
-    if !cur_gpc_ndiv.is_some_and(|ndiv| ndiv <= permitted_ndiv) {
+    // Somebody can have asked for the idle clock since the drop was planned.
+    if !cur_gpc_ndiv.is_some_and(|ndiv| {
+        ndiv <= permitted_ndiv && card_volt_uv(parts_ptr, ndiv) <= idle_v
+    }) {
         return false;
     }
     let mut pio = PmuIo {

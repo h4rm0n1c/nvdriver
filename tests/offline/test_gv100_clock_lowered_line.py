@@ -53,16 +53,13 @@ class CardRailWiring(unittest.TestCase):
             "tick, one read": "card.update(parameter, base, range, vmax, applied)",
             "same clock": "if raise && volt_raised && p0_state.pmu_volt_loaded { // The next retune raises the rail, also "
                           "for the same clock. p0_state.boost_dirty = true; }",
-            "same clock, pace of the PMU requests": "tick.raise &= applied.1.is_some() || pacing.due(",
-            "retune": "card.retune_sets_rail( ndiv, (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv), "
-                      "p0_state.restore.map(|st| st.cur_gpc_ndiv), ) }) { let ok = runtime_pmu_volt_ensure_for_ndiv(",
-            "wake that had no answer": "if pmu_volt::rail_may_go_first( tick_aux.live_volt_uv, full_ndiv, "
-                                       "running, ) && runtime_pmu_volt_ensure_for_ndiv(",
-            "idle above 555 MHz, clock first": ".is_none_or(|cur_v| p0_idle_v.max(card_uv) > cur_v) && "
-                                               "pmu_volt::rail_may_go_first( tick_aux.live_volt_uv, capped_ndiv, "
-                                               "idle_state_copy.map_or(0, |st| st.cur_gpc_ndiv), ) { idle_volt_up_ok =",
-            "wake, clock first": "&& pmu_volt::rail_may_go_first( tick_aux.live_volt_uv, wake_ndiv, "
-                                 "idle_state_copy.map_or(0, |st| st.cur_gpc_ndiv), ) { wake_volt_ok =",
+            "same clock, pace of the PMU requests": "tick.raise &= pacing.due(crate::clock::LinuxClock.monotonic_ns());",
+            "retune": "card.retune_sets_rail( ndiv, (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv), ) }) "
+                      "{ let ok = runtime_pmu_volt_ensure_for_ndiv(",
+            "idle rail drop that is tried again": "ndiv <= permitted_ndiv && card_volt_uv(parts_ptr, ndiv) <= idle_v",
+            "power limit, up without an answer": "if !volt_up_ok && !p0_state.boost_dirty && "
+                                                 "!transport_has_failed(parts_ptr) { // The clock that runs stays",
+            "thermal guard, tries again": "if st.max_gpc_ndiv < eff_max.min(st.tier.max_gpc_ndiv()) {",
             "retune, PMU that takes no voltage": "if p0_state.pmu_volt_loaded { 0 } else { card_volt_uv(parts_ptr, "
                                                  "immediate_req_gpc) },",
             "raise": "let floor = base_floor.max(card_volt_uv(parts_ptr, target_ndiv));",

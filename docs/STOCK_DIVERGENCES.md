@@ -2391,8 +2391,9 @@ a new entry starts at SD-26.
   (`v100_pmu_volt=0`, a failed load, a halt), the driver can't set this rail; clocks are then limited by the boot
   rail as before, also for a request. Only the GPC clock is looked at. XBAR, SYS and NVD can need a higher rail; the
   driver does not check that.
-- **A voltage command without an answer:** the rail is then not known. A lower clock is set first, and only then the
-  rail (`rail_may_go_first`). A clock above 1290 MHz goes down to 1290 MHz or less in one of the next 1 Hz ticks. For
+- **A voltage command without an answer:** the rail is then not known. A raise never lowers it and a drop never raises
+  it (SD-47), so it can stay higher than the clock needs until the next idle spell or step of the power limit. A
+  clock above 1290 MHz goes down to 1290 MHz or less in one of the next 1 Hz ticks. For
   a clock that somebody asked for, the driver asks the PMU again after 1, 2, 4, 8, 16 and then every 32 seconds, and
   sets the rail when it answers. Until then a clock up to 1290 MHz can run with a rail below the curve.
 - **The fuse:** a value that can't be read, a blank one or another fuse version (VFIELD 8) gives the default of the

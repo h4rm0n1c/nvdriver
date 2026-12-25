@@ -471,14 +471,6 @@ pub const fn next_safe_rollback_step_uv(current_uv: u32, target_uv: u32) -> Opti
     }
 }
 
-/// Whether the rail may be set before the clock goes from `running` to `ndiv`. A rail that is not known (`None`)
-/// is read and then stepped up or down to the need of `ndiv`. For a lower clock that has to wait until this
-/// clock runs: the rail can be higher, and the present clock needs it.
-#[inline]
-pub const fn rail_may_go_first(live_uv: Option<u32>, ndiv: u16, running: u16) -> bool {
-    live_uv.is_some() || ndiv >= running
-}
-
 /// Paces the voltage requests of the runtime tick while the PMU does not answer.
 ///
 /// An unanswered request blocks the runtime thread for the GPU's default timeout

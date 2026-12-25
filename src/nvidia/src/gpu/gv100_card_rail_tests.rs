@@ -502,13 +502,17 @@ impl Gpu {
         self.rail_uv = uv;
     }
 
-    /// `runtime_pmu_volt_step_live`
-    fn step(&mut self, target_uv: u32) {
+    /// `runtime_pmu_volt_step_dir`: a raise never lowers the rail, and a drop never raises it.
+    fn step(&mut self, target_uv: u32, raise: bool) {
         assert!(self.live_uv.is_none_or(|uv| uv == self.rail_uv));
         if !self.pacing.due(self.now_ns) {
             return;
         }
         self.asked += 1;
+        let target_uv = match raise {
+            true => target_uv.max(self.rail_uv),
+            false => target_uv.min(self.rail_uv),
+        };
         match self.pmu {
             Pmu::Answers => {
                 self.move_rail(target_uv);
@@ -537,7 +541,7 @@ impl Gpu {
             return false;
         };
         if self.live_uv.is_none_or(|uv| need > uv) {
-            self.step(need);
+            self.step(need, true);
         }
         self.live_uv.is_some_and(|uv| uv >= need)
     }
@@ -561,11 +565,7 @@ impl Gpu {
     /// The write of the 1 Hz retune.
     fn retune(&mut self, ndiv: u16) {
         let applied = (self.applied, self.live_uv);
-        if self
-            .request
-            .retune_sets_rail(ndiv, applied, Some(self.running))
-            && !self.ensure(ndiv)
-        {
+        if self.request.retune_sets_rail(ndiv, applied) && !self.ensure(ndiv) {
             let cap = self.unconfirmed_cap();
             if ndiv > cap {
                 self.dirty = true;
@@ -589,18 +589,12 @@ impl Gpu {
         let CardTick { lock, ndiv, raise } =
             self.request
                 .update(self.parameter, base, self.range, self.max_uv, set);
-        self.dirty |= raise && (self.live_uv.is_some() || self.pacing.due(self.now_ns));
+        self.dirty |= raise && self.pacing.due(self.now_ns);
         let max_uv = self.max_uv;
         let by_line = |ndiv| pmu_volt::max_ndiv_for_volt_ceiling(ndiv, max_uv).unwrap();
         if slow && !self.idle {
-            let full = match by_line(ndiv).min(self.power_cap).min(self.thermal_cap) {
-                0 => self.running,
-                full => full,
-            };
-            if self.wake_cap != u16::MAX
-                && rail_may_go_first(self.live_uv, full, self.running)
-                && self.ensure(full)
-            {
+            let full = by_line(ndiv).min(self.power_cap).min(self.thermal_cap);
+            if self.wake_cap != u16::MAX && self.ensure(full) {
                 (self.wake_cap, self.dirty) = (u16::MAX, true);
             }
             self.target = by_line(ndiv).min(self.wake_cap);
@@ -615,16 +609,12 @@ impl Gpu {
             let wake = lock.clamp_active_ndiv(self.applied.max(MIN_SAFE_GPC_NDIV));
             let mut wake = by_line(wake.min(self.power_cap).min(self.thermal_cap));
             wake = wake.min(self.wake_cap);
-            let mut confirmed = true;
-            if rail_may_go_first(self.live_uv, wake, self.running) {
-                confirmed = self.ensure(wake)
-                    && (wake <= BOOT_VOLT_MAX_GPC_NDIV
-                        || self.supports(wake, self.request.volt_uv(wake)));
-                if confirmed {
-                    self.wake_cap = u16::MAX;
-                }
-            }
-            if !confirmed {
+            let confirmed = self.ensure(wake)
+                && (wake <= BOOT_VOLT_MAX_GPC_NDIV
+                    || self.supports(wake, self.request.volt_uv(wake)));
+            if confirmed {
+                self.wake_cap = u16::MAX;
+            } else {
                 self.wake_cap = self.wake_cap.min(self.unconfirmed_cap());
                 wake = wake.min(self.wake_cap);
                 self.applied = wake;
@@ -644,8 +634,9 @@ impl Gpu {
         }
         if self.idle {
             // `retry_pending_idle_volt_drop`
-            if self.live_uv.is_none_or(|uv| uv > self.idle_uv) {
-                self.step(self.idle_uv);
+            let may_drop = self.request.volt_uv(self.running) <= self.idle_uv;
+            if may_drop && self.live_uv.is_none_or(|uv| uv > self.idle_uv) {
+                self.step(self.idle_uv, false);
             }
             return;
         }
@@ -656,8 +647,8 @@ impl Gpu {
             }
             let full = self.applied.min(self.wake_cap);
             let max = self.request.thermal_ndiv(full, self.running, self.live_uv);
-            self.dirty |= max < full;
             self.running = max.min(self.thermal_cap);
+            self.dirty |= max < full.min(self.thermal_cap);
         }
         let target = match lock.is_active() {
             true => lock.clamp_active_ndiv(self.target),
@@ -676,22 +667,23 @@ impl Gpu {
             }
             let card_uv = self.request.volt_uv(step);
             if raised && (step <= BOOT_VOLT_MAX_GPC_NDIV || self.supports(step, card_uv)) {
-                (self.applied, self.running) = (step, step);
+                self.running = step;
             }
-            // Without the rail the old clock is written again.
+            // Without the rail the old clock stays, and only a write that failed is made again.
+            self.written += u32::from(self.dirty && self.running != step);
             (self.applied, self.dirty) = (self.running, false);
         } else if step != 0 && step < self.running {
             (self.applied, self.running, self.dirty) = (step, step, false);
             let uv = self.request.step_uv(step, MIN_SAFE_VOLT_UV, self.max_uv);
             if let Some(uv) = uv.filter(|&uv| self.live_uv.is_some_and(|live| uv < live)) {
-                self.step(uv);
+                self.step(uv, false);
                 self.pending_drop = self.live_uv.is_none_or(|live| live > uv).then_some(uv);
             }
         } else if let Some(uv) = self.pending_drop {
             if self.request.may_drop_to(uv, self.running, MIN_SAFE_VOLT_UV)
                 && self.live_uv.is_none_or(|live| live > uv)
             {
-                self.step(uv);
+                self.step(uv, false);
             } else {
                 self.pending_drop = None;
             }
@@ -704,10 +696,7 @@ impl Gpu {
         if ndiv > MIN_SAFE_GPC_NDIV {
             let need = self.request.volt_uv(ndiv);
             self.idle_uv = need.min(self.max_uv).max(target_volt_uv_for_ndiv(ndiv));
-            if self.live_uv.is_none_or(|uv| self.idle_uv.max(need) > uv)
-                && rail_may_go_first(self.live_uv, ndiv, self.running)
-                && !self.ensure(ndiv)
-            {
+            if self.live_uv.is_none_or(|uv| self.idle_uv.max(need) > uv) && !self.ensure(ndiv) {
                 self.dirty = true;
                 return;
             }
@@ -840,7 +829,7 @@ const RAIL_1949_NDIV_172: u32 = 781_250 + 43_750;
 const RAIL_1949_NDIV_190: u32 = 868_750 + 43_750;
 
 /// 1425 MHz runs, 1530 MHz is asked for and the PMU does not answer the first step up. Then 1200 MHz is asked for and
-/// the PMU answers again: the clock goes down first, and only then the rail.
+/// the PMU answers again: the clock goes down, and the rail stays up until the next idle spell.
 #[test]
 fn a_rail_that_is_not_known_stays_until_the_clock_is_lower() {
     for (pmu, rail_uv) in [
@@ -860,6 +849,9 @@ fn a_rail_that_is_not_known_stays_until_the_clock_is_lower() {
         gpu.now_ns += 2 * SECOND;
         gpu.tick(true, true, false);
         assert_eq!((gpu.running, gpu.rail_uv), (160, rail_uv));
+        gpu.tick(true, true, false);
+        assert_eq!((gpu.running, gpu.rail_uv), (160, rail_uv));
+        gpu.tick(true, false, false);
         gpu.tick(true, true, false);
         assert_eq!((gpu.running, gpu.rail_uv), (160, RAIL_1949_NDIV_160));
     }
@@ -881,34 +873,32 @@ fn a_rail_that_is_not_known_stays_until_the_clock_is_lower() {
     gpu.tick(true, true, false);
     assert_eq!((gpu.running, gpu.rail_uv), (160, RAIL_1949_NDIV_172));
     gpu.tick(true, true, false);
-    assert_eq!((gpu.running, gpu.rail_uv), (160, RAIL_1949_NDIV_160));
+    assert_eq!((gpu.running, gpu.rail_uv), (160, RAIL_1949_NDIV_172));
     assert_eq!(gpu.wake_cap, u16::MAX);
 }
 
-/// The order counts from the clock that runs. The thermal guard can hold it below the one that is set.
 #[test]
-fn a_retune_sets_the_rail_first_only_up_to_a_higher_clock_or_with_a_known_rail() {
+fn a_retune_raises_the_rail_first_for_a_higher_clock_or_a_rail_that_is_too_low() {
     let mut asked = request(1949);
     ask(&mut asked, 190, UNLOCKED, MAX_SAFE_VOLT_UV);
     let nobody = request(1949);
     let low = Some(RAIL_1949_NDIV_172 - 1);
     let enough = Some(RAIL_1949_NDIV_172);
-    // The clock that is set, its rail, the clock that runs; whether 1290 MHz sets the rail first: with a request,
-    // and without one, which is as for a card whose curve is not known.
-    for (applied, live_uv, running, first) in [
-        (190, None, Some(190), [false, false]),
-        (190, None, None, [false, false]),
-        (190, None, Some(160), [true, false]),
-        (172, None, Some(172), [true, false]),
-        (160, None, Some(160), [true, true]),
-        (190, low, Some(190), [true, false]),
-        (190, enough, Some(190), [false, false]),
-        (160, enough, Some(160), [true, true]),
+    // The clock that is set and its rail; whether 1290 MHz raises the rail first: with a request, and without one,
+    // which is as for a card whose curve is not known.
+    for (applied, live_uv, first) in [
+        (190, None, [true, false]),
+        (160, None, [true, true]),
+        (190, low, [true, false]),
+        (190, enough, [false, false]),
+        (160, enough, [true, true]),
     ] {
-        let sets =
-            |request: &CardRequest| request.retune_sets_rail(172, (applied, live_uv), running);
-        let sets = [sets(&asked), sets(&nobody)];
-        assert_eq!(sets, first, "{applied} {live_uv:?} {running:?}");
+        let sets = |request: &CardRequest| request.retune_sets_rail(172, (applied, live_uv));
+        assert_eq!(
+            [sets(&asked), sets(&nobody)],
+            first,
+            "{applied} {live_uv:?}"
+        );
     }
 }
 
@@ -954,6 +944,57 @@ fn a_silent_pmu_is_not_asked_all_the_time() {
         assert!(gpu.asked <= most, "{parameter}: {}", gpu.asked);
         assert_eq!(gpu.asked, gpu.written, "{parameter}");
         assert_eq!(gpu.asked != 0, parameter != AUTO);
+    }
+}
+
+/// The power limit held 1200 MHz and ends, and the PMU never answers again: the clock that runs is not written in
+/// every tick. A write that has to be made again is still made.
+#[test]
+fn a_silent_pmu_gets_no_clock_write_in_every_tick() {
+    let mut gpu = Gpu::start(Some(card(1949)), 190, MAX_SAFE_VOLT_UV);
+    gpu.power_cap = 160;
+    gpu.tick(false, true, false);
+    assert_eq!((gpu.running, gpu.rail_uv), (160, RAIL_1949_NDIV_160));
+    (gpu.power_cap, gpu.pmu) = (u16::MAX, Pmu::Silent);
+    let end_ns = gpu.now_ns + 720 * SECOND;
+    while gpu.now_ns < end_ns {
+        for slow in [true, false, false, false, false] {
+            gpu.tick(slow, true, false);
+        }
+    }
+    // As far as the rail that is still up allows it for sure.
+    assert_eq!(gpu.running, AUTO_OPEN_LOOP_MAX_GPC_NDIV);
+    assert!(
+        gpu.asked <= 26 && gpu.written <= 26,
+        "{} {}",
+        gpu.asked,
+        gpu.written
+    );
+    let written = gpu.written;
+    gpu.dirty = true;
+    gpu.tick(false, true, false);
+    assert_eq!((gpu.written, gpu.dirty), (written + 1, false));
+}
+
+/// The idle clock is 1290 MHz and the drop of the rail got no answer. Then somebody asks for that clock: the drop is
+/// not tried again.
+#[test]
+fn a_late_idle_drop_does_not_take_the_rail_of_a_new_request() {
+    for (parameter, rail_uv) in [(AUTO, 750_000), (172, RAIL_1949_NDIV_190)] {
+        let mut gpu = Gpu::start(Some(card(1949)), 190, MAX_SAFE_VOLT_UV);
+        (gpu.parameter, gpu.idle_ndiv) = (AUTO, 172);
+        // The request ends without an answer from the PMU, and the card goes idle.
+        gpu.pmu = Pmu::LosesSet(false);
+        gpu.tick(true, false, false);
+        assert_eq!(
+            (gpu.running, gpu.rail_uv, gpu.idle),
+            (172, RAIL_1949_NDIV_190, true)
+        );
+        (gpu.parameter, gpu.pmu) = (parameter, Pmu::Answers);
+        for _ in 0..10 {
+            gpu.tick(true, false, false);
+        }
+        assert_eq!((gpu.running, gpu.rail_uv), (172, rail_uv), "{parameter}");
     }
 }
 
