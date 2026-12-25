@@ -3170,11 +3170,16 @@ fn run_runtime_engines(
                                             vbios_vf,
                                             (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv),
                                         );
-                                    if raise && volt_raised && p0_state.pmu_volt_loaded {
-                                        // The next retune raises the rail, also for the same clock.
+                                    let is_1hz_tick = tick_aux.slow_tick_div == 0;
+                                    if raise
+                                        && (is_1hz_tick || lock_changed)
+                                        && volt_raised
+                                        && p0_state.pmu_volt_loaded
+                                    {
+                                        // The retune of this tick raises the rail, also for the same clock. In a tick
+                                        // without one the power limit would only write the running clock again.
                                         p0_state.boost_dirty = true;
                                     }
-                                    let is_1hz_tick = tick_aux.slow_tick_div == 0;
                                     tick_aux.slow_tick_div = (tick_aux.slow_tick_div + 1) % 5;
                                     let target_pl_mw =
                                         crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
@@ -4674,6 +4679,8 @@ fn run_runtime_engines(
                                             reported_pl_mw,
                                         );
                                     }
+                                    // The rail holds the clock down in this tick, not the power limit.
+                                    let mut rail_holds = false;
                                     if power_capping {
                                         let pl_gpc = power_cap.min(thermal_cap);
                                         if hw_power_mw.is_some() {
@@ -4810,6 +4817,7 @@ fn run_runtime_engines(
                                                         volt_up_ok = false;
                                                     }
                                                 }
+                                                rail_holds = !volt_up_ok;
                                                 let boost_target = if volt_up_ok { eff_pl_gpc } else { prev_gpc };
                                                 if (!volt_up_ok || eff_pl_gpc < pl_gpc)
                                                     && hw_power_mw.is_some()
@@ -4958,10 +4966,16 @@ fn run_runtime_engines(
                                         }
                                     }
                                     // After every limit and step of this tick.
-                                    if clock_active && !p0_state.boost_dirty && let Some(st) = &p0_state.restore {
+                                    if clock_active
+                                        && raw_new_req_gpc != 0
+                                        && !p0_state.boost_dirty
+                                        && let Some(st) = &p0_state.restore
+                                    {
                                         let vmax = vbios_vf_volt_bounds(vbios_vf).1;
                                         let control = (p0_state.pmu_volt_loaded, volt_raised);
-                                        log_card_lowered(regs.pci_token(), parts_ptr, st.cur_gpc_ndiv, control, reasons != 0, vmax);
+                                        let limited = reasons != 0 && !rail_holds;
+                                        let ndiv = st.cur_gpc_ndiv;
+                                        log_card_lowered(regs.pci_token(), parts_ptr, ndiv, control, limited, vmax);
                                     }
                                     #[cfg(not(nv_rs_edu_guest))]
                                     set_parts_budget(parts_ptr, None);

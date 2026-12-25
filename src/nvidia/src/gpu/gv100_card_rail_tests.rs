@@ -1200,7 +1200,7 @@ fn the_line_names_the_rail_when_the_rail_is_the_reason() {
     // One command without an answer in between is no reason either. A card whose curve is not known has a line too.
     let mut request = CardRequest::NONE;
     ask(&mut request, 190, UNLOCKED, MAX_SAFE_VOLT_UV);
-    for tick in 0..EACH_TICK_FOR_20_S {
+    for tick in 0..usize::from(REPORT_WAIT) {
         let rail = RailControl::new(true, true, tick % 20 < 10);
         assert_eq!(request.take_lowered(172, rail, false), None);
     }
@@ -1209,6 +1209,21 @@ fn the_line_names_the_rail_when_the_rail_is_the_reason() {
     // A clock that runs as asked for has none.
     ask(&mut request, 172, UNLOCKED, MAX_SAFE_VOLT_UV);
     assert_eq!(lines(&mut request, 172, rail, false), []);
+}
+
+/// The voltage control works and the PMU refuses the voltage: its answer resets `VoltAskPacing`, so the last command
+/// does not count as failed. The clock stays low, and the log has to say so.
+#[test]
+fn a_voltage_that_the_pmu_refuses_has_a_line() {
+    let mut request = self::request(2200);
+    ask(&mut request, 204, UNLOCKED, MAX_SAFE_VOLT_UV);
+    let rail = RailControl::new(true, true, false);
+    let line = lines(&mut request, 184, rail, false);
+    assert_eq!(line, [(25, LoweredReason::NotConfirmed)]);
+    // The power limit holds the clock: no line.
+    let mut request = self::request(2200);
+    ask(&mut request, 204, UNLOCKED, MAX_SAFE_VOLT_UV);
+    assert_eq!(lines(&mut request, 184, rail, true), []);
 }
 
 #[test]

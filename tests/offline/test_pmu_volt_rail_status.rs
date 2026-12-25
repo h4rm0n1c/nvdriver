@@ -3149,6 +3149,31 @@ const WRITERS: [Writer; 8] = [
     }),
 ];
 
+/// The PMU answers and refuses each voltage command, and the rail is not known: the clock that runs is not written in
+/// each of the five ticks of a second. Each such write takes a clock of 1110 MHz to 1065 MHz and back.
+#[test]
+fn a_pmu_that_refuses_gets_no_clock_write_in_every_tick() {
+    runtime_case(693_750, |io| {
+        let mut run = started_on(io, CARDS[1]);
+        seconds(io, &mut run, 2);
+        assert_eq!((run.volt_raised, run.boot_volt_cap, io.registers.gpc_ndiv()), (true, 148, 172));
+        // The power limit lowers the clock.
+        io.copy_out_power = vec![(0, 400_000)];
+        while io.registers.gpc_ndiv() > 148 {
+            tick_once(io, &mut run);
+        }
+        io.mode = Mode::Fw(0x1f);
+        run.tick_aux.live_volt_uv = None;
+        seconds(io, &mut run, 5);
+        assert_eq!(io.registers.gpc_ndiv(), 148);
+        io.registers.gpc_writes.clear();
+        seconds(io, &mut run, 60);
+        let writes = io.registers.gpc_writes.len();
+        // Down and up again at most once a second.
+        assert!(writes <= 2 * 60, "{writes} writes");
+    });
+}
+
 /// The PMU acknowledges each SET of the raise, but the rail stays at a voltage in between. The clock stays at the cap
 /// of the boot rail in each writer, and goes up only after the rail was measured high enough.
 #[test]

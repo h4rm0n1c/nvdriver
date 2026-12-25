@@ -56,8 +56,9 @@ class CardRailWiring(unittest.TestCase):
             "tick": "let CardTick { lock: gpc_lock, ndiv: raw_new_req_gpc, raise } = card_rail_tick( regs.pci_token(), "
                     "parts_ptr, gpc_range, vbios_vf, (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv), );",
             "tick, one read": "card.update(parameter, base, range, vmax, applied)",
-            "same clock": "if raise && volt_raised && p0_state.pmu_volt_loaded { // The next retune raises the rail, also "
-                          "for the same clock. p0_state.boost_dirty = true; }",
+            "same clock": "if raise && (is_1hz_tick || lock_changed) && volt_raised && p0_state.pmu_volt_loaded { // "
+                          "The retune of this tick raises the rail, also for the same clock. In a tick // without one the "
+                          "power limit would only write the running clock again. p0_state.boost_dirty = true; }",
             "same clock, pace of the PMU requests": "tick.raise &= pacing.due(crate::clock::LinuxClock.monotonic_ns());",
             "retune": "card.retune_sets_rail( ndiv, (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv), ) }) "
                       "{ let ok = runtime_pmu_volt_ensure_for_ndiv(",
@@ -81,11 +82,13 @@ class CardRailWiring(unittest.TestCase):
             "fixed voltage, no automatic one, or no known tables": "if !auto_volt_enabled || override_uv != 0 || "
                 "vbios_vf.is_none() { field!(io, card_rail).forget_card(); } let (req_gpc, startup_volt_uv) =",
             "tick, limit of the VBIOS": "let vmax = vbios_vf_volt_bounds(vbios_vf).1; let mut tick = with_card_rail(",
-            "report, only of a clock that runs, after every step": "if clock_active && !p0_state.boost_dirty && let "
-                "Some(st) = &p0_state.restore { let vmax = vbios_vf_volt_bounds(vbios_vf).1; let control = "
-                "(p0_state.pmu_volt_loaded, volt_raised); log_card_lowered(regs.pci_token(), parts_ptr, "
-                "st.cur_gpc_ndiv, control, reasons != 0, vmax); } #[cfg(not(nv_rs_edu_guest))] set_parts_budget(parts_ptr, None); // SAFETY: `regs` retains the live PCI handle. "
-                "Parked ticks",
+            "report, only of a clock that runs, after every step": "if clock_active && raw_new_req_gpc != 0 && "
+                "!p0_state.boost_dirty && let Some(st) = &p0_state.restore { let vmax = "
+                "vbios_vf_volt_bounds(vbios_vf).1; let control = (p0_state.pmu_volt_loaded, volt_raised); "
+                "let limited = reasons != 0 && !rail_holds; let ndiv = st.cur_gpc_ndiv; "
+                "log_card_lowered(regs.pci_token(), parts_ptr, ndiv, control, limited, vmax); } "
+                "#[cfg(not(nv_rs_edu_guest))] set_parts_budget(parts_ptr, None); // SAFETY: `regs` retains the live "
+                "PCI handle. Parked ticks",
             "report, power and thermal limit": "let reasons = if clock_active { tick_aux.power_cap_gov "
                                                ".clock_reasons(new_gpc, power_cap, thermal_cap) } else { 0 };",
             "report, state of the voltage control": "volt_pacing.has_failed() }; let rail = "
