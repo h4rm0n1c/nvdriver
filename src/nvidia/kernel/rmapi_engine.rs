@@ -147,6 +147,8 @@ static GOLDEN_SCRATCH_INST: AtomicU64 = AtomicU64::new(0);
 static NEXT_RUNTIME_GEN: AtomicU64 = AtomicU64::new(1);
 
 const MAX_FATAL_FAULTS_PER_SERVICE: usize = 8;
+/// One place more, for the error that a failed attempt of the same pass kept.
+const FATAL_FAULT_SLOTS: usize = MAX_FATAL_FAULTS_PER_SERVICE + 1;
 
 #[derive(Clone, Copy)]
 struct FatalPgraphFault {
@@ -171,19 +173,19 @@ pub enum PgraphClearStatus {
 /// hardware exception so cleared faults can never be dropped by a racing producer;
 /// [`Drop`] releases any unused reservations on early return or non-fatal/merged clears.
 pub(crate) struct FatalFaultBatch {
-    faults: [core::mem::MaybeUninit<FatalPgraphFault>; MAX_FATAL_FAULTS_PER_SERVICE],
+    faults: [core::mem::MaybeUninit<FatalPgraphFault>; FATAL_FAULT_SLOTS],
     reservation_epoch: u64,
     gpu_id: u32,
     count: u8,
     reserved: u8,
-    detail_valid_mask: u8,
-    detail_fatal_mask: u8,
+    detail_valid_mask: u16,
+    detail_fatal_mask: u16,
 }
 
 impl FatalFaultBatch {
     pub(crate) const fn new(gpu_id: u32) -> Self {
         Self {
-            faults: [const { core::mem::MaybeUninit::uninit() }; MAX_FATAL_FAULTS_PER_SERVICE],
+            faults: [const { core::mem::MaybeUninit::uninit() }; FATAL_FAULT_SLOTS],
             reservation_epoch: 0,
             gpu_id,
             count: 0,
@@ -232,7 +234,7 @@ impl FatalFaultBatch {
 
     pub(crate) fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
         let inst_ptr = summary.faulting_inst_ptr().unwrap_or(0);
-        let count = usize::from(self.count).min(MAX_FATAL_FAULTS_PER_SERVICE);
+        let count = usize::from(self.count).min(FATAL_FAULT_SLOTS);
         for i in 0..count {
             let slot = unsafe { self.faults[i].assume_init_mut() };
             if slot.inst_ptr == inst_ptr && slot.xid_code == xid_code {
@@ -242,7 +244,7 @@ impl FatalFaultBatch {
                     slot.warp_esr |= summary.warp_esr;
                     return;
                 }
-                let bit = 1u8 << i;
+                let bit = 1u16 << i;
                 let mut valid = (self.detail_valid_mask & bit) != 0;
                 let mut fatal = (self.detail_fatal_mask & bit) != 0;
                 nv_rs_core::gpu::gv100_irq_service::merge_gpc_detail(
@@ -263,7 +265,7 @@ impl FatalFaultBatch {
                 return;
             }
         }
-        if count < MAX_FATAL_FAULTS_PER_SERVICE {
+        if count < FATAL_FAULT_SLOTS {
             self.faults[count].write(FatalPgraphFault {
                 inst_ptr,
                 xid_code,
@@ -271,7 +273,7 @@ impl FatalFaultBatch {
                 detail: summary.gpc_detail,
                 warp_esr: summary.warp_esr,
             });
-            let bit = 1u8 << count;
+            let bit = 1u16 << count;
             if summary.gpc_detail_valid {
                 self.detail_valid_mask |= bit;
             } else {
@@ -288,7 +290,7 @@ impl FatalFaultBatch {
 
     #[cfg(not(nv_rs_edu_guest))]
     fn len(&self) -> usize {
-        usize::from(self.count).min(MAX_FATAL_FAULTS_PER_SERVICE)
+        usize::from(self.count).min(FATAL_FAULT_SLOTS)
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -17766,6 +17768,42 @@ mod tests {
                 .collect();
             assert_eq!(xids, if live { vec![] } else { vec![13] });
         }
+    }
+
+    /// The first attempt finds an error of the front end and can't read which GPCs have one. Before the
+    /// next one that error goes, and the faults of eight PBDMAs fill the batch. All nine are queued.
+    #[test]
+    fn a_kept_error_is_queued_after_eight_faults_of_pfifo() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            for (reg, first, then) in [
+                (0x2100, 0, PFIFO_INTR_0_PBDMA_INTR),
+                (0x40_0100, 0x0020_0000, 0),
+                (0x40_0118, 0xbadf_1300, 0),
+            ] {
+                m.read_seq.insert(reg, [first].into());
+                m.plain_regs.insert(reg, then);
+            }
+            m.plain_regs.extend([(0x40_0108, 1 | 1 << 24), (0x40_4000, 1), (0x40_9b00, 0x8000_0100)]);
+            m.plain_regs.extend([(0x25a0, 0xff), (u64::from(PMC_INTR_0), 0)]);
+            for pbdma in 0..8 {
+                m.plain_regs.insert(0x4_0108 + pbdma * 0x2000, 1);
+                m.plain_regs.insert(0x2790 + pbdma * 4, 0x8000_0200 + pbdma as u32);
+            }
+        });
+        let irq = LiveIrqContext::new();
+        let servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        irq.sync_from_engine(mock.pci(), 0x100, 1, servicer);
+        irq.armed.store(true, Ordering::Release);
+        let mut batch = FatalFaultBatch::new(0x100);
+        irq.thread_service(&mut batch);
+        SCHEDULED_RC.take();
+        // SAFETY: the mock of the queue is a list.
+        unsafe { schedule_pgraph_rc_batch(0x100, 1, &mut batch) };
+        let queued: Vec<_> = SCHEDULED_RC.take().iter().map(|fault| (fault.0, fault.1)).collect();
+        let mut expected: Vec<_> = (0x200..0x208).map(|inst| (inst << 12, XID_PBDMA_ERROR)).collect();
+        expected.push((0x100 << 12, 13));
+        assert_eq!(queued, expected);
     }
 
     /// The recovery ends with this refresh. It turns PGRAPH on again if the storm breaker had turned it

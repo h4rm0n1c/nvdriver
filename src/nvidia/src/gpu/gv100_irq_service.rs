@@ -1191,6 +1191,8 @@ pub fn sweep_pgraph_exceptions(
 /// `drain_pgraph_intr` checks [`Self::can_accept`] BEFORE clearing a hardware
 /// `PGRAPH_INTR_EXCEPTION` so a full collector leaves the fault pending in hardware
 /// for the immediate next IRQ pass rather than dropping a cleared fault.
+/// An error that a failed attempt kept is no longer in the hardware: a full collector has one place
+/// more for it. One is enough, because a sweep, which can keep the next one, needs `can_accept`.
 pub trait FatalFaultSink {
     fn can_accept(&mut self) -> bool;
     fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32);
@@ -1639,7 +1641,8 @@ impl StormGuardedServicer {
                 }
                 // An error that a failed attempt kept: no sweep will read it now.
                 if outcome.pgraph_sweep.fatal_xid_code().is_some() {
-                    // Takes a slot for it. A full sink still merges it with the same channel.
+                    // Takes a slot for it. The faults of PFIFO can have filled the sink: then it has
+                    // a place more (`FatalFaultSink`).
                     let _ = sink.can_accept();
                     outcome.give_up(sink);
                     outcome.pgraph_sweep = outcome.pgraph_sweep.next();
