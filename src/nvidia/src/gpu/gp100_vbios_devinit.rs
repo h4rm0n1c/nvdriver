@@ -83,7 +83,7 @@ impl LoadPlan<'_> {
             self.tables_upload,
             self.scripts_upload,
         ]
-        .iter() // `into_iter` moves the array, which can become a `memcpy` call
+        .iter()
         .map(|region| region.physical + region.bytes.len())
         .max()
         .unwrap_or(0)
