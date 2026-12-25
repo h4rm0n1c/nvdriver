@@ -36,6 +36,8 @@ use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_RE
 use nv_rs_core::rmapi::server::Caller;
 use nv_rs_core::rmapi::system::{Gpu, ESC_CHECK_VERSION_STR};
 use nv_rs_core::uvm::interface_dispatch::{UvmPageDirectoryRoot, UvmSysmemBacking};
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::uvm::managed::InvalidateMembar;
 
 /// `0` means unbounded dynamic growth via the kernel `kvzalloc`/`kvfree` slab backend.
 pub const MAX_CLIENTS: usize = 0;
@@ -6677,6 +6679,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
 /// not succeed, so it may still walk entries just cleared.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) -> bool {
+    // SAFETY: the caller holds `nv_rs_rmapi_lock`, under which the live engines are used.
     unsafe {
         if gpu_id == 0 {
             // Broadcast flush: invalidate both GSP-RM and Pre-GSP GPUs so mixed
@@ -6685,22 +6688,35 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) -> bool {
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb_all(pdb_phys);
             return true;
         }
-        match crate::gsp_route::ga10x_flush(gpu_id) {
+        match crate::gsp_route::ga10x_flush(gpu_id, InvalidateMembar::Sys) {
             Some(ok) => ok,
             None => flush_gpu_tlb_checked(gpu_id, pdb_phys).is_ok(),
         }
     }
 }
 
+/// [`flush_gpu_tlb_checked_with`] the membar that is right after any change.
 #[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
 pub(crate) unsafe fn flush_gpu_tlb_checked(
     gpu_id: u32,
     pdb_phys: u64,
 ) -> Result<(), nv_rs_abi::NvStatus> {
+    // SAFETY: the same contract.
+    unsafe { flush_gpu_tlb_checked_with(gpu_id, pdb_phys, InvalidateMembar::Sys) }
+}
+
+/// Checked TLB invalidate; caller holds `nv_rs_rmapi_lock`. `membar` is for GSP-RM GPUs
+/// (`Ga10xMem::tlb_invalidate_with`): a pre-GSP GPU always waits for the accesses in flight.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn flush_gpu_tlb_checked_with(
+    gpu_id: u32,
+    pdb_phys: u64,
+    membar: InvalidateMembar,
+) -> Result<(), nv_rs_abi::NvStatus> {
     use nv_rs_core::rmapi::status;
 
-    match crate::gsp_route::ga10x_flush(gpu_id) {
+    match crate::gsp_route::ga10x_flush(gpu_id, membar) {
         Some(true) => Ok(()),
         Some(false) => Err(status::TIMEOUT),
         None => unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) }
@@ -6742,6 +6758,7 @@ pub(crate) unsafe fn evict_sysmem_from_l2(_gpu_id: u32) -> Result<(), nv_rs_abi:
 /// no GPU it drives matched `gpu_id`. Caller must hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb_completed(gpu_id: u32, pdb_phys: u64) -> bool {
+    // SAFETY: the caller holds `nv_rs_rmapi_lock`, under which the live engines are used.
     unsafe {
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         if gpu_id == 0 {
@@ -6749,7 +6766,7 @@ pub(crate) unsafe fn flush_gpu_tlb_completed(gpu_id: u32, pdb_phys: u64) -> bool
             let (issued, completed) = engines.flush_gpu_tlb_completed(0, pdb_phys);
             return (gsp_issued || issued) && gsp_completed && completed;
         }
-        if let Some(completed) = crate::gsp_route::ga10x_flush(gpu_id) {
+        if let Some(completed) = crate::gsp_route::ga10x_flush(gpu_id, InvalidateMembar::Sys) {
             return completed;
         }
         let (issued, completed) = engines.flush_gpu_tlb_completed(gpu_id, pdb_phys);
@@ -10873,10 +10890,10 @@ pub(crate) unsafe fn query_gpu_hw_facts(
         let facts = node.gpus.facts_mut(gpu_id)?;
         let boot0 = facts.boot0;
         #[cfg(not(nv_rs_edu_guest))]
-        let opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse)
+        let opt_display_fuse = u32::from(facts.display_ruled_out())
             | crate::ga10x::get(gpu_id).map_or(0, |g| u32::from(g.display_fused_off()));
         #[cfg(nv_rs_edu_guest)]
-        let opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse);
+        let opt_display_fuse = u32::from(facts.display_ruled_out());
         let (bar0, bar0_size, bar1, bar1_size) = match facts.bars {
             Some(b) => (b.bar0, b.bar0_size, b.bar1, b.bar1_size),
             None => (0, 0, 0, 0),
@@ -13197,8 +13214,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_drain_uvm_unpins() -> u32 {
 #[cfg(not(nv_rs_edu_guest))]
 fn client_device_pinned(gpu: u32, client: u32, owner: Option<u64>) -> bool {
     owner == Some(RETAINED_GSP_CLOSE_OWNER)
-        || crate::gsp_bringup::nv_rs_gpu_pm_quarantine_state(gpu)
-            != crate::gsp_bringup::PM_QUARANTINE_NONE
+        || crate::gsp_bringup::dma_quarantined(gpu)
         || crate::ga10x::get(gpu)
             .is_some_and(|g| crate::ga10x_objects::has_retained_channel_memory(g, client))
 }
@@ -13468,6 +13484,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
             }
             words
         };
+        let gpus = &(&*node).gpus;
+        let facts = gpus.gpu_id_of_minor(minor).and_then(|id| gpus.facts(id));
+        let display_known = facts.is_some_and(|f| f.display_fuse_read());
         match (&mut *node).gpu_attach_registers(minor, &words) {
             Ok(()) => {
                 // The QEMU EDU fixture supplies the recorded GV100 static info alongside its
@@ -13486,7 +13505,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                 // If display is not fused off (NV_FUSE_STATUS_OPT_DISPLAY bit 0 == 0),
                 // configure live NVDisplay heads in modeset_ffi using the real `boot0`
                 // (not `words[0]`, which is `0x1373a0` JTAG).
-                if (words[1] & 1) == 0 {
+                let [jtag, fuse, ..] = words;
+                let fuse = nv_rs_core::rmapi::providers::class_db::DisplayFuse { jtag, fuse };
+                if fuse.sets_up_heads(display_known) {
                     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
                     {
                         let boot0 = (&*node)
