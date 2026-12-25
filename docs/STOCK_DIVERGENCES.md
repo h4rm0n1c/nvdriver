@@ -2277,16 +2277,18 @@ a new entry starts at SD-26.
   nvdriver may learn of a failed read only after 4 s, and the cap of the last reading says nothing about the next load.
   So a board with input limits then gets the lowest cap of the governor, the boot clock of 555 MHz, also while it is
   idle and if the PMU never gave a reading. The start-up may still raise the clock after a failed reading; the first
-  tick lowers it. A board whose PMU is not asked, because the driver does not understand its tables, keeps its clock.
-  The clock reason is SW Power Cap. Until the failure is known, the last cap stays. The driver reads again after 1, 2, 4
-  and at most 32 s, but only once the PMU has answered every request that timed out, also one for the voltage or the
-  fan; then the cap rises in the usual steps. A PMU that stays silent, has halted or refused the power tables gets no
-  request, and the cap stays until the runtime starts again. A board without input limits has no cap at the default
-  limit without a reading, as before, but its readings can come back too.
+  tick lowers it. A board whose PMU is not asked, because the driver does not understand its tables, keeps its clock,
+  also when the PMU halts. The clock reason is SW Power Cap. Until the failure is known, the last cap stays; that takes
+  up to 8 s when a voltage request of the same tick got no answer either. The driver reads again after 1, 2, 4 and at
+  most 32 s, but only once the PMU has answered every request that timed out, also one for the voltage or the fan; then
+  the cap rises in the usual steps. A PMU that stays silent, has halted or refused the power tables gets no request, and
+  the cap stays until the runtime starts again. A board without input limits has no cap at the default limit without a
+  reading, as before, but its readings can come back too.
 - **Boards with a sensor that the CPU reads:** at each start the driver looks for an INA3221 on the GPU's I2C ports. If
   it finds one, the CPU reads the total there, and the input limits are not applied. Only with `v100_pmu_power=1` are
-  they applied, in a tick where that read fails. On two Quadro GV100 and a Tesla V100 PCIe the search finds none.
-  Which boards have one there is not known; the search starts with the ports of a V100-SXM2.
+  they applied, in a tick where that read fails. If the PMU's read fails too, such a board does not get the lowest cap.
+  On two Quadro GV100 and a Tesla V100 PCIe the search finds none. Which boards have one there is not known; the search
+  starts with the ports of a V100-SXM2.
 - **Why:** nvdriver does not run the PMU's policies. A total within its limit had 196 W on inputs 1 and 2 of a Quadro.
 - **Stock's likely reason:** guess: the balancing lets the board use both inputs up to their limits at the same time.
 - **Suspect it when:** a Quadro GV100 has a lower clock than under stock and SW Power Cap as the reason, although its

@@ -616,7 +616,7 @@ struct Persist {
     status_shape: Option<(u32, u16)>,
     /// When the next power read may be sent after a failed one.
     #[cfg(not(nv_rs_edu_guest))]
-    power_pacing: pmu_volt::VoltAskPacing,
+    power_pacing: pmu_volt::PowerReadPacing,
     /// The VBIOS limits of single power inputs, from `publish_vbios_limits_and_vf`.
     #[cfg(not(nv_rs_edu_guest))]
     input_limits: gv100_pmu_tables::PwrInputLimits,
@@ -680,7 +680,7 @@ impl Persist {
                 (&raw mut (*place).nvdec_pending).write(false);
                 (&raw mut (*place).volt_pacing).write(pmu_volt::VoltAskPacing::new());
                 (&raw mut (*place).status_shape).write(None);
-                (&raw mut (*place).power_pacing).write(pmu_volt::VoltAskPacing::new());
+                (&raw mut (*place).power_pacing).write(Default::default());
                 (&raw mut (*place).input_limits).write(Default::default());
                 (&raw mut (*place).input_limit_logged).write(false);
                 (&raw mut (*place).pmu_vbios).write(None);
@@ -3192,8 +3192,7 @@ fn run_runtime_engines(
                                                 boot_volt_cap,
                                             )
                                             .min(active_safety_ndiv_cap(
-                                                effective_pl_mw,
-                                                tick_aux.power_cap_gov.closed_loop_cap(),
+                                                tick_aux.power_cap_gov.ceiling(effective_pl_mw),
                                                 p0_state.restore.as_ref(),
                                             ));
                                             if runtime_pmu_volt_ensure_for_ndiv(
@@ -3250,8 +3249,7 @@ fn run_runtime_engines(
                                         // separately so the governor/thermal loops recover once
                                         // power and thermal headroom allow.
                                         let immediate_cap = active_safety_ndiv_cap(
-                                            effective_pl_mw,
-                                            tick_aux.power_cap_gov.closed_loop_cap(),
+                                            tick_aux.power_cap_gov.ceiling(effective_pl_mw),
                                             p0_state.restore.as_ref(),
                                         );
                                         let safety_capped_up = new_req_gpc > immediate_cap;
@@ -3879,8 +3877,7 @@ fn run_runtime_engines(
                                     let idle_ndiv =
                                         gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active);
                                     let wake_cap = active_safety_ndiv_cap(
-                                        effective_pl_mw,
-                                        tick_aux.power_cap_gov.closed_loop_cap(),
+                                        tick_aux.power_cap_gov.ceiling(effective_pl_mw),
                                         p0_state.restore.as_ref(),
                                     );
                                     let active_ndiv_target = gpc_lock.clamp_active_ndiv(
@@ -4459,6 +4456,10 @@ fn run_runtime_engines(
                                             if effective_pl_mw != 0 && tick_aux.applied_gpc_ndiv > 0 {
                                                 eff_max = eff_max.min(tick_aux.applied_gpc_ndiv);
                                             }
+                                            // A failed power read while idle lowered only this cap.
+                                            eff_max = eff_max.min(
+                                                tick_aux.power_cap_gov.ceiling(effective_pl_mw),
+                                            );
                                             st.max_gpc_ndiv = eff_max;
                                             let _ =
                                                 nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0(
@@ -6320,16 +6321,10 @@ fn rail_supports_ndiv(volt_raised: bool, live_volt_uv: Option<u32>, ndiv: u16) -
 
 #[inline]
 fn active_safety_ndiv_cap(
-    effective_pl_mw: u32,
-    pl_closed_loop_cap: u16,
+    power_cap: u16,
     p0_restore: Option<&nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
 ) -> u16 {
-    let thermal_cap = p0_restore.map_or(u16::MAX, |st| st.tier.max_gpc_ndiv());
-    if effective_pl_mw != 0 && pl_closed_loop_cap > 0 {
-        pl_closed_loop_cap.min(thermal_cap)
-    } else {
-        thermal_cap
-    }
+    power_cap.min(p0_restore.map_or(u16::MAX, |st| st.tier.max_gpc_ndiv()))
 }
 
 #[inline]
@@ -6679,7 +6674,7 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>, channel: u8) -> Result<(u32, u32), 
 /// One live board-power read (mW) for the monitor tick. None until the PMU took this
 /// session's groups.
 ///
-/// After a failed read (including a reply timeout) the next one waits (`VoltAskPacing`) and is
+/// After a failed read (including a reply timeout) the next one waits (`PowerReadPacing`) and is
 /// sent only once the PMU has answered every request that timed out: such a request may still act
 /// in firmware until its late reply, and an answer shows that the PMU runs. So a PMU that is silent
 /// or halted, or a failed transport, gets nothing more. The first failure of a series is logged
@@ -6714,7 +6709,9 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     if record.is_none() {
         if st == pmu_fbq::TIMEOUT.0 {
             // A voltage request later in this tick would block this thread a second time. (One
-            // that timed out earlier in the tick already did.)
+            // that timed out earlier in the tick already did. This read went out all the same, once:
+            // if the PMU lost only that reply, the reads still work, and waiting for it would hold
+            // the clock down for the rest of the session.)
             field!(io, volt_pacing).record(now_ns, false);
         }
         // SAFETY: the locked GPU registers provide the live PCI token.
@@ -6728,12 +6725,11 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     record.map(|(mw, _)| mw)
 }
 
-/// Whether nothing watches the input limits of this board (stock divergence SD-186): the last power
-/// request failed, or the PMU halted. A board whose PMU nobody asked is not held down.
+/// Whether nothing watches the input limits of this board (stock divergence SD-186).
 #[cfg(not(nv_rs_edu_guest))]
 fn pmu_inputs_unwatched(io: &mut PmuIo<'_, '_>) -> bool {
     // The limits fill the array from its front.
-    field!(io, power_pacing).has_failed() && field!(io, input_limits)[0].limit_mw != 0
+    field!(io, power_pacing).is_unwatched() && field!(io, input_limits)[0].limit_mw != 0
 }
 
 /// The limit on the total for this tick: `limit_mw`, or less so that no power input stays above its
@@ -6801,7 +6797,7 @@ fn pmu_upload_groups_sequence(
     }
     log(2, mask, u32::from(count), 0);
     // The PMU is asked from here on: until a reading succeeds, nothing watches the input limits.
-    field!(io, power_pacing).record(crate::clock::LinuxClock.monotonic_ns(), false);
+    field!(io, power_pacing).ask();
     let sets = gv100_pmu_tables::GROUPS.len() as u32;
     let mut k = 0u32;
     while k < sets {

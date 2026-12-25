@@ -688,10 +688,14 @@ impl PowerCapGovernor {
         self.closed_loop_cap
     }
 
-    /// Returns the current closed-loop GPC NDIV ceiling enforced by the board-power governor.
-    #[inline]
-    pub const fn closed_loop_cap(&self) -> u16 {
-        self.closed_loop_cap
+    /// The highest clock that a wake or a thermal restoration may set before the next [`Self::tick`]:
+    /// the cap, or `u16::MAX` without a power limit or before the first cap.
+    pub const fn ceiling(&self, limit_mw: u32) -> u16 {
+        if limit_mw != 0 && self.closed_loop_cap > 0 {
+            self.closed_loop_cap
+        } else {
+            u16::MAX
+        }
     }
 
     /// Synchronizes `closed_loop_cap` down to an externally applied clock cap (such as a thermal
@@ -1360,8 +1364,9 @@ mod tests {
             let mut gov = PowerCapGovernor::new(250_000, 74, before);
             for _ in 0..3 {
                 assert_eq!(gov.tick_without_reading(172), 74);
-                // What a wake or a new clock lock may use at once.
-                assert_eq!(gov.closed_loop_cap(), 74);
+                // What a wake, a new clock lock or a thermal restoration may use at once.
+                assert_eq!(gov.ceiling(250_000), 74);
+                assert_eq!(gov.ceiling(0), u16::MAX);
                 let reasons = gov.clock_reasons(172, 74, u16::MAX);
                 assert_eq!(reasons, CLOCK_REASON_SW_POWER_CAP);
             }
@@ -1374,6 +1379,10 @@ mod tests {
             assert_eq!((caps[14], caps[15]), (170, 172));
             assert_eq!(gov.clock_reasons(172, 172, u16::MAX), 0);
         }
+        assert_eq!(
+            PowerCapGovernor::new(250_000, 74, 0).ceiling(250_000),
+            u16::MAX
+        );
         // A target at or below the floor stays, and is not limited.
         let mut gov = PowerCapGovernor::new(250_000, 74, 172);
         assert_eq!(gov.tick_without_reading(40), 40);

@@ -41,7 +41,7 @@ struct State {
     budget: RefCell<Option<u64>>,
     volt_pacing: RefCell<pmu_volt::VoltAskPacing>,
     status_shape: RefCell<Option<(u32, u16)>>,
-    power_pacing: RefCell<pmu_volt::VoltAskPacing>,
+    power_pacing: RefCell<pmu_volt::PowerReadPacing>,
     input_limits: RefCell<gv100_pmu_tables::PwrInputLimits>,
     input_limit_logged: RefCell<bool>,
     power_req_buf: RefCell<Vec<u8>>,
@@ -1834,9 +1834,10 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
     reset_logs();
 
     // Nobody asked the PMU yet. Then the groups went out (`pmu_upload_groups_sequence`).
-    *state.input_limits.borrow_mut() = [gv100_pmu_tables::PwrInputLimit { channel: 6, limit_mw: 175_000 }; 4];
+    let input_limits = [gv100_pmu_tables::PwrInputLimit { channel: 6, limit_mw: 175_000 }; 4];
+    *state.input_limits.borrow_mut() = input_limits;
     assert!(!pmu_inputs_unwatched(&mut io));
-    state.power_pacing.borrow_mut().record(0, false);
+    state.power_pacing.borrow_mut().ask();
     assert!(pmu_inputs_unwatched(&mut io));
 
     // The model answers the COPY_OUT and leaves the zero-filled record readable.
@@ -1885,6 +1886,27 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
     assert!(pmu_inputs_unwatched(&mut io));
     // Without input limits there is nothing to watch.
     *state.input_limits.borrow_mut() = Default::default();
+    assert!(!pmu_inputs_unwatched(&mut io));
+
+    // A first sample that fails is the first failed read: the next one waits 1 s, not 2 s.
+    let state = State::default();
+    let mut io = PmuIo::started(&state, &rpc);
+    state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+    *state.input_limits.borrow_mut() = input_limits;
+    state.power_pacing.borrow_mut().ask();
+    io.copy_out_read_fails = Some(0);
+    runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
+    let now = clock::NS.get();
+    assert!(!state.power_pacing.borrow().due(now + 999_999_999));
+    assert!(state.power_pacing.borrow().due(now + 1_000_000_000));
+    assert!(pmu_inputs_unwatched(&mut io));
+
+    // A halt says nothing about the power of a board whose PMU nobody asked.
+    let state = State::default();
+    let mut io = PmuIo::started(&state, &rpc);
+    *state.input_limits.borrow_mut() = input_limits;
+    io.registers.cpuctl.set(0x10);
+    assert!(pmu_handle_if_halted(&mut io, 0));
     assert!(!pmu_inputs_unwatched(&mut io));
 }
 

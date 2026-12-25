@@ -152,10 +152,16 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             "&& pmu_inputs_unwatched(&mut pio); let mw = reading?; "
         )
         # Asked from the first group on. Each runtime start begins without a failure.
-        asked = "field!(io, power_pacing).record(crate::clock::LinuxClock.monotonic_ns(), false); let sets ="
+        asked = "field!(io, power_pacing).ask(); let sets ="
         self.assertIn(asked, source)
-        self.assertIn("(&raw mut (*place).power_pacing).write(pmu_volt::VoltAskPacing::new());", source)
+        self.assertIn("(&raw mut (*place).power_pacing).write(Default::default());", source)
         self.assertIn(unwatched + check, source)
+        # A floor that was set while idle also holds for the thermal restoration in the tick of the wake.
+        restore = (
+            "eff_max = eff_max.min( tick_aux.power_cap_gov.ceiling(effective_pl_mw), ); "
+            "st.max_gpc_ndiv = eff_max; let _ = nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0("
+        )
+        self.assertIn(restore, source)
         self.assertIn(
             "let unwatched_cap = inputs_unwatched .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc)); "
             "let power_cap = if !power_capping { u16::MAX } else if let Some(cap) = unwatched_cap { cap } "
