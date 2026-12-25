@@ -12,13 +12,13 @@
 use super::{fuse, parse_clk_prog_master_ratio, vfe, Vbios, Vfe};
 use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::gv100_p0_boost::TEMP_HOT_ENTER_C;
+use crate::gpu::pmu_clk_groups::ClkTables;
 use crate::gpu::pmu_volt::{MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV, VOLT_STEP_UV};
 
 const POINTS: usize = ((MAX_SAFE_VOLT_UV - MIN_SAFE_VOLT_UV) / VOLT_STEP_UV) as usize + 1;
-/// Between two temperatures at which the curve is read, from 0 C to [`TEMP_HOT_ENTER_C`]. Above that the
-/// thermal guard allows 1200 MHz at most, where the cold end needs the higher voltage.
-const TEMP_STEP_C: usize = 9;
 const MAX_DEPTH: u32 = 8;
+/// Equations and variables that one point of the curve may use. The images of nine cards need 42.
+const MAX_WORK: u32 = 256;
 
 /// Values are signed with 16 fraction bits, limited to this. An unlimited range of the VBIOS is `f32::MAX`.
 const ONE: i64 = 1 << 16;
@@ -43,17 +43,10 @@ impl CardRail {
     /// the kernel object can't copy more than 64 bytes without `memcpy`.
     #[inline(never)]
     pub fn read(&mut self, vb: &Vbios<'_>, read: impl FnMut(u32) -> Option<u32>) -> Option<()> {
-        let root = usize::from((0..32).find_map(|index| {
-            parse_clk_prog_master_ratio(
-                vb.rom,
-                vb.directory.offset as u32,
-                vb.base,
-                vb.expansion,
-                index,
-            )
-            .filter(|program| program.source == 2)?
-            .vf_equation
-        })?);
+        let (bit, base, expansion) = (vb.directory.offset as u32, vb.base, vb.expansion);
+        let program = ClkTables::parse(vb.rom, bit, base, expansion)?.gpc_program();
+        let program = parse_clk_prog_master_ratio(vb.rom, bit, base, expansion, program)?;
+        let root = usize::from(program.vf_equation?);
         let mut curve = Curve {
             vb,
             vfe: vfe(vb)?,
@@ -61,6 +54,7 @@ impl CardRail {
             speed: None,
             temp_c: 0,
             uv: 0,
+            work: 0,
         };
         if curve.vfe.var_sz < 25 {
             return None;
@@ -68,8 +62,10 @@ impl CardRail {
         for (step, ndiv) in self.reach.iter_mut().enumerate() {
             curve.uv = i64::from(MIN_SAFE_VOLT_UV) + step as i64 * i64::from(VOLT_STEP_UV);
             let mut mhz = i64::MAX;
-            for temp_c in (0..=TEMP_HOT_ENTER_C).step_by(TEMP_STEP_C) {
+            // Above this the thermal guard allows 1200 MHz at most, where the cold end needs the higher voltage.
+            for temp_c in 0..=TEMP_HOT_ENTER_C {
                 curve.temp_c = i64::from(temp_c);
+                curve.work = MAX_WORK;
                 mhz = mhz.min(curve.equation(root, 0)? / ONE);
             }
             // The highest NDIV whose clock (7.5 MHz each, in whole MHz) the curve reaches.
@@ -116,6 +112,8 @@ struct Curve<'v, 'a, F> {
     speed: Option<(usize, i64)>,
     temp_c: i64,
     uv: i64,
+    /// Equations and variables that this point may still use.
+    work: u32,
 }
 
 impl<F: FnMut(u32) -> Option<u32>> Curve<'_, '_, F> {
@@ -123,9 +121,16 @@ impl<F: FnMut(u32) -> Option<u32>> Curve<'_, '_, F> {
         Some(scale(self.vb.u32(at)?, i128::from(ONE), 0))
     }
 
-    /// Limits `value` to the two `f32` at `at`.
+    /// Limits `value` to the two `f32` at `at`. A range that is upside down is refused.
     fn within(&self, at: usize, value: i64) -> Option<i64> {
-        Some(value.min(self.float(at + 4)?).max(self.float(at)?))
+        let (low, high) = (self.float(at)?, self.float(at + 4)?);
+        (low <= high).then(|| value.clamp(low, high))
+    }
+
+    /// Counts one equation or variable.
+    fn count(&mut self) -> Option<()> {
+        self.work = self.work.checked_sub(1)?;
+        Some(())
     }
 
     fn fuse_field(&mut self, id: u8) -> Option<u32> {
@@ -161,6 +166,7 @@ impl<F: FnMut(u32) -> Option<u32>> Curve<'_, '_, F> {
     }
 
     fn variable(&mut self, index: u8, depth: u32) -> Option<i64> {
+        self.count()?;
         let index = usize::from(index);
         if index >= self.vfe.var_n || depth > MAX_DEPTH {
             return None;
@@ -194,7 +200,8 @@ impl<F: FnMut(u32) -> Option<u32>> Curve<'_, '_, F> {
     fn equation(&mut self, index: usize, depth: u32) -> Option<i64> {
         let mut sum = 0i64;
         let mut next = index;
-        for _ in 0..self.vfe.ne {
+        loop {
+            self.count()?;
             if next >= self.vfe.ne || depth > MAX_DEPTH {
                 return None;
             }
@@ -237,7 +244,6 @@ impl<F: FnMut(u32) -> Option<u32>> Curve<'_, '_, F> {
                 chained => next = usize::from(chained),
             }
         }
-        None
     }
 }
 
