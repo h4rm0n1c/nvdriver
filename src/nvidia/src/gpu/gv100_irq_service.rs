@@ -124,7 +124,7 @@ const GPC_EX_UNITS: u32 = (1 << 0) | (1 << 1) | (1 << 3) | GPC_EX_PES;
 const TPC_EX_SM: u32 = 1 << 1;
 const TPC_EX_PE: u32 = 1 << 2;
 /// The TPC units (`TPC + 0x508`) that `_nv032471rm` treats the same: PE (bit 2) and MPC (4).
-/// TEX (0) and bit 3, which it reports on Maxwell and Pascal only, are stock divergence SD-166.
+/// TEX (0) and bit 3, which it reports on Maxwell and Pascal only, are stock divergence SD-183.
 const TPC_EX_UNITS: u32 = TPC_EX_PE | (1 << 4);
 const PMC_BOOT_0: u32 = 0;
 const PPWR_FALCON_IRQSTAT: u32 = 0x0010_a008;
@@ -332,7 +332,7 @@ impl PgraphExceptionSummary {
 
 fn rmw_hww_reset_bit30(io: &mut impl RegisterIo, reg: u32) -> Result<(), NvStatus> {
     let v = io.read32(reg)?;
-    // Stock divergence SD-167: a fault word is not the value of the register.
+    // Stock divergence SD-184: a fault word is not the value of the register.
     if !is_pri_fault_word(v) {
         io.write32(reg, v | PGRAPH_HWW_RESET_BIT30)?;
     }
