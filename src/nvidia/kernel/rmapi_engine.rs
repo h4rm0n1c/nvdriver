@@ -10993,9 +10993,10 @@ impl Engine for LiveEngine {
             self.flush_bus();
             return status::OK;
         }
-        let sent = self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
-        // Without the request `0x2634` shows nothing pending, which would pass for a stopped group.
-        if sent.is_err() && self.arch_mode.is_pascal() {
+        if self
+            .pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
+            .is_err()
+        {
             return status::INVALID_STATE;
         }
         if wait {
