@@ -13,11 +13,11 @@ use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
-    clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
-    PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
+    sweep_pgraph_exceptions, FatalFaultSink, PgraphClearPhaseError, PgraphExceptionSummary,
+    ServiceOutcome, StormGuardedServicer,
     PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT,
     PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_SET_0, PPBDMA_INTR_0_DEVICE,
-    XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
+    SWEEP_ATTEMPTS, XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -480,8 +480,6 @@ struct LiveIrqContext {
     total_serviced: AtomicU32,
     /// SM errors of contexts that the recovery has not stopped yet.
     sm_errors: SmErrors,
-    /// `NOTE_GPC_EXCEPTION_UNREAD` was logged since the start of the engine.
-    gpc_unread_noted: AtomicBool,
     /// Interrupt threads between the first read of a fault and its place in the recovery queue: those
     /// that started while `serving_turn` was even, and those that started while it was odd.
     serving: [AtomicU32; 2],
@@ -508,7 +506,6 @@ impl LiveIrqContext {
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
             sm_errors: SmErrors::new(),
-            gpc_unread_noted: AtomicBool::new(false),
             serving: [const { AtomicU32::new(0) }; 2],
             serving_turn: AtomicU32::new(0),
         }
@@ -608,10 +605,11 @@ impl LiveIrqContext {
         let mut succeeded = false;
         let base_servicer = self.load_servicer();
         let mut final_servicer = base_servicer;
-        for attempt in 0..4u32 {
+        for attempt in 0..SWEEP_ATTEMPTS {
             if attempt > 0 {
                 unsafe { nv_rs_os_busy_us(50) };
             }
+            outcome.last_attempt = attempt + 1 == SWEEP_ATTEMPTS;
             let mut servicer = base_servicer;
             match servicer.thread_service_into_with_sink(&mut io, &mut outcome, batch) {
                 Ok(()) => {
@@ -641,6 +639,7 @@ impl LiveIrqContext {
                 }
             }
         }
+        note_pgraph_unread(pci, outcome.pgraph_unread);
         if succeeded {
             self.active_mask
                 .store(final_servicer.active_mask, Ordering::Release);
@@ -700,6 +699,14 @@ impl LiveIrqContext {
     }
 }
 
+/// An error must not disappear without a line in the log.
+fn note_pgraph_unread(pci: *mut c_void, register: u32) {
+    if register != 0 {
+        // SAFETY: the caller has just read this register with `pci`, a live handle.
+        unsafe { nv_rs_bringup_note(pci, NOTE_PGRAPH_UNREAD, register) };
+    }
+}
+
 static LIVE_IRQ_CONTEXTS: [LiveIrqContext; MAX_LIVE_GPUS] =
     [const { LiveIrqContext::new() }; MAX_LIVE_GPUS];
 
@@ -726,15 +733,6 @@ impl RegisterIo for IrqCheckedIo<'_> {
         {
             // SAFETY: `self.0` is the live handle that the caller read these registers with.
             unsafe { nv_rs_bringup_note(self.0, NOTE_SM_ERROR_DROPPED, sm) };
-        }
-    }
-
-    fn gpc_exception_unread(&mut self, gpc: u32) {
-        if let Some(irq) = self.1
-            && !irq.gpc_unread_noted.swap(true, Ordering::Relaxed)
-        {
-            // SAFETY: `self.0` is the live handle that the caller read this register with.
-            unsafe { nv_rs_bringup_note(self.0, NOTE_GPC_EXCEPTION_UNREAD, gpc) };
         }
     }
 }
@@ -1075,9 +1073,9 @@ const NOTE_PGRAPH_EXCEPTION_DETAIL: u32 = 0x4952_0004;
 /// An SM error was dropped: the table of the GPU was full, or the recovery had no memory for it. The
 /// value is the SM number.
 const NOTE_SM_ERROR_DROPPED: u32 = 0x4952_0005;
-/// The exception word of a GPC could not be read during a graphics exception, so an error of its
-/// units can go unseen. Logged once per start of the engine. The value is the GPC number.
-const NOTE_GPC_EXCEPTION_UNREAD: u32 = 0x4952_0006;
+/// A register could not be read during a graphics exception, so an error in it was not reported. The
+/// value is the first such register.
+const NOTE_PGRAPH_UNREAD: u32 = 0x4952_0006;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 /// Internal VRAM window: size in KiB (`..._0001`) and bytes consumed so far in KiB (`..._0002`).
@@ -6461,7 +6459,6 @@ impl LiveEngine {
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         if let Some(irq) = self.live_irq_ctx() {
             irq.sm_errors.clear();
-            irq.gpc_unread_noted.store(false, Ordering::Relaxed);
         }
     }
 
@@ -9126,8 +9123,24 @@ impl LiveEngine {
         }
     }
 
+    /// [`sweep_pgraph_exceptions`] with the waits of the interrupt, and a log line for an unread
+    /// register.
+    fn sweep_pgraph_exceptions(
+        &mut self,
+        force_all: bool,
+        left: &mut bool,
+        summary: &mut PgraphExceptionSummary,
+    ) -> Result<(), PgraphClearPhaseError> {
+        let result = sweep_pgraph_exceptions(self, force_all, left, summary, || {
+            // SAFETY: a busy wait has no memory-safety precondition.
+            unsafe { nv_rs_os_busy_us(50) };
+        });
+        note_pgraph_unread(self.pci, summary.unread);
+        result
+    }
+
     /// Clears GV100 PGRAPH HWW and SM/GPC/FECS ECC exception status registers via
-    /// the shared stock-580.196.07 sequence (`gv100_irq_service::clear_pgraph_exceptions_into`)
+    /// the shared stock-580.196.07 sequence (`gv100_irq_service::sweep_pgraph_exceptions`)
     /// so `NV_PGRAPH_INTR` bit 21 (`0x200000`) deasserts and FECS can preempt cleanly.
     ///
     /// When `follow_up` is provided, any fatal exception captured for a DIFFERENT faulting
@@ -9151,15 +9164,16 @@ impl LiveEngine {
         }
         let mut ok = true;
         let mut capture_refused = false;
+        let mut left = false;
         if follow_up.is_none() {
             let mut summary = PgraphExceptionSummary::default();
-            ok = clear_pgraph_exceptions_into(self, force_all, &mut summary).is_ok();
+            ok = self.sweep_pgraph_exceptions(force_all, &mut left, &mut summary).is_ok();
         } else if follow_up.as_deref_mut().is_some_and(|b| b.can_accept()) {
             // Strict-capture PGRAPH exception sweep: separate capture failures
             // (incomplete snapshot -> refuse destructive reset) from cleanup write
             // failures (snapshot complete -> keep GR0 reset gate available).
             let mut summary = PgraphExceptionSummary::default();
-            match clear_pgraph_exceptions_capturing(self, force_all, &mut summary) {
+            match self.sweep_pgraph_exceptions(force_all, &mut left, &mut summary) {
                 Ok(()) => {
                     if let Some(batch) = follow_up.as_deref_mut() {
                         batch.record_distinct(summary, skip_inst_ptr);
@@ -9203,7 +9217,7 @@ impl LiveEngine {
                     ok = false;
                 } else if follow_up.is_some() {
                     let mut iter_summary = PgraphExceptionSummary::default();
-                    match clear_pgraph_exceptions_capturing(self, false, &mut iter_summary) {
+                    match self.sweep_pgraph_exceptions(false, &mut left, &mut iter_summary) {
                         Ok(()) => {
                             if let Some(batch) = follow_up.as_deref_mut() {
                                 batch.record_distinct(iter_summary, skip_inst_ptr);
@@ -9224,7 +9238,7 @@ impl LiveEngine {
                     }
                 } else {
                     let mut iter_summary = PgraphExceptionSummary::default();
-                    if clear_pgraph_exceptions_into(self, false, &mut iter_summary).is_err() {
+                    if self.sweep_pgraph_exceptions(false, &mut left, &mut iter_summary).is_err() {
                         ack_mask &= !0x0020_0000;
                         ok = false;
                     }
@@ -9653,6 +9667,7 @@ impl LiveEngine {
         if (fifo & !0x4000_0000) != 0 {
             self.clear_pfifo_pbdma_intrs();
         }
+        let mut left = false;
         for _ in 0..64 {
             // A successful BAR read can still return a PRI error word.
             let Some(gr_intr) = self.read_pri_register(0x40_0100).filter(|&value| value != 0) else {
@@ -9722,7 +9737,7 @@ impl LiveEngine {
                     ack_mask &= !0x0020_0000;
                 } else {
                     let mut summary = PgraphExceptionSummary::default();
-                    let clear_res = clear_pgraph_exceptions_into(self, false, &mut summary);
+                    let clear_res = self.sweep_pgraph_exceptions(false, &mut left, &mut summary);
                     #[cfg(not(nv_rs_edu_guest))]
                     if let Some(xid) = summary.fatal_xid_code() {
                         unsafe {
@@ -9783,9 +9798,6 @@ impl RegisterIo for LiveEngine {
     }
     fn sm_error(&mut self, instance: u64, error: &SmError) {
         IrqCheckedIo(self.pci, self.live_irq_ctx()).sm_error(instance, error);
-    }
-    fn gpc_exception_unread(&mut self, gpc: u32) {
-        IrqCheckedIo(self.pci, self.live_irq_ctx()).gpc_exception_unread(gpc);
     }
 }
 
@@ -27654,8 +27666,8 @@ mod tests {
         assert_eq!(notes(), [(NOTE_SM_ERROR_DROPPED, 5)]);
     }
 
-    /// Each start of the engine empties the table and logs the first loss and the first GPC without
-    /// an exception word again, on both ways to start one: GV100, and Maxwell and Pascal.
+    /// Each start of the engine empties the table and logs the first loss again, on both ways to
+    /// start one: GV100, and Maxwell and Pascal.
     #[test]
     fn a_start_of_the_engine_forgets_the_sm_errors() {
         // Not the slots of the test above: the tables are static.
@@ -27683,10 +27695,6 @@ mod tests {
                 let mut notes = NOTES.take();
                 notes.retain(|note| note.0 == NOTE_SM_ERROR_DROPPED);
                 assert_eq!(notes, [(NOTE_SM_ERROR_DROPPED, 5)], "{gp104} {round}");
-                // The same for a GPC whose exception word can't be read.
-                engine.gpc_exception_unread(2);
-                engine.gpc_exception_unread(3);
-                assert_eq!(NOTES.take(), [(NOTE_GPC_EXCEPTION_UNREAD, 2)], "{gp104} {round}");
                 engine.active = false;
             }
         }

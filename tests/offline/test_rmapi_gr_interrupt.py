@@ -88,15 +88,16 @@ unsafe fn nv_rs_rmapi_schedule_pgraph_rc_fault(
     _: u64,
 ) {}
 
-fn clear_pgraph_exceptions_into(
-    _: &mut LiveEngine,
-    _: bool,
-    _: &mut PgraphExceptionSummary,
-) -> Result<(), NvStatus> {
-    panic!("fixture has no PGRAPH exception interrupt");
-}
-
 impl LiveEngine {
+    fn sweep_pgraph_exceptions(
+        &mut self,
+        _: bool,
+        _: &mut bool,
+        _: &mut PgraphExceptionSummary,
+    ) -> Result<(), NvStatus> {
+        panic!("fixture has no PGRAPH exception interrupt");
+    }
+
     fn clear_pfifo_pbdma_intrs(&mut self) {
         panic!("fixture has no PFIFO interrupt");
     }

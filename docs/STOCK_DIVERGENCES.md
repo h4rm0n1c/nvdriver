@@ -1181,25 +1181,29 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`TPC_EX_UNITS`, comment `stock divergence SD-183`).
 - **Status:** open.
 
-### SD-184: an exception register that answers with a PRI fault word is not written back
+### SD-184: a graphics error register that can't be read is no error, is read again and is not written back
 
-- **Stock:** 580.178.04 reads a graphics error register and writes the word back with bit 30 set, without a test for a
-  fault word (`_nv032471rm` and its handlers).
-- **nvdriver:** `rmw_hww_reset_bit30` writes nothing when the register reads all ones or `0xbad0xxxx` to `0xbadfxxxx`.
-  Such a word in `GPC+0x2c90` is no error of the units either: stock takes each of its bits for one and stops the
-  channel. nvdriver reads all TPCs of that GPC, logs note `0x49520006` once per start of the engine and goes on. The
-  same holds for the mask of the GPCs (`0x400118`), then it reads all GPCs, and for the word of a TPC (`TPC+0x508`),
-  then it reads the SM registers, except on Maxwell and GP100, where it does not know their offsets.
-- **Why:** the word is an error code of the bus. Written back, it sets unrelated bits. We also visit three PPCs of each
-  GPC with a PES error, and a GPC can have fewer.
+- **Stock:** 580.178.04 reads a graphics error register once and takes the word as it is, without a test for a fault
+  word: each set bit is an error, and the word goes back with bit 30 set (`_nv032471rm` and its handlers).
+- **nvdriver:** a failed read, all ones and a PRI fault word (`0xbad0xxxx` to `0xbadfxxxx`) all count as "unread", never
+  as 0 or as error bits (`read_word`).
+  - The scan goes on around the unread register. Without the mask of the GPCs (`0x400118`) or the word of a GPC
+    (`GPC+0x2c90`) it reads all that is behind it. Without the word of a TPC (`TPC+0x508`) it reads the SM registers,
+    except on Maxwell and GP100, where it does not know their offsets.
+  - If the unread register can hide a worse error than those found, or if it is the context, nothing is cleared and the
+    sweep runs again, up to four times (`SWEEP_ATTEMPTS`).
+  - After that the errors found are reported, and what could not be read is not cleared. Note `0x49520006` gives the
+    address of the first such register. If the interrupt comes back for it, everything is cleared, so that the storm
+    breaker does not turn the interrupt of the whole GPU off.
+  - An unread register is not written back. In that last sweep it gets its start-up value with bit 30, if its unit is
+    known to exist.
+- **Why:** the word is an error code of the bus. Taken as it is, it stops a channel that did nothing wrong. Written back,
+  it sets unrelated bits. We also visit three PPCs of each GPC with a PES error, and a GPC can have fewer.
 - **Stock's likely reason:** guess: it visits only units that exist and does not expect the read to fail.
-- **Suspect it when:** a graphics exception comes back at once and its error register read as a fault word before, or a
+- **Suspect it when:** a graphics exception comes back at once and its error register could not be read before, or a
   program waits for ever after note `0x49520006`.
-- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`rmw_hww_reset_bit30` and the GPC loop of
-  `clear_pgraph_exceptions_impl`, comments `Stock divergence SD-184`).
-- **Status:** open.
-
-## Timer
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`read_word`, `reset_hww`, `Unread` and
+  `clear_pgraph_exceptions_capturing`, comments `Stock divergence SD-184`).
 
 ### SD-71: a GPU time that cannot be read is an error, except in the time correlation
 
