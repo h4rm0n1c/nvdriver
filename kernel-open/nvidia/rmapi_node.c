@@ -229,7 +229,7 @@ extern u32 nv_rs_rmapi_drain_uvm_unpins(void);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                         bool mmu_already_cancelled, u32 *ch_out, u32 *tsg_out,
                                         u32 *diag_out, bool *retry_out);
-extern u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
+extern u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr, u64 stamp,
                                                u32 xid_code, u32 *ch_out, u32 *tsg_out,
                                                u32 *diag_out, bool *stale_out, bool *retry_out);
 extern void nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id);
@@ -15152,7 +15152,7 @@ static inline bool nv_rs_pgraph_rc_inflight_is_stale(void)
 #endif
 
 static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime_gen, u64 inst_ptr,
-                                          u64 fault_info, u32 xid_code, u32 warp_esr,
+                                          u64 stamp, u64 fault_info, u32 xid_code, u32 warp_esr,
                                           bool *retry_out)
 {
     u32 chid = 0;
@@ -15174,8 +15174,8 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
         if (nv_rs_pgraph_rc_inflight_is_stale()) {
             stale = true;
         } else {
-            notified = nv_rs_rmapi_rc_recover_pgraph_fault(gpu_id, runtime_gen, inst_ptr, xid_code,
-                                                           &chid, &tsg_id, diag, &stale, &retry);
+            notified = nv_rs_rmapi_rc_recover_pgraph_fault(gpu_id, runtime_gen, inst_ptr, stamp,
+                                                           xid_code, &chid, &tsg_id, diag, &stale, &retry);
         }
     } else {
         notified = nv_rs_rmapi_rc_recover_fault(gpu_id, inst_ptr, xid_code, false,
@@ -15218,7 +15218,7 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
 
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code)
 {
-    return nv_rs_rmapi_handle_rc_fault_ex(gpu_id, false, 0, inst_ptr, fault_va, xid_code, 0, NULL);
+    return nv_rs_rmapi_handle_rc_fault_ex(gpu_id, false, 0, inst_ptr, 0, fault_va, xid_code, 0, NULL);
 }
 
 void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d)
@@ -15266,6 +15266,8 @@ struct nv_rs_pgraph_rc_req {
     u32 gpu_id;
     u64 runtime_gen;
     u64 inst_ptr;
+    /* From before the fault was read: a channel that got the instance block later is not stopped. */
+    u64 stamp;
     u32 xid_code;
     u32 ex_mask;
     u32 detail;
@@ -15316,8 +15318,10 @@ static DECLARE_WORK(nv_rs_pgraph_rc_work, nv_rs_pgraph_rc_work_fn);
  * (Pascal MMU fault) record is one fault: VA_HI:VA_LO in ex_mask:detail and INFO in warp_esr, so
  * the first record is kept whole rather than combining address words of different faults. */
 static void nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot,
-                                       u32 ex_mask, u32 detail, u32 warp_esr)
+                                       u32 ex_mask, u32 detail, u32 warp_esr, u64 stamp)
 {
+    if (stamp > slot->stamp)
+        slot->stamp = stamp;
     if (slot->xid_code == 31u)
         return;
     slot->ex_mask |= ex_mask;
@@ -15335,7 +15339,7 @@ static void nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot,
 static void nv_rs_pgraph_rc_fill_req(struct nv_rs_pgraph_rc_req *dst,
                                      u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
                                      u32 xid_code, u32 ex_mask, u32 detail, u32 warp_esr,
-                                     u8 retries)
+                                     u64 stamp, u8 retries)
 {
     dst->gpu_id = gpu_id;
     dst->runtime_gen = runtime_gen;
@@ -15344,6 +15348,7 @@ static void nv_rs_pgraph_rc_fill_req(struct nv_rs_pgraph_rc_req *dst,
     dst->ex_mask = ex_mask;
     dst->detail = detail;
     dst->warp_esr = warp_esr;
+    dst->stamp = stamp;
     dst->retries = retries;
 }
 
@@ -15517,7 +15522,8 @@ static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req,
         struct nv_rs_pgraph_rc_req *slot = &q->ring[idx];
         if (slot->runtime_gen == req->runtime_gen && slot->inst_ptr == req->inst_ptr &&
             slot->xid_code == req->xid_code) {
-            nv_rs_pgraph_rc_merge_slot(slot, req->ex_mask, req->detail, req->warp_esr);
+            nv_rs_pgraph_rc_merge_slot(slot, req->ex_mask, req->detail, req->warp_esr,
+                                       req->stamp);
             if (req->retries > slot->retries)
                 slot->retries = req->retries;
             queued = true;
@@ -15644,7 +15650,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         if (have_req) {
             bool worker_slot_released = false;
             nv_rs_rmapi_handle_rc_fault_ex(req.gpu_id, true, req.runtime_gen, req.inst_ptr,
-                                           ((u64)req.ex_mask << 32) | (u64)req.detail,
+                                           req.stamp, ((u64)req.ex_mask << 32) | (u64)req.detail,
                                            req.xid_code, req.warp_esr, &retry_needed);
             if (retry_needed) {
                 if (req.retries < NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES) {
@@ -15737,7 +15743,7 @@ void nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(u32 gpu_id, u64 inst_ptr)
 
 void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
                                           u32 xid_code, u32 ex_mask, u32 detail, u32 warp_esr,
-                                          u64 reservation_epoch)
+                                          u64 stamp, u64 reservation_epoch)
 {
     unsigned long flags;
     struct nv_rs_pgraph_rc_gpu_queue *q;
@@ -15778,10 +15784,10 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
         if (inst_ptr == 0) {
             if (q->diag_valid && q->diag_req.runtime_gen == runtime_gen &&
                 q->diag_req.xid_code == xid_code) {
-                nv_rs_pgraph_rc_merge_slot(&q->diag_req, ex_mask, detail, warp_esr);
+                nv_rs_pgraph_rc_merge_slot(&q->diag_req, ex_mask, detail, warp_esr, stamp);
             } else {
                 nv_rs_pgraph_rc_fill_req(&q->diag_req, gpu_id, runtime_gen, 0, xid_code,
-                                         ex_mask, detail, warp_esr, 0);
+                                         ex_mask, detail, warp_esr, stamp, 0);
                 q->diag_valid = true;
             }
             queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
@@ -15793,7 +15799,7 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
             struct nv_rs_pgraph_rc_req *slot = &q->ring[idx];
             if (slot->runtime_gen == runtime_gen && slot->inst_ptr == inst_ptr &&
                 slot->xid_code == xid_code) {
-                nv_rs_pgraph_rc_merge_slot(slot, ex_mask, detail, warp_esr);
+                nv_rs_pgraph_rc_merge_slot(slot, ex_mask, detail, warp_esr, stamp);
                 queued = true;
                 break;
             }
@@ -15801,14 +15807,14 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
         if (!queued && (q->count + q->reserved) < NV_RS_PGRAPH_RC_GPU_RING_CAP) {
             u32 tail = (q->head + q->count) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
             nv_rs_pgraph_rc_fill_req(&q->ring[tail], gpu_id, runtime_gen,
-                                     inst_ptr, xid_code, ex_mask, detail, warp_esr, 0);
+                                     inst_ptr, xid_code, ex_mask, detail, warp_esr, stamp, 0);
             q->count++;
             queued = true;
         }
         if (!queued) {
             q->dropped_count++;
             nv_rs_pgraph_rc_fill_req(&q->dropped_sample, gpu_id, runtime_gen,
-                                     inst_ptr, xid_code, ex_mask, detail, warp_esr, 0);
+                                     inst_ptr, xid_code, ex_mask, detail, warp_esr, stamp, 0);
         }
         queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
     }

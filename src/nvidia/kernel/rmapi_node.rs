@@ -8017,6 +8017,7 @@ unsafe fn rc_recover_fault_inner(
     mmu_already_cancelled: bool,
     expected_runtime_gen: u64,
     inst_ptr: u64,
+    stamp: u64,
     xid_code: u32,
     ch_out: *mut u32,
     tsg_out: *mut u32,
@@ -8123,9 +8124,13 @@ unsafe fn rc_recover_fault_inner(
                 // Resolve whether the faulting channel is still live BEFORE force-clearing
                 // PGRAPH ESRs or touching runlist scheduling, so a late recovery for an
                 // already-closed or retiring (UVM-pinned) channel never swallows another
-                // live channel's exception or disrupts shared runlist 0.
+                // live channel's exception or disrupts shared runlist 0. The instance block can also
+                // have a new channel, started after the fault: `stamp` tells.
                 let channel_miss = unproven_ctxsw_timeout
-                    || !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
+                    || !node
+                        .classes
+                        .channels
+                        .had_live_instance(gpu_id, inst_ptr, stamp);
                 let (res, (gr_st, fecs_ctx, eng_st, gr_in_flight)) = if channel_miss {
                     let (gr, fecs, eng_s) = eng.rc_diag_snapshot(pre_reset_in_flight);
                     if !pre_reset_in_flight && irq_quiesced {
@@ -8294,6 +8299,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             mmu_already_cancelled,
             0,
             inst_ptr,
+            u64::MAX,
             xid_code,
             ch_out,
             tsg_out,
@@ -8341,6 +8347,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
     gpu_id: u32,
     runtime_gen: u64,
     inst_ptr: u64,
+    stamp: u64,
     xid_code: u32,
     ch_out: *mut u32,
     tsg_out: *mut u32,
@@ -8354,6 +8361,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             gpu_id,
             runtime_gen,
             inst_ptr,
+            stamp,
             xid_code,
             ch_out,
             tsg_out,
@@ -8371,6 +8379,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             false,
             runtime_gen,
             inst_ptr,
+            stamp,
             xid_code,
             ch_out,
             tsg_out,

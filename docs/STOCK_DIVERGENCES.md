@@ -1186,11 +1186,15 @@ a new entry starts at SD-26.
 - **Stock:** 580.178.04 reads a graphics error register and writes the word back with bit 30 set, without a test for a
   fault word (`_nv032471rm` and its handlers).
 - **nvdriver:** `rmw_hww_reset_bit30` writes nothing when the register reads all ones or `0xbad0xxxx` to `0xbadfxxxx`.
+  Such a word in `GPC+0x2c90` is no error of the units either: stock takes each of its bits for one and stops the
+  channel. nvdriver reads all TPCs of that GPC, logs note `0x49520006` once per start of the engine and goes on.
 - **Why:** the word is an error code of the bus. Written back, it sets unrelated bits. We also visit three PPCs of each
   GPC with a PES error, and a GPC can have fewer.
 - **Stock's likely reason:** guess: it visits only units that exist and does not expect the read to fail.
-- **Suspect it when:** a graphics exception comes back at once and its error register read as a fault word before.
-- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`rmw_hww_reset_bit30`, comment `Stock divergence SD-184`).
+- **Suspect it when:** a graphics exception comes back at once and its error register read as a fault word before, or a
+  program waits for ever after note `0x49520006`.
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`rmw_hww_reset_bit30` and the GPC loop of
+  `clear_pgraph_exceptions_impl`, comments `Stock divergence SD-184`).
 - **Status:** open.
 
 ## Timer

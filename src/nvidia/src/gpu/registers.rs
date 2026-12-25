@@ -32,6 +32,8 @@ pub trait RegisterIo {
     /// Keeps the error of a shader processor (SM) for the context with this instance block. Called
     /// before the registers are cleared; must not wait.
     fn sm_error(&mut self, _instance: u64, _error: &super::sm_errors::SmError) {}
+    /// The exception word of this GPC could not be read. For one log line.
+    fn gpc_exception_unread(&mut self, _gpc: u32) {}
 }
 /// Selects only the verified BAR0 PCI-config-window HAL variant.
 pub struct ConfigWindow<B: RegisterIo> {
