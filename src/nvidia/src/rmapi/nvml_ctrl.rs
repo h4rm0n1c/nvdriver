@@ -8605,9 +8605,8 @@ mod tests {
         ] {
             let prom = prom_with_vpstate_v10(header, &[]);
             let mut rd = prom_reader(&prom);
-            let answer = read_prom_no_customer_boost(GM107, |at| {
-                (at != PROM_BASE + 0x514).then(|| rd(at))
-            });
+            let answer =
+                read_prom_no_customer_boost(GM107, |at| (at != PROM_BASE + 0x514).then(|| rd(at)));
             assert_eq!(answer, none, "{:#x}", header[1]);
         }
         // Another header, another chip and a failed read keep the old answer.
