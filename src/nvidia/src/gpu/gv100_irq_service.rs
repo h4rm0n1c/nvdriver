@@ -429,14 +429,13 @@ impl Lost {
         self.ecc |= ecc;
     }
 
-    /// Reads `regs[index]` of the TPC at `base`. `exists`: the chip has this TPC for sure. Without
-    /// that an unread register says nothing new, the unread word before it is noted already.
+    /// Reads `regs[index]` of the TPC at `base`, which has the bit `tpc`.
     fn sm_word(
         &mut self,
         io: &mut impl RegisterIo,
         regs: &[(u32, u32)],
         index: usize,
-        (base, tpc, exists): (u32, u64, bool),
+        (base, tpc): (u32, u64),
         ecc: bool,
     ) -> Option<u32> {
         let reg = base + regs.get(index)?.0;
@@ -446,9 +445,7 @@ impl Lost {
                 if let Some(tpcs) = self.sm.get_mut(index) {
                     *tpcs |= tpc;
                 }
-                if exists {
-                    self.note(reg, status, ecc);
-                }
+                self.note(reg, status, ecc);
                 None
             }
         }
@@ -607,9 +604,7 @@ pub fn clear_pgraph_exceptions_capturing(
             let gpc_word = read_word(io, gpc_reg);
             if let Err(status) = gpc_word {
                 lost.gpcs |= 1 << gpc;
-                if gpc_mask.is_ok() {
-                    lost.note(gpc_reg, status, !gp10x);
-                }
+                lost.note(gpc_reg, status, !gp10x);
             }
             // Stock looks at the units of the GPC before its TPCs.
             if let Ok(gpc_ex) = gpc_word
@@ -634,9 +629,7 @@ pub fn clear_pgraph_exceptions_capturing(
                 let tpc_word = read_word(io, base + 0x508);
                 if let Err(status) = tpc_word {
                     lost.tpcs |= place;
-                    if gpc_word.is_ok() {
-                        lost.note(base + 0x508, status, !sm_offsets_known);
-                    }
+                    lost.note(base + 0x508, status, !sm_offsets_known);
                 }
                 let tpc_ex = tpc_word.unwrap_or(0);
                 let unit = (tpc_ex & TPC_EX_UNITS) != 0;
@@ -652,8 +645,7 @@ pub fn clear_pgraph_exceptions_capturing(
                         *tpcs |= place;
                     }
                 }
-                // Without either word the chip may not have this TPC at all.
-                let at = (base, place, gpc_word.is_ok() || tpc_word.is_ok());
+                let at = (base, place);
                 if unit || (tpc_ex != 0 && !sm) {
                     out.unit_error |= unit;
                     unit_detail |= unit && !out.gpc_detail_fatal;
@@ -1243,7 +1235,6 @@ impl ServiceOutcome {
             || self.pbdma_intr1 != 0
             || self.pgraph_exception != 0
             || self.pgraph_sm_global_esr != 0
-            || self.pgraph_unread != 0
             || self.fatal_xid != 0
             || self.stuck_mask != 0
     }
@@ -2792,6 +2783,67 @@ mod tests {
             }
         });
         assert!(count > 3000, "{count}");
+    }
+
+    /// After the last attempt an unread register stays as it is, and the same register of the TPCs
+    /// that could be read is cleared. The next sweep for the same interrupt clears it too.
+    #[test]
+    fn a_sweep_clears_only_what_it_read_and_the_next_one_the_rest() {
+        const TPC1: u32 = 0x0050_4000 + 0x800;
+        const TPC2: u32 = TPC1 + 0x800;
+        for (boot0, warp) in [(0x1400_00a1, 0x730), (0x1370_00a1, 0x648)] {
+            let new = |regs: &[(u32, u32)]| {
+                let mut gpu = FakeGpu::new();
+                gpu.set(PMC_BOOT_0, boot0);
+                gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+                gpu.set(PGRAPH_EXCEPTION1, 1);
+                gpu.set(FECS_CURRENT_CTX, 0x8000_0200);
+                gpu.set(TPC1 + 0x508, 2);
+                gpu.set(TPC2 + 0x508, 2);
+                for &(reg, value) in regs {
+                    gpu.set(reg, value);
+                }
+                gpu
+            };
+            let mut left = false;
+            let mut summary = PgraphExceptionSummary::default();
+            let mut sweep = |gpu: &mut FakeGpu, left: &mut bool| {
+                sweep_pgraph_exceptions(gpu, false, left, &mut summary, || {}).unwrap();
+                (*left, summary.unread, summary.warp_esr)
+            };
+
+            // The warp ESR of TPC 1 can't be read, TPC 2 has an error.
+            let unread = [(TPC1 + warp, 0xbadf_1300), (TPC2 + warp, 0xe)];
+            let mut gpu = new(&unread);
+            assert_eq!(sweep(&mut gpu, &mut left), (true, TPC1 + warp, 0xe));
+            assert_eq!(gpu.get(TPC1 + warp), 0xbadf_1300);
+            assert_eq!(gpu.get(TPC2 + warp), 0);
+            assert!(!gpu.regs.contains_key(&(BCAST_TPC_BASE + warp)));
+            // The units outside the SMs were read, and are cleared.
+            assert_ne!(gpu.get(0x0041_9c30), 0);
+            assert_eq!(gpu.get(0x0041_8900), PGRAPH_HWW_RESET_BIT30);
+            sweep(&mut gpu, &mut left);
+            assert!(!left);
+            assert!(gpu.regs.contains_key(&(BCAST_TPC_BASE + warp)));
+
+            // The word of the GPC can't be read: its units stay as they are.
+            let mut gpu = new(&[(0x0050_2c90, u32::MAX)]);
+            assert_eq!(sweep(&mut gpu, &mut left), (true, 0x0050_2c90, 0));
+            assert_eq!(gpu.get(0x0041_8900), 0);
+            sweep(&mut gpu, &mut left);
+            assert_eq!(gpu.get(0x0041_8900), PGRAPH_HWW_RESET_BIT30);
+
+            // A PPC that the GPC does not have is not left over.
+            let absent = [0x3238, 0x3438].map(|ppc| (0x0050_0000 + ppc, 0xbadf_1300));
+            let mut gpu = new(&[absent[0], absent[1], (0x0050_2c90, GPC_EX_PES)]);
+            let mut left = false;
+            assert_eq!(sweep(&mut gpu, &mut left), (false, 0, 0));
+
+            // An unread ECC status of the FECS is reset too: its errors are not reported.
+            let mut gpu = new(&[(FECS_ECC_STATUS, 0xbadf_1300)]);
+            sweep(&mut gpu, &mut left);
+            assert_eq!(gpu.get(FECS_ECC_STATUS), PGRAPH_ECC_RESET_BIT31);
+        }
     }
 
     #[test]
