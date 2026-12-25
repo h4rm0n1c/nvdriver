@@ -1765,6 +1765,26 @@ a new entry starts at SD-26.
 
 ## VBIOS thermal channel admission
 
+### SD-168: the clock samples of Maxwell, Pascal (not GP100) and GV100 are clocks that were read, not programmed
+
+- **Stock:** 580.178.04 adds a record to a ring of 100 for each clock change that it programs (`_nv021137rm`, called
+  from `_nv050280rm`). `0x20809040` (`_nv057543rm`) returns the ring. A record has the PTIMER time, and flags and a
+  source for each clock. A started card has at least the record of its first change.
+- **nvdriver:** the live telemetry (`update_live_telemetry`) adds a record when the clocks that it reads differ from the
+  last record. It runs at the end of the start and then about five times per second (every 200 ms). A shorter change can
+  be missed, and the time is the time of the reading. The flags and the source are 0. There is no record if one of the
+  two clocks cannot be read, so GP104 and GP108, whose memory clock nvdriver cannot read, have an empty log. On GV100
+  the memory clock is the one of the runtime's HBM session. The log starts empty at each activation. The graphics clock
+  has the domain of `0x20809064`: plain on GM107, where stock's captures (Tesla M10, Quadro K1200) have the doubled one.
+  GP100 is left to #2277 and #1792 and keeps `INVALID_STATE` here.
+- **Why:** nvdriver does not program the clocks of Maxwell and Pascal, so there is no change to log. The clocks that the
+  card runs at are true samples.
+- **Stock's likely reason:** guess: the log is for changes that the driver decides.
+- **Suspect it when:** `nvidia-smi -q -d CLOCK` shows one clock sample and a duration of 0.00 sec, or "Not Found".
+- **Code:** `src/nvidia/src/rmapi/clock_log.rs` (`ClockLog`, comment `stock divergence SD-168`),
+  `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`).
+- **Status:** open. A log where the clocks are programmed can replace the readings on GV100.
+
 ### SD-140: GP102 to GP108 answer the video clock as NVDCLK, from the requested SYS clock
 - **Stock:** `0x20809064` gives SYS2CLK at 50 % for the public video clock (recorded on GP102, GP104 and GP106), and
   `0x20809004` gives the actual SYS2CLK.

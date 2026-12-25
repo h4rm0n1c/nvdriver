@@ -76,7 +76,6 @@ nvdriver already has these differences on other boards. This change does not add
 
 ## Not established
 
-- `nvidia-smi` output on a P40 with this change, and the "Clocks" samples section (`0x20809040`, which nvdriver does not
-  implement).
+- `nvidia-smi` output on a P40 with this change, and the "Clocks" samples section (`0x20809040`, SD-168).
 - The meaning of `0x20809019` 0x38 and row +0x18, and of `0x2080a060` words 0x04, 0x0c and 0x18.
 - `0x20809004` for XBAR2CLK (`0x4000`) and HUB2CLK (`0x10000`): nvdriver returns 0. Stock was not captured.
