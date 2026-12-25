@@ -5,6 +5,7 @@
 //! All handlers are `#[inline(never)]` to keep the main `gpu.rs` dispatch frame well
 //! below the 1,024-byte kernel stack limit.
 use crate::rmapi::ctrl_common::zero_slice;
+use crate::rmapi::maxwell_therm::EVENT_USE;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -3573,19 +3574,16 @@ pub fn thermal_channel_info_gp100(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `NV_THERM_USE_A`: the thermal events that the board uses, set by the VBIOS scripts.
-pub const NV_THERM_USE_A: u64 = 0x20798;
-
 /// The `0x20808542` event mask of a GM107 board (`chip` as for [`read_prom_max_clocks`]) from
-/// [`NV_THERM_USE_A`]. Stock 580.178.04 (`_nv059319rm`, `_nv059384rm`, `_nv016236rm`) reports the
+/// `NV_THERM_USE_A` (0x20798), which the VBIOS scripts set. Stock 580.178.04 (`_nv059319rm`, `_nv059384rm`, `_nv016236rm`) reports the
 /// events 0 to 8 whose bit is set there; its PMU flag removes event 9. `None` for another chip and
 /// for a failed or bad (`0xbad.....`) register read.
 pub fn gm107_thermal_events(chip: [u32; 2], rd32: impl Fn(u64) -> Option<u32>) -> Option<u32> {
     if chip != GM107 {
         return None;
     }
-    rd32(NV_THERM_USE_A)
-        .filter(|&value| value != u32::MAX && value >> 20 != 0xbad)
+    rd32(EVENT_USE)
+        .filter(|&value| !crate::gpu::bar0_poll::is_pri_fault_word(value))
         .map(|value| value & 0x1ff)
 }
 
@@ -8983,7 +8981,7 @@ mod tests {
         assert_eq!(points(&long), Some(0x1f));
 
         let events = |chip, value| {
-            gm107_thermal_events(chip, |at| (at == NV_THERM_USE_A).then_some(value).flatten())
+            gm107_thermal_events(chip, |at| (at == EVENT_USE).then_some(value).flatten())
         };
         assert_eq!(events(GM107, Some(0x268)), Some(0x68));
         for bad in [None, Some(u32::MAX), Some(0xbadf_1100)] {

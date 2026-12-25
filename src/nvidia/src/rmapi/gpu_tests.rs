@@ -3023,8 +3023,8 @@ fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
         matrix[8..12].copy_from_slice(&IDS[0].to_le_bytes());
         matrix[12..16].copy_from_slice(&IDS[1].to_le_bytes());
         assert_eq!(p2p_caps_matrix(&node.gpus, &mut matrix), status::OK);
-        // Each GPU with itself follows its own chip: stock offline gives no caps on GM107,
-        // GM108, GP107 and GP108, and the recorded GV100 has 0x67.
+        // Each GPU with itself follows its own chip. The recorded GM107 has no caps and the recorded
+        // GV100 has 0x67. GM108, GP107 and GP108 are inferred from the stock code.
         for (boot0, entry) in boots.into_iter().zip([72, 72 + 4 * 9]) {
             let expected = if [GM107, GM108, GP107, GP108].contains(&boot0) {
                 0

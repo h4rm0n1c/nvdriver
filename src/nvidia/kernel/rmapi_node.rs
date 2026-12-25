@@ -16606,10 +16606,12 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
         unsafe {
             nv_rs_test_rom_acpi_set_image(rom.as_ptr(), rom.len());
             nv_rs_test_rom_acpi_fail_once(fail);
-            read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None);
+            let therm = |at| (at == 0x2_0798).then_some(0x1a8);
+            read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, therm, false, None, None);
             nv_rs_test_rom_acpi_reset();
         }
         assert_eq!(facts.vbios_no_customer_boost, boot0 == 0x1170_00a2);
+        assert_eq!(facts.thermal_events, (boot0 == 0x1170_00a2).then_some(0x1a8));
         // The image's table names a row with a P-state for none of the header bytes.
         assert_eq!(facts.vbios_perf_points, (boot0 == 0x1170_00a2).then_some(1));
         (
