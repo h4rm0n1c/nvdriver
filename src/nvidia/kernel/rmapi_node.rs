@@ -8208,6 +8208,7 @@ unsafe fn rc_recover_fault_inner(
             eng_runtime_gen,
             &mut follow_up_faults,
         );
+        let mut armed = true;
         if irq_quiesced {
             if gr_reset_in_flight || crate::rmapi_engine::is_gr_reset_in_flight(pci_for_note) {
                 // Do not rearm PGRAPH IRQs while the runtime kthread still owns GR0; defer
@@ -8222,8 +8223,14 @@ unsafe fn rc_recover_fault_inner(
                 let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
                 if rearm_err != 0 {
                     crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
+                    armed = false;
                 }
             }
+        } else {
+            armed = !crate::rmapi_engine::lookup_live_irq_handle(gpu_id).is_null();
+        }
+        if !armed {
+            crate::rmapi_engine::poll_without_irq(gpu_id);
         }
         if stale {
             if !stale_out.is_null() {

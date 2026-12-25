@@ -135,14 +135,14 @@ const GPC_EX_PES: u32 = 1 << 4;
 /// `_nv032471rm` marks each of them as an error whatever its ESR says. It reports nothing for the
 /// GCC (2), GPCCS (14) and GPC MMU (15) of a GPU up to Volta, nor for bit 5.
 const GPC_EX_UNITS: u32 = (1 << 0) | (1 << 1) | (1 << 3) | GPC_EX_PES;
+/// The error registers of PROP, ZCULL and SETUP: the bit of [`GPC_EXCEPTION`] and the offset in the
+/// GPC.
+const GPC_UNIT_ESRS: [(u32, u32); 3] = [(1 << 0, 0x420), (1 << 1, 0x900), (1 << 3, 0x824)];
 const TPC_EX_SM: u32 = 1 << 1;
 const TPC_EX_PE: u32 = 1 << 2;
 /// The TPC units (`TPC + 0x508`) that `_nv032471rm` treats the same: PE (bit 2) and MPC (4).
 /// TEX (0) and bit 3, which it reports on Maxwell and Pascal only, are stock divergence SD-183.
 const TPC_EX_UNITS: u32 = TPC_EX_PE | (1 << 4);
-/// The errors of a PE (`TPC+0x84`), PIF to VSC, as `_nv032471rm` (580.178.04) decodes them. Bits 30
-/// and 31 reset and enable.
-const PE_HWW_ERRORS: u32 = 0x1ff;
 const PMC_BOOT_0: u32 = 0;
 const PMC_BOOT_42: u32 = 0x0a00;
 const PPWR_FALCON_IRQSTAT: u32 = 0x0010_a008;
@@ -268,7 +268,8 @@ pub struct PgraphExceptionSummary {
     /// summary.
     pub unread: u32,
     /// `true` when a register was not cleared because it, or the word that names it, could not be
-    /// read.
+    /// read. The next sweep for the same interrupt clears it too ([`Self::next`]): else the storm
+    /// breaker would turn the interrupt off for the whole GPU.
     pub left: bool,
 }
 
@@ -339,6 +340,50 @@ impl PgraphExceptionSummary {
         }
     }
 
+    /// What the next sweep for the same interrupt starts with.
+    pub fn next(&self) -> Self {
+        Self {
+            left: self.left,
+            ..Self::default()
+        }
+    }
+
+    /// Adds what a failed attempt found: a register that it read can be unread now. A fatal error
+    /// keeps the context that was read with it.
+    fn keep(&mut self, before: &Self) {
+        if before.fatal_xid_code().is_none() {
+            return;
+        }
+        if before.gpc_detail_valid && (before.sm_ecc_uncorrected != 0 || !self.gpc_detail_fatal) {
+            self.gpc_detail = before.gpc_detail;
+            self.gpc_detail_valid = true;
+            self.gpc_detail_fatal = before.gpc_detail_fatal;
+        }
+        if self.warp_esr == 0 {
+            self.warp_esr = before.warp_esr;
+        }
+        self.exception |= before.exception;
+        self.sm_global_esr |= before.sm_global_esr;
+        self.sm_global_esr_fatal |= before.sm_global_esr_fatal;
+        self.sm_ecc_uncorrected |= before.sm_ecc_uncorrected;
+        self.unit_error |= before.unit_error;
+        if before.faulting_inst_ptr().is_some() {
+            self.current_ctx = before.current_ctx;
+        }
+    }
+
+    /// Adds an error of a unit in a GPC, with the place that `gpc_detail` describes.
+    fn add_unit_error(&mut self, detail: u32) {
+        self.unit_error = true;
+        merge_gpc_detail_fields(
+            &mut self.gpc_detail,
+            &mut self.gpc_detail_valid,
+            &mut self.gpc_detail_fatal,
+            detail,
+            true,
+        );
+    }
+
     /// Decodes the 4 KiB-aligned faulting channel instance-block address from
     /// `NV_PGRAPH_PRI_FECS_CURRENT_CTX` (`bit 31 = VALID`, `bits 27:0 = inst_ptr >> 12`).
     /// A PRI fault word has bit 31 set, but names no context.
@@ -353,19 +398,6 @@ impl PgraphExceptionSummary {
             Some((ptr as u64) << 12)
         }
     }
-}
-
-/// What a sweep of the exception registers does about a register that can't be read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Unread {
-    /// If it can hide a worse error than those that were found, or the context, the sweep fails
-    /// before it clears anything, and the caller tries again. Without this the errors that were
-    /// found are reported.
-    pub retry: bool,
-    /// Clear also what could not be read, not only what was read. The interrupt came back for what
-    /// the last sweep left ([`PgraphExceptionSummary::left`]), and the storm breaker would turn it
-    /// off for the whole GPU.
-    pub clear: bool,
 }
 
 /// How often the exception registers are read while one of them can't be.
@@ -383,13 +415,37 @@ fn read_word(io: &mut impl RegisterIo, reg: u32) -> Result<u32, NvStatus> {
     }
 }
 
-/// Sets the reset bit of an error register. Stock divergence SD-184: an unread one is not written
-/// back. It gets `start`, its value from the start-up, if there is one, else the answer is `true`:
-/// it is left.
-fn reset_hww(io: &mut impl RegisterIo, reg: u32, start: Option<u32>) -> Result<bool, NvStatus> {
-    let Some(value) = read_word(io, reg).ok().or(start) else {
-        return Ok(true);
+/// The unit of an error register: its bit of `PGRAPH_EXCEPTION`, or its place in a GPC as in
+/// [`PgraphExceptionSummary::gpc_detail`].
+enum HwwUnit {
+    Exception(u32),
+    Gpc(u32),
+}
+
+/// Sets the reset bit of the error register of one unit. An error that it shows is added to `out`
+/// before that, also if the word that names the unit could not be read: no error is cleared
+/// without a record. An error is each bit that the start-up value `start` does not have.
+///
+/// Stock divergence SD-184: an unread register is not written back. It gets `start` if `restart`
+/// says so, else the answer is `true`: it is left.
+fn reset_hww(
+    io: &mut impl RegisterIo,
+    out: &mut PgraphExceptionSummary,
+    unit: HwwUnit,
+    (reg, start): (u32, u32),
+    restart: bool,
+) -> Result<bool, NvStatus> {
+    let value = match read_word(io, reg) {
+        Ok(value) => value,
+        Err(_) if restart => start,
+        Err(_) => return Ok(true),
     };
+    if value & !(start | HWW_ENABLE) != 0 {
+        match unit {
+            HwwUnit::Exception(bit) => out.exception |= bit,
+            HwwUnit::Gpc(detail) => out.add_unit_error(detail),
+        }
+    }
     io.write32(reg, value | PGRAPH_HWW_RESET_BIT30)?;
     Ok(false)
 }
@@ -482,7 +538,7 @@ const fn tpc_base(gpc: u32, tpc: u32) -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PgraphClearPhaseError {
     /// A register that can hide a worse error than those found, or the context, could not be read
-    /// ([`Unread::retry`]); no destructive ESR clear writes ran.
+    /// (`retry`); no destructive ESR clear writes ran. `out` has what was found.
     CaptureFailed(NvStatus),
     /// Snapshot capture completed cleanly (and `out` is authoritative), but a subsequent
     /// ESR clear/reset register operation failed.
@@ -508,17 +564,20 @@ fn keep_sm_error(io: &mut impl RegisterIo, owner: Option<(u64, u64)>, tpc: u32, 
 }
 
 /// One sweep of the PGRAPH exception registers. `out` gets the errors before the first register is
-/// cleared, so the caller has them also if a later write fails.
+/// cleared, so the caller has them also if a later write fails. Before the call it holds the result of
+/// the failed attempt, or [`PgraphExceptionSummary::next`] of the last sweep for this interrupt.
 ///
 /// When `force_all` is true, sticky ESRs are swept unconditionally after the registers are read.
+/// With `retry` the sweep fails before it clears anything if an unread register can hide the context
+/// or a worse error than those that were found.
 #[inline(never)]
 pub fn clear_pgraph_exceptions_capturing(
     io: &mut impl RegisterIo,
     force_all: bool,
-    unread: Unread,
+    retry: bool,
     out: &mut PgraphExceptionSummary,
 ) -> Result<(), PgraphClearPhaseError> {
-    *out = PgraphExceptionSummary::default();
+    let before = core::mem::take(out);
     let mut lost = Lost {
         reg: 0,
         status: NvStatus(0),
@@ -603,16 +662,9 @@ pub fn clear_pgraph_exceptions_capturing(
             if let Ok(gpc_ex) = gpc_word
                 && (gpc_ex & GPC_EX_UNITS) != 0
             {
-                out.unit_error = true;
                 pes |= u32::from((gpc_ex & GPC_EX_PES) != 0) << gpc;
                 unit_detail |= !out.gpc_detail_fatal;
-                merge_gpc_detail_fields(
-                    &mut out.gpc_detail,
-                    &mut out.gpc_detail_valid,
-                    &mut out.gpc_detail_fatal,
-                    (gpc << 28) | 0x0f00_0000 | (gpc_ex & GPC_EX_UNITS),
-                    true,
-                );
+                out.add_unit_error((gpc << 28) | 0x0f00_0000 | (gpc_ex & GPC_EX_UNITS));
             }
             // The TPCs that the GPC names, as `_nv032471rm`.
             let tpcs = gpc_word.map_or(0x7f, |gpc_ex| gpc_ex >> 16);
@@ -624,11 +676,7 @@ pub fn clear_pgraph_exceptions_capturing(
                     lost.tpcs |= place;
                     lost.note(base + 0x508, status, !sm_offsets_known);
                 }
-                // Without the word, a PE error is looked for here: the cleanup can reset it.
-                let tpc_ex = tpc_word.unwrap_or_else(|_| {
-                    let pe = read_word(io, base + 0x84);
-                    u32::from(pe.is_ok_and(|esr| esr & PE_HWW_ERRORS != 0)) * TPC_EX_PE
-                });
+                let tpc_ex = tpc_word.unwrap_or(0);
                 let unit = (tpc_ex & TPC_EX_UNITS) != 0;
                 // The SM registers count only if the TPC names its SM. Maxwell and GP100 have
                 // other SM registers at Volta's ECC offsets (`+0x64c`: the global ESR mask).
@@ -782,15 +830,17 @@ pub fn clear_pgraph_exceptions_capturing(
     }
 
     out.unread = lost.reg;
+    out.keep(&before);
     let hides_more = match out.fatal_xid_code() {
         Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC) => false,
         Some(_) => lost.ecc,
         None => lost.error,
     };
-    if unread.retry && (hides_more || lost.context) {
+    if retry && (hides_more || lost.context && out.faulting_inst_ptr().is_none()) {
+        out.left = before.left;
         return Err(PgraphClearPhaseError::CaptureFailed(lost.status));
     }
-    let all = force_all || unread.clear;
+    let all = force_all || before.left;
     // Without the word only the GPCs are known, from the scan, until everything has to go.
     let eff = match ex {
         _ if force_all => u32::MAX,
@@ -799,14 +849,10 @@ pub fn clear_pgraph_exceptions_capturing(
         None => PGRAPH_EX_GPC,
     };
     out.left = ex.is_none() && !all;
-    // An error register that still can't be read gets its start-up value, if its unit has an error
-    // or can have one.
-    let start = |bit: u32, value: u32| {
-        (unread.clear && ex.is_none_or(|ex| (ex & bit) != 0)).then_some(value)
-    };
 
     // Non-GPC PGRAPH HWW ESRs (`_nv032271rm` + `_nv032267rm`, bit 30 = RESET), with the values that
-    // `gr_load_sequence` starts them with. It does not write the last one.
+    // `gr_load_sequence` starts them with. It does not write the last one. One that still can't be
+    // read gets this value, if its unit has an error or can have one.
     const UNIT_ESRS: [(u32, u32, u32); 8] = [
         (PGRAPH_EX_FE, 0x0040_4000, HWW_ENABLE),
         (PGRAPH_EX_MEMFMT, 0x0040_4600, HWW_ENABLE),
@@ -819,7 +865,11 @@ pub fn clear_pgraph_exceptions_capturing(
     ];
     for (bit, reg, value) in UNIT_ESRS {
         if (eff & bit) != 0 {
-            out.left |= reset_hww(io, reg, start(bit, value))
+            let restart = before.left && ex.is_none_or(|ex| (ex & bit) != 0);
+            // The word decides if it was read: what the register of a unit without an error holds is
+            // not known.
+            let unit = HwwUnit::Exception(bit & ex.unwrap_or(bit));
+            out.left |= reset_hww(io, out, unit, (reg, value), restart)
                 .map_err(PgraphClearPhaseError::CleanupFailed)?;
         }
     }
@@ -832,6 +882,63 @@ pub fn clear_pgraph_exceptions_capturing(
     }
 
     if (eff & PGRAPH_EX_GPC) != 0 {
+        let mpc = if volta { 0x403f_0000 } else { HWW_ENABLE };
+        // Before the broadcast writes: the ESRs of each PES (`PPC + 0x38`, up to three in a GPC,
+        // `_nv032513rm`) and PE (`TPC + 0x84`) that raised an error, which those do not reach. With
+        // `all` also the ESRs of each unit behind an unread word.
+        for (gpc, raised_pe) in (0u32..).zip(pe) {
+            let base = 0x0050_0000 + gpc * 0x8000;
+            let raised_pes = (pes >> gpc) & 1 != 0;
+            let unread = all && (lost.gpcs >> gpc) & 1 != 0;
+            let unread_tpcs = if all {
+                (lost.tpcs >> (gpc * 8)) as u32 & 0x7f
+            } else {
+                0
+            };
+            if !raised_pes && !unread && (raised_pe | unread_tpcs) == 0 {
+                continue;
+            }
+            // The TPCs of each PPC: 0 if the GPC does not have it, `None` if that is not known.
+            let ppcs = [0, 4, 8].map(|ppc| read_word(io, base + 0xc30 + ppc).ok());
+            if unread {
+                for (bit, unit) in GPC_UNIT_ESRS {
+                    let place = HwwUnit::Gpc((gpc << 28) | 0x0f00_0000 | bit);
+                    reset_hww(io, out, place, (base + unit, HWW_ENABLE), false)
+                        .map_err(PgraphClearPhaseError::CleanupFailed)?;
+                }
+            }
+            if raised_pes || unread {
+                for (ppc, tpcs) in (0u32..).zip(ppcs) {
+                    // An error of a PES means that the first PPC is there.
+                    let tpcs = if raised_pes && ppc == 0 {
+                        Some(1)
+                    } else {
+                        tpcs
+                    };
+                    let place = HwwUnit::Gpc((gpc << 28) | 0x0f00_0000 | GPC_EX_PES);
+                    let esr = (base + 0x3038 + ppc * 0x200, HWW_ENABLE);
+                    let restart = before.left && tpcs.is_some_and(|tpcs| tpcs != 0);
+                    let left = reset_hww(io, out, place, esr, restart)
+                        .map_err(PgraphClearPhaseError::CleanupFailed)?;
+                    out.left |= left && tpcs != Some(0);
+                }
+            }
+            let has = ppcs.iter().flatten().fold(0, |has, tpcs| has | tpcs);
+            for tpc in (0..7).filter(|tpc| ((raised_pe | unread_tpcs) >> tpc) & 1 != 0) {
+                let exists = ((raised_pe | has) >> tpc) & 1 != 0;
+                let detail = (gpc << 28) | (tpc << 24);
+                let base = tpc_base(gpc, tpc);
+                let esr = (base + 0x84, HWW_ENABLE);
+                let left = reset_hww(io, out, HwwUnit::Gpc(detail), esr, before.left && exists)
+                    .map_err(PgraphClearPhaseError::CleanupFailed)?;
+                out.left |= left && (exists || ppcs.contains(&None));
+                if (unread_tpcs >> tpc) & 1 != 0 {
+                    reset_hww(io, out, HwwUnit::Gpc(detail), (base + 0x430, mpc), false)
+                        .map_err(PgraphClearPhaseError::CleanupFailed)?;
+                }
+            }
+        }
+
         // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU, ICACHE). GP10x
         // has other SM registers at these offsets.
         if !gp10x {
@@ -853,70 +960,21 @@ pub fn clear_pgraph_exceptions_capturing(
         out.left |= clear_sm_regs(io, sm_regs, hww..sm_regs.len(), &lost, read, all)
             .map_err(PgraphClearPhaseError::CleanupFailed)?;
         if all || lost.tpcs == 0 {
-            let mpc = if volta { 0x403f_0000 } else { HWW_ENABLE };
             io.write32(0x0041_9c30, mpc)
                 .map_err(PgraphClearPhaseError::CleanupFailed)?;
         } else {
             out.left = true;
         }
 
-        // Broadcast GPC HWW ESRs (`_nv032269rm` / `gr_load_sequence::unit_enables`).
+        // Broadcast GPC HWW ESRs (`_nv032269rm` / `gr_load_sequence::unit_enables`), with the value
+        // of the start-up. The words of the GPCs, or the loop above, named their errors.
         if all || lost.gpcs == 0 {
             for reg in [0x0041_8900u32, 0x0041_8824, 0x0041_9028, 0x0041_8420] {
-                out.left |= reset_hww(io, reg, start(PGRAPH_EX_GPC, HWW_ENABLE))
+                io.write32(reg, HWW_ENABLE)
                     .map_err(PgraphClearPhaseError::CleanupFailed)?;
             }
         } else {
             out.left = true;
-        }
-
-        // The ESRs of each PES (`PPC + 0x38`, up to three in a GPC, `_nv032513rm`) and PE
-        // (`TPC + 0x84`) that raised an error; the writes above do not reach them. With `all` also
-        // those without a word that says so.
-        let start = start(PGRAPH_EX_GPC, HWW_ENABLE);
-        for (gpc, tpcs) in (0u32..).zip(pe) {
-            let base = 0x0050_0000 + gpc * 0x8000;
-            let raised = (pes >> gpc) & 1 != 0;
-            let ppcs = if raised || all && (lost.gpcs >> gpc) & 1 != 0 {
-                3
-            } else {
-                0
-            };
-            for ppc in 0..ppcs {
-                // The GPC has a PPC if its mask of the TPCs is not 0, and the first one for sure.
-                // `None`: the mask is unread, so the PPC is not known to be absent.
-                let has = if raised && ppc == 0 {
-                    Some(true)
-                } else {
-                    let mask = read_word(io, base + 0xc30 + ppc * 4);
-                    mask.ok().map(|tpcs| tpcs != 0)
-                };
-                let start = start.filter(|_| raised && has == Some(true));
-                let left = reset_hww(io, base + 0x3038 + ppc * 0x200, start)
-                    .map_err(PgraphClearPhaseError::CleanupFailed)?;
-                out.left |= left && has != Some(false);
-            }
-            let unread = if all {
-                (lost.tpcs >> (gpc * 8)) as u32
-            } else {
-                0
-            };
-            // The TPCs that the GPC can have: those of its PPCs, any of them if a mask is unread.
-            let has = if unread & 0x7f == 0 {
-                0
-            } else {
-                (0..3)
-                    .try_fold(0, |has, ppc| {
-                        read_word(io, base + 0xc30 + ppc * 4).map(|mask| has | mask)
-                    })
-                    .unwrap_or(u32::MAX)
-            };
-            for tpc in (0..7).filter(|tpc| ((tpcs | unread) >> tpc) & 1 != 0) {
-                let known = (tpcs >> tpc) & 1 != 0;
-                let left = reset_hww(io, base + 0x4084 + tpc * 0x800, start.filter(|_| known))
-                    .map_err(PgraphClearPhaseError::CleanupFailed)?;
-                out.left |= left && (known || (has >> tpc) & 1 != 0);
-            }
         }
     }
 
@@ -945,40 +1003,33 @@ pub fn clear_pgraph_exceptions(
     force_all: bool,
 ) -> Result<PgraphExceptionSummary, NvStatus> {
     let mut summary = PgraphExceptionSummary::default();
-    sweep_pgraph_exceptions(io, force_all, false, &mut false, &mut summary, || {})
+    sweep_pgraph_exceptions(io, force_all, false, &mut summary, || {})
         .map_err(PgraphClearPhaseError::status)?;
     Ok(summary)
 }
 
 /// [`clear_pgraph_exceptions_capturing`], with up to [`SWEEP_ATTEMPTS`] attempts and a `wait` between
-/// them while a register is unread. `left` goes from one sweep to the next one for the same
-/// interrupt. `served_later`: the caller leaves an error that it can't read to the interrupt, so the
+/// them while a register is unread. `served_later`: the caller leaves an error that it can't read to the interrupt, so the
 /// last attempt can fail too.
 pub fn sweep_pgraph_exceptions(
     io: &mut impl RegisterIo,
     force_all: bool,
     served_later: bool,
-    left: &mut bool,
     out: &mut PgraphExceptionSummary,
     mut wait: impl FnMut(),
 ) -> Result<(), PgraphClearPhaseError> {
     let mut attempt = 1;
-    let result = loop {
-        let unread = Unread {
-            retry: served_later || attempt < SWEEP_ATTEMPTS,
-            clear: *left,
-        };
-        let result = clear_pgraph_exceptions_capturing(io, force_all, unread, out);
+    loop {
+        let retry = served_later || attempt < SWEEP_ATTEMPTS;
+        let result = clear_pgraph_exceptions_capturing(io, force_all, retry, out);
         if attempt == SWEEP_ATTEMPTS
             || !matches!(result, Err(PgraphClearPhaseError::CaptureFailed(_)))
         {
-            break result;
+            return result;
         }
         attempt += 1;
         wait();
-    };
-    *left = out.left;
-    result
+    }
 }
 
 /// Sink receiving fatal PGRAPH exceptions cleared during an IRQ service pass.
@@ -1223,8 +1274,9 @@ pub struct ServiceOutcome {
     /// The first exception register that a sweep gave up on, 0 if there is none. An error in it is
     /// not reported.
     pub pgraph_unread: u32,
-    /// [`PgraphExceptionSummary::left`] of the last sweep.
-    pub pgraph_left: bool,
+    /// What the next sweep for this interrupt starts with. After a failed attempt it has the errors
+    /// that were found.
+    pub pgraph_sweep: PgraphExceptionSummary,
     /// The caller makes no further attempt, so an unread register must not fail this one.
     pub last_attempt: bool,
     pub fatal_xid: u32,
@@ -1234,6 +1286,13 @@ pub struct ServiceOutcome {
 }
 
 impl ServiceOutcome {
+    /// Reports the graphics error that a failed attempt found, after no later one could read it.
+    pub fn give_up(&self, sink: &mut impl FatalFaultSink) {
+        if let Some(xid) = self.pgraph_sweep.fatal_xid_code() {
+            sink.record(self.pgraph_sweep, xid);
+        }
+    }
+
     /// Keep the bringup note for abnormal or mixed interrupts. A completed
     /// software method alone is routine and would log at info level on every IRQ.
     pub fn should_note_irq_serviced(&self, succeeded: bool) -> bool {
@@ -1473,17 +1532,15 @@ impl StormGuardedServicer {
                 outcome.sw_methods_serviced = outcome.sw_methods_serviced.saturating_add(1);
             }
             if (gr_intr & PGRAPH_INTR_EXCEPTION) != 0 {
-                let mut summary = PgraphExceptionSummary::default();
-                let unread = Unread {
-                    retry: !outcome.last_attempt,
-                    clear: outcome.pgraph_left,
-                };
-                let clear_res = clear_pgraph_exceptions_capturing(io, false, unread, &mut summary);
+                let mut summary = outcome.pgraph_sweep;
+                let retry = !outcome.last_attempt;
+                let clear_res = clear_pgraph_exceptions_capturing(io, false, retry, &mut summary);
                 if let Err(PgraphClearPhaseError::CaptureFailed(status)) = clear_res {
                     // Nothing was cleared: the next attempt reports it all.
+                    outcome.pgraph_sweep = summary;
                     return Err(status);
                 }
-                outcome.pgraph_left = summary.left;
+                outcome.pgraph_sweep = summary.next();
                 if outcome.pgraph_unread == 0 {
                     outcome.pgraph_unread = summary.unread;
                 }
@@ -2174,6 +2231,24 @@ mod tests {
         assert_eq!(gpu.get(0x0040_4600), 0);
     }
 
+    /// A forced sweep resets each unit. What it finds in a unit that a readable `PGRAPH_EXCEPTION` does
+    /// not name is no error; behind an unread one it is.
+    #[test]
+    fn a_forced_sweep_reports_only_units_that_a_readable_word_names() {
+        for (word, exception) in [
+            (0, 0),
+            (PGRAPH_EX_FE, PGRAPH_EX_FE),
+            (0xbadf_1300, PGRAPH_EX_MEMFMT),
+        ] {
+            let mut gpu = FakeGpu::new();
+            gpu.set(PGRAPH_EXCEPTION, word);
+            gpu.set(0x0040_4600, 0x8000_0003);
+            let summary = clear_pgraph_exceptions(&mut gpu, true).unwrap();
+            assert_eq!(summary.exception, exception, "{word:#x}");
+            assert_eq!(gpu.get(0x0040_4600), 0xc000_0003, "{word:#x}");
+        }
+    }
+
     /// A shader `trap` on GP10x: only `BPT_PAUSE` in the global ESR, no warp ESR. It must end the
     /// channel (Xid 13); left alone, the kernel hangs. On Volta the bit stays non-fatal.
     #[test]
@@ -2282,11 +2357,6 @@ mod tests {
         assert_eq!(summary.gpc_detail, 0);
     }
 
-    const RETRY: Unread = Unread {
-        retry: true,
-        clear: false,
-    };
-
     /// An exception of a unit other than an SM, in a GPC that has only its TPC 3. Stock ends the
     /// channel for PROP, ZCULL, SETUP and PES of the GPC and for PE and MPC of a TPC. For the GCC,
     /// the GPCCS, the GPC MMU and bit 5 it reports nothing on these GPUs.
@@ -2309,18 +2379,12 @@ mod tests {
                 let mut first_gpu = FakeGpu::new();
                 first_gpu.regs = gpu.regs.clone();
                 let once =
-                    clear_pgraph_exceptions_capturing(&mut first_gpu, force_all, RETRY, &mut first);
+                    clear_pgraph_exceptions_capturing(&mut first_gpu, force_all, true, &mut first);
                 // An attempt that fails has written nothing.
                 assert_eq!(once.is_err(), first_gpu.regs == gpu.regs);
                 let mut summary = PgraphExceptionSummary::default();
-                let result = sweep_pgraph_exceptions(
-                    &mut gpu,
-                    force_all,
-                    false,
-                    &mut false,
-                    &mut summary,
-                    || {},
-                );
+                let result =
+                    sweep_pgraph_exceptions(&mut gpu, force_all, false, &mut summary, || {});
                 assert_eq!(result, Ok(()));
                 (once, summary, gpu)
             };
@@ -2584,7 +2648,8 @@ mod tests {
                     } else {
                         0
                     };
-                    return gpc | u32::from(any(0x40_4000, 0x40_4004));
+                    let sked = u32::from(any(0x40_7020, 0x40_7024)) << 8;
+                    return gpc | sked | u32::from(any(0x40_4000, 0x40_4004));
                 }
                 PGRAPH_EXCEPTION1 => {
                     return (0..6)
@@ -2595,7 +2660,7 @@ mod tests {
                 _ => {}
             }
             if !(0x50_0000..0x53_0000).contains(&reg) {
-                return self.errors.get(&reg).copied().unwrap_or(0);
+                return self.errors.get(&reg).copied().unwrap_or(0x8000_0000);
             }
             let (gpc, at) = (reg & !0x7fff, reg & 0x7fff);
             let tpc = |n: u32| gpc + 0x4000 + n * 0x800;
@@ -2607,17 +2672,30 @@ mod tests {
                 return *mask;
             }
             if at == 0x2c90 {
-                return (0..4).filter(|&n| any(tpc(n), tpc(n + 1))).fold(
-                    u32::from(any(gpc + 0x3038, gpc + 0x323c)) << 4,
-                    |word, n| word | 1 << (16 + n),
-                );
+                let units = u32::from(any(gpc + 0x420, gpc + 0x424))
+                    | u32::from(any(gpc + 0x900, gpc + 0x904)) << 1
+                    | u32::from(any(gpc + 0x824, gpc + 0x828)) << 3
+                    | u32::from(any(gpc + 0x3038, gpc + 0x323c)) << 4;
+                let tpcs = (0..4).filter(|&n| any(tpc(n), tpc(n + 1)));
+                return tpcs.fold(units, |word, n| word | 1 << (16 + n));
             }
             if at >= 0x4000 && at & 0x7ff == 0x508 {
                 let base = reg - 0x508;
                 let pe = u32::from(any(base + 0x84, base + 0x88)) << 2;
-                return pe | u32::from(any(base + 0x100, base + 0x800)) << 1;
+                let mpc = u32::from(any(base + 0x430, base + 0x434)) << 4;
+                let sm = any(base + 0x100, base + 0x430) || any(base + 0x434, base + 0x800);
+                return pe | mpc | u32::from(sm) << 1;
             }
-            self.errors.get(&reg).copied().unwrap_or(0)
+            // The bits that the start-up sets are no errors.
+            let idle = match at {
+                0x420 | 0x900 | 0x824 | 0x3038 | 0x3238 => 0x8000_0000,
+                _ if at >= 0x4000 && at & 0x7ff == 0x430 => match self.boot0 {
+                    0x1400_00a1 => 0x003f_0000,
+                    _ => 0x8000_0000,
+                },
+                _ => 0,
+            };
+            self.errors.get(&reg).copied().unwrap_or(0) | idle
         }
     }
 
@@ -2663,7 +2741,10 @@ mod tests {
     /// faults, and whether the interrupt is on afterwards.
     fn serve(gpu: &mut ErrorGpu, left: bool) -> (std::vec::Vec<(u32, u32)>, bool, ServiceOutcome) {
         let mut outcome = ServiceOutcome {
-            pgraph_left: left,
+            pgraph_sweep: PgraphExceptionSummary {
+                left,
+                ..PgraphExceptionSummary::default()
+            },
             ..ServiceOutcome::default()
         };
         let mut faults = std::vec::Vec::new();
@@ -2677,6 +2758,7 @@ mod tests {
                 return (faults, servicer.active_mask == PMC_BIT_PGRAPH, outcome);
             }
         }
+        outcome.give_up(&mut faults);
         (faults, false, outcome)
     }
 
@@ -2735,6 +2817,11 @@ mod tests {
                 std::vec![(HERE + 0x84, 1, 13)],
                 std::vec![(GPC1 + 0x3038, 1, 13)],
                 std::vec![(GPC1 + 0x3238, 1, 13)],
+                std::vec![(GPC1 + 0x420, 1, 13)],
+                std::vec![(GPC1 + 0x900, 1, 13)],
+                std::vec![(GPC1 + 0x824, 1, 13)],
+                std::vec![(HERE + 0x430, 1, 13)],
+                std::vec![(0x40_7020, 1, 13)],
                 std::vec![(
                     HERE + sm[sm.len() - 1].0,
                     sm[sm.len() - 1].1,
@@ -2754,11 +2841,26 @@ mod tests {
                 HERE + 0x84,
                 GPC1 + 0x3038,
                 GPC1 + 0x3238,
+                GPC1 + 0x420,
+                HERE + 0x430,
+                0x40_7020,
             ] {
                 for errors in &behind {
                     lost.push((reg, errors.clone()));
                 }
             }
+            // A word that names units can be unread at the same time.
+            let words = [
+                None,
+                Some(PGRAPH_EXCEPTION),
+                Some(GPC1 + 0x2c90),
+                Some(HERE + 0x508),
+            ];
+            let answers = [
+                ("failed", Err(NvStatus(0x28))),
+                ("ones", Ok(u32::MAX)),
+                ("fault", Ok(0xbadf_1300)),
+            ];
             for other in &others {
                 for (reg, here) in &lost {
                     // The other TPC has the unread register in a second round.
@@ -2766,26 +2868,33 @@ mod tests {
                     if errors.is_empty() {
                         continue;
                     }
-                    for (kind, answer) in [
-                        ("failed", Err(NvStatus(0x28))),
-                        ("ones", Ok(u32::MAX)),
-                        ("fault", Ok(0xbadf_1300)),
-                    ] {
-                        for times in [2, u32::MAX] {
-                            let name = std::format!(
-                                "{boot0:x} {kind} {reg:x} {} errors {errors:x?}",
-                                if times == 2 { "twice" } else { "always" }
-                            );
-                            let gpu = ErrorGpu {
-                                boot0,
-                                errors: errors.iter().map(|&(at, bits, _)| (at, bits)).collect(),
-                                unread: std::vec![(*reg, answer, times)],
-                                reads: 0,
-                                armed: 0,
-                            };
-                            let xids: std::vec::Vec<_> =
-                                errors.iter().map(|&(at, _, xid)| (at, xid)).collect();
-                            check(&name, gpu, times != 2, &xids);
+                    for word in words.iter().filter(|&&word| word != Some(*reg)) {
+                        for (kind, answer) in answers {
+                            for times in [2, u32::MAX] {
+                                // Some registers are read only after the word: both outages fit
+                                // in the attempts.
+                                let once = if times == 2 { 1 } else { times };
+                                let word = word.map(|word| (word, answer, once));
+                                let unread: std::vec::Vec<_> =
+                                    std::iter::once((*reg, answer, times)).chain(word).collect();
+                                let name = std::format!(
+                                    "{boot0:x} {kind} {reg:x} {word:x?} {} errors {errors:x?}",
+                                    if times == 2 { "twice" } else { "always" }
+                                );
+                                let gpu = ErrorGpu {
+                                    boot0,
+                                    errors: errors
+                                        .iter()
+                                        .map(|&(at, bits, _)| (at, bits))
+                                        .collect(),
+                                    unread,
+                                    reads: 0,
+                                    armed: 0,
+                                };
+                                let xids: std::vec::Vec<_> =
+                                    errors.iter().map(|&(at, _, xid)| (at, xid)).collect();
+                                check(&name, gpu, times != 2, &xids);
+                            }
                         }
                     }
                 }
@@ -2800,25 +2909,26 @@ mod tests {
         let mut count = 0;
         unread_cases(&mut |name, mut gpu, always, errors| {
             count += 1;
-            let reg = gpu.unread[0].0;
+            let unread: std::vec::Vec<u32> = gpu.unread.iter().map(|lost| lost.0).collect();
+            let lost = |reg: u32| always && unread.contains(&reg);
             let offsets_known = matches!(gpu.boot0, 0x1400_00a1 | 0x1370_00a1);
             let (faults, on, outcome) = serve(&mut gpu, false);
             assert!(on, "{name}: the interrupt is off");
             assert_eq!(gpu.errors, BTreeMap::new(), "{name}: not cleared");
-            // The errors that the registers still show.
+            // The errors that the registers still show: in the register of the unit, or in the words
+            // that name it, except for an SM, where the word does not say what the error is.
             let seen = errors.iter().filter(|&&(at, _)| {
-                let shown = match reg {
-                    PGRAPH_EXCEPTION => at >= 0x50_0000,
-                    _ if reg == GPC1 + 0x2c90 => at != GPC1 + 0x3038 && at != GPC1 + 0x3238,
-                    _ if reg == HERE + 0x508 => {
-                        at & !0x7ff != HERE || offsets_known || at == HERE + 0x84
-                    }
-                    // What it says does not count, only that the unit has an error.
-                    0x40_4000 => true,
-                    _ if reg == HERE + 0x84 || reg & !0x200 == GPC1 + 0x3038 => true,
-                    _ => at != reg,
-                };
-                !always || shown
+                let place = at & 0x7ff;
+                let in_tpc = at >= 0x50_0000 && at & 0x7fff >= 0x4000;
+                let sm = in_tpc && place != 0x84 && place != 0x430;
+                let named = !lost(PGRAPH_EXCEPTION) || at >= 0x50_0000;
+                let named = named && !(lost(GPC1 + 0x2c90) && at & !0x7fff == GPC1 && !in_tpc);
+                let named = named && !(lost(HERE + 0x508) && at & !0x7ff == HERE);
+                if sm {
+                    !lost(at) && (named || offsets_known)
+                } else {
+                    !lost(at) || named
+                }
             });
             let expected = seen.map(|&(_, xid)| xid).max();
             // The recovery acts on the first one.
@@ -2827,7 +2937,7 @@ mod tests {
                 expected,
                 "{name}: {faults:?}"
             );
-            let context = if always && reg == FECS_CURRENT_CTX {
+            let context = if lost(FECS_CURRENT_CTX) {
                 0
             } else {
                 ErrorGpu::CONTEXT
@@ -2838,7 +2948,7 @@ mod tests {
             );
             // An error that nobody reported leaves a trace in the log.
             if expected.is_none() {
-                assert_eq!(outcome.pgraph_unread, reg, "{name}");
+                assert!(unread.contains(&outcome.pgraph_unread), "{name}");
             }
         });
         assert!(count > 3000, "{count}");
@@ -2875,7 +2985,7 @@ mod tests {
                 let mut gpu = error_gpu(&regs, &[(HERE + 0x508, u32::MAX)], answer);
                 let mut summary = PgraphExceptionSummary::default();
                 let gpu = &mut gpu;
-                sweep_pgraph_exceptions(gpu, true, false, &mut false, &mut summary, || {}).unwrap();
+                sweep_pgraph_exceptions(gpu, true, false, &mut summary, || {}).unwrap();
                 assert_eq!(summary.fatal_xid_code(), xid, "{esr:x} {answer:x?}");
             }
         }
@@ -2894,7 +3004,7 @@ mod tests {
                 let mut gpu = error_gpu(errors, unread, answer);
                 let mut summary = PgraphExceptionSummary::default();
                 let gpu = &mut gpu;
-                sweep_pgraph_exceptions(gpu, true, false, &mut false, &mut summary, || {}).unwrap();
+                sweep_pgraph_exceptions(gpu, true, false, &mut summary, || {}).unwrap();
                 summary.left
             };
             let pes = [(ppc1, 1)];
@@ -2945,10 +3055,8 @@ mod tests {
             for reg in [PGRAPH_EXCEPTION, FECS_CURRENT_CTX, THERE + 0x730] {
                 let error = (THERE + 0x730, 0xe);
                 let mut gpu = error_gpu(&[error], &[(reg, SWEEP_ATTEMPTS)], answer);
-                let mut left = false;
                 let mut summary = PgraphExceptionSummary::default();
-                let result =
-                    sweep_pgraph_exceptions(&mut gpu, false, true, &mut left, &mut summary, || {});
+                let result = sweep_pgraph_exceptions(&mut gpu, false, true, &mut summary, || {});
                 assert!(matches!(
                     result,
                     Err(PgraphClearPhaseError::CaptureFailed(_))
@@ -2959,6 +3067,51 @@ mod tests {
                 assert!(on && gpu.errors.is_empty());
             }
         }
+    }
+
+    /// What a failed attempt found is reported with its context, also if no later attempt can read it.
+    #[test]
+    fn an_error_of_a_failed_attempt_is_not_lost() {
+        const LRF: u32 = THERE + 0x358;
+        const OTHER: u32 = 0x8000_0999;
+        let front_end = (0x40_4000, 1);
+        let gone = [PGRAPH_EXCEPTION, 0x40_4000, FECS_CURRENT_CTX];
+        for answer in ANSWERS {
+            // The errors, what the first attempt can't read, what the later ones can't, and the Xid.
+            for (errors, first, later, xid) in [
+                (&[front_end][..], PGRAPH_EXCEPTION1, &gone[..], 13),
+                (&[front_end, (LRF, 0)], LRF, &gone, 13),
+                (&[front_end, (LRF, 0)], LRF, &[ALL], 13),
+                (&[(LRF, 0x2000)], FECS_CURRENT_CTX, &[LRF], 48),
+            ] {
+                let mut gpu = error_gpu(errors, &[(first, u32::MAX)], answer);
+                let mut outcome = ServiceOutcome::default();
+                let mut faults = std::vec::Vec::new();
+                for attempt in 1..=SWEEP_ATTEMPTS {
+                    outcome.last_attempt = attempt == SWEEP_ATTEMPTS;
+                    let mut servicer = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+                    let result =
+                        servicer.thread_service_into_with_sink(&mut gpu, &mut outcome, &mut faults);
+                    if result.is_ok() {
+                        break;
+                    }
+                    gpu.unread = later.iter().map(|&reg| (reg, answer, u32::MAX)).collect();
+                }
+                if faults.is_empty() {
+                    outcome.give_up(&mut faults);
+                }
+                assert_eq!(faults, [(xid, ErrorGpu::CONTEXT)], "{later:x?} {answer:x?}");
+            }
+        }
+        // Another context that comes later did not cause the error.
+        let mut gpu = error_gpu(&[front_end, (LRF, 0)], &[(LRF, u32::MAX)], ANSWERS[0]);
+        let mut summary = PgraphExceptionSummary::default();
+        let first = clear_pgraph_exceptions_capturing(&mut gpu, false, true, &mut summary);
+        assert!(first.is_err());
+        gpu.unread.push((FECS_CURRENT_CTX, Ok(OTHER), u32::MAX));
+        clear_pgraph_exceptions_capturing(&mut gpu, false, false, &mut summary).unwrap();
+        assert_eq!(summary.current_ctx, ErrorGpu::CONTEXT);
+        assert_eq!(summary.fatal_xid_code(), Some(13));
     }
 
     /// Without an answer from the GPU the interrupt thread must not try all the registers.
@@ -2993,9 +3146,13 @@ mod tests {
                 gpu
             };
             let mut left = false;
-            let mut summary = PgraphExceptionSummary::default();
-            let mut sweep = |gpu: &mut FakeGpu, left: &mut bool| {
-                sweep_pgraph_exceptions(gpu, false, false, left, &mut summary, || {}).unwrap();
+            let sweep = |gpu: &mut FakeGpu, left: &mut bool| {
+                let mut summary = PgraphExceptionSummary {
+                    left: *left,
+                    ..PgraphExceptionSummary::default()
+                };
+                sweep_pgraph_exceptions(gpu, false, false, &mut summary, || {}).unwrap();
+                *left = summary.left;
                 (*left, summary.unread, summary.warp_esr)
             };
 
@@ -3008,7 +3165,7 @@ mod tests {
             assert!(!gpu.regs.contains_key(&(BCAST_TPC_BASE + warp)));
             // The units outside the SMs were read, and are cleared.
             assert_ne!(gpu.get(0x0041_9c30), 0);
-            assert_eq!(gpu.get(0x0041_8900), PGRAPH_HWW_RESET_BIT30);
+            assert_eq!(gpu.get(0x0041_8900), HWW_ENABLE);
             sweep(&mut gpu, &mut left);
             assert!(!left);
             assert!(gpu.regs.contains_key(&(BCAST_TPC_BASE + warp)));
@@ -3018,7 +3175,7 @@ mod tests {
             assert_eq!(sweep(&mut gpu, &mut left), (true, 0x0050_2c90, 0));
             assert_eq!(gpu.get(0x0041_8900), 0);
             sweep(&mut gpu, &mut left);
-            assert_eq!(gpu.get(0x0041_8900), PGRAPH_HWW_RESET_BIT30);
+            assert_eq!(gpu.get(0x0041_8900), HWW_ENABLE);
 
             // A PPC that the GPC does not have is not left over.
             let absent = [0x3238, 0x3438].map(|ppc| (0x0050_0000 + ppc, 0xbadf_1300));
@@ -3463,7 +3620,7 @@ mod tests {
             gpu.set(gpc1_tpc0 + bad_off, u32::MAX);
             let mut summary = PgraphExceptionSummary::default();
             assert_eq!(
-                sweep_pgraph_exceptions(&mut gpu, true, false, &mut false, &mut summary, || {}),
+                sweep_pgraph_exceptions(&mut gpu, true, false, &mut summary, || {}),
                 Ok(())
             );
             assert_eq!(summary.fatal_xid_code(), None);
@@ -3512,7 +3669,7 @@ mod tests {
             gpu.set(bad_reg, u32::MAX);
             let mut summary = PgraphExceptionSummary::default();
             assert_eq!(
-                sweep_pgraph_exceptions(&mut gpu, true, false, &mut false, &mut summary, || {}),
+                sweep_pgraph_exceptions(&mut gpu, true, false, &mut summary, || {}),
                 Ok(()),
                 "case {label}"
             );
@@ -3720,7 +3877,7 @@ mod tests {
         };
         let mut s0 = PgraphExceptionSummary::default();
         assert_eq!(
-            clear_pgraph_exceptions_capturing(&mut gpu0, true, RETRY, &mut s0),
+            clear_pgraph_exceptions_capturing(&mut gpu0, true, true, &mut s0),
             Err(PgraphClearPhaseError::CleanupFailed(NvStatus(0x28)))
         );
         assert_eq!(s0.exception, 0);
@@ -3736,7 +3893,7 @@ mod tests {
         gpu1.base.set(FECS_CURRENT_CTX, 0x8000_0770);
         let mut s1 = PgraphExceptionSummary::default();
         assert_eq!(
-            clear_pgraph_exceptions_capturing(&mut gpu1, true, RETRY, &mut s1),
+            clear_pgraph_exceptions_capturing(&mut gpu1, true, true, &mut s1),
             Err(PgraphClearPhaseError::CleanupFailed(NvStatus(0x28)))
         );
         assert_eq!(s1.exception, PGRAPH_EX_FE);
@@ -3752,7 +3909,7 @@ mod tests {
         gpu2.base.set(PGRAPH_EXCEPTION, PGRAPH_EX_FE);
         let mut s2 = PgraphExceptionSummary::default();
         assert_eq!(
-            clear_pgraph_exceptions_capturing(&mut gpu2, true, RETRY, &mut s2),
+            clear_pgraph_exceptions_capturing(&mut gpu2, true, true, &mut s2),
             Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x28)))
         );
         assert_eq!(gpu2.writes, 0);
@@ -3768,7 +3925,7 @@ mod tests {
         gpu3.base.set(FECS_CURRENT_CTX, u32::MAX);
         let mut s3 = PgraphExceptionSummary::default();
         assert_eq!(
-            clear_pgraph_exceptions_capturing(&mut gpu3, true, RETRY, &mut s3),
+            clear_pgraph_exceptions_capturing(&mut gpu3, true, true, &mut s3),
             Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)))
         );
         assert_eq!(gpu3.writes, 0);

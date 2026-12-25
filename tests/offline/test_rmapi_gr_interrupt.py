@@ -70,6 +70,7 @@ struct PgraphExceptionSummary {
 }
 
 impl PgraphExceptionSummary {
+    fn next(&self) -> Self { Self::default() }
     fn fatal_xid_code(&self) -> Option<u32> { None }
     fn faulting_inst_ptr(&self) -> Option<u64> { None }
 }
@@ -93,7 +94,6 @@ impl LiveEngine {
         &mut self,
         _: bool,
         _: bool,
-        _: &mut bool,
         _: &mut PgraphExceptionSummary,
     ) -> Result<(), NvStatus> {
         panic!("fixture has no PGRAPH exception interrupt");

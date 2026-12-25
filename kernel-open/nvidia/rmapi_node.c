@@ -15515,22 +15515,17 @@ static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req,
             break;
         }
     }
-    if (!q) {
-        /* Queue was purged/deactivated while this retry slept; discard cleanly without
-         * touching a reactivated GPU runtime's reservation count. */
-        spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
-        return true;
-    }
     /* Consume the worker's retained slot reservation before re-inserting so
      * distinct producers cannot steal retry capacity across msleep(). */
-    if (q->reserved > 0)
+    if (q && q->reserved > 0)
         q->reserved--;
-    if (nv_rs_pgraph_rc_inflight_stale) {
-        /* Channel instance was freed while this retry slept: drop the reservation
-         * without re-inserting so a recycled instance cannot inherit this fault. */
+    if (!q || nv_rs_pgraph_rc_inflight_stale) {
+        /* While this retry slept, its queue was purged with the GPU runtime (then a new queue keeps
+         * its reservations: `q` is NULL), or its channel instance was freed. Drop it, so a recycled
+         * instance cannot inherit this fault. */
         nv_rs_pgraph_rc_log_gone(req->gpu_id, req->xid_code,
                                  ((u64)req->ex_mask << 32) | (u64)req->detail, req->warp_esr);
-        if (nv_rs_pgraph_rc_gpu_idle_locked(q))
+        if (q && nv_rs_pgraph_rc_gpu_idle_locked(q))
             q->gpu_id = 0;
         spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
         return true;

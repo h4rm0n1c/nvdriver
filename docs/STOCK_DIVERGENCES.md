@@ -1189,16 +1189,21 @@ a new entry starts at SD-26.
   as 0 or as error bits (`read_word`).
   - The scan goes on around the unread register. Without the mask of the GPCs (`0x400118`) or the word of a GPC
     (`GPC+0x2c90`) it reads all that is behind it. Without the word of a TPC (`TPC+0x508`) it reads the SM registers,
-    except on Maxwell and GP100, where it does not know their offsets. It also reads the PE errors (`TPC+0x84`, bits 0
-    to 8).
+    except on Maxwell and GP100, where it does not know their offsets.
   - If the unread register can hide a worse error than those found, or if it is the context, nothing is cleared and the
-    sweep runs again, up to four times (`SWEEP_ATTEMPTS`).
+    sweep runs again, up to four times (`SWEEP_ATTEMPTS`). The errors that a failed attempt found stay, with the
+    context that was read with them.
   - After that the errors found are reported, and what could not be read is not cleared. Note `0x49520006` gives the
     address of the first such register. If the interrupt comes back for it, everything is cleared, so that the storm
     breaker does not turn the interrupt of the whole GPU off.
+  - The function that resets the error register of a unit first adds the error that it shows to the report
+    (`reset_hww`). So an error of a unit behind an unread word is an Xid 13, as long as its own register can be read.
+    The forced sweep of a recovery resets every unit; there a readable `PGRAPH_EXCEPTION` decides which unit outside
+    the GPCs has an error.
   - The recovery of a channel clears nothing while a register is unread that can hide another error. It leaves that to
-    the interrupt and does not reset the graphics engine then. With `live_pci_irq=0` no interrupt comes: the recovery
-    then reports what it can read in its last attempt.
+    the interrupt and does not reset the graphics engine then. If that interrupt can't be armed, the worker of the
+    recoveries polls the GPU. With `live_pci_irq=0` no interrupt comes: the recovery then reports what it can read in
+    its last attempt.
   - An unread register is not written back. In that last sweep it gets its start-up value with bit 30, if its unit is
     known to exist.
 - **Why:** the word is an error code of the bus. Taken as it is, it stops a channel that did nothing wrong. Written back,
@@ -1206,7 +1211,7 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: it visits only units that exist and does not expect the read to fail.
 - **Suspect it when:** a graphics exception comes back at once and its error register could not be read before, or a
   program waits for ever after note `0x49520006`.
-- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`read_word`, `reset_hww`, `Unread` and
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`read_word`, `reset_hww` and
   `clear_pgraph_exceptions_capturing`, comments `Stock divergence SD-184`).
 
 ## Timer

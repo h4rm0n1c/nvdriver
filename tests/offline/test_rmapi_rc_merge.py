@@ -1,4 +1,5 @@
-"""The deferred RC ring's merge of requests for one instance (kernel-open/nvidia/rmapi_node.c).
+"""The deferred RC ring's merge of requests for one instance, and its retry of a request
+(kernel-open/nvidia/rmapi_node.c).
 
 An Xid 31 request is one Pascal MMU fault record (VA_HI:VA_LO in ex_mask:detail, INFO in
 warp_esr), so merging keeps the first record whole: OR-ing the address words of two faults would
@@ -51,24 +52,91 @@ int main(void)
 }
 """
 
+RETRY_HARNESS = r"""
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define NV_RS_PGRAPH_RC_GPU_RING_CAP 64u
+#define NV_RS_RMAPI_MAX_GPUS 2
+#define spin_lock_irqsave(lock, flags) ((void)(flags = 0))
+#define spin_unlock_irqrestore(lock, flags) ((void)(flags))
+#define queue_work(queue, work) ((void)0)
+/* CODE */
+static struct nv_rs_pgraph_rc_gpu_queue nv_rs_pgraph_rc_gpus[NV_RS_RMAPI_MAX_GPUS];
+static bool nv_rs_pgraph_rc_stopping, nv_rs_pgraph_rc_inflight_stale;
+static u32 lines;
+static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 fault_info, u32 warp_esr)
+{
+    lines += gpu_id == 7 && xid_code == 13 && fault_info == 0x100000002ull && warp_esr == 3;
+}
+/* RETRY */
+/* The queue has 2 reservations. Returns whether the request got the right result. */
+static int check(const char *what, u64 epoch, bool stale, u32 logged, u32 reserved, u32 count)
+{
+    struct nv_rs_pgraph_rc_req req = { .gpu_id = 7, .inst_ptr = 0x1000, .xid_code = 13,
+                                       .ex_mask = 1, .detail = 2, .warp_esr = 3 };
+    struct nv_rs_pgraph_rc_gpu_queue *q = &nv_rs_pgraph_rc_gpus[1];
+    *q = (struct nv_rs_pgraph_rc_gpu_queue){ .gpu_id = 7, .epoch = 5, .reserved = 2 };
+    nv_rs_pgraph_rc_inflight_stale = stale;
+    lines = 0;
+    if (nv_rs_pgraph_rc_requeue_retry(&req, epoch) && lines == logged &&
+        q->reserved == reserved && q->count == count)
+        return 0;
+    printf("%s: %u lines, %u reserved, %u queued\n", what, lines, q->reserved, q->count);
+    return 1;
+}
+int main(void)
+{
+    int bad = check("queued again", 5, false, 0, 1, 1);
+    bad |= check("channel gone", 5, true, 1, 1, 0);
+    bad |= check("queue purged", 4, false, 1, 2, 0);
+    bad |= check("channel gone and queue purged", 4, true, 1, 2, 0);
+    return bad;
+}
+"""
+
 
 class RcMergeTests(unittest.TestCase):
-    def test_merge_rules(self):
+    def run_harness(self, harness, name):
         cc = shutil.which("cc") or shutil.which("gcc")
         if cc is None:
             self.skipTest("no C compiler")
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "rc.c"
+            binary = Path(directory) / "rc"
+            source.write_text(harness)
+            subprocess.run([cc, "-std=c11", "-Wall", "-Werror", source, "-o", binary], check=True)
+            run_probe(binary, name)
+
+    def test_retry_of_a_dropped_request_leaves_a_line(self):
+        text = SOURCE.read_text()
+
+        def part(start):
+            found = re.search("^" + re.escape(start) + r".*?^\}(?:;|$)", text, re.M | re.S)
+            self.assertIsNotNone(found, start)
+            return found.group()
+
+        code = [
+            "struct nv_rs_pgraph_rc_req {",
+            "struct nv_rs_pgraph_rc_gpu_queue {",
+            "static void nv_rs_pgraph_rc_merge_slot(",
+            "static bool nv_rs_pgraph_rc_gpu_idle_locked(",
+        ]
+        harness = RETRY_HARNESS.replace("/* CODE */", "\n".join(part(start) for start in code))
+        retry = part("static bool nv_rs_pgraph_rc_requeue_retry(")
+        self.run_harness(harness.replace("/* RETRY */", retry), "rmapi_rc_retry")
+
+    def test_merge_rules(self):
         text = SOURCE.read_text()
         req = re.search(r"^struct nv_rs_pgraph_rc_req \{.*?^\};", text, re.M | re.S)
         merge = re.search(r"^static void nv_rs_pgraph_rc_merge_slot\(.*?^\}", text, re.M | re.S)
         self.assertIsNotNone(req)
         self.assertIsNotNone(merge)
         harness = HARNESS.replace("/* REQ */", req.group()).replace("/* MERGE */", merge.group())
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory) / "merge.c"
-            binary = Path(directory) / "merge"
-            source.write_text(harness)
-            subprocess.run([cc, "-std=c11", "-Wall", "-Werror", source, "-o", binary], check=True)
-            run_probe(binary, "rmapi_rc_merge")
+        self.run_harness(harness, "rmapi_rc_merge")
 
 
 if __name__ == "__main__":
