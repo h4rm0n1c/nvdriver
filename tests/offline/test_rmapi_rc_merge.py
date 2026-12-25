@@ -98,6 +98,51 @@ int main(void)
 }
 """
 
+POLL_HARNESS = r"""
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint32_t u32;
+/* MAX */
+#define READ_ONCE(x) (x)
+#define pr_err(...) (lines++)
+static int nv_rs_rmapi_lock, held, passes, fails, lines, delays, bad;
+static bool nv_rs_rmapi_state = true, nv_rs_pgraph_rc_stopping;
+static void nv_rs_rmapi_lock_acquire(void) { held++; }
+static void mutex_unlock(int *lock) { (void)lock; held--; }
+static bool nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id)
+{
+    bad |= gpu_id != 7 || held != 1;
+    return ++passes > fails;
+}
+static void msleep(u32 ms)
+{
+    bad |= held != 0 || ms == 0;
+    delays++;
+}
+/* POLL */
+static int check(const char *what, int failures, int want_passes, int want_lines)
+{
+    fails = failures;
+    passes = lines = delays = 0;
+    nv_rs_pgraph_rc_poll(7);
+    if (!bad && !held && passes == want_passes && lines == want_lines &&
+        delays == (want_passes ? want_passes - 1 : 0))
+        return 0;
+    printf("%s: %d passes, %d lines, %d delays\n", what, passes, lines, delays);
+    return 1;
+}
+int main(void)
+{
+    int wrong = check("rearmed at once", 0, 1, 0);
+    wrong |= check("rearmed at the third pass", 2, 3, 0);
+    wrong |= check("never rearmed", 100, 5, 1);
+    nv_rs_pgraph_rc_stopping = true;
+    wrong |= check("the module unloads", 100, 0, 0);
+    return wrong;
+}
+"""
+
 
 class RcMergeTests(unittest.TestCase):
     def run_harness(self, harness, name):
@@ -128,6 +173,16 @@ class RcMergeTests(unittest.TestCase):
         harness = RETRY_HARNESS.replace("/* CODE */", "\n".join(part(start) for start in code))
         retry = part("static bool nv_rs_pgraph_rc_requeue_retry(")
         self.run_harness(harness.replace("/* RETRY */", retry), "rmapi_rc_retry")
+
+    def test_a_poll_that_cannot_rearm_runs_again(self):
+        text = SOURCE.read_text()
+        limit = re.search(r"^#define NV_RS_PGRAPH_RC_MAX_POLLS .*$", text, re.M)
+        poll = re.search(r"^static void nv_rs_pgraph_rc_poll\(.*?^\}", text, re.M | re.S)
+        self.assertIsNotNone(limit)
+        self.assertIsNotNone(poll)
+        self.assertIn("nv_rs_pgraph_rc_poll(poll_gpu_id);", text)
+        harness = POLL_HARNESS.replace("/* MAX */", limit.group()).replace("/* POLL */", poll.group())
+        self.run_harness(harness, "rmapi_rc_poll")
 
     def test_merge_rules(self):
         text = SOURCE.read_text()

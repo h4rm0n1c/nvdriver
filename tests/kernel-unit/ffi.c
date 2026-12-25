@@ -966,11 +966,31 @@ void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status,
     }
     *gpu = *root = *gpu_ctrl_status = *root_ctrl_status = *irq = 0;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
+/* Set: quiesce works and arm returns this result. */
+static bool test_irq_set;
+static int test_irq_arm_rc;
+void nv_rs_test_irq(bool set, int arm_rc) { test_irq_set = set; test_irq_arm_rc = arm_rc; }
+int nv_rs_irq_arm(void *irq)
+{
+    (void)irq;
+    if (!test_irq_set) {
+        fputs("unexpected kernel call: nv_rs_irq_arm\n", stderr);
+        abort();
+    }
+    return test_irq_arm_rc;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
+int nv_rs_irq_quiesce(void *irq)
+{
+    (void)irq;
+    if (!test_irq_set) {
+        fputs("unexpected kernel call: nv_rs_irq_quiesce\n", stderr);
+        abort();
+    }
+    return 0;
+}
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)

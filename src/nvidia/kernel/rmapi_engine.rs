@@ -17784,6 +17784,27 @@ mod tests {
         }
     }
 
+    /// The worker asks again only for a poll pass that could not rearm the interrupt.
+    #[test]
+    fn a_poll_pass_says_when_it_could_not_rearm_the_interrupt() {
+        unsafe extern "C" {
+            fn nv_rs_test_irq(set: bool, arm_rc: i32);
+        }
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        const GPU: u32 = 0x7700;
+        register_live_irq_handle(GPU, core::ptr::dangling_mut());
+        for (arm_rc, armed) in [(-5, false), (0, true)] {
+            // SAFETY: the test holds the pool lock. The stubs of the interrupt ignore the handle.
+            unsafe {
+                nv_rs_test_irq(true, arm_rc);
+                assert_eq!(crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(GPU), armed);
+            }
+        }
+        register_live_irq_handle(GPU, core::ptr::null_mut());
+        // SAFETY: as above.
+        unsafe { nv_rs_test_irq(false, 0) };
+    }
+
     /// The SM order controls get the masks that PGRAPH of a Tesla P100 reports. Nothing is written,
     /// and a GPC that does not answer leaves them without masks.
     #[test]

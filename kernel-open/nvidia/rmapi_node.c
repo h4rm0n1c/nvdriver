@@ -235,7 +235,7 @@ extern u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 
                                                u32 *tsg_out, u32 *diag_out, bool *stale_out,
                                                bool *retry_out);
 extern void nv_rs_rmapi_mmu_fault_text(u32 gpu_id, u64 va, u32 info, char *out, size_t len);
-extern void nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id);
+extern bool nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id);
 extern void nv_rs_rmapi_hbm_slot_reclaim(void *node, u32 gpu_id);
 extern bool nv_rs_modeset_register_gpu(u32 gpu_id, u32 domain, u8 bus, u8 slot, u8 function,
                                        void *os_device_ptr);
@@ -15438,6 +15438,7 @@ void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d)
 #ifndef NV_RS_PCI_TEST_EDU
 #define NV_RS_PGRAPH_RC_GPU_RING_CAP 64u
 #define NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES 3u
+#define NV_RS_PGRAPH_RC_MAX_POLLS 5u
 
 struct nv_rs_pgraph_rc_req {
     u32 gpu_id;
@@ -15712,6 +15713,29 @@ static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req,
     return queued;
 }
 
+/* A pass that can't rearm the GPU's interrupt is the only one left to read it, so it runs again. No
+ * lock is held in the delay. A GPU that was removed has no interrupt handle, which ends it too. */
+static void nv_rs_pgraph_rc_poll(u32 gpu_id)
+{
+    u32 polls;
+
+    for (polls = 1; nv_rs_rmapi_state && !READ_ONCE(nv_rs_pgraph_rc_stopping); polls++) {
+        bool armed;
+
+        nv_rs_rmapi_lock_acquire();
+        armed = nv_rs_rmapi_service_interrupts_for_gpu(gpu_id);
+        mutex_unlock(&nv_rs_rmapi_lock);
+        if (armed)
+            break;
+        if (polls == NV_RS_PGRAPH_RC_MAX_POLLS) {
+            pr_err("NVRM: GPU 0x%x: the interrupt could not be rearmed after %u polls; its errors are no longer read\n",
+                   gpu_id, polls);
+            break;
+        }
+        msleep(100);
+    }
+}
+
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
 {
     (void)work;
@@ -15842,11 +15866,8 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
             if (!worker_slot_released)
                 nv_rs_rmapi_pgraph_rc_release_slots(req.gpu_id, req_epoch, 1u);
         }
-        if (poll_gpu_id != 0 && nv_rs_rmapi_state) {
-            nv_rs_rmapi_lock_acquire();
-            nv_rs_rmapi_service_interrupts_for_gpu(poll_gpu_id);
-            mutex_unlock(&nv_rs_rmapi_lock);
-        }
+        if (poll_gpu_id != 0)
+            nv_rs_pgraph_rc_poll(poll_gpu_id);
         spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
         nv_rs_pgraph_rc_inflight = false;
         nv_rs_pgraph_rc_inflight_gpu_id = 0;
