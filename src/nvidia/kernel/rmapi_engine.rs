@@ -14772,6 +14772,11 @@ mod tests {
     use core::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
+    unsafe extern "C" {
+        /// A reset of the graphics engine that is running, in the model of the tests (`ffi.c`).
+        fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
+    }
+
     #[test]
     fn eviction_requires_exclusive_scrub_channel() {
         let mut pool = LiveEnginePool::new();
@@ -18004,9 +18009,6 @@ mod tests {
     /// A poll during a reset of the graphics engine touches nothing. It runs again after the reset.
     #[test]
     fn a_poll_waits_for_the_reset_of_the_graphics_engine() {
-        unsafe extern "C" {
-            fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
-        }
         let line = IrqLine::start(true, true);
         line.set_stuck_source(true);
         assert!(line.recover() && !line.poll());
@@ -28127,7 +28129,6 @@ mod tests {
         use nv_rs_core::rmapi::channel::Engine;
         unsafe extern "C" {
             fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-            fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
             fn nv_rs_test_gr_reset_calls() -> u32;
         }
 
