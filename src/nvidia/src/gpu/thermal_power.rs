@@ -1626,6 +1626,9 @@ mod tests {
         let cap = gov.skip_read(150_000, 172, true);
         let held = (gov.ceiling(150_000), gov.clock_reasons(172, cap, u16::MAX));
         assert_eq!((cap, held), (106, (106, CLOCK_REASON_SW_POWER_CAP)));
+        // The estimate is not kept: the next skipped read follows the limit up and down.
+        assert_eq!(gov.skip_read(250_000, 172, true), 172);
+        assert_eq!(gov.skip_read(150_000, 172, true), 106);
         assert_eq!(gov.tick(250_000, 172, Some(100_000)), 112);
         // Without any reading the cap of the start stays.
         let mut gov = PowerCapGovernor::new(250_000, 74, 124);
