@@ -1159,6 +1159,8 @@ unsafe extern "C" fn live_irq_top(ctx: *mut c_void, _vector: u32) -> u32 {
 }
 
 unsafe extern "C" fn live_irq_thread(ctx: *mut c_void, _vector: u32) {
+    // SAFETY: `ctx` is null or one of the static `LIVE_IRQ_CONTEXTS`, which is only borrowed shared. This
+    // thread borrows no `LiveEngine`, as `schedule_pgraph_rc_batch` asks.
     unsafe {
         if ctx.is_null() {
             return;
@@ -15105,6 +15107,9 @@ mod tests {
     }
 
     unsafe extern "C" {
+        fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
+        fn nv_rs_test_gr_reset_calls() -> u32;
+        fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
         fn fixture_clock_advance(ns: u64);
         fn fixture_clock_stop_host_time(stop: bool);
     }
@@ -15331,9 +15336,6 @@ mod tests {
                 return Ok(v);
             }
             if offset == 0x2640 && self.gr_stuck_until_reset {
-                unsafe extern "C" {
-                    fn nv_rs_test_gr_reset_calls() -> u32;
-                }
                 // SAFETY: host test fixture; the function returns a counter.
                 self.gr_stuck_until_reset = unsafe { nv_rs_test_gr_reset_calls() } == 0;
                 return Ok(if self.gr_stuck_until_reset { 0x9001_d000 } else { 0 });
@@ -28170,12 +28172,6 @@ mod tests {
     #[test]
     fn shared_gr0_resets_only_when_physically_stuck_on_faulting_context() {
         use nv_rs_core::rmapi::channel::Engine;
-        unsafe extern "C" {
-            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-            fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
-            fn nv_rs_test_gr_reset_calls() -> u32;
-        }
-
         let mock = MockPraminGuard::install();
         let mut eng = LiveEngine::new();
         eng.active = true;
@@ -29376,9 +29372,6 @@ mod tests {
         };
         // The worker takes the queued fault.
         let recover = |runtime_gen: u64, inst: u64| {
-            unsafe extern "C" {
-                fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-            }
             let queued = SCHEDULED_RC.take();
             assert_eq!((queued.len(), queued[0].0, queued[0].1), (1, inst, 13));
             let (mut chid, mut tsg, mut diag) = (u32::MAX, u32::MAX, [0u32; 3]);
@@ -29470,9 +29463,6 @@ mod tests {
             ("then an ECC error", &[], &[(MMU, 0, true), (ECC, 0x20, true)]),
             ("a trap before the MMU fault", &[0x101], &[(SM, 0, true), (MMU, 0, true)]),
         ];
-        unsafe extern "C" {
-            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-        }
         let _lock = crate::rmapi_node::lock_test_engine_pool();
         for (case, cancelled, requests) in cases {
             let mock = MockPraminGuard::install();
@@ -29543,10 +29533,6 @@ mod tests {
     #[test]
     fn an_mmu_nack_is_dropped_only_for_a_confirmed_stop() {
         const GPU: u32 = 0x0b00;
-        unsafe extern "C" {
-            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-            fn nv_rs_test_gr_reset_calls() -> u32;
-        }
         /// What keeps the recovery from the confirmation: writes of this register fail.
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Fails {
@@ -30026,9 +30012,6 @@ mod tests {
             ("graphics stuck before the save of A", &[], SWITCH_A, 0, true),
             ("graphics stuck loading A", &[], LOAD_A, 0, true),
         ];
-        unsafe extern "C" {
-            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-        }
         let _lock = crate::rmapi_node::lock_test_engine_pool();
         for (case, first, later, copy, torn_down) in cases {
             let mock = MockPraminGuard::install();

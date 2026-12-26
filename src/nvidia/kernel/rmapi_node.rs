@@ -10266,6 +10266,8 @@ unsafe fn rc_recover_fault_inner(
     stale_out: *mut bool,
     retry_out: *mut bool,
 ) -> u32 {
+    // SAFETY: the caller holds `nv_rs_rmapi_lock`, which serializes the node and the engine pool, and each
+    // out pointer is null or writable.
     unsafe {
         if !stale_out.is_null() {
             ptr::write(stale_out, false);
@@ -10674,6 +10676,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
         );
         0
     }
+    // SAFETY: the caller keeps the contract of `rc_recover_fault_inner`: the lock and the out pointers.
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         rc_recover_fault_inner(
@@ -10746,6 +10749,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
     {
         let _ = gpu_id;
     }
+    // SAFETY: the caller holds `nv_rs_rmapi_lock`, which serializes `LIVE_ENGINES`; the IRQ thread is quiesced
+    // before the engine is borrowed.
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         if gpu_id == 0 {
