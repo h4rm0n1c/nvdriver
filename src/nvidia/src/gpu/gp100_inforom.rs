@@ -682,10 +682,9 @@ struct File {
     tag: [u8; 3],
     /// One bit for each chunk index seen: 128 chunks, 14 KB (the largest file seen, a V100 `ECC`, has 93).
     chunks: [u64; 2],
-    /// The sum of the chunk lengths (stock's file size) and the furthest byte covered.
+    /// The sum of the chunk lengths (stock's file size), the furthest byte covered, the size in the object header.
     len: u32,
     end: u32,
-    /// The size word of the object header.
     declared: u32,
     bad_sum: bool,
 }

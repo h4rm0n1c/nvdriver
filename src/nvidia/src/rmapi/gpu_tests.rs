@@ -18903,7 +18903,6 @@ impl Gp100Subdevice {
         self.control_on(self.subdevice, cmd, params)
     }
 
-    /// The same on another object of this client.
     fn control_on(&mut self, object: u32, cmd: u32, params: &mut Vec<u8>) -> u32 {
         let mut request = [0u8; 0x20];
         request[0..4].copy_from_slice(&self.client.to_le_bytes());
