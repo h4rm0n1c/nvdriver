@@ -3928,41 +3928,43 @@ fn recover_ch0(world: &mut World, xid: u32) {
     assert!(recovered.is_some());
 }
 
-/// A dropped MMU_NACK counts for the whole group, once, and not after the channel started again.
+/// The stop by an MMU fault ends with the next start of the channel: a later stop that the hardware
+/// refuses does not count as it.
 #[test]
-fn a_dropped_mmu_nack_belongs_to_one_stop_of_the_group() {
-    for started_again in [false, true] {
-        let (mut world, _) = notifier_world();
-        let channels = &mut world.node.classes.channels;
-        let [ch, other] = [CH0, CH1].map(|h| channels.channel(world.client, h).unwrap());
-        channels.note_dropped_mmu_nack(other.gpu, other.instance.address);
-        recover_ch0(&mut world, 31);
-        if started_again {
-            assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
-        }
-        world.engine.fail = Some(("disable", NvStatus(0x65)));
-        recover_ch0(&mut world, 31);
-        let channels = &mut world.node.classes.channels;
-        let mut take = || channels.take_dropped_mmu_nack(ch.gpu, ch.instance.address);
-        assert_eq!([take(), take()], [!started_again, false]);
-    }
+fn an_mmu_fault_stop_does_not_outlive_the_next_start() {
+    let (mut world, _) = notifier_world();
+    let channels = &mut world.node.classes.channels;
+    let ch = channels.channel(world.client, CH0).unwrap();
+    let stopped = |world: &World| {
+        let channels = &world.node.classes.channels;
+        channels.stopped_by_mmu_fault(ch.gpu, ch.instance.address)
+    };
+    channels.keep_mmu_fault(ch.gpu, ch.instance.address, 0);
+    recover_ch0(&mut world, 31);
+    assert!(stopped(&world));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert!(!stopped(&world));
+    // UVM's stop, which marks the channel before the eviction that can fail.
+    assert!(world.node.classes.channels.mark_stopped(world.client, CH0));
+    assert!(!stopped(&world));
 }
 
 /// One channel of the group that is not confirmed to be off the hardware is enough: no channel of
 /// the group counts as stopped.
 #[test]
 fn an_mmu_fault_stops_a_group_only_if_each_channel_is_confirmed() {
-    let (mut world, _) = notifier_world();
-    recover_ch0(&mut world, 31);
-    let channels = &mut world.node.classes.channels;
-    let [ch, other] = [CH0, CH1].map(|h| channels.channel(world.client, h).unwrap());
-    channels.keep_mmu_fault(ch.gpu, ch.instance.address, 0);
-    assert!(channels.stopped_by_mmu_fault(ch.gpu, ch.instance.address));
-    let mut live = channels.channels.iter_mut().flatten();
-    live.find(|c| c.handle == other.handle)
-        .unwrap()
-        .recovery_unconfirmed = true;
-    assert!(!channels.stopped_by_mmu_fault(ch.gpu, ch.instance.address));
+    for refused in [false, true] {
+        let (mut world, _) = notifier_world();
+        let channels = &world.node.classes.channels;
+        let [ch, other] = [CH0, CH1].map(|h| channels.channel(world.client, h).unwrap());
+        world.engine.fail_unbind = refused.then_some(other.id);
+        recover_ch0(&mut world, 31);
+        let channels = &world.node.classes.channels;
+        assert_eq!(
+            channels.stopped_by_mmu_fault(ch.gpu, ch.instance.address),
+            !refused
+        );
+    }
 }
 
 /// A channel whose disable failed can be loaded again after the preempt. The recovery does not

@@ -15329,7 +15329,7 @@ static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u64
 
 static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime_gen, u64 inst_ptr,
                                           u64 fault_info, u32 xid_code, u32 warp_esr,
-                                          bool *retry_out)
+                                          bool *retry_out, bool *wait_out)
 {
     u32 chid = 0;
     u32 tsg_id = 0;
@@ -15365,13 +15365,15 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
                                                 &chid, &tsg_id, diag, &retry);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (stale) {
-        nv_rs_pgraph_rc_log_gone(gpu_id, xid_code, inst_ptr, fault_info, warp_esr);
-        return 0;
-    }
     if (retry) {
         if (retry_out)
             *retry_out = true;
+        if (wait_out)
+            *wait_out = stale; /* both: see nv_rs_rmapi_rc_recover_pgraph_fault */
+        return 0;
+    }
+    if (stale) {
+        nv_rs_pgraph_rc_log_gone(gpu_id, xid_code, inst_ptr, fault_info, warp_esr);
         return 0;
     }
     if (deferred) {
@@ -15407,7 +15409,7 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
 
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code)
 {
-    return nv_rs_rmapi_handle_rc_fault_ex(gpu_id, false, 0, inst_ptr, fault_va, xid_code, 0, NULL);
+    return nv_rs_rmapi_handle_rc_fault_ex(gpu_id, false, 0, inst_ptr, fault_va, xid_code, 0, NULL, NULL);
 }
 
 void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d)
@@ -15844,12 +15846,16 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         }
         if (have_req) {
             bool worker_slot_released = false;
+            bool waits = false;
             nv_rs_rmapi_handle_rc_fault_ex(req.gpu_id, true, req.runtime_gen, req.inst_ptr,
                                            ((u64)req.ex_mask << 32) | (u64)req.detail,
-                                           req.xid_code, req.warp_esr, &retry_needed);
+                                           req.xid_code, req.warp_esr, &retry_needed, &waits);
             if (retry_needed) {
-                if (req.retries < NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES) {
-                    req.retries++;
+                /* A wait for the recovery of a cancelled MMU fault is no try of the IRQ quiesce: it
+                 * ends with that recovery, or with the GPU, the channel or the fault ring. */
+                if (waits || req.retries < NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES) {
+                    if (!waits)
+                        req.retries++;
                     msleep(5);
                     worker_slot_released = true;
                     if (!nv_rs_pgraph_rc_requeue_retry(&req, req_epoch)) {

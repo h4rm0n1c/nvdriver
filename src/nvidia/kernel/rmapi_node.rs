@@ -10279,29 +10279,35 @@ unsafe fn rc_recover_fault_inner(
         }
         // The cancel of an MMU fault makes the SM raise MMU_NACK, and the interrupt can queue that before
         // the recovery of the fault masks it. Such a request holds no other error
-        // (`requested_warp_esr`). It is dropped with a log line that is no Xid if the recovery of the
-        // MMU fault is confirmed or still to come: another GPU's fault can go first, with the lock
-        // released between the two. It stops a channel without an MMU fault, and again one that the
-        // recovery could not confirm to be off the hardware.
-        // SAFETY: the lock serializes the node and the engine pool. The shared borrows end before the
-        // table is changed, and that one here.
+        // (`requested_warp_esr`). It is dropped with a log line that is no Xid if the channel is gone
+        // or the recovery of its MMU fault confirmed the stop. While that recovery is still to come it
+        // waits in the queue: another GPU's fault can go first, with the lock released between the two.
+        // Else it stops the channel.
+        // SAFETY: the lock serializes the node and the engine pool; both borrows are shared and end
+        // with this block.
         if deferred
             && xid_code == nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION
             && nv_rs_core::gpu::gv100_irq_service::is_mmu_nack(fault_word)
         {
             let table = &(*ptr).classes.channels;
             let member = |inst| table.same_group_instance(gpu_id, inst, inst_ptr);
-            if (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some_and(|engine| {
-                engine.arch_mode == crate::rmapi_engine::EngineArchMode::VoltaGv100
-                    && (!table.has_live_instance(gpu_id, inst_ptr)
-                        || table.stopped_by_mmu_fault(gpu_id, inst_ptr)
-                        || engine.has_cancelled_fault(&member))
-            }) {
-                (&mut (*ptr).classes.channels).note_dropped_mmu_nack(gpu_id, inst_ptr);
-                if !stale_out.is_null() {
-                    ptr::write(stale_out, true);
+            if let Some(engine) = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id)
+                && engine.arch_mode == crate::rmapi_engine::EngineArchMode::VoltaGv100
+            {
+                let drop = !table.has_live_instance(gpu_id, inst_ptr)
+                    || table.stopped_by_mmu_fault(gpu_id, inst_ptr);
+                let wait = !drop
+                    && engine.runtime_gen == expected_runtime_gen
+                    && engine.has_cancelled_fault(&member);
+                if drop || wait {
+                    if !stale_out.is_null() {
+                        ptr::write(stale_out, true);
+                    }
+                    if wait && !retry_out.is_null() {
+                        ptr::write(retry_out, true);
+                    }
+                    return 0;
                 }
-                return 0;
             }
         }
         // The interrupt could only guess the group of a context-switch timeout. Under this one hold
@@ -10458,11 +10464,7 @@ unsafe fn rc_recover_fault_inner(
                     }
                     node.classes.channels.keep_sm_errors(eng, gpu_id, inst_ptr);
                     if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
-                        let channels = &mut node.classes.channels;
-                        channels.keep_mmu_fault(gpu_id, inst_ptr, fault_word);
-                        if channels.take_dropped_mmu_nack(gpu_id, inst_ptr) {
-                            follow_up_faults.record_mmu_nack(inst_ptr);
-                        }
+                        node.classes.channels.keep_mmu_fault(gpu_id, inst_ptr, fault_word);
                     }
                     (res, diag)
                 };
@@ -10615,7 +10617,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_requeue_replayable_cancelled(
 }
 
 /// `fault_word` is the INFO word of the fault for an Xid 31 and the warp ESR of the SM for an Xid 13;
-/// the other Xids do not use it.
+/// the other Xids do not use it. `stale_out` and `retry_out` both set: an MMU_NACK that waits for the
+/// recovery of a cancelled MMU fault, to be asked again. `retry_out` alone: the IRQ handle did not
+/// quiesce.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock`. `ch_out`, `tsg_out`, `diag_out`, `stale_out`, and `retry_out`
