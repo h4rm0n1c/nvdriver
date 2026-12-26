@@ -267,7 +267,9 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             "let reading = if power_not_asked { None } else { pmu_power_read(&mut pio) }; "
             "inputs_unwatched = board_inputs_unwatched(&mut pio, ina3221_loc.is_some()); let Some(mw) = reading else { "
             "// Nor is a read that the deadline of the tick cut short, until // the next one (SD-47). "
-            "power_not_asked |= field!(pio, power_pacing).is_cut(); return None; }; "
+            "power_not_asked |= field!(pio, power_pacing).is_cut(); "
+            "read_failed = field!(pio, power_pacing).has_failed() && !field!(pio, power_pacing).is_cut(); "
+            "return None; }; "
         )
         # Asked from the first group on, even if the transport already failed. Each runtime start begins clean.
         asked = (
@@ -292,8 +294,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         self.assertIn(
             "let unwatched_cap = inputs_unwatched .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc)); "
             "let power_cap = if !power_capping { u16::MAX } else if let Some(cap) = unwatched_cap { cap } "
-            "else if power_not_asked { // The cap stays until the next tick reads the power. "
-            "tick_aux.power_cap_gov.kept_cap(effective_pl_mw, new_gpc) } "
+            "else if power_not_asked { // Not read: the cap stays, unless the last read failed. "
+            "tick_aux.power_cap_gov.skip_read(effective_pl_mw, new_gpc, read_failed) } "
             "else { tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw) };",
             source,
         )

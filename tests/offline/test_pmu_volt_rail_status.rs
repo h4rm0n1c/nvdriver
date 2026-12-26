@@ -3759,6 +3759,7 @@ fn a_skipped_power_reading_does_not_raise_the_clock() {
         run.tick_aux.live_volt_uv = None;
         io.copy_out_power = vec![(0, 100_000)];
         io.reply_ns = Some(6 * S / 5);
+        ask(|asked| asked.power_limit_mw = 150_000);
         let posts = io.posts.len();
         tick_once(io, &mut run);
         assert_eq!((io.posts.len(), run.tick_aux.wake_fallback_cap), (posts + 2, u16::MAX));
@@ -3913,6 +3914,31 @@ fn a_sensor_that_never_comes_back_leaves_the_ceiling_until_the_next_start() {
         let mut run = started(io, 750_000);
         seconds(io, &mut run, 2);
         assert_eq!(io.registers.gpc_ndiv(), 172);
+    });
+}
+
+/// After a failed read, a tick that has no time to read follows the limit of now, within the kept cap (SD-186).
+#[test]
+fn a_skipped_read_after_a_failed_one_follows_the_current_limit() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        run.p0_state.start_volt_missed = true;
+        let held = lose_the_reading_under_a_lowered_cap(io, &mut run);
+        ask(|asked| asked.power_limit_mw = 150_000);
+        seconds(io, &mut run, 1);
+        assert_eq!(io.registers.gpc_ndiv(), 98);
+        for (limit_mw, ndiv) in [(300_000, held), (150_000, 98)] {
+            ask(|asked| asked.power_limit_mw = limit_mw);
+            // The two answers of a rail measurement leave too little time for the read.
+            (run.tick_aux.slow_tick_div, run.p0_state.start_volt_tries) = (0, 0);
+            (run.tick_aux.wake_fallback_cap, run.tick_aux.live_volt_uv) = (148, None);
+            io.reply_ns = Some(6 * S / 5);
+            let posts = io.posts.len();
+            tick_once(io, &mut run);
+            assert_eq!((io.posts.len(), io.registers.gpc_ndiv()), (posts + 2, ndiv), "{limit_mw}");
+            io.reply_ns = None;
+        }
+        no_write_above(io, held);
     });
 }
 
@@ -4498,6 +4524,8 @@ fn a_power_reading_cut_short_by_the_tick_deadline_does_not_end_power_polling() {
         let mut run = started(io, 750_000);
         io.set_lands = None;
         io.copy_out_power = vec![(0, 100_000)];
+        // The governor has had a reading.
+        run.tick_aux.power_cap_gov.tick(300_000, run.tick_aux.applied_gpc_ndiv, Some(100_000));
         // The late raise of the first tick takes 1.75 s. The reading gets the rest, 2.25 s, and needs 2.5 s.
         (io.reply_ns, io.power_reply_ns) = (Some(350_000_000), Some(2_500_000_000));
         let posts = io.posts.len();
@@ -4509,10 +4537,13 @@ fn a_power_reading_cut_short_by_the_tick_deadline_does_not_end_power_polling() {
         // Until the next try the ceiling stays, here below the target. Without a reading and at the default power limit
         // the governor would go to the target at once.
         let (late, posts, ndiv) = (io.posts.last().unwrap().seq, io.posts.len(), io.registers.gpc_ndiv());
+        // A cut read is no failed one: a lower limit waits for the next read.
+        ask(|asked| asked.power_limit_mw = 150_000);
         for _ in 0..4 {
             tick_once(io, &mut run);
             assert_eq!((io.registers.gpc_ndiv(), io.state.power_pacing.borrow().is_cut()), (ndiv, true));
         }
+        ask(|asked| asked.power_limit_mw = 300_000);
         assert!(ndiv < 172, "{ndiv}");
         // That try finds no answer: now the reading has failed. The copy-out region is not written before the answer.
         seconds(io, &mut run, 1);

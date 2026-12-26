@@ -662,13 +662,14 @@ impl PowerCapGovernor {
             self.limit_cap = self
                 .limit_estimate(limit_mw, target_ndiv)
                 .unwrap_or(u16::MAX);
-            let cap = self.kept_cap(limit_mw, target_ndiv);
+            let cap = self.ceiling(limit_mw).min(target_ndiv);
             if self.limit_cap < self.closed_loop_cap {
                 // The estimate is a power cap. It also ends a one-step raise ([`Self::follow_late_raise`]).
-                self.limiting |= cap < target_ndiv;
+                self.limiting = true;
                 self.lowered = true;
                 self.late_raise = false;
             }
+            self.limiting &= cap < target_ndiv;
             // Without a reading the cap does not rise.
             self.holding = cap < target_ndiv;
             return cap;
@@ -788,9 +789,14 @@ impl PowerCapGovernor {
         }
     }
 
-    /// The cap of a tick with no reading to step from: [`Self::ceiling`], within `target_ndiv`.
-    pub fn kept_cap(&self, limit_mw: u32, target_ndiv: u16) -> u16 {
-        self.ceiling(limit_mw).min(target_ndiv)
+    /// The cap of a tick that skips its power read. After a failed read it is one more [`Self::tick`] without a
+    /// reading (SD-186), else the cap stays.
+    pub fn skip_read(&mut self, limit_mw: u32, target_ndiv: u16, read_failed: bool) -> u16 {
+        if read_failed && self.measured {
+            self.tick(limit_mw, target_ndiv, None)
+        } else {
+            self.ceiling(limit_mw).min(target_ndiv)
+        }
     }
 
     /// The start had set the cap to `boot_ndiv`, the clock of the boot rail, and the voltage for more came later. If
@@ -1578,9 +1584,6 @@ mod tests {
             assert_eq!(gov.tick(limit_mw, 172, None), cap, "{limit_mw}");
             assert_eq!(gov.ceiling(limit_mw), cap, "{limit_mw}");
         }
-        // With a reading again the cap goes on from 106, one step of 6 up.
-        assert_eq!(gov.tick(150_000, 172, None), 106);
-        assert_eq!(gov.tick(250_000, 172, Some(100_000)), 112);
         // A cap that nothing had lowered: the estimate is a power cap.
         let mut gov = PowerCapGovernor::new(250_000, 74, 172);
         assert_eq!(gov.tick(250_000, 172, Some(100_000)), 172);
@@ -1606,10 +1609,27 @@ mod tests {
             CLOCK_REASON_SW_POWER_CAP
         );
         assert_eq!(gov.clock_reasons(172, 90, 90), CLOCK_REASON_SW_THERMAL);
-        // No reading yet: 555 MHz plus 50 of 150 W of the way to the target, and none at the default limit.
+    }
+
+    #[test]
+    fn a_skipped_read_after_a_failed_one_follows_the_current_limit() {
         let mut gov = PowerCapGovernor::new(250_000, 74, 172);
+        assert_eq!(gov.tick(250_000, 172, Some(100_000)), 172);
+        // A good last read: a skipped one computes no estimate.
+        assert_eq!(gov.skip_read(150_000, 172, false), 172);
+        // Failed at 150 W, then skipped at 250 W and at 150 W, then a reading.
         assert_eq!(gov.tick(150_000, 172, None), 106);
-        assert_eq!(gov.tick(250_000, 172, None), 172);
+        assert_eq!(gov.skip_read(250_000, 172, true), 172);
+        // The cap is at the target again, so a higher target later has no power reason.
+        let cap = gov.tick(250_000, 204, Some(100_000));
+        assert_eq!(gov.clock_reasons(204, cap, u16::MAX), 0);
+        let cap = gov.skip_read(150_000, 172, true);
+        let held = (gov.ceiling(150_000), gov.clock_reasons(172, cap, u16::MAX));
+        assert_eq!((cap, held), (106, (106, CLOCK_REASON_SW_POWER_CAP)));
+        assert_eq!(gov.tick(250_000, 172, Some(100_000)), 112);
+        // Without any reading the cap of the start stays.
+        let mut gov = PowerCapGovernor::new(250_000, 74, 124);
+        assert_eq!(gov.skip_read(250_000, 172, true), 124);
     }
 
     #[test]
