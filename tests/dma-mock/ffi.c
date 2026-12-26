@@ -208,6 +208,8 @@ void fixture_gp104_enable(u32 boot0,u32 devinit_word,u32 fuse_seed,bool sec2_hal
 void fixture_gp104_disable(void){fixture_gp104_enabled=false;}
 void fixture_gp104_set_fail_uuid(bool fail){fixture_gp104_fail_uuid=fail;}
 void fixture_gp104_set_fail_devinit(bool fail){fixture_gp104_fail_devinit=fail;}
+static u32 fixture_gp104_display_fuse;
+void fixture_gp104_set_display_fuse(u32 word){fixture_gp104_display_fuse=word;}
 void fixture_gp104_set_devinit(u32 word){fixture_gp104_devinit_word=word;}
 void fixture_gp104_set_sec2_halted(bool halted){fixture_gp104_sec2_halted=halted;}
 void fixture_gp104_set_pramin_window(u32 win,bool fail_write,unsigned fail_at)
@@ -240,6 +242,8 @@ static int fixture_gp104_read(u64 offset,u32 *value)
   if(fixture_gp104_fail_devinit)return -EIO;
   *value=fixture_gp104_devinit_word;return 0;
  }
+ if(offset==0x1373a0){*value=0x8;return 0;}
+ if(offset==0x21c04){*value=fixture_gp104_display_fuse;return 0;}
  if(offset==0x0){*value=fixture_gp104_boot0;return 0;}
  if(offset==0xa00){*value=0x140a1000;return 0;}
  if(offset>=0x2125c && offset<=0x21274){
