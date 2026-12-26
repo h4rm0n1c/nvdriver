@@ -1646,9 +1646,11 @@ a new entry starts at SD-26.
 ### SD-183: a TEX exception of Maxwell and Pascal is not reported, and its error register is not reset
 
 - **Stock:** 580.178.04 stops the channel with Xid 13 for bit 0 (TEX, `_nv032540rm`) and bit 3 (`_nv032522rm`) of
-  `TPC+0x508` on Maxwell and Pascal. It sets bit 30 of `TPC+0x224` or `TPC+0x48c`. GV100 has a stub for both.
+  `TPC+0x508` on Maxwell and Pascal. It sets bit 30 of `TPC+0x224` (for each of two pipes, chosen with `TPC+0x2c4`) or
+  `TPC+0x48c`. GV100 has a stub for both. On a GP102 its start-up enables both registers.
 - **nvdriver:** both bits only name the TPC in the exception log. The channel goes on and neither register is reset,
-  although the start-up code of Pascal enables the TEX one. PE, MPC and the SM are handled on all these chips.
+  so the error can stay pending. The start of a Pascal card does not enable either one (`gp100_gr_init::init` and
+  `gp106_gr_init::init` would, but have no caller). PE, MPC and the SM errors are handled on all these chips.
 - **Why:** not built yet.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** a Maxwell or Pascal program waits for ever and the exception detail names a TPC without a warp ESR, or
@@ -1679,8 +1681,9 @@ a new entry starts at SD-26.
     Its last attempt clears everything if the context that it reads is of the channel or group that it recovers, or
     if it reads that no context is loaded (a channel with an SM error does not switch out, so what is left is of a
     channel that is torn down; else the next channel is stopped for it), or without a bound interrupt (Maxwell,
-    Pascal, `live_pci_irq=0`). A context that can't be read leaves the error. Only the last attempt's context counts:
-    an error of another channel that was current only in earlier attempts is cleared without an Xid.
+    Pascal, `live_pci_irq=0`). A context that can't be read leaves the error. Each attempt reports its errors with its
+    own context. The last attempt's context decides only for what is still unread, so an error of another channel that
+    stayed unread until then is cleared without an Xid.
   - An unread register is not written back. In the last attempt it gets its start-up value with bit 30, if its unit is
     known to exist. The two ECC status words of a GP100's TPC (`TPC+0x6b8`, `TPC+0x4a0`) are the exception: only their
     own bits are known to clear them, so an unread one gets no write. If it can never be read and keeps the exception
