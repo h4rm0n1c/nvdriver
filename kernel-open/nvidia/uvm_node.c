@@ -117,6 +117,7 @@ extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                         bool mmu_already_cancelled, u32 *ch_out, u32 *tsg_out,
                                         u32 *diag_out, bool *retry_out);
 extern void nv_rs_rmapi_requeue_replayable_cancelled(u32 gpu_id, u64 inst_ptr, u64 page_va);
+extern bool nv_rs_rmapi_has_ready_cancelled(void);
 
 static DEFINE_MUTEX(nv_rs_uvm_lock);
 static unsigned int nv_rs_uvm_proc_live;
@@ -280,10 +281,13 @@ void nv_rs_uvm_schedule_deferred_drain(void)
  * R620 replayable buffers registered with GSP-RM (`uvm_r620`, counted in `nv_rs_uvm_fault_poll_r620_count`). The
  * worker runs while either is set, so a stop meant for the legacy rings (the last ring nvidia_rs services disabled
  * or taken by stock nvidia-uvm.ko, `serviced_fault_ring` in rmapi_engine.rs) does not strand a buffer GSP-RM still
- * writes. Changed only under
- * `nv_rs_uvm_fault_poll_mutex`, a leaf lock the worker never takes. */
+ * writes. The third reason: a cancelled
+ * fault of a legacy ring still waits for its delivery while stock nvidia-uvm.ko may own every ring (`keep_fault_worker`
+ * in rmapi_engine.rs). Changed under `nv_rs_uvm_fault_poll_mutex`, a leaf lock the worker never takes, except that
+ * the worker clears the third reason itself, under the RM API node lock, which its setter holds too. */
 #define NV_RS_UVM_FAULT_POLL_LEGACY 1
 #define NV_RS_UVM_FAULT_POLL_R620 2
+#define NV_RS_UVM_FAULT_POLL_CANCEL 4
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static DEFINE_MUTEX(nv_rs_uvm_fault_poll_mutex);
 /* Held by the worker across one pass and its fault recovery, under the RM API node lock, with the legacy reason read
@@ -332,6 +336,7 @@ void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
 u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
 void nv_rs_uvm_fault_poll_start(void);
+void nv_rs_uvm_fault_poll_cancels(void);
 void nv_rs_uvm_fault_poll_stop(void);
 void nv_rs_uvm_fault_poll_r620(bool on);
 void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
@@ -385,7 +390,9 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
             bool retry = false;
 
             mutex_lock(&nv_rs_uvm_fault_legacy_mutex);
-            legacy = (atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_LEGACY) != 0;
+            /* a pass for the cancels alone delivers them: every ring left is stock's, which it leaves alone */
+            legacy = (atomic_read(&nv_rs_uvm_fault_poll_active) &
+                      (NV_RS_UVM_FAULT_POLL_LEGACY | NV_RS_UVM_FAULT_POLL_CANCEL)) != 0;
             if (mutex_trylock(&nv_rs_uvm_lock)) {
                 raw = nv_rs_uvm_service_replayable_faults(legacy, &mapped, &replays,
                                                           &cancelled_gpu_id,
@@ -406,6 +413,9 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
                                                              cancelled_va);
                 }
             }
+            if ((atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_CANCEL) &&
+                !nv_rs_rmapi_has_ready_cancelled())
+                atomic_andnot(NV_RS_UVM_FAULT_POLL_CANCEL, &nv_rs_uvm_fault_poll_active);
             mutex_unlock(&nv_rs_uvm_fault_legacy_mutex);
             nv_rs_rmapi_node_unlock();
             if (raw > 0) {
@@ -462,13 +472,23 @@ static void nv_rs_uvm_fault_poll_set_locked(int active)
         cancel_delayed_work_sync(&nv_rs_uvm_fault_work);
 }
 
+static void nv_rs_uvm_fault_poll_want(int reason)
+{
+    mutex_lock(&nv_rs_uvm_fault_poll_mutex);
+    nv_rs_uvm_fault_poll_set_locked(atomic_read(&nv_rs_uvm_fault_poll_active) | reason);
+    mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
+}
+
 /* The legacy fault rings want the worker. */
 void nv_rs_uvm_fault_poll_start(void)
 {
-    mutex_lock(&nv_rs_uvm_fault_poll_mutex);
-    nv_rs_uvm_fault_poll_set_locked(atomic_read(&nv_rs_uvm_fault_poll_active) |
-                                    NV_RS_UVM_FAULT_POLL_LEGACY);
-    mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
+    nv_rs_uvm_fault_poll_want(NV_RS_UVM_FAULT_POLL_LEGACY);
+}
+
+/* A cancelled fault waits for its delivery. Caller holds the RM API node lock. */
+void nv_rs_uvm_fault_poll_cancels(void)
+{
+    nv_rs_uvm_fault_poll_want(NV_RS_UVM_FAULT_POLL_CANCEL);
 }
 
 /* No legacy fault ring wants the worker any more: it stops unless an R620 buffer is still registered, and then

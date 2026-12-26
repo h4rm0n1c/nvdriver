@@ -95,6 +95,7 @@ unsafe extern "C" {
         entries: u32,
     );
     fn nv_rs_uvm_fault_poll_start();
+    fn nv_rs_uvm_fault_poll_cancels();
     fn nv_rs_uvm_fault_poll_stop();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id: u32, mark_poll_retry: bool) -> u64;
@@ -11824,12 +11825,17 @@ impl LiveEnginePool {
         Ok(())
     }
 
-    /// The last ring that nvidia_rs services stopped the fault worker. It still has to deliver the cancels that
-    /// completed before stock took a ring, of any GPU. It leaves those rings alone.
+    /// Whether a cancelled MMU fault of any ring still waits for its delivery to RC recovery.
+    pub(crate) fn has_ready_cancelled(&self) -> bool {
+        self.engines.iter().any(|e| e.active && e.fault_ring.enabled && e.fault_ring.has_ready_cancelled())
+    }
+
+    /// The fault worker has to deliver the cancels that completed before stock took a ring, of any GPU, also once
+    /// nvidia_rs services no ring. It leaves stock's rings alone, and drops this reason when none waits.
     fn keep_fault_worker(&self) {
-        if self.engines.iter().any(|e| e.active && e.fault_ring.enabled && e.fault_ring.has_ready_cancelled()) {
+        if self.has_ready_cancelled() {
             // SAFETY: only queues the fault worker.
-            unsafe { nv_rs_uvm_fault_poll_start() };
+            unsafe { nv_rs_uvm_fault_poll_cancels() };
         }
     }
 
@@ -12078,7 +12084,6 @@ impl LiveEnginePool {
                 }
             }
         }
-        self.keep_fault_worker();
         all_clean && !self.has_retained_recovery(gpu_id)
     }
 
@@ -14936,6 +14941,12 @@ mod tests {
         FAULT_WORKER_RUNS.set(true);
     }
 
+    /// The worker's reason of its own, which a stop of the legacy rings leaves.
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_uvm_fault_poll_cancels() {
+        CANCELS_WANT_WORKER.set(true);
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id: u32, _mark_poll_retry: bool) -> u64 {
         note_serving(gpu_id);
@@ -14981,6 +14992,7 @@ mod tests {
         static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
         /// If the worker of the MMU faults runs.
         static FAULT_WORKER_RUNS: Cell<bool> = const { Cell::new(false) };
+        static CANCELS_WANT_WORKER: Cell<bool> = const { Cell::new(false) };
         static POLL_REQUESTS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
         /// Makes the RC slot reservation fail, as with a full per-GPU ring.
         static RC_RING_FULL: Cell<bool> = const { Cell::new(false) };
@@ -29683,7 +29695,7 @@ mod tests {
             let mut ring = [[0u32; 8]; 8];
             ring[0] = fatal_replayable_fault_packet(inst, 0x9000);
             let serviced = SERVICED_FAULT_RINGS.swap(1 + u32::from(other_ring), Ordering::Relaxed);
-            FAULT_WORKER_RUNS.set(true);
+            CANCELS_WANT_WORKER.set(false);
             install_replayable_fault_ring(pool().by_gpu_mut(GPU).unwrap(), GPU, mock.pci(), &mut ring);
             assert!(pool().requeue_replayable_cancelled(GPU, inst, 0x7000));
             let other = &mut pool().engines[1];
@@ -29708,7 +29720,8 @@ mod tests {
                 pool().deactivate_gpu(OTHER);
             }
             assert!(nack_first || nack() == (true, true), "{case}");
-            assert!(FAULT_WORKER_RUNS.get(), "{case}");
+            // A shutdown of another GPU stops no ring of this one.
+            assert_eq!(CANCELS_WANT_WORKER.get(), taken, "{case}");
             assert!(table().channel(1, 0x101).unwrap().enabled, "{case}");
             let (summary, gpu) = pool().service_all_replayable_faults(&mut RejectAllFaults).expect(&case);
             let fault = summary.first_cancelled.unwrap();
@@ -29749,17 +29762,17 @@ mod tests {
             install_replayable_fault_ring(&mut pool.engines[0], A, mock.pci(), &mut ra);
             install_replayable_fault_ring(&mut pool.engines[1], B, mock.pci(), &mut rb);
             let serviced = SERVICED_FAULT_RINGS.swap(2, Ordering::Relaxed);
-            FAULT_WORKER_RUNS.set(true);
+            CANCELS_WANT_WORKER.set(false);
             assert!(pool.requeue_replayable_cancelled(A, 0x7_fc12_0000, 0x7000));
             assert_eq!(pool.set_fault_intr_owner(A, true), Ok(()));
-            assert!(FAULT_WORKER_RUNS.get());
+            assert!(CANCELS_WANT_WORKER.get());
             if second_take {
                 assert_eq!(pool.set_fault_intr_owner(B, true), Ok(()));
             } else {
                 pool.engines[1].pci = core::ptr::null_mut();
                 pool.deactivate_gpu(B);
             }
-            let runs = FAULT_WORKER_RUNS.get();
+            let runs = CANCELS_WANT_WORKER.get();
             let ready = pool.engines[0].fault_ring.has_ready_cancelled();
             assert_eq!(pool.set_fault_intr_owner(A, false), Ok(()));
             assert_eq!(pool.set_fault_intr_owner(B, false), Ok(()));
