@@ -3948,6 +3948,23 @@ fn a_dropped_mmu_nack_belongs_to_one_stop_of_the_group() {
     }
 }
 
+/// One channel of the group that is not confirmed to be off the hardware is enough: no channel of
+/// the group counts as stopped.
+#[test]
+fn an_mmu_fault_stops_a_group_only_if_each_channel_is_confirmed() {
+    let (mut world, _) = notifier_world();
+    recover_ch0(&mut world, 31);
+    let channels = &mut world.node.classes.channels;
+    let [ch, other] = [CH0, CH1].map(|h| channels.channel(world.client, h).unwrap());
+    channels.keep_mmu_fault(ch.gpu, ch.instance.address, 0);
+    assert!(channels.stopped_by_mmu_fault(ch.gpu, ch.instance.address));
+    let mut live = channels.channels.iter_mut().flatten();
+    live.find(|c| c.handle == other.handle)
+        .unwrap()
+        .recovery_unconfirmed = true;
+    assert!(!channels.stopped_by_mmu_fault(ch.gpu, ch.instance.address));
+}
+
 /// A channel whose disable failed can be loaded again after the preempt. The recovery does not
 /// confirm the stop of its group: nothing is unbound, and a later recovery completes it.
 #[test]
