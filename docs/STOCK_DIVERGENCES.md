@@ -1521,12 +1521,10 @@ a new entry starts at SD-26.
 - **Stock:** 580.178.04 stops the channel with Xid 13 for bit 0 (TEX, `_nv032540rm`) and bit 3 (`_nv032522rm`) of
   `TPC+0x508` on Maxwell and Pascal. It sets bit 30 of `TPC+0x224` or `TPC+0x48c`. GV100 has a stub for both.
 - **nvdriver:** both bits only name the TPC in the exception log. The channel goes on and neither register is reset,
-  although the start-up code of Pascal enables the TEX one. PE and MPC are handled on all these chips, the SM on Pascal
-  and GV100. On Maxwell the SM is still read with the register offsets of GV100, which are wrong there: its Xid can be
-  wrong.
+  although the start-up code of Pascal enables the TEX one. PE, MPC and the SM are handled on all these chips.
 - **Why:** not built yet.
 - **Stock's likely reason:** not applicable.
-- **Suspect it when:** a Pascal program waits for ever and the exception detail names a TPC without a warp ESR, or
+- **Suspect it when:** a Maxwell or Pascal program waits for ever and the exception detail names a TPC without a warp ESR, or
   graphics interrupts are masked as stuck after such an exception.
 - **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`TPC_EX_UNITS`, comment `stock divergence SD-183`).
 - **Status:** open.
@@ -1538,8 +1536,7 @@ a new entry starts at SD-26.
 - **nvdriver:** a failed read, all ones and a PRI fault word (`0xbad0xxxx` to `0xbadfxxxx`) all count as "unread", never
   as 0 or as error bits (`read_word`).
   - The scan goes on around the unread register. Without the mask of the GPCs (`0x400118`) or the word of a GPC
-    (`GPC+0x2c90`) it reads all that is behind it. Without the word of a TPC (`TPC+0x508`) it reads the SM registers,
-    except on Maxwell, where it does not know their offsets.
+    (`GPC+0x2c90`) it reads all that is behind it. Without the word of a TPC (`TPC+0x508`) it reads the SM registers.
   - The sweep is tried again while a register is unread, up to four times (`SWEEP_ATTEMPTS`). Each attempt reports the
     errors that it read, with the context that it read, and clears only those. Without the context or the chip it
     reads, reports and clears no error, unless it is the last one.
@@ -1551,7 +1548,8 @@ a new entry starts at SD-26.
     The forced sweep of a recovery resets every unit; there a readable `PGRAPH_EXCEPTION` decides which unit outside
     the GPCs has an error.
   - The recovery of a channel leaves what it can't read to the interrupt, and does not reset the graphics engine then.
-    Without a bound interrupt (Maxwell, Pascal, `live_pci_irq=0`) its last attempt clears everything.
+    Its last attempt clears everything if the current context is of the channel or group that it recovers (the error
+    would else stop the next channel), or without a bound interrupt (Maxwell, Pascal, `live_pci_irq=0`).
   - An unread register is not written back. In the last attempt it gets its start-up value with bit 30, if its unit is
     known to exist. The two ECC status words of a GP100's TPC (`TPC+0x6b8`, `TPC+0x4a0`) are the exception: only their
     own bits are known to clear them, so an unread one gets no write. If it can never be read and keeps the exception

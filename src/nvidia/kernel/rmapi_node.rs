@@ -10157,10 +10157,12 @@ unsafe fn rc_recover_fault_inner(
                     // contexts' ESRs via unconditional broadcast clears, forwarding any distinct
                     // context's pending fatal fault into `follow_up_faults` (skip PGRAPH access while
                     // the runtime kthread owns an in-flight GR0 reset).
+                    let channels = &node.classes.channels;
                     let pre_clear_vetoed = if !pre_reset_in_flight {
                         eng.rc_clear_pgraph_exceptions_into(
                             false,
                             inst_ptr,
+                            &|inst| channels.same_group_instance(gpu_id, inst, inst_ptr),
                             Some(&mut follow_up_faults),
                         ) == crate::rmapi_engine::PgraphClearStatus::CaptureRefused
                     } else {

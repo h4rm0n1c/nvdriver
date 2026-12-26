@@ -75,7 +75,7 @@ impl LiveEngine {
     fn sweep_pgraph_exceptions(
         &mut self,
         _: bool,
-        _: bool,
+        _: &dyn Fn(Option<u64>) -> bool,
         _: &mut FatalFaultBatch,
     ) -> PgraphClearStatus {
         panic!("fixture has no PGRAPH exception interrupt");

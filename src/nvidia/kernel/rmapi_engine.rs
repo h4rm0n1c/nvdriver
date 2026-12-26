@@ -9256,7 +9256,7 @@ impl LiveEngine {
     fn sweep_pgraph_exceptions(
         &mut self,
         force_all: bool,
-        served_later: bool,
+        served_later: &dyn Fn(Option<u64>) -> bool,
         sink: &mut impl FatalFaultSink,
     ) -> PgraphClearStatus {
         let mut unread = 0;
@@ -9287,6 +9287,7 @@ impl LiveEngine {
         &mut self,
         force_all: bool,
         skip_inst_ptr: u64,
+        is_recovering: &dyn Fn(u64) -> bool,
         mut follow_up: Option<&mut FatalFaultBatch>,
     ) -> PgraphClearStatus {
         if !self.active || self.pci.is_null() {
@@ -9296,13 +9297,16 @@ impl LiveEngine {
             batch.set_gpu_id(self.gpu_id);
         }
         // What this pass can't read may be the error of another channel. The interrupt reads it again
-        // after the recovery, so it is not cleared here. Without a bound interrupt (Maxwell and Pascal
-        // have none, and `live_pci_irq=0`) nobody comes back: the last attempt clears everything.
+        // after the recovery, so it is not cleared here. But while a channel of this recovery
+        // (`is_recovering`) is the current one, the error is its own: left, it would stop the next channel.
+        // Without a bound interrupt (Maxwell and Pascal have none, and `live_pci_irq=0`) nobody comes
+        // back. In both cases the last attempt clears everything.
         // SAFETY: the function only reads a module parameter.
         let live = !self.irq_handle.is_null() && unsafe { nv_rs_live_pci_irq() };
-        let served_later = !force_all && follow_up.is_some() && live;
+        let leaves = !force_all && follow_up.is_some() && live;
+        let served_later = |inst: Option<u64>| leaves && !inst.is_some_and(is_recovering);
         let mut others = OtherContexts { batch: follow_up, skip_inst_ptr };
-        let first = self.sweep_pgraph_exceptions(force_all, served_later, &mut others);
+        let first = self.sweep_pgraph_exceptions(force_all, &served_later, &mut others);
         let mut ok = first == PgraphClearStatus::Cleared;
         let mut capture_refused = first == PgraphClearStatus::CaptureRefused;
         // Acknowledge PGRAPH_INTR and ensure PGRAPH_FIFO is enabled.
@@ -9325,7 +9329,7 @@ impl LiveEngine {
                 let swept = if capture_refused {
                     PgraphClearStatus::CaptureRefused
                 } else {
-                    self.sweep_pgraph_exceptions(false, served_later, &mut others)
+                    self.sweep_pgraph_exceptions(false, &served_later, &mut others)
                 };
                 capture_refused = swept == PgraphClearStatus::CaptureRefused;
                 if swept != PgraphClearStatus::Cleared {
@@ -9366,7 +9370,7 @@ impl LiveEngine {
 
     #[inline(never)]
     pub fn rc_clear_pgraph_exceptions(&mut self) -> bool {
-        self.rc_clear_pgraph_exceptions_into(true, 0, None) == PgraphClearStatus::Cleared
+        self.rc_clear_pgraph_exceptions_into(true, 0, &|_| false, None) == PgraphClearStatus::Cleared
     }
 
     /// Step 3 of [`Self::rc_clear_engine_faults`]: trigger an MMU fault on the engine
@@ -9479,12 +9483,14 @@ impl LiveEngine {
                 self.wr32(0x10_0e60, 0x8000_0000);
             }
         }
+        let is_recovering = |inst| inst == skip_inst_ptr || is_faulting_context(inst);
         let pre_clear = if gr_reset_in_flight {
             PgraphClearStatus::IoError
         } else {
             self.rc_clear_pgraph_exceptions_into(
                 allow_gr0_reset,
                 skip_inst_ptr,
+                &is_recovering,
                 follow_up.as_deref_mut(),
             )
         };
@@ -9504,9 +9510,7 @@ impl LiveEngine {
             return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
         }
         self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
-        self.rc_trigger_engine_mmu_fault(eng_reg, &|inst| {
-            inst == skip_inst_ptr || is_faulting_context(inst)
-        });
+        self.rc_trigger_engine_mmu_fault(eng_reg, &is_recovering);
         self.wr32(0x2140, saved_intr_en);
 
         // 4. Exact 580.178.04 `_nv033167rm` (`grHaltAndReset`): Step 1 already paused
@@ -9559,7 +9563,7 @@ impl LiveEngine {
                     }
                 }
                 let post_clear =
-                    self.rc_clear_pgraph_exceptions_into(true, skip_inst_ptr, follow_up);
+                    self.rc_clear_pgraph_exceptions_into(true, skip_inst_ptr, &is_recovering, follow_up);
                 if post_clear != PgraphClearStatus::CaptureRefused {
                     let cur_ctx = self.rd32(0x40_9b00);
                     self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
@@ -9811,7 +9815,7 @@ impl LiveEngine {
             }
             let mut ack_mask = gr_intr & !0x10;
             if (gr_intr & 0x0020_0000) != 0 {
-                let swept = self.sweep_pgraph_exceptions(false, false, faults);
+                let swept = self.sweep_pgraph_exceptions(false, &|_| false, faults);
                 #[cfg(not(nv_rs_edu_guest))]
                 if swept == PgraphClearStatus::CaptureRefused {
                     // No room in `faults` or in the queue: the worker polls again.
@@ -17628,7 +17632,7 @@ mod tests {
                 eng.irq_handle = core::ptr::dangling_mut();
             }
             let mut batch = FatalFaultBatch::new(0x100);
-            let status = eng.rc_clear_pgraph_exceptions_into(false, 0, Some(&mut batch));
+            let status = eng.rc_clear_pgraph_exceptions_into(false, 0, &|_| false, Some(&mut batch));
             LIVE_PCI_IRQ.set(false);
             eng.irq_handle = core::ptr::null_mut();
             assert_eq!(status == PgraphClearStatus::CaptureRefused, live);
@@ -17652,9 +17656,79 @@ mod tests {
             ];
             let mut eng = pascal_engine_with_mmu_fault(&mock, &regs);
             let mut batch = FatalFaultBatch::new(0x100);
-            eng.rc_clear_pgraph_exceptions_into(false, skip, Some(&mut batch));
+            eng.rc_clear_pgraph_exceptions_into(false, skip, &|inst| inst == skip, Some(&mut batch));
             assert_eq!(batch.len(), expected);
             assert!(!mock_writes_to(0x40_4000).is_empty());
+        }
+    }
+
+    /// A V100 whose SM can't be read when channel 0x100 is recovered, although the interrupt has
+    /// reported its error. While 0x100 or its group is the current context, the recovery clears the
+    /// error, and the next channel is not stopped for it. The log names the register. An error of
+    /// another channel, also one that comes before the last attempt, is left to the interrupt.
+    #[test]
+    fn a_recovery_does_not_leave_its_own_error_to_the_next_channel() {
+        const WARP: u64 = 0x50_4730;
+        const A: u32 = 0x8000_0100;
+        const SIBLING: u32 = 0x8000_0101;
+        const B: u32 = 0x8000_0200;
+        for unread in [0xbadf_1300, u32::MAX] {
+            for (contexts, own) in [([A; 4], true), ([SIBLING; 4], true), ([B; 4], false), ([A, A, A, B], false)] {
+                let mock = MockPraminGuard::install();
+                let regs = [
+                    (0x0, 0x1400_00a1),
+                    (0x2100, 0),
+                    (u64::from(PMC_INTR_0), 0),
+                    (0x40_0100, 0),
+                    (0x40_0108, 1 << 24),
+                    (0x40_0118, 1),
+                    (0x50_2c90, 1 << 16),
+                    (0x50_4508, 2),
+                    (0x50_464c, 0xbadf_5040),
+                    (WARP, 0x10),
+                ];
+                let mut eng = pascal_engine_with_mmu_fault(&mock, &regs);
+                eng.arch_mode = EngineArchMode::VoltaGv100;
+                let irq = LiveIrqContext::new();
+                irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(PMC_BIT_PGRAPH));
+                irq.armed.store(true, Ordering::Release);
+                let interrupt = |context: u32| {
+                    mock.with(|m| {
+                        m.read_seq.insert(0x40_0100, [0x0020_0000].into());
+                        m.plain_regs.insert(0x40_9b00, context);
+                    });
+                    let mut batch = FatalFaultBatch::new(0x100);
+                    irq.thread_service(&mut batch);
+                    (0..batch.len())
+                        .filter_map(|index| batch.get(index).map(|f| (f.inst_ptr >> 12, f.xid_code)))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(interrupt(A), [(0x100, 13)]);
+
+                // The SM raises it again, and can't be read now.
+                mock.with(|m| {
+                    m.reg_writes.clear();
+                    m.plain_regs.insert(WARP, unread);
+                    m.read_seq.insert(0x40_9b00, contexts.into());
+                });
+                NOTES.take();
+                LIVE_PCI_IRQ.set(true);
+                eng.irq_handle = core::ptr::dangling_mut();
+                let recovering = |inst: u64| [0x100, 0x101].contains(&(inst >> 12));
+                let mut batch = FatalFaultBatch::new(0x100);
+                let status = eng.rc_clear_pgraph_exceptions_into(false, 0x100 << 12, &recovering, Some(&mut batch));
+                LIVE_PCI_IRQ.set(false);
+                eng.irq_handle = core::ptr::null_mut();
+                assert_eq!(batch.len(), 0);
+                assert_eq!(status == PgraphClearStatus::Cleared, own, "{contexts:x?}");
+                assert!(NOTES.take().contains(&(NOTE_PGRAPH_UNREAD, WARP as u32)));
+
+                // The SM answers again, for the next channel.
+                let cleared = !mock_writes_to(0x41_9f30).is_empty();
+                mock.with(|m| m.plain_regs.insert(WARP, if cleared { 0 } else { 0x10 }));
+                let stopped = if own { vec![] } else { vec![(0x200, 13)] };
+                assert_eq!(interrupt(B), stopped, "{contexts:x?} {unread:x}");
+            }
         }
     }
 
