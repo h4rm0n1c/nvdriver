@@ -17753,7 +17753,7 @@ mod tests {
     }
 
     /// The values are those of stock 580.178.04 `_nv031677rm`, run offline with the same seeds, except
-    /// the warp mask of `0x1528` with data 1, for which stock writes all ones (stock divergence SD-220).
+    /// the warp mask of `0x1528` with data 1, for which stock writes all ones (stock divergence SD-3343).
     /// A method that is served leaves no log line.
     #[test]
     fn gv100_software_methods_write_what_stock_writes() {

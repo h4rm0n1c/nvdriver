@@ -1841,7 +1841,7 @@ Existing entries keep their original numbers.
 
 ## Channel preemption
 
-### SD-220: GV100 serves only some software methods of the graphics classes, without waiting for the engine
+### SD-3343: GV100 serves only some software methods of the graphics classes, without waiting for the engine
 
 - **Stock:** 580.178.04 `_nv031677rm` picks a method by class and number. Before the handler it waits for an idle
   graphics engine (`_nv033728rm`). It writes back a register word that it could not read, takes any data word, and
@@ -1865,7 +1865,7 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a draw just before one of these methods behaves as with the new setting; a program's setting has
   no effect; stock logs Xid 13 for a texture format or layout error and nvdriver does not; or an expected Xid 13 is
   missing next to a `0x1528` with data 0, which clears the report masks first.
-- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`serve_gv100_sw_method`, comment `stock divergence SD-220`).
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`serve_gv100_sw_method`, comment `stock divergence SD-3343`).
 - **Status:** open.
 
 ### SD-96: a GV100 group preempt waits 100 ms by default, not 4 s

@@ -43,7 +43,7 @@ const PGRAPH_TEX_IN_DBG: u32 = 0x0041_9a00;
 const PGRAPH_CROP_DEBUG4: u32 = 0x0040_894c;
 /// The warp report mask that `0x1528` with data 1 writes: the start value `0x04c1eb72` and the bits
 /// of the warp codes `0x02` and `0x12`. Stock writes all ones, but stops the channel on a single error
-/// for only these two of the added codes. nvdriver stops it for every code (stock divergence SD-220).
+/// for only these two of the added codes. nvdriver stops it for every code (stock divergence SD-3343).
 const PGRAPH_WARP_REPORT_1528: u32 = 0x04c5_eb76;
 /// The class of each of the 8 subchannels, bits 15:0.
 const PGRAPH_SUBCHANNEL_CLASS: u32 = 0x0040_4200;
@@ -1247,7 +1247,7 @@ pub fn gv100_trapped_class(io: &mut impl RegisterIo, address: u32) -> TrappedCla
 /// 3D (C397) `0x10bc`, `0x10c8`, `0x10b0` and `0x1528`, and compute (C3C0) `0x0238`, the twin of
 /// `0x10bc`. The interrupt and the poll give it the words that they read before the acknowledge. The
 /// writes are for the context of the sender. That it stays loaded until the acknowledge is an
-/// assumption. Unlike stock it does not wait for an idle engine first (stock divergence SD-220).
+/// assumption. Unlike stock it does not wait for an idle engine first (stock divergence SD-3343).
 ///
 /// `None`: not one of these methods, or another chip. `Some(false)`: something was not written,
 /// because a word is unread or the class does not have the method. That is no `Err`: after four of
