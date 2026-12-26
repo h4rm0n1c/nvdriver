@@ -15814,11 +15814,17 @@ mod tests {
             }
             assert_eq!(state(&irq), (0x1100, 0));
         }
-        line(&irq, 0);
-        irq.top();
-        line(&irq, 0x8000_0000);
-        for _ in 0..10_000 { irq.top(); }
-        assert_eq!(state(&irq), (0x1100, 0));
+        // One interrupt that ends with bit 31 clear, or finds it clear, starts the count again.
+        for pending in [0x8000_0000, 0] {
+            irq.pfifo(|p| (p.stays, p.pending) = (0, pending));
+            irq.0.with(|m| m.read_seq.insert(0x104, [0x100].into()));
+            irq.top();
+            line(&irq, 0x8000_0000);
+            for _ in 0..10_000 { irq.top(); }
+            assert_eq!(state(&irq), (0x1100, 0));
+        }
+        // A word that is no answer of PFIFO counts.
+        irq.0.with(|m| m.read_seq.insert(0x2100, [0xbadf_1100].into()));
         irq.top();
         // Only PFIFO is off, with one line in the log, and a later interrupt does not look at it.
         assert_eq!(state(&irq), (0x1000, 1));
