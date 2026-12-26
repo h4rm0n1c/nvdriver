@@ -3216,7 +3216,7 @@ const WRITERS: [Writer; 8] = [
         }
     }),
     ("power limit without a reading", |io, run| {
-        // A board that never had a reading: with one, the limit does not move the clock (SD-186).
+        // A board that never had a reading: its clock follows the limit down and up (SD-186).
         *io.state.status_shape.borrow_mut() = None;
         run.tick_aux.power_cap_gov =
             nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(300_000, 74, run.tick_aux.applied_gpc_ndiv);
@@ -3844,6 +3844,10 @@ fn a_power_limit_without_a_reading_lowers_but_never_raises_a_kept_ceiling() {
             }
         }
         assert_eq!(io.registers.gpc_ndiv(), 101);
+        // With the limit back up the estimate of the failed reads is gone: the clock reaches the top.
+        ask(|asked| asked.power_limit_mw = 300_000);
+        seconds(io, &mut run, 40);
+        assert_eq!(io.registers.gpc_ndiv(), 172);
     });
     // Never a reading.
     runtime_case(693_750, |io| {
@@ -3904,6 +3908,11 @@ fn a_sensor_that_never_comes_back_leaves_the_ceiling_until_the_next_start() {
         }
         assert_eq!(io.registers.gpc_ndiv(), held);
         no_write_above(io, held);
+        // The next start, still without a reading: no cap at the default limit.
+        unload(io, &run);
+        let mut run = started(io, 750_000);
+        seconds(io, &mut run, 2);
+        assert_eq!(io.registers.gpc_ndiv(), 172);
     });
 }
 

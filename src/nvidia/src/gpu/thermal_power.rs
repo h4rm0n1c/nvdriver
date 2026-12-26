@@ -569,7 +569,8 @@ pub struct PowerCapGovernor {
     closed_loop_cap: u16,
     /// The power limit lowered `closed_loop_cap`, and it has not reached the target again.
     limiting: bool,
-    /// The power of this tick is too close to the limit (or above it) to raise a lowered cap.
+    /// A lowered cap cannot rise in this tick: the power is too close to the limit (or above it), or a reading is
+    /// missing after there was one.
     holding: bool,
     /// Power above the limit or an outside cap has lowered `closed_loop_cap` at least once, also if it climbed back.
     lowered: bool,
@@ -661,7 +662,16 @@ impl PowerCapGovernor {
             self.limit_cap = self
                 .limit_estimate(limit_mw, target_ndiv)
                 .unwrap_or(u16::MAX);
-            return self.kept_cap(limit_mw, target_ndiv);
+            let cap = self.kept_cap(limit_mw, target_ndiv);
+            if self.limit_cap < self.closed_loop_cap {
+                // The estimate is a power cap. It also ends a one-step raise ([`Self::follow_late_raise`]).
+                self.limiting |= cap < target_ndiv;
+                self.lowered = true;
+                self.late_raise = false;
+            }
+            // Without a reading the cap does not rise.
+            self.holding = cap < target_ndiv;
+            return cap;
         }
         if hw_power_mw.is_some() {
             self.measured = true;
@@ -700,8 +710,7 @@ impl PowerCapGovernor {
         // While the thermal tier applies, the governor holds the cap of the tier: only a cap below it
         // is held by the power.
         if power_cap < target_ndiv
-            && (((self.limiting || self.limit_cap < self.closed_loop_cap)
-                && power_cap <= thermal_cap)
+            && ((self.limiting && power_cap <= thermal_cap)
                 || (self.holding && power_cap < thermal_cap))
         {
             reasons |= CLOCK_REASON_SW_POWER_CAP;
@@ -1580,10 +1589,45 @@ mod tests {
             (cap, gov.clock_reasons(172, cap, u16::MAX)),
             (106, CLOCK_REASON_SW_POWER_CAP)
         );
+        // The reason stays while the readings that come back raise that cap.
+        let cap = gov.tick(250_000, 172, Some(100_000));
+        assert_eq!(
+            (cap, gov.clock_reasons(172, cap, u16::MAX)),
+            (112, CLOCK_REASON_SW_POWER_CAP)
+        );
+        // A cap kept from a thermal step or a clock lock, which the power limit never lowered: the missing reading
+        // holds it.
+        let mut gov = PowerCapGovernor::new(250_000, 74, 172);
+        assert_eq!(gov.tick(250_000, 172, Some(100_000)), 172);
+        gov.clamp_closed_loop_cap(90);
+        assert_eq!(gov.tick(250_000, 172, None), 90);
+        assert_eq!(
+            gov.clock_reasons(172, 90, u16::MAX),
+            CLOCK_REASON_SW_POWER_CAP
+        );
+        assert_eq!(gov.clock_reasons(172, 90, 90), CLOCK_REASON_SW_THERMAL);
         // No reading yet: 555 MHz plus 50 of 150 W of the way to the target, and none at the default limit.
         let mut gov = PowerCapGovernor::new(250_000, 74, 172);
         assert_eq!(gov.tick(150_000, 172, None), 106);
         assert_eq!(gov.tick(250_000, 172, None), 172);
+    }
+
+    #[test]
+    fn a_lower_limit_without_a_reading_ends_a_one_step_raise() {
+        // The voltage for more than 124 comes late, before or after a tick without a reading under a lower limit.
+        for raise_first in [true, false] {
+            let mut gov = PowerCapGovernor::new(250_000, 74, 124);
+            assert_eq!(gov.tick(250_000, 124, Some(100_000)), 124);
+            if raise_first {
+                gov.follow_late_raise(124);
+            }
+            assert_eq!(gov.tick(150_000, 172, None), 106);
+            if !raise_first {
+                gov.follow_late_raise(124);
+            }
+            // One usual step, not 172.
+            assert_eq!(gov.tick(250_000, 172, Some(100_000)), 112, "{raise_first}");
+        }
     }
 
     #[test]
