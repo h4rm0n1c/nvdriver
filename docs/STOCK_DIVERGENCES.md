@@ -3270,13 +3270,14 @@ a new entry starts at SD-26.
   same, nothing is written, so the higher rail stays until the clock changes or the GPU goes idle.
 - **A request while the GPU is idle:** with `idle_pstate_gpc_khz` above 555 MHz and that clock running, a new value of
   `v100_p0_gpc_ndiv` does not raise the rail before the GPU is active again.
-- **A parameter that is not valid** (0, or above 204 and not 511): clock and rail stay as they are, and a minimum of
-  `nvidia-smi -lgc` that is set in this time does not change the rail either.
+- **A parameter that is not valid** (0, or above 204 and not 511): clock and rail stay as they are while the GPU works,
+  also with a new minimum of `nvidia-smi -lgc`. If the GPU is idle and the voltage control is loaded, a minimum above
+  555 MHz wakes it. The wake then sets the rail that the clock of this minimum needs.
 - **Two voltage steps at a start:** the PMU reads the fuse when it gets the power groups, and those go out after the
   first voltage of the start. So a start with a requested clock first gets the voltage that every card gets
   (`target_volt_uv_for_ndiv`), then the fuse, and then the rest of the rail that this card needs, all before the clock is
   written (`runtime_startup_card_rail`). If the first voltage was not needed, the voltage control is loaded in the second
-  step, after the power groups. That order was not run on a card.
+  step, after the power groups. That order ran on one V100 SXM2, at 1290 and 1380 MHz.
 - **A voltage command without an answer:** the rail is then not known. A raise never lowers it and a drop never raises
   it (SD-47), so it can stay higher than the clock needs until the PMU answers again and the clock goes down. A
   clock above 1290 MHz goes down to 1290 MHz or less in one of the next 1 Hz ticks. For
@@ -3284,6 +3285,9 @@ a new entry starts at SD-26.
   sets the rail when it answers. Until then a clock up to 1290 MHz can run with a rail below the curve. If the first
   raise of the start is the one that failed, there are 8 tries in about 95 seconds of work, for each clock that needs a
   higher rail (`CardRequest::needs_start_raise`, SD-47). After them the rail stays as it is until the next load.
+- **A voltage command that the PMU refuses:** a clock above 1290 MHz waits at 1290 MHz. A clock up to 1290 MHz runs at
+  the rail that is there, which can be below the curve. It is not lowered: at the defaults the automatic clock runs
+  1290 MHz at the boot rail too, as on master. There is no log line for it, because the clock is the one that was asked for.
 - **The power capping time** (SD-136) does not count while the power allows a higher clock and the rail for a requested
   one is not there.
 - **The fuse:** only the value that the PMU gives counts. The CPU can't read the register: on two Quadro GV100 and one
