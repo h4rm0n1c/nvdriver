@@ -1727,7 +1727,9 @@ a new entry starts at SD-26.
   `_nv042148rm`, `_nv046720rm`), and `_nv046736rm` stores the new code over the old one.
 - **nvdriver:** after an Xid 48 (uncorrectable ECC error) the notifier keeps 48 until the channel starts again. The time
   and the engine are those of the later error. The log has a line for each error. An Xid 13 and an Xid 48 of one context
-  that wait together for the recovery are one request: Xid 48, with the place of the ECC error.
+  that wait together for the recovery are one request: Xid 48, with the place of the ECC error. When the sweep of a
+  recovery for another Xid finds an uncorrectable ECC error in the channel that it stops, it queues an Xid 48 for that
+  channel: the log gets a second line, and the notifier changes from the first code to 48.
 - **Why:** the ECC error is the one that a program must not run on after. A shader error that follows it can be its result.
 - **Stock's likely reason:** guess: a stopped channel seldom has a second error, so no rule was made for it.
 - **Suspect it when:** the error notifier of a channel says 48 and the last Xid of that channel in the log is another one.

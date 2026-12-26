@@ -10338,6 +10338,7 @@ unsafe fn rc_recover_fault_inner(
             false
         };
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
+        follow_up_faults.ecc_reported = xid_code == nv_rs_core::gpu::rc_recovery::xid::DOUBLE_BIT_ECC;
         let (
             stale,
             eng_runtime_gen,
