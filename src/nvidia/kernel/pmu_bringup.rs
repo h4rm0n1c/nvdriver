@@ -3936,7 +3936,8 @@ fn run_runtime_engines(
                                         vf_active,
                                     );
                                     // The parameter or a clock lock may ask for more than the cap
-                                    // allows (SD-186).
+                                    // allows (SD-186). A cap that falls between two of these
+                                    // one-second steps counts from the next one.
                                     let idle_ndiv = tick_aux.power_cap_gov.power_capped_idle_ndiv(
                                         effective_pl_mw,
                                         gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active),
@@ -4647,7 +4648,8 @@ fn run_runtime_engines(
                                                 st.cur_gpc_ndiv
                                                     <= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV
                                             });
-                                        // An idle clock is not a limited one.
+                                        // An idle GPU has no reason, also if the cap lowers its
+                                        // clock (SD-186).
                                         let reasons = if clock_active {
                                             tick_aux.power_cap_gov
                                                 .clock_reasons(new_gpc, power_cap, thermal_cap)
