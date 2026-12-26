@@ -3126,6 +3126,8 @@ pub struct GpuFacts {
     /// GPU core temperature in whole degrees Celsius, 0 when unknown
     /// (`thermal_power::die_temperature_celsius`).
     pub temp_celsius: i32,
+    /// Temperature of the hottest HBM2 stack of a GV100, `None` when unknown (`hbm_temperature`).
+    pub hbm_celsius: Option<u8>,
     /// `gpu+0x915` (GPU initialized / attached on hardware, used by `0x208001b2` `_nv057839rm`).
     pub gpu_initialized: bool,
     /// Hardware SHA-1 GPU UUID computed from `0x2125c..0x21274` + `0x0` + `0xa00` (`_nv048788rm`)
@@ -3220,6 +3222,9 @@ pub struct GpuFacts {
     /// Why the runtime worker holds the GPC clock below its target
     /// (`thermal_power::CLOCK_REASON_*`); 0 without a worker.
     pub clock_reasons: u32,
+    /// Time for which the power limit held the GPC clock below the rated clock, in ns, since the
+    /// runtime worker started.
+    pub power_cap_time_ns: u64,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
     /// Accepted operator power-limit request in mW; 0 means no override (including RMAPI
@@ -3579,6 +3584,7 @@ impl GpuFacts {
             // 0 = unknown until a valid live hardware thermal reading arrives (#141 fail-safe:
             // never report a synthetic healthy temperature to chassis fan daemons).
             temp_celsius: 0,
+            hbm_celsius: None,
             gpu_initialized: false,
             uuid: [0; 16],
             gpu_name: [0; 64],
@@ -3617,6 +3623,7 @@ impl GpuFacts {
             live_mclk_observed: false,
             live_pstate_low_power: false,
             clock_reasons: 0,
+            power_cap_time_ns: 0,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
             power_limit_request_mw: 0,
@@ -3947,6 +3954,13 @@ impl GpuFacts {
                 Some((self.video?, self.fb_geo?.ltc_count))
             }
             _ => None,
+        }
+    }
+    /// Updates `ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`, attach slot 22).
+    /// A PRI-fault word leaves the previously known state unchanged.
+    pub fn update_ecc_enabled(&mut self, ecc_ctl: u32) {
+        if !crate::gpu::bar0_poll::is_pri_fault_word(ecc_ctl) {
+            self.ecc_enabled = (ecc_ctl & 1) != 0;
         }
     }
     /// Whether the ECC units are on: `None` where `0x2080012f` answers NOT_SUPPORTED.
@@ -4822,11 +4836,18 @@ fn gp100_doubled_clock_khz(gpu: &GpuFacts, domain: u32) -> Option<u32> {
     Some(crate::gpu::gp100_clock_domains::doubled(live_khz))
 }
 
+/// The two fields `deviceCtrlCmdGpuGetVirtualizationMode_IMPL` stores (620.85.02 `device_ctrl.c:220-280`): `isGridBuild`
+/// (+4, `os_is_grid_supported()`) and `virtualizationMode` (+0). The padding at +5..+8 keeps the caller's bytes: stock
+/// copies the whole block in and back out.
+pub fn put_virtualization_mode(params: &mut [u8], mode: u32, grid_supported: bool) {
+    params[4] = u8::from(grid_supported);
+    put(params, 0, mode);
+}
+
 /// 0x800289 `NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE` (8 bytes): mode word and the GRID
 /// byte; the three bytes after it are not written. Modes 3 and 4 need a vGPU hypervisor
 /// host, which Linux bare metal is not (`os_is_vgx_hyper` is false).
 pub fn virtualization_mode(system: &SystemProps, gpu: &GpuProps, params: &mut [u8]) -> NvStatus {
-    params[4] = u8::from(system.grid_supported);
     let mode = if gpu.is_virtual {
         2
     } else if gpu.passthru {
@@ -4834,7 +4855,7 @@ pub fn virtualization_mode(system: &SystemProps, gpu: &GpuProps, params: &mut [u
     } else {
         0
     };
-    put(params, 0, mode);
+    put_virtualization_mode(params, mode, system.grid_supported);
     status::OK
 }
 
@@ -6303,17 +6324,39 @@ const fn gm107_gr_info(idx: u32, sm_count: u32) -> Option<u32> {
     })
 }
 
-/// GR info entries that the GL, Vulkan and CUDA libraries read and where Pascal differs from the GV100 values in
-/// `fill_gr_info`. Stock 580.178.04: the unit tables of `_nv030621rm` (GP100), `_nv030622rm` (GP102, GP104, GP106) and
-/// `_nv030623rm` (GP107, GP108), and `_nv033076rm` for index 0x20.
+/// GR info entries where Pascal differs from, or has its own rule beside, the GV100 values in `fill_gr_info`.
+/// Each row is `NV0080_CTRL_GR_INFO_INDEX_*` (`ctrl0080gr.h`) for [GP100; GP102, GP104, GP106; GP107, GP108].
+/// Stock 580.178.04: the unit tables of `_nv030621rm`, `_nv030622rm` and `_nv030623rm` (0 past index 0x2a),
+/// `_nv033076rm` for index 0x20 and `_nv040327rm` for 0x2c and 0x2e. Index 0x0d: a Tesla P100 (`10de:15f8`)
+/// answers 128, the other chips keep the 64 they had. Index 0 (MAXCLIPS) is not here: stock sets it for each
+/// board (stock divergence SD-209).
 const fn pascal_gr_info(chip: u32, idx: u32) -> Option<u32> {
-    Some(match (idx, chip) {
-        (0x14, 7 | 8) => 2,         // GPCs
-        (0x17, 0 | 2 | 4 | 6) => 5, // TPCs in a GPC
-        (0x17, 7 | 8) => 3,
-        (0x20, 0 | 2 | 4 | 6 | 7 | 8) => 1, // SMs in a TPC
+    let row = match idx {
+        // MAX_WARPS_PER_SM
+        0x0d => [128, 64, 64],
+        0x14 => [6, 6, 2],   // LITTER_NUM_GPCS
+        0x15 => [8, 6, 2],   // LITTER_NUM_FBPS
+        0x17 => [5, 5, 3],   // LITTER_NUM_TPC_PER_GPC
+        0x19 => [4, 4, 4],   // LITTER_NUM_MXBAR_FBP_PORTS
+        0x1b => [16, 6, 2],  // LITTER_NUM_FBPAS
+        0x1c => [2, 3, 1],   // LITTER_NUM_PES_PER_GPC
+        0x1e => [3, 2, 3],   // LITTER_NUM_TPCS_PER_PES
+        0x1f => [8, 2, 2],   // LITTER_NUM_MXBAR_HUB_PORTS
+        0x20 => [1, 1, 1],   // LITTER_NUM_SM_PER_TPC
+        0x25 => [16, 12, 4], // LITTER_NUM_LTCS
+        0x28 => [0, 0, 0],   // LITTER_NUM_LTC_PER_FBP
+        0x2b => [0, 0, 0],   // LITTER_NUM_FBPA_PER_FBP
+        0x2c => [2, 2, 2],   // MAX_SUBCONTEXT_COUNT
+        0x2e => [2, 2, 2],   // MAX_PER_ENGINE_SUBCONTEXT_COUNT
         _ => return None,
-    })
+    };
+    let group = match chip {
+        0 => 0,
+        2 | 4 | 6 => 1,
+        7 | 8 => 2,
+        _ => return None,
+    };
+    Some(row[group])
 }
 
 fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -> NvStatus {
@@ -7827,6 +7870,18 @@ pub struct Shortfall {
     pub bytes: u64,
 }
 
+/// How a request for video memory waits for a scrub.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrubWait {
+    /// Before it returns.
+    #[default]
+    Inside,
+    /// Not at all: it fails and leaves `Owed`. The caller waits, then sends the request again.
+    Outside,
+    /// The scrub that such a request needs.
+    Owed { gpu: u32, seq: u32 },
+}
+
 /// Memory between [`GpuClasses::move_mapped`] or [`GpuClasses::return_mapped`] and [`GpuClasses::finish_mapped`].
 #[derive(Clone, Copy, Debug)]
 pub struct MappedMove {
@@ -7872,6 +7927,8 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// A video memory request that does not fit fails and is noted in `shortfall`, instead of getting system memory.
     pub hold_spill: bool,
     pub shortfall: Option<Shortfall>,
+    /// For class 0x40. The driver's own grants always wait inside.
+    pub scrub_wait: ScrubWait,
     entries: Slab<Entry, N, A>,
     /// O(1) chained hash index over `entries` keyed by `(client, handle)`.
     entry_index: HandleIndex<A>,
@@ -8041,6 +8098,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             stopped_spaces: Slab::new(),
             hold_spill: false,
             shortfall: None,
+            scrub_wait: ScrubWait::Inside,
             entries: Slab::new(),
             entry_index: HandleIndex::new(),
             device_by_client_index: HandleIndex::new(),
@@ -8268,9 +8326,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }))
     }
 
-    /// The way back of [`Self::move_mapped`], under the same rules for the caller: copies memory that it moved to its old
-    /// place in video memory, when nothing else uses that place now. After a failure the memory stays in system pages
-    /// for good.
+    /// The way back of [`Self::move_mapped`], under the same rules for the caller: copies memory that it moved, or
+    /// [`Self::evict_one`] before it was mapped, to its old place in video memory, when nothing else uses that place
+    /// now. After a failure the memory stays in system pages for good.
     #[inline(never)]
     pub fn return_mapped(
         &mut self,
@@ -11965,8 +12023,6 @@ pub struct Bound<'a, const N: usize, A: RmAlloc = DefaultAlloc> {
 /// [`channel::RECOVERY_ZERO_BYTES`] of pending spans per call and holds the gpu until
 /// the last one, then re-arms; this call still returns the alloc error (stock step 17).
 /// An unclean client holds the gpu and returns `INSUFFICIENT_RESOURCES`.
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
 pub fn grant_client_video_for_geom<A: RmAlloc>(
     memory: &mut memory::Table<A>,
     engine: &mut dyn Engine,
@@ -11975,6 +12031,31 @@ pub fn grant_client_video_for_geom<A: RmAlloc>(
     region: &memory::VideoRegion,
     turing_plus: bool,
     geom: memory::PageGeometry,
+) -> Result<memory::ScrubGrant, NvStatus> {
+    grant_video(
+        memory,
+        engine,
+        gpu_id,
+        block,
+        region,
+        turing_plus,
+        geom,
+        &mut ScrubWait::Inside,
+    )
+}
+
+/// [`grant_client_video_for_geom`] with a choice of where to wait for a scrub.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(super) fn grant_video<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu_id: u32,
+    block: &mut [u8],
+    region: &memory::VideoRegion,
+    turing_plus: bool,
+    geom: memory::PageGeometry,
+    scrub_wait: &mut ScrubWait,
 ) -> Result<memory::ScrubGrant, NvStatus> {
     // Dynamic BAR1 (#1272): retire what the hardware now allows, free the spans whose
     // pin is gone, then keep every placement below off the VRAM still pinned.
@@ -12007,6 +12088,10 @@ pub fn grant_client_video_for_geom<A: RmAlloc>(
                     None
                 }
             },
+            Some(seq) if *scrub_wait == ScrubWait::Outside => {
+                *scrub_wait = ScrubWait::Owed { gpu: gpu_id, seq };
+                None
+            }
             Some(seq) => (engine.video_scrub_wait(gpu_id, seq) == status::OK).then_some(seq),
         },
     ) {
@@ -12494,7 +12579,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         // Bound synchronous CE work to one victim and one allocator retry per request.
         let mut retry = eviction;
         let result = loop {
-            let result = grant_client_video_for_geom(
+            let result = grant_video(
                 &mut self.classes.memory,
                 self.engine,
                 gpu_id,
@@ -12502,6 +12587,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 &region,
                 turing_plus,
                 geom,
+                &mut self.classes.scrub_wait,
             );
             if retry
                 && matches!(result, Err(status::NO_MEMORY))
@@ -16020,6 +16106,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_gp100(gpu.temp_celsius, params)
             }
+            CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gv100() => {
+                crate::rmapi::nvml_ctrl::thermal_channel_status_gv100(
+                    gpu.temp_celsius,
+                    gpu.hbm_celsius,
+                    params,
+                )
+            }
             CMD_THERMAL_CHANNEL_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_for_gpu(gpu, params)
             }
@@ -16073,6 +16166,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(
                     gpu.clock_reasons,
+                    gpu.power_cap_time_ns,
+                    // Stock's time of this reply is PTIMER; 0 without one.
+                    self.engine.read_ptimer_checked(entry.gpu_id).unwrap_or(0),
                     params,
                 )
             }
@@ -18280,6 +18376,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     params,
                     ctrl_ext::lpwr_a709_value(architecture, implementation),
                 )
+            }
+            // `_nv022589rm` -> `_nv037399rm` (`0x208f1105`, 8 bytes): word 0 is 2 for a sound InfoROM and 3 for a
+            // damaged one, word 1 is 0. Unknown keeps the fixed refusal (stock divergence SD-207).
+            ctrl_ext8::CMD_DIAG_1105
+                if params.len() >= 8
+                    && gpu
+                        .flash_inforom()
+                        .is_some_and(|ir| ir.checksums_ok.is_some()) =>
+            {
+                let ok = gpu.flash_inforom().and_then(|ir| ir.checksums_ok) == Some(true);
+                put(params, 0, if ok { 2 } else { 3 });
+                put(params, 4, 0);
+                status::OK
             }
             _ => super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED),
         }
