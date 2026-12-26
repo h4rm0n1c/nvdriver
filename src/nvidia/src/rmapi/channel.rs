@@ -5516,6 +5516,19 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// Returns `true` if the recovery of an MMU fault turned off the live channel with this instance
+    /// block, and nothing turned it on again.
+    pub fn stopped_by_mmu_fault(&self, gpu: u32, instance_address: u64) -> bool {
+        let mut live = self.channels.iter().flatten();
+        live.find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
+            .is_some_and(|ch| {
+                !ch.enabled
+                    && self
+                        .group(ch.client, ch.group)
+                        .is_some_and(|group| group.mmu_fault.is_some())
+            })
+    }
+
     /// Moves the errors that the interrupt found on the SMs from the engine into the group of the
     /// live channel with this instance block. The recovery does this again after it has cleared the
     /// engine, because that can find more errors.

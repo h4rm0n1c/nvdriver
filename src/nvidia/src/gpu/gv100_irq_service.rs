@@ -88,6 +88,37 @@ const TPC_SM_ECC_UNCORRECTED_BIT: u32 = 1 << 5;
 /// kernel never ends, and stock fails the channel (CUDA 719). Excludes the debugger bits 4 (`BPT_INT`)
 /// and 6 (`SINGLE_STEP_COMPLETE`).
 pub const SM_HWW_GLOBAL_ESR_FATAL_MASK: u32 = (1 << 2) | (1 << 5) | (1 << 8);
+/// Another warp of the SM had an error too. The warp ESR has only the first one.
+const SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS: u32 = 1 << 2;
+
+/// `true` for the warp error with which an SM of a GV100 answers the cancel of an MMU fault
+/// (580.178.04 `_nv032533rm`: "MMU NACK Errors"). It is no error of its own. Stock's function for the
+/// chips before Volta (`_nv032531rm`) does not know this error.
+pub const fn is_mmu_nack(warp_esr: u32) -> bool {
+    warp_esr == 0x20
+}
+
+/// The fatal bits in the global ESR of an SM with this warp ESR. All warps that wait for a page of
+/// the MMU fault get the MMU_NACK, so "multiple warp errors" next to it is no other error.
+const fn fatal_global_bits(warp_esr: u32, global_esr: u32) -> u32 {
+    let same = if is_mmu_nack(warp_esr) {
+        SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS
+    } else {
+        0
+    };
+    global_esr & SM_HWW_GLOBAL_ESR_FATAL_MASK & !same
+}
+
+/// The warp ESR to keep of two SMs: the first one with an error, but not an MMU_NACK if the other one
+/// has another error.
+const fn first_warp_error(kept: u32, next: u32) -> u32 {
+    if kept == 0 || (is_mmu_nack(kept) && next != 0) {
+        next
+    } else {
+        kept
+    }
+}
+
 /// Bit positions inside [`PgraphExceptionSummary::sm_ecc_uncorrected`].
 pub const SM_ECC_UNIT_LRF: u32 = 1 << 0;
 pub const SM_ECC_UNIT_L1_DATA: u32 = 1 << 1;
@@ -260,7 +291,8 @@ pub struct PgraphExceptionSummary {
     pub gpc_detail: u32,
     /// SM `HWW_WARP_ESR` captured on a faulting TPC (non-zero error code in bits 15:0): the
     /// SM0/SM1 code `& 0xffff` on Volta, the whole register (`+0x648`) on GP10x, where it is the
-    /// first non-zero one and can come from a later TPC than `gpc_detail` names.
+    /// first non-zero one and can come from a later TPC than `gpc_detail` names. An MMU_NACK only if
+    /// no SM has another warp error.
     pub warp_esr: u32,
     /// Non-zero SM0/SM1 `HWW_GLOBAL_ESR` (`base + 0x734`/`0x7b4`, `_nv032293rm`) or
     /// TPC `SM_HWW_GLOBAL_ESR` (`base + 0x614`) bits observed before clearing.
@@ -268,7 +300,8 @@ pub struct PgraphExceptionSummary {
     /// Snapshot of `NV_PGRAPH_PRI_FECS_CURRENT_CTX` (`0x409b00`) before clearing.
     pub current_ctx: u32,
     /// Non-zero fatal SM0/SM1 `HWW_GLOBAL_ESR` bits ([`SM_HWW_GLOBAL_ESR_FATAL_MASK`])
-    /// captured on a faulting TPC (strictly excludes TPC summary `+0x614` bits).
+    /// captured on a faulting TPC (strictly excludes TPC summary `+0x614` bits, and the bit that
+    /// belongs to an MMU_NACK).
     pub sm_global_esr_fatal: u32,
     /// Non-zero bitmask of SM SRAM units on a faulting TPC that reported uncorrectable ECC
     /// errors (`SM_ECC_UNIT_*`).
@@ -351,6 +384,21 @@ impl PgraphExceptionSummary {
             Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
         } else {
             None
+        }
+    }
+
+    /// The warp ESR for a request to stop the channel: an MMU_NACK only if there is no other error,
+    /// because the recovery of the MMU fault answers such a request. 0 is an error without a warp
+    /// ESR, as after a shader `trap`.
+    pub const fn requested_warp_esr(&self) -> u32 {
+        let other = (self.exception & PGRAPH_EX_NON_GPC_HWW_MASK) != 0
+            || self.unit_error
+            || self.sm_global_esr_fatal != 0
+            || self.sm_ecc_uncorrected != 0;
+        if is_mmu_nack(self.warp_esr) && other {
+            0
+        } else {
+            self.warp_esr
         }
     }
 
@@ -850,21 +898,21 @@ pub fn clear_pgraph_exceptions_capturing(
                     }
                     let w0 = sm0_warp & 0x0000_ffff;
                     let w1 = sm1_warp & 0x0000_ffff;
-                    let w = if w0 != 0 { w0 } else { w1 };
+                    let w = first_warp_error(w0, w1);
                     if w != 0 {
-                        if out.warp_esr == 0 {
-                            out.warp_esr = w;
-                        }
+                        out.warp_esr = first_warp_error(out.warp_esr, w);
                         merge_gpc_detail_fields(
                             &mut out.gpc_detail,
                             &mut out.gpc_detail_valid,
                             &mut out.gpc_detail_fatal,
                             detail,
-                            true,
+                            // Another error takes the place of an MMU_NACK.
+                            !is_mmu_nack(w),
                         );
                     }
                     out.sm_global_esr |= sm0_global | sm1_global | g_esr;
-                    let g_fatal = (sm0_global | sm1_global) & SM_HWW_GLOBAL_ESR_FATAL_MASK;
+                    let g_fatal =
+                        fatal_global_bits(w0, sm0_global) | fatal_global_bits(w1, sm1_global);
                     for (sm, warp, global) in [(0, w0, sm0_global), (1, w1, sm1_global)] {
                         if warp != 0 || global & SM_HWW_GLOBAL_ESR_FATAL_MASK != 0 {
                             keep_sm_error(io, sm_owner, base, Some(sm));
@@ -3180,6 +3228,56 @@ mod tests {
             assert!(on && gpu.errors.is_empty());
             assert_eq!(outcome.pgraph_unread, 0);
             assert!(!gpu.writes.contains(&0x41_9e4c));
+        }
+    }
+
+    /// The request to stop a channel says MMU_NACK (warp error `0x20`) only if there is no other error,
+    /// because it is dropped then for the MMU fault. The place is the one of the other error. "Multiple
+    /// warp errors" (bit 2) of an SM with an MMU_NACK is none.
+    #[test]
+    fn an_mmu_nack_hides_no_other_error() {
+        const NACK: (u32, u32) = (HERE + 0x730, 0x20);
+        // (errors, Xid, warp ESR of the request, GPC and TPC of the detail)
+        let cases: [(&[(u32, u32)], u32, u32, u32); 21] = [
+            (&[NACK], 13, 0x20, 0x12),
+            (&[(HERE + 0x7b0, 0x20)], 13, 0x20, 0x12),
+            (&[NACK, (HERE + 0x734, 4)], 13, 0x20, 0x12),
+            (
+                &[NACK, (HERE + 0x7b0, 0x20), (THERE + 0x730, 0x20)],
+                13,
+                0x20,
+                0x12,
+            ),
+            // Another warp error: on the other SM, on a later TPC, on an earlier one.
+            (&[NACK, (HERE + 0x7b0, 0xe)], 13, 0xe, 0x12),
+            (&[(HERE + 0x730, 0xe), (HERE + 0x7b0, 0x20)], 13, 0xe, 0x12),
+            (&[NACK, (THERE + 0x7b0, 0xf)], 13, 0xf, 0x23),
+            (&[(HERE + 0x730, 0xe), (THERE + 0x730, 0x20)], 13, 0xe, 0x12),
+            // A `trap` on the same SM, the other SM and another TPC; an error in a trap handler.
+            (&[NACK, (HERE + 0x734, 0x20)], 13, 0, 0x12),
+            (&[NACK, (HERE + 0x7b4, 0x20)], 13, 0, 0x12),
+            (&[NACK, (THERE + 0x734, 0x20)], 13, 0, 0x23),
+            (&[NACK, (HERE + 0x734, 0x104)], 13, 0, 0x12),
+            // Bit 2 of an SM without an MMU_NACK.
+            (&[NACK, (HERE + 0x7b4, 4)], 13, 0, 0x12),
+            // PROP, ZCULL, SETUP, PES, PE, MPC and the front end.
+            (&[NACK, (GPC1 + 0x420, 1)], 13, 0, 0x1f),
+            (&[NACK, (GPC1 + 0x900, 1)], 13, 0, 0x1f),
+            (&[NACK, (GPC1 + 0x824, 1)], 13, 0, 0x1f),
+            (&[NACK, (GPC1 + 0x3038, 1)], 13, 0, 0x1f),
+            (&[NACK, (HERE + 0x84, 1)], 13, 0, 0x12),
+            (&[NACK, (THERE + 0x430, 1)], 13, 0, 0x23),
+            (&[NACK, (0x40_4000, 1)], 13, 0, 0x12),
+            // An uncorrectable ECC error has its own Xid.
+            (&[NACK, (THERE + 0x358, 0x2000)], 48, 0, 0x23),
+        ];
+        for (errors, xid, warp_esr, place) in cases {
+            let mut gpu = error_gpu(errors, &[], Ok(0));
+            let found = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+            assert_eq!(found.fatal_xid_code(), Some(xid), "{errors:x?}");
+            assert_eq!(found.requested_warp_esr(), warp_esr, "{errors:x?}");
+            assert_eq!(found.gpc_detail >> 24, place, "{errors:x?}");
+            assert!(gpu.errors.is_empty(), "{errors:x?}");
         }
     }
 

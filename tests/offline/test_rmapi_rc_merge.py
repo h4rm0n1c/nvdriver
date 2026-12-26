@@ -45,6 +45,15 @@ int main(void)
     struct nv_rs_pgraph_rc_req gr = { .xid_code = 13, .ex_mask = 1, .detail = 0, .warp_esr = 0 };
     nv_rs_pgraph_rc_merge_slot(&gr, 2, 0x55, 0x66);
     bad |= check("xid13 ORs the mask, fills empty words", gr, 3, 0x55, 0x66);
+    /* { first, second, kept }: MMU_NACK (0x20) gives way to any other error, also to one without a warp ESR (0). */
+    static const u32 esr[][3] = {
+        { 0x20, 0x20, 0x20 }, { 0x20, 0xe, 0xe }, { 0xe, 0x20, 0xe }, { 0x20, 0, 0 }, { 0, 0x20, 0 },
+    };
+    for (u32 i = 0; i < sizeof(esr) / sizeof(esr[0]); i++) {
+        struct nv_rs_pgraph_rc_req sm = { .xid_code = 13, .warp_esr = esr[i][0] };
+        nv_rs_pgraph_rc_merge_slot(&sm, 0, 0, esr[i][1]);
+        bad |= check("an MMU_NACK hides no other error", sm, 0, 0, esr[i][2]);
+    }
     struct nv_rs_pgraph_rc_req ecc = { .xid_code = 32, .ex_mask = 1, .detail = 1, .warp_esr = 1 };
     nv_rs_pgraph_rc_merge_slot(&ecc, 2, 2, 2);
     bad |= check("xid32 ORs every word", ecc, 3, 3, 3);
@@ -68,9 +77,9 @@ typedef uint64_t u64;
 static struct nv_rs_pgraph_rc_gpu_queue nv_rs_pgraph_rc_gpus[NV_RS_RMAPI_MAX_GPUS];
 static bool nv_rs_pgraph_rc_stopping, nv_rs_pgraph_rc_inflight_stale;
 static u32 lines;
-static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 fault_info, u32 warp_esr)
+static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u64 fault_info, u32 warp_esr)
 {
-    lines += gpu_id == 7 && xid_code == 13 && fault_info == 0x100000002ull && warp_esr == 3;
+    lines += gpu_id == 7 && xid_code == 13 && inst_ptr == 0x1000 && fault_info == 0x100000002ull && warp_esr == 3;
 }
 /* RETRY */
 /* The queue has 2 reservations. Returns whether the request got the right result. */
