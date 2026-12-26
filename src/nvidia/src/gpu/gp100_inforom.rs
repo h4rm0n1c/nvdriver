@@ -664,11 +664,9 @@ fn read_objects<F: FnMut(u64) -> Option<u32>>(
     out.een_on = valid.map(|valid| valid && een.is_ok_and(|een| een.parity_enabled));
     // Not after a failed read of `EEN`, which ends the read.
     if valid.is_some() {
-        out.checksums_ok = checksums(prom, base, size);
         // A second pass must agree before the InfoROM is called damaged: one bad PROM sample is not damage.
-        if out.checksums_ok == Some(false) && checksums(prom, base, size) != Some(false) {
-            out.checksums_ok = None;
-        }
+        out.checksums_ok = checksums(prom, base, size)
+            .filter(|&ok| ok || checksums(prom, base, size) == Some(false));
     }
     Some(())
 }
@@ -695,7 +693,8 @@ struct File {
 /// Stock's `_nv013769rm` over its mount (`_nv013795rm`, `_nv013760rm`): every file that the `ROM` object lists exists,
 /// and every file's blocks have good checksums, join without a gap and fill the size in the object header. The object
 /// checksum byte is not looked at. `None` where that cannot be said: a failed read, a `ROM` object that is not intact
-/// (stock's mount then fails), or a layout this walk does not decide (two current blocks at one offset, among others).
+/// (stock's mount then fails), or a layout this walk does not decide: two current blocks at one offset, a tag of zeros,
+/// a block without data or with an odd offset, over [`MAX_FILES`] files, or a file under 8 bytes.
 #[inline(never)]
 fn checksums<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
@@ -768,22 +767,15 @@ fn checksums<F: FnMut(u64) -> Option<u32>>(
     if !intact(directory) {
         return None;
     }
-    let mut sound = true;
-    let mut i = 0;
-    while i < entries {
+    // Stock fails the control for a file too short for an object header.
+    if files.iter().any(|f| f.len < 8) {
+        return None;
+    }
+    let mut sound = files.iter().all(intact);
+    for i in 0..entries {
         let tag = &rom[14 + i * 5..17 + i * 5];
         let unused = tag.iter().all(|&b| b == 0) || tag.iter().all(|&b| b == 0xff);
         sound &= unused || listed(tag).is_some();
-        i += 1;
-    }
-    let mut i = 0;
-    while i < files.len() {
-        // Stock fails the control for a file too short for an object header.
-        if files[i].len < 8 {
-            return None;
-        }
-        sound &= intact(&files[i]);
-        i += 1;
     }
     Some(sound)
 }
