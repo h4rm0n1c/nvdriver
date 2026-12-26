@@ -1824,6 +1824,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             error_notifier: 0,
             context: children[0],
             graphics_context: children[1],
+            legacy_shares: channel::LEGACY_SHARES_NOT_MADE,
             ..source
         };
         if self.classes.channels.groups.insert(group).is_none() {

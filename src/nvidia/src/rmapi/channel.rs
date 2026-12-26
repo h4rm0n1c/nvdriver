@@ -1980,8 +1980,8 @@ pub struct Group {
     pub client: u32,
     pub handle: u32,
     /// The handle, in the same client, of the group this record is another reference to
-    /// (`RM_DUP_OBJECT`). Such a record has its own notifier and internal children; everything that
-    /// can change is only valid in the record named here.
+    /// (`RM_DUP_OBJECT`). Such a record has its own notifier, internal children and legacy shares;
+    /// everything else that can change is only valid in the record named here.
     pub copy_of: Option<u32>,
     pub gpu: u32,
     /// `hVASpace` of the request, resolved: `Some` when the group has an address space.
@@ -2033,6 +2033,9 @@ pub enum SchedulePending {
     /// still miss (for example the enable after bSkipEnable) and submits again.
     Stage,
 }
+
+/// [`Group::legacy_shares`] of a handle under which no channel without a context share was made.
+pub const LEGACY_SHARES_NOT_MADE: [u32; 2] = [u32::MAX; 2];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Share {
@@ -2645,6 +2648,15 @@ impl<A: RmAlloc> Table<A> {
         let copy = self.group(client, handle).and_then(|group| group.copy_of);
         copy.unwrap_or(handle)
     }
+    /// Of a handle of a group: its [`Self::group_key`], its own notifier and legacy shares. Not a
+    /// second [`Group`] in the frame of `channel_alloc`.
+    #[inline(never)]
+    fn group_own(&self, client: u32, handle: u32) -> Option<(u32, u32, [u32; 2])> {
+        let mut groups = self.groups.iter().flatten();
+        let own = groups.find(|group| (group.client, group.handle) == (client, handle))?;
+        let key = own.copy_of.unwrap_or(handle);
+        Some((key, own.error_notifier, own.legacy_shares))
+    }
     fn group_mut(&mut self, client: u32, handle: u32) -> Option<&mut Group> {
         self.groups
             .iter_mut()
@@ -2926,7 +2938,7 @@ impl<A: RmAlloc> Table<A> {
             method_buffers,
             context,
             graphics_context,
-            legacy_shares: [0; 2],
+            legacy_shares: LEGACY_SHARES_NOT_MADE,
             in_use: false,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
@@ -2977,13 +2989,16 @@ impl<A: RmAlloc> Table<A> {
             error_notifier: heir.error_notifier,
             context: heir.context,
             graphics_context: heir.graphics_context,
-            // The legacy shares went with the handle: the next channel without a share makes new ones.
-            legacy: false,
-            legacy_shares: [0; 2],
+            legacy_shares: heir.legacy_shares,
             ..gone
         };
         let new = heir.handle;
         copies.for_each(|group| group.copy_of = Some(new));
+        for channel in self.channels.iter_mut().flatten() {
+            if (channel.client, channel.group) == old {
+                channel.group = new;
+            }
+        }
         for kept in self.sm_errors.iter_mut().flatten() {
             if kept.group == old {
                 kept.group.1 = new;
@@ -3016,13 +3031,10 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_ARGUMENT;
         }
         // CliGetChannelGroup.
-        let Some(group) = self.group(request.client, request.parent) else {
+        let key = self.group_key(request.client, request.parent);
+        let Some(group) = self.group(request.client, key) else {
             return status::INVALID_OBJECT_HANDLE;
         };
-        if group.copy_of.is_some() {
-            // stock divergence SD-3312: only the first handle takes shares and channels.
-            return status::NOT_SUPPORTED;
-        }
         let (space_handle, flags, requested) = (
             word(request.params, 0),
             word(request.params, 4),
@@ -3052,20 +3064,18 @@ impl<A: RmAlloc> Table<A> {
             return status::INSUFFICIENT_RESOURCES;
         };
         let veid = {
-            let group = self
-                .group_mut(request.client, request.parent)
-                .expect("found above");
+            let group = self.group_mut(request.client, key).expect("found above");
             match Self::allocate_veid(group, flags, requested) {
                 Ok(veid) => veid,
                 Err(status) => return status,
             }
         };
-        if self.member_count(request.client, request.parent) != 0 {
+        if self.member_count(request.client, key) != 0 {
             // kctxshareInit_HAL `_nv040058rm` for a group that already has channels: the
             // group is taken off the hardware and every channel's instance block gets the
             // new subcontext entry (REA notes Q4.4, step 3b; pseudocode only). Not
             // implemented; the workload makes its context share before its channels.
-            if let Some(group) = self.group_mut(request.client, request.parent) {
+            if let Some(group) = self.group_mut(request.client, key) {
                 group.subcontexts &= !(1 << veid);
             }
             return status::NOT_SUPPORTED;
@@ -3098,8 +3108,14 @@ impl<A: RmAlloc> Table<A> {
             return;
         };
         let share = slot.take().expect("slot is live");
-        if let Some(group) = self.group_mut(client, share.group) {
-            group.subcontexts &= !(1 << share.veid);
+        let key = self.group_key(client, share.group);
+        let mut groups = self.groups.iter().flatten();
+        let copied = groups.any(|group| (group.client, group.copy_of) == (client, Some(key)));
+        if let Some(group) = self.group_mut(client, key) {
+            // Every handle of a legacy group has a share with each of the two ids.
+            if !(group.legacy && copied) {
+                group.subcontexts &= !(1 << share.veid);
+            }
         }
     }
 
@@ -3254,23 +3270,19 @@ impl<A: RmAlloc> Table<A> {
                 table.group_free(engine, request.client, rm_group);
             }
         };
+        // `parent` has its own notifier and legacy shares, `group_handle` the state of the group.
+        let parent = group_handle;
+        let own = self.group_own(request.client, parent);
+        let (group_handle, own_notifier, own_shares) = own.unwrap_or((0, 0, [0; 2]));
         let Some(group) = self.group(request.client, group_handle) else {
             cleanup_rm_group(self, engine);
             return status::INVALID_STATE;
         };
-        if group.copy_of.is_some() {
-            // stock divergence SD-3312, as in `share_alloc`.
-            return status::NOT_SUPPORTED;
-        }
         let notifier = match Self::notifier(
             resolver,
             request.client,
             request.gpu,
-            if error != 0 {
-                error
-            } else {
-                group.error_notifier
-            },
+            if error != 0 { error } else { own_notifier },
         ) {
             Ok(notifier) => notifier,
             Err(st) => {
@@ -3310,7 +3322,7 @@ impl<A: RmAlloc> Table<A> {
                     status::OBJECT_NOT_FOUND
                 };
             };
-            if share.group != group_handle {
+            if share.group != parent {
                 cleanup_rm_group(self, engine);
                 return status::INVALID_OBJECT_PARENT;
             }
@@ -3323,32 +3335,33 @@ impl<A: RmAlloc> Table<A> {
             let space = group
                 .space
                 .and_then(|handle| resolver.space(request.client, handle).ok());
-            let legacy_shares = if group.legacy {
-                group.legacy_shares
+            let legacy_shares = if group.legacy && own_shares != LEGACY_SHARES_NOT_MADE {
+                own_shares
             } else {
                 // kchangrpapiSetLegacyMode: needs an empty subcontext heap; it allocates
                 // the SYNC and the ASYNC share in the group's space as internal children
                 // of the group, and the group stays in legacy mode whatever happens to
-                // this channel afterwards.
-                if group.subcontexts != 0 {
+                // this channel afterwards. Another handle of a legacy group gets its own references
+                // to the two shares.
+                if group.subcontexts != 0 && !group.legacy {
                     cleanup_rm_group(self, engine);
                     return status::INVALID_STATE;
                 }
                 let Some(space) = space else {
                     // kchangrpapiSetLegacyMode calls pRmApi->Alloc(0x9067) for the sync
                     // share before kctxshareapiConstruct discovers there is no space.
-                    let _ = (request.internal)(group_handle, CLASS_SHARE);
+                    let _ = (request.internal)(parent, CLASS_SHARE);
                     cleanup_rm_group(self, engine);
                     return status::INVALID_STATE;
                 };
                 if space.space.externally_owned && space.directory.is_none() {
-                    let _ = (request.internal)(group_handle, CLASS_SHARE);
+                    let _ = (request.internal)(parent, CLASS_SHARE);
                     cleanup_rm_group(self, engine);
                     return status::INVALID_STATE;
                 }
                 let (Some(sync), Some(asynchronous)) = (
-                    (request.internal)(group_handle, CLASS_SHARE),
-                    (request.internal)(group_handle, CLASS_SHARE),
+                    (request.internal)(parent, CLASS_SHARE),
+                    (request.internal)(parent, CLASS_SHARE),
                 ) else {
                     cleanup_rm_group(self, engine);
                     return status::INSUFFICIENT_RESOURCES;
@@ -3359,7 +3372,7 @@ impl<A: RmAlloc> Table<A> {
                         .insert(Share {
                             client: request.client,
                             handle,
-                            group: group_handle,
+                            group: parent,
                             space: space.handle,
                             veid,
                             flags: veid,
@@ -3376,7 +3389,8 @@ impl<A: RmAlloc> Table<A> {
                     .expect("found above");
                 group.legacy = true;
                 group.subcontexts = (1 << LEGACY_SUBCONTEXTS) - 1;
-                group.legacy_shares = [sync, asynchronous];
+                let own = self.group_mut(request.client, parent);
+                own.expect("found above").legacy_shares = [sync, asynchronous];
                 [sync, asynchronous]
             };
             let thread = usize::from(flags >> CHANNEL_FLAG_THREAD_SHIFT & 3 != SHARE_SYNC);
@@ -3806,7 +3820,7 @@ impl<A: RmAlloc> Table<A> {
                 .flatten()
                 .find(|share| {
                     share.client == physical.client
-                        && share.group == group.handle
+                        && self.group_key(share.client, share.group) == group.handle
                         && share.veid == veid
                 })
                 .and_then(|share| resolver.space(physical.client, share.space).ok());

@@ -3574,18 +3574,19 @@ Existing entries keep their original numbers.
   `src/nvidia/kernel/rmapi_engine.rs` (`live_irq_unmask`).
 - **Status:** open.
 
-### SD-3312: only one handle of a copied channel group takes shares and channels
+### SD-3312: a channel group is copied only in its own client
 
 - **Stock**: `kchangrpapiCopyConstruct_IMPL` (`_nv039886rm`) makes the copy of a channel group a reference to the same
-  group. The copy can be in another client and below any parent. Shares and channels can be made under each handle.
-- **nvdriver**: a copy is a reference to the same group too, and the last free ends the group. But as long as the first
-  handle is there, a share or a channel under a copy is refused (`NOT_SUPPORTED`). After its free another handle takes
-  its place, and a legacy group (channels without a context share) is then an empty group again. A copy into another
-  client, or not below a device of the group's GPU, is refused (`NOT_SUPPORTED`).
-- **Why**: these parts are not built yet, and a refusal is better than an OK for a channel that does not work.
+  group. The copy can be in another client and below any parent. Each handle of a legacy group (channels without a
+  context share) has its own references to the two legacy shares, made with the copy or when the group becomes a legacy
+  group (`kchangrpapiSetLegacyMode_IMPL`).
+- **nvdriver**: a copy is a reference to the same group too. But a copy into another client, or not below a device of the
+  group's GPU, is refused (`NOT_SUPPORTED`). The first channel without a share under a handle makes the two legacy shares
+  of that handle, so RM generates other handle numbers.
+- **Why**: a group of several clients is not built yet, and a refusal is better than an OK for a copy that does not work.
 - **Stock's likely reason**: Guess: MPS needs channels of several clients in one group.
-- **Suspect it when**: a program copies a channel group (class `a06c`) and then gets `NOT_SUPPORTED`.
-- **Code**: `src/nvidia/src/rmapi/node.rs` (`copy_channel_group`), `src/nvidia/src/rmapi/channel.rs` (`hand_over`).
+- **Suspect it when**: a program copies a channel group (class `a06c`) and gets `NOT_SUPPORTED`.
+- **Code**: `src/nvidia/src/rmapi/node.rs` (`copy_channel_group`), `src/nvidia/src/rmapi/channel.rs` (`channel_alloc`).
 - **Status**: Open. Compared with an offline run of stock's code; not run on a card.
 
 ### SD-169: the SM errors of a stopped context go through a table, and some are not kept

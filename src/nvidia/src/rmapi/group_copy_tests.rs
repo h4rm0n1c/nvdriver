@@ -5,7 +5,8 @@ use super::*;
 const COPY: u32 = 0x5c00_0013;
 const COPY2: u32 = 0x5c00_0014;
 const SHARE1: u32 = 0x5c00_0015;
-/// A copy engine.
+const CH2: u32 = 0x5c00_0022;
+/// A copy engine: a channel can join a running group there.
 const ENGINE: u32 = 15;
 const FULL: u32 = status::INSUFFICIENT_RESOURCES.0;
 
@@ -61,9 +62,6 @@ fn the_last_handle_ends_the_group() {
         let empty = world.count();
         world.group(0);
         assert_eq!((world.copy(TSG, COPY), world.copy(COPY, COPY2)), (0, 0));
-        // Not there yet: work under a copy next to the first handle (SD-3312).
-        assert_eq!(world.share_in(COPY, SHARE1, 0), 0x56);
-        assert_eq!(world.join_in(COPY, CH1, 1, 0), 0x56);
         assert_eq!(world.share_in(TSG, SHARE, 0), 0);
         assert_eq!(world.join_in(TSG, CH0, 0, SHARE), 0);
         let bind = channel::CMD_CHANNEL_BIND;
@@ -126,16 +124,107 @@ fn a_refused_copy_leaves_nothing() {
     assert_eq!(world.count(), before);
 }
 
-/// Channels without a context share, in the address space of the group.
+/// Two handles with a share and a running channel each.
 #[test]
-fn a_copy_of_a_legacy_group_takes_channels_and_ends_with_the_address_space() {
+fn the_channels_under_two_handles_are_in_one_group() {
+    for (first, gone, rest, left, share) in
+        [(TSG, CH0, COPY, CH1, SHARE1), (COPY, CH1, TSG, CH0, SHARE)]
+    {
+        let mut world = World::new();
+        let client = world.client;
+        world.group(0);
+        assert_eq!(world.copy(TSG, COPY), 0);
+        assert_eq!(world.share_in(TSG, SHARE, 0), 0);
+        assert_eq!(world.share_in(COPY, SHARE1, 1), 0);
+        // One id heap for all handles, but a share belongs to the handle it was made under.
+        assert_eq!(world.share_in(COPY, CH2, 0), 0x51);
+        assert_eq!(world.join_in(COPY, CH1, 1, SHARE), 0x36);
+        assert_eq!(world.join_in(TSG, CH0, 0, SHARE1), 0x36);
+        assert_eq!(world.join_in(TSG, CH0, 0, SHARE), 0);
+        assert_eq!(world.join_in(COPY, CH1, 1, SHARE1), 0);
+        for channel in [CH0, CH1] {
+            let bind = channel::CMD_CHANNEL_BIND;
+            let engine = ENGINE.to_le_bytes();
+            assert_eq!(world.control(channel, bind, &engine).0, 0);
+        }
+        let schedule = channel::CMD_SCHEDULE;
+        assert_eq!(world.control(COPY, schedule, &[1, 0, 0]).0, 0);
+        let state = |world: &World, handle: u32| {
+            let made = world.node.classes.channels.channel(client, handle)?;
+            Some((made.group_id, made.on_runlist, made.enabled))
+        };
+        let running = state(&world, CH0);
+        assert!(matches!(running, Some((_, true, true))));
+        assert_eq!(state(&world, CH1), running);
+        // The subcontext table of each channel has the shares of both handles, in one space here.
+        for channel in [CH0, CH1] {
+            let table = &world.node.classes.channels;
+            let at = table.channel(client, channel).unwrap().instance.address;
+            let word = |offset: u32| world.engine.word(at, offset);
+            assert_eq!(word(0x298), Some(3));
+            assert_eq!((word(0x2a0), word(0x2b0)), (word(0x200), word(0x200)));
+        }
+        world.engine.take();
+        assert_eq!((world.free(first), world.ended()), (0, 0));
+        assert_eq!((state(&world, gone), state(&world, left)), (None, running));
+        assert_eq!(world.join_in(rest, CH2, 2, share), 0);
+        assert_eq!(state(&world, CH2), running);
+        let table = &world.node.classes.channels;
+        assert_eq!(table.member_count(client, rest), 2);
+        // A new group at the freed handle has none of the channels.
+        world.engine.take();
+        let params = group_params(0, 0, ENGINE);
+        let new = world.alloc(DEVICE, first, channel::CLASS_GROUP, &params);
+        assert_eq!((new.0, world.free(first), world.ended()), (0, 0, 1));
+        assert_eq!(state(&world, left), running);
+        assert_eq!((world.free(rest), world.ended()), (0, 1));
+        assert_eq!(world.count()[1..], [0; 3]);
+    }
+}
+
+/// Channels without a context share. Stock makes the two shares of a copy with the copy, here the
+/// first channel under it does (SD-3312).
+#[test]
+fn each_handle_of_a_legacy_group_has_its_own_two_shares() {
+    for copy_first in [true, false] {
+        let mut world = World::new();
+        world.group(SPACE);
+        if copy_first {
+            assert_eq!(world.copy(TSG, COPY), 0);
+        }
+        assert_eq!(world.join_in(TSG, CH0, 0, 0), 0);
+        if !copy_first {
+            assert_eq!(world.copy(TSG, COPY), 0);
+        }
+        assert_eq!(world.join_in(COPY, CH1, 1, 0), 0);
+        assert_eq!(world.copy(COPY, COPY2), 0);
+        assert_eq!(world.count()[1..], [3, 4, 2]);
+        let share = |world: &World, handle: u32| {
+            let table = &world.node.classes.channels;
+            table.channel(world.client, handle).unwrap().share
+        };
+        assert_ne!(share(&world, CH0), share(&world, CH1));
+        world.engine.take();
+        assert_eq!(world.free(TSG), 0);
+        assert_eq!(world.count()[1..], [2, 2, 1]);
+        assert_eq!(world.join_in(COPY, CH2, 0, 0), 0);
+        assert_eq!(share(&world, CH2), share(&world, CH1));
+        assert_eq!((world.free(COPY), world.ended()), (0, 0));
+        // Without a share or a channel the group is a legacy group still.
+        assert_eq!(world.count()[1..], [1, 0, 0]);
+        assert_eq!(world.share_in(COPY2, SHARE, 0), 0x51);
+        assert_eq!(world.join_in(COPY2, CH0, 0, 0), 0);
+        assert_eq!((world.free(COPY2), world.ended()), (0, 1));
+        assert_eq!(world.count()[1..], [0; 3]);
+    }
+}
+
+#[test]
+fn the_end_of_the_address_space_ends_each_handle() {
     let mut world = World::new();
     world.group(SPACE);
-    assert_eq!(world.join_in(TSG, CH0, 0, 0), 0);
     assert_eq!(world.copy(TSG, COPY), 0);
-    assert_eq!(world.free(TSG), 0);
     assert_eq!(world.join_in(COPY, CH0, 0, 0), 0);
-    assert_eq!(world.copy(COPY, COPY2), 0);
     world.engine.take();
     assert_eq!((world.free(SPACE), world.ended()), (0, 1));
     assert_eq!(world.count()[1..], [0; 3]);
@@ -306,4 +395,81 @@ fn the_context_controls_take_a_copy() {
         assert_eq!(result, status::OK);
         assert_eq!(record(&world, CH0).bound, bound);
     }
+}
+
+/// The first channel without a share is under the copy (stock: the same statuses and shares).
+#[test]
+fn a_copy_makes_the_group_a_legacy_group() {
+    let mut world = World::new();
+    world.group(SPACE);
+    assert_eq!(world.copy(TSG, COPY), 0);
+    assert_eq!(world.join_in(COPY, CH1, 1, 0), 0);
+    let both = [TSG, COPY].map(|group| world.share_in(group, SHARE, 0));
+    assert_eq!(both, [0x51; 2]);
+    assert_eq!(world.join_in(TSG, CH0, 0, 0), 0);
+    assert_eq!((world.free(COPY), world.share_in(TSG, SHARE, 0)), (0, 0x51));
+}
+
+/// A share joins no group that has a channel under any handle, and its id is given back.
+#[test]
+fn a_share_under_a_copy_sees_the_channels_of_the_group() {
+    let mut world = World::new();
+    world.group(0);
+    assert_eq!(world.copy(TSG, COPY), 0);
+    assert_eq!(world.share_in(TSG, SHARE, 0), 0);
+    assert_eq!(world.join_in(TSG, CH0, 0, SHARE), 0);
+    for _ in 0..2 {
+        assert_eq!(world.share_in(COPY, SHARE1, 5), 0x56);
+    }
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.share_in(COPY, SHARE1, 5), 0);
+}
+
+/// Another group of the client has a share with the same id in another address space, and another
+/// client has the same handle numbers.
+#[test]
+fn a_group_takes_only_its_own_shares_and_channels() {
+    const SPACE2: u32 = 0x5c00_0060;
+    const GROUP2: u32 = 0x5c00_0061;
+    let mut world = World::new();
+    let clients = [world.client, world.root(0x1000)];
+    world.populate(clients[1]);
+    for client in clients {
+        world.client = client;
+        let mut space = [0u8; 0x38];
+        put(&mut space, 4, 0x48);
+        space[0x2a] = 0x10;
+        let class = vaspace::CLASS_VASPACE;
+        assert_eq!(world.alloc(DEVICE, SPACE2, class, &space).0, 0);
+        let directory = PageDir {
+            address: 0x7_0000_0000,
+            ..DIRECTORY
+        };
+        let classes = &mut world.node.classes;
+        let set = classes.set_page_directory(client, SPACE2, Some(directory));
+        assert_eq!(set, status::OK);
+        let params = group_params(0, 0, ENGINE);
+        let group = world.alloc(DEVICE, GROUP2, channel::CLASS_GROUP, &params);
+        let params = share_params(SPACE2, 2, 0);
+        let share = world.alloc(GROUP2, CH2, channel::CLASS_SHARE, &params);
+        assert_eq!((group.0, share.0), (0, 0));
+        world.group(0);
+        assert_eq!(world.copy(TSG, COPY), 0);
+        assert_eq!(world.share_in(TSG, SHARE, 0), 0);
+        assert_eq!(world.share_in(COPY, SHARE1, 1), 0);
+        assert_eq!(world.join_in(TSG, CH0, 0, SHARE), 0);
+        assert_eq!(world.join_in(COPY, CH1, 1, SHARE1), 0);
+        let made = world.node.classes.channels.channel(client, CH1).unwrap();
+        let word = |offset: u32| world.engine.word(made.instance.address, offset);
+        assert_eq!((word(0x2a0), word(0x2b0)), (word(0x200), word(0x200)));
+    }
+    assert_eq!(world.free(TSG), 0);
+    let table = &world.node.classes.channels;
+    let groups = clients.map(|client| table.channel(client, CH1).unwrap().group);
+    assert_eq!(groups, [TSG, COPY]);
+    let members = [(clients[0], TSG), (clients[1], COPY)];
+    assert_eq!(
+        members.map(|(client, group)| table.member_count(client, group)),
+        [2, 1]
+    );
 }

@@ -15689,8 +15689,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 return true;
             }
             if let Some(ch) = channels.channel(client, candidate.handle) {
+                // The handle it was made under, which can be a copy of the group.
+                let parent = match ch.rm_group {
+                    0 => candidate.parent,
+                    rm_group => rm_group,
+                };
                 if channels
-                    .group(client, ch.group)
+                    .group(client, parent)
                     .is_some_and(|group| group.context == object.handle)
                 {
                     return true;
