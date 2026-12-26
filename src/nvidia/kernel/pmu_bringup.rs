@@ -4635,7 +4635,7 @@ fn run_runtime_engines(
                                         cap
                                     } else if power_not_asked {
                                         // The cap stays until the next tick reads the power.
-                                        tick_aux.power_cap_gov.ceiling(effective_pl_mw).min(new_gpc)
+                                        tick_aux.power_cap_gov.kept_cap(effective_pl_mw, new_gpc)
                                     } else {
                                         tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw)
                                     };

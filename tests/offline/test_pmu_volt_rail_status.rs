@@ -461,6 +461,9 @@ struct Asked {
     activity: u32,
     gpu_pct: u32,
     idle_khz: u32,
+    /// The INA3221 that the CPU found at the start, and the total that it reads now.
+    ina3221_loc: Option<(u32, u8)>,
+    ina3221_mw: Option<u32>,
 }
 
 const DEFAULTS: Asked = Asked {
@@ -470,6 +473,8 @@ const DEFAULTS: Asked = Asked {
     activity: 0,
     gpu_pct: 100,
     idle_khz: 0,
+    ina3221_loc: None,
+    ina3221_mw: None,
 };
 
 thread_local! {
@@ -568,7 +573,7 @@ fn log_p0_gpc_clamp(_: u32, requested: u16, applied: u16) {
 }
 
 fn runtime_ina3221_poll(_: &mut Reg, _: u32, _: u8) -> Option<u32> {
-    None
+    ASKED.get().ina3221_mw
 }
 
 macro_rules! field {
@@ -3211,7 +3216,10 @@ const WRITERS: [Writer; 8] = [
         }
     }),
     ("power limit without a reading", |io, run| {
+        // A board that never had a reading: with one, the limit does not move the clock (SD-186).
         *io.state.status_shape.borrow_mut() = None;
+        run.tick_aux.power_cap_gov =
+            nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(300_000, 74, run.tick_aux.applied_gpc_ndiv);
         for power_limit_mw in [150_000, 300_000] {
             ask(|asked| asked.power_limit_mw = power_limit_mw);
             seconds(io, run, 2);
@@ -3761,19 +3769,129 @@ fn a_skipped_power_reading_does_not_raise_the_clock() {
     });
 }
 
-/// Without input limits a power read that failed leaves no ceiling behind: the clock goes back to the target.
+/// Lets the reading of 320 W lower the cap for a second, then fails every read. Returns the clock of that moment.
+fn lose_the_reading_under_a_lowered_cap(io: &mut PmuIo<'_, '_>, run: &mut Runtime) -> u16 {
+    io.copy_out_power = vec![(0, 320_000)];
+    seconds(io, run, 1);
+    let held = io.registers.gpc_ndiv();
+    assert!(74 < held && held < 148);
+    io.copy_out_read_fails = Some(0);
+    io.registers.gpc_writes.clear();
+    held
+}
+
+fn no_write_above(io: &PmuIo<'_, '_>, max: u16) {
+    assert!(io.registers.gpc_writes.iter().all(|(n, _)| *n <= max), "{max}: {:?}", io.registers.gpc_writes);
+}
+
+/// Without input limits a power read that failed keeps the ceiling of the last reading (SD-186).
 #[test]
-fn a_failed_power_reading_ends_the_ceiling_of_a_board_without_input_limits() {
+fn a_failed_power_reading_keeps_the_ceiling_of_a_board_without_input_limits() {
     runtime_case(693_750, |io| {
         let mut run = started(io, 750_000);
-        io.copy_out_power = vec![(0, 320_000)];
-        seconds(io, &mut run, 1);
-        assert!(io.registers.gpc_ndiv() < 172);
-        io.copy_out_read_fails = Some(0);
+        let held = lose_the_reading_under_a_lowered_cap(io, &mut run);
         tick_once(io, &mut run);
         assert!(io.state.power_pacing.borrow().has_failed() && !io.state.power_pacing.borrow().is_cut());
-        seconds(io, &mut run, 1);
+        seconds(io, &mut run, 3);
+        assert_eq!(io.registers.gpc_ndiv(), held);
+        no_write_above(io, held);
+        // With a reading the cap rises again.
+        (io.copy_out_read_fails, io.copy_out_power) = (None, vec![(0, 100_000)]);
+        seconds(io, &mut run, 40);
         assert_eq!(io.registers.gpc_ndiv(), 172);
+    });
+}
+
+/// A limit set below the default (`nvidia-smi -pl`): without a reading a change of the limit moves the clock in
+/// neither direction. A board that never had a reading still follows the limit.
+#[test]
+fn a_power_limit_change_without_a_reading_does_not_move_a_kept_ceiling() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        ask(|asked| asked.power_limit_mw = 150_000);
+        io.copy_out_power = vec![(0, 320_000)];
+        seconds(io, &mut run, 5);
+        assert_eq!(io.registers.gpc_ndiv(), 74);
+        io.copy_out_read_fails = Some(0);
+        io.registers.gpc_writes.clear();
+        for power_limit_mw in [150_000, 125_000, 250_000, 300_000] {
+            ask(|asked| asked.power_limit_mw = power_limit_mw);
+            seconds(io, &mut run, 2);
+            assert_eq!(io.registers.gpc_ndiv(), 74, "{power_limit_mw}");
+        }
+        no_write_above(io, 74);
+    });
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        io.copy_out_power = vec![(0, 100_000)];
+        seconds(io, &mut run, 1);
+        io.copy_out_read_fails = Some(0);
+        ask(|asked| asked.power_limit_mw = 150_000);
+        seconds(io, &mut run, 2);
+        assert_eq!(io.registers.gpc_ndiv(), 172);
+        (io.copy_out_read_fails, io.copy_out_power) = (None, vec![(0, 200_000)]);
+        seconds(io, &mut run, 40);
+        assert_eq!(io.registers.gpc_ndiv(), 74);
+    });
+    // Never a reading: 555 MHz plus 50 of 200 W of the way to the target.
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        io.copy_out_read_fails = Some(0);
+        ask(|asked| asked.power_limit_mw = 150_000);
+        seconds(io, &mut run, 2);
+        assert_eq!(io.registers.gpc_ndiv(), 98);
+    });
+}
+
+/// A board whose total the CPU reads (INA3221), when that read and the PMU's both fail: with the PMU's power tables
+/// (`v100_pmu_power=1`) and without them, which is the default for such a board.
+#[test]
+fn a_cpu_sensor_and_pmu_read_that_both_fail_keep_the_ceiling() {
+    for pmu_tables in [false, true] {
+        runtime_case(693_750, |io| {
+            let mut run = started(io, 750_000);
+            watch_an_input(io);
+            if !pmu_tables {
+                *io.state.status_shape.borrow_mut() = None;
+            }
+            ask(|asked| (asked.ina3221_loc, asked.ina3221_mw) = (Some((2, 0x40)), Some(320_000)));
+            seconds(io, &mut run, 1);
+            let held = io.registers.gpc_ndiv();
+            assert!(74 < held && held < 148);
+            ask(|asked| asked.ina3221_mw = None);
+            io.copy_out_read_fails = Some(0);
+            io.registers.gpc_writes.clear();
+            seconds(io, &mut run, 5);
+            assert_eq!(io.registers.gpc_ndiv(), held, "{pmu_tables}");
+            no_write_above(io, held);
+        });
+    }
+}
+
+/// A sensor that never comes back: neither time, idle, the next load, the default limit nor a clock lock and its
+/// reset ends the kept ceiling. The next start of the runtime does: it has had no reading.
+#[test]
+fn a_sensor_that_never_comes_back_leaves_the_ceiling_until_the_next_start() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        let held = lose_the_reading_under_a_lowered_cap(io, &mut run);
+        seconds(io, &mut run, 120);
+        ask(|asked| asked.gpu_pct = 0);
+        seconds(io, &mut run, 3);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+        ask(|asked| (asked.gpu_pct, asked.activity) = (100, asked.activity + 1));
+        seconds(io, &mut run, 5);
+        assert_eq!(io.registers.gpc_ndiv(), held);
+        for power_limit_mw in [150_000, 300_000] {
+            ask(|asked| asked.power_limit_mw = power_limit_mw);
+            seconds(io, &mut run, 2);
+        }
+        for (epoch, lock) in [(1, GpcClockLock { min_ndiv: 204, max_ndiv: 204 }), (2, GpcClockLock::UNLOCKED)] {
+            ask(|asked| asked.lock = (lock, epoch));
+            seconds(io, &mut run, 2);
+        }
+        assert_eq!(io.registers.gpc_ndiv(), held);
+        no_write_above(io, held);
     });
 }
 
@@ -4332,10 +4450,16 @@ fn a_held_boost_comes_back_after_the_retune_at_the_capped_clock() {
             assert_eq!((io.registers.gpc_ndiv(), max, run.tick_aux.last_target_gpc), (180, 180, 190), "{case}");
             io.copy_out_power = vec![(0, 100_000)];
             if silent_s != 0 {
-                io.silent_after = Some(io.posts.len());
+                let asked_before = io.posts.len();
+                io.silent_after = Some(asked_before);
                 seconds(io, &mut run, silent_s);
                 io.silent_after = None;
-                io.enqueue_reply(io.posts.last().unwrap().seq);
+                // The late replies, to every request: without them no power read is sent again, and the ceiling
+                // of the last reading stays (SD-186).
+                let late: Vec<_> = io.posts[asked_before..].iter().map(|post| post.seq).collect();
+                for seq in late {
+                    io.enqueue_reply(seq);
+                }
             }
             seconds(io, &mut run, 70);
             assert_eq!(io.registers.gpc_ndiv(), 190, "{case}");

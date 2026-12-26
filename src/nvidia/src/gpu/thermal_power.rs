@@ -555,7 +555,8 @@ impl PowerPolicyState {
 ///   proportionally to overshoot (`((mw - limit_mw) / 4_000).clamp(2, 24)` NDIV per 200 ms tick)
 ///   so a 95 W overshoot (`280 W -> 185 W`) converges within `<= 2 s`, and steps back up smoothly
 ///   (`((limit_mw - mw) / 15_000).clamp(2, 6)` NDIV) once power sits >= 10 W below the limit.
-/// - When no live power sensor is present (`hw_power_mw: None`, e.g., third-party SXM2-to-PCIe
+/// - A tick without a reading (`hw_power_mw: None`) keeps the last cap once a tick has had one.
+/// - When no live power sensor is present (no reading yet, e.g., third-party SXM2-to-PCIe
 ///   adapters), proportionally caps GPC NAFLL between boot floor (`74` = 555 MHz) and `target_ndiv`
 ///   according to `limit_mw / max_tdp_mw`.
 /// - A board with limits on single power inputs that has no reading gets the floor
@@ -573,6 +574,8 @@ pub struct PowerCapGovernor {
     lowered: bool,
     /// The next tick may raise the cap to its target in one step ([`Self::follow_late_raise`]).
     late_raise: bool,
+    /// A [`Self::tick`] has had a power reading.
+    measured: bool,
     /// The time of the last tick at which the power cap alone held the clock below the rated
     /// clock, and the cap of that tick ([`Self::count_capped_ns`]).
     capped: Option<(u64, u16)>,
@@ -596,6 +599,7 @@ impl PowerCapGovernor {
             holding: false,
             lowered: false,
             late_raise: false,
+            measured: false,
             capped: None,
         }
     }
@@ -648,6 +652,11 @@ impl PowerCapGovernor {
 
     /// Computes the effective GPC NAFLL NDIV cap for this tick (200 ms at 5 Hz).
     pub fn tick(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
+        // A missing answer must not raise the clock of a board that had a reading (SD-186).
+        if hw_power_mw.is_none() && self.measured {
+            return self.kept_cap(limit_mw, target_ndiv);
+        }
+        self.measured |= hw_power_mw.is_some();
         let cap = self.next_cap(limit_mw, target_ndiv, hw_power_mw);
         // A thermal clamp also lowers the cap, but only power above the limit starts this state.
         let over_limit = hw_power_mw.is_none_or(|mw| mw > limit_mw);
@@ -743,6 +752,11 @@ impl PowerCapGovernor {
         } else {
             u16::MAX
         }
+    }
+
+    /// The cap of a tick with no reading to step from: the last one, within `target_ndiv`.
+    pub fn kept_cap(&self, limit_mw: u32, target_ndiv: u16) -> u16 {
+        self.ceiling(limit_mw).min(target_ndiv)
     }
 
     /// The start had set the cap to `boot_ndiv`, the clock of the boot rail, and the voltage for more came later. If
@@ -1047,8 +1061,11 @@ mod tests {
         // A target below both caps (locked clocks), no limit, and the cap without a power sensor.
         assert_eq!(tick(150_000, 100, 160, Some(100_000)), 0);
         assert_eq!(tick(0, 172, NO_CAP, Some(200_000)), 0);
-        assert_eq!(tick(200_000, 172, NO_CAP, None), POWER);
-        assert_eq!(tick(300_000, 172, NO_CAP, None), 0);
+        let mut sensorless = PowerCapGovernor::new(300_000, 74, 172);
+        for (limit_mw, reason) in [(200_000, POWER), (300_000, 0)] {
+            let power_cap = sensorless.tick(limit_mw, 172, None);
+            assert_eq!(sensorless.clock_reasons(172, power_cap, NO_CAP), reason);
+        }
         // The runtime worker has no power limit: the thermal tier alone counts.
         assert_eq!(gov.clock_reasons(172, NO_CAP, 160), THERMAL);
         assert_eq!(gov.clock_reasons(172, NO_CAP, NO_CAP), 0);
@@ -1311,6 +1328,7 @@ mod tests {
         assert_eq!(gov.tick(200_000, 172, Some(180_000)), 167);
 
         // Open-loop (no INA3221 sensor): 200 W cap lowers 172 NDIV proportionally.
+        let mut gov = PowerCapGovernor::new(300_000, 74, 172);
         let cap_200 = gov.tick(200_000, 172, None);
         assert!(cap_200 > 74 && cap_200 < 172);
         // Full 300 W TDP restores unthrottled target NDIV.
@@ -1505,6 +1523,25 @@ mod tests {
         // Without a target (0) too, the floor holds for the next one.
         assert_eq!(gov.tick_without_reading(0), 0);
         assert_eq!(gov.ceiling(250_000), 74);
+    }
+
+    #[test]
+    fn a_tick_without_a_reading_keeps_the_last_cap_once_there_was_one() {
+        let mut gov = PowerCapGovernor::new(250_000, 74, 172);
+        // 50 W over the limit: 12 steps down.
+        assert_eq!(gov.tick(250_000, 172, Some(300_000)), 160);
+        for (limit_mw, target, cap) in [
+            (250_000, 172, 160),
+            (150_000, 172, 160),
+            (250_000, 90, 90),
+            (250_000, 204, 160),
+        ] {
+            assert_eq!(gov.tick(limit_mw, target, None), cap, "{limit_mw} {target}");
+        }
+        // No reading yet: 555 MHz plus 50 of 150 W of the way to the target, and none at the default limit.
+        let mut gov = PowerCapGovernor::new(250_000, 74, 172);
+        assert_eq!(gov.tick(150_000, 172, None), 106);
+        assert_eq!(gov.tick(250_000, 172, None), 172);
     }
 
     #[test]

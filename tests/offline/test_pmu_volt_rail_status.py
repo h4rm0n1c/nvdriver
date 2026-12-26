@@ -126,7 +126,7 @@ def extract_tick(source: str) -> str:
         "let parts_ptr = io.state;\n"
         "let Runtime { p0_state, tick_aux, volt_raised: raised, boot_volt_cap } = run;\n"
         "let (mut p0_state, mut volt_raised, boot_volt_cap) = (p0_state, *raised, *boot_volt_cap);\n"
-        "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, 0, 0, None);\n"
+        "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, 0, 0, ASKED.get().ina3221_loc);\n"
         + on_host_io(body) + "\n*raised = volt_raised;\n}"
     )
 
@@ -293,7 +293,7 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             "let unwatched_cap = inputs_unwatched .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc)); "
             "let power_cap = if !power_capping { u16::MAX } else if let Some(cap) = unwatched_cap { cap } "
             "else if power_not_asked { // The cap stays until the next tick reads the power. "
-            "tick_aux.power_cap_gov.ceiling(effective_pl_mw).min(new_gpc) } "
+            "tick_aux.power_cap_gov.kept_cap(effective_pl_mw, new_gpc) } "
             "else { tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw) };",
             source,
         )
