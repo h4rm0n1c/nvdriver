@@ -3091,7 +3091,8 @@ a new entry starts at SD-26.
   card, as without this entry, in each of these cases: the PMU was not asked (a board with an INA3221 without
   `v100_pmu_power=1`, groups that it did not accept), it did not answer, the fuse is blank, the value is outside the
   range that the VBIOS has for it (1716 to 2199 in the nine images that we have), or the VBIOS has no curve that the
-  driver knows. The kernel log says so once after a start, when somebody asks for a clock (`GV100 GPC clock request`).
+  driver knows. The kernel log says so once after a start, also at the defaults (`GV100 GPC voltage`); about unknown tables only when
+  somebody asks for a clock.
   Stock's PMU moves a value outside the range to the end of the range. The driver does not: such a number says nothing
   sure about the die. A value with another fuse version counts, as in stock's PMU (SD-211).
 - **Why:** the fixed line was made on V100-SXM2 cards. The slowest die that the VBIOS of a V100 PCIe allows needs
@@ -3113,7 +3114,8 @@ a new entry starts at SD-26.
 - **Suspect it when:** a V100 with an explicit clock uses more power than before or reaches less than was asked for.
   The PMU power log has the speed fuse with what the curve asks for at 1290 and 1530 MHz (stage 24). If stage 25 is
   missing, that is the default of the VBIOS and not this die, and no clock uses it. A line
-  `GV100 GPC clock lowered` has the clock or the range asked for, the clock used and the reason: the voltage limit, a
+  `GV100 GPC clock lowered` has the clock or the range asked for, the clock used and the reason: the voltage limit (also
+  that of a fixed `v100_p0_volt_uv`), a
   voltage control that is not loaded or has failed, or a PMU that has not confirmed a higher voltage. It does not name a
   power or thermal limit; those are clock event reasons. With a fixed
   `v100_p0_volt_uv` below what a start parameter needs, the line `GV100 P0 GPC NDIV request capped` can name 1290 MHz,

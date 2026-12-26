@@ -66,6 +66,8 @@ FUNCTIONS = [
     "pmu_volt_report_verified_rail",
     "pmu_volt_cached_uv_eligible",
     "retry_startup_volt",
+    "volt_limit_uv",
+    "compute_startup_gpc_and_volt",
     "card_rail_tick",
     "log_card_lowered",
     "runtime_startup_volt",
@@ -129,7 +131,7 @@ def extract_tick(source: str) -> str:
         "let parts_ptr = io.state;\n"
         "let Runtime { p0_state, tick_aux, volt_raised: raised, boot_volt_cap } = run;\n"
         "let (mut p0_state, mut volt_raised, boot_volt_cap) = (p0_state, *raised, *boot_volt_cap);\n"
-        "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, 0, 0, None);\n"
+        "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, ASKED.get().volt_uv, 0, None);\n"
         + on_host_io(body) + "\n*raised = volt_raised;\n}"
     )
 

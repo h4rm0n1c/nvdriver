@@ -3206,6 +3206,7 @@ fn run_runtime_engines(
                                             gpc_range,
                                             vbios_vf,
                                             (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv),
+                                            volt_limit_uv(override_uv, vbios_vf_volt_bounds(vbios_vf).1),
                                         );
                                     let is_1hz_tick = tick_aux.slow_tick_div == 0;
                                     if raise
@@ -5052,7 +5053,7 @@ fn run_runtime_engines(
                                         && !p0_state.boost_dirty
                                         && let Some(st) = &p0_state.restore
                                     {
-                                        let vmax = vbios_vf_volt_bounds(vbios_vf).1;
+                                        let vmax = volt_limit_uv(override_uv, vbios_vf_volt_bounds(vbios_vf).1);
                                         let control = (p0_state.pmu_volt_loaded, volt_raised);
                                         let limited = reasons != 0 && !rail_holds;
                                         let ndiv = st.cur_gpc_ndiv;
@@ -5788,7 +5789,8 @@ fn log_card_rail(io: &mut PmuIo<'_, '_>, ask: bool) {
             let fuse = gv100_pmu_tables::VfeFuse::from_row(&row)?;
             // SAFETY: the logger consumes only scalar values.
             unsafe { nv_rs_pmu_power_log(gpu_id, 25, fuse.raw, fuse.value, fuse.version) };
-            Some(fuse.value)
+            // A blank fuse of another version has the VBIOS default as its value.
+            (fuse.raw != 0).then_some(fuse.value)
         })
     });
     if let Some([speed, base, highest]) = known {
@@ -5814,11 +5816,11 @@ fn card_rail_tick(
     range: nv_rs_core::gpu::gv100_p0_boost::LockedGpcRange,
     vbios_vf: Option<nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile>,
     applied: (u16, Option<u32>),
+    max_uv: u32,
 ) -> CardTick {
     let parameter = requested_v100_p0_gpc_ndiv(pci);
     let base = effective_v100_p0_gpc_ndiv(parameter, vbios_vf);
-    let vmax = vbios_vf_volt_bounds(vbios_vf).1;
-    let mut tick = with_card_rail(parts_ptr, |card| card.update(parameter, base, range, vmax, applied));
+    let mut tick = with_card_rail(parts_ptr, |card| card.update(parameter, base, range, max_uv, applied));
     if let Some(reason) = with_card_rail(parts_ptr, CardRequest::take_no_curve) {
         // SAFETY: `pci` is the live handle of this runtime, and the logger consumes only scalar values.
         unsafe { nv_rs_p0_gpc_no_curve_log(nv_rs_pci_gpu_id(pci), reason as u32) };
@@ -6798,6 +6800,15 @@ fn active_safety_ndiv_cap(
     power_cap.min(p0_restore.map_or(u16::MAX, |st| st.tier.max_gpc_ndiv()))
 }
 
+/// The highest voltage that a clock can get: a fixed `v100_p0_volt_uv`, else the maximum of the VBIOS.
+fn volt_limit_uv(override_uv: u32, vbios_vmax: u32) -> u32 {
+    if override_uv != 0 {
+        pmu_volt::clamp_safe_volt_uv(override_uv)
+    } else {
+        vbios_vmax
+    }
+}
+
 #[inline]
 fn cap_ndiv_for_pmu_volt_ceiling(
     target_ndiv: u16,
@@ -6805,12 +6816,7 @@ fn cap_ndiv_for_pmu_volt_ceiling(
     vbios_vmax: u32,
     boot_volt_cap: u16,
 ) -> u16 {
-    let volt_ceil = if override_uv != 0 {
-        pmu_volt::clamp_safe_volt_uv(override_uv)
-    } else {
-        vbios_vmax
-    };
-    pmu_volt::max_ndiv_for_volt_ceiling(target_ndiv, volt_ceil)
+    pmu_volt::max_ndiv_for_volt_ceiling(target_ndiv, volt_limit_uv(override_uv, vbios_vmax))
         .unwrap_or_else(|| target_ndiv.min(boot_volt_cap))
 }
 

@@ -347,11 +347,17 @@ fn without_the_fuse_of_the_die_a_request_runs_as_on_every_card() {
             let mut request = request(1949);
             let logged = request.read_card(vb, |_| fuse);
             assert_eq!(logged.is_some(), why != NoCurve::Tables);
-            assert_eq!(
-                request.take_no_curve(),
-                None,
-                "nobody has asked for a clock"
-            );
+            // A fuse that can't be used is reported at once. Unknown tables wait for a request.
+            if why != NoCurve::Tables {
+                assert_eq!(request.take_no_curve(), Some(why));
+                request.read_card(vb, |_| fuse);
+            } else {
+                assert_eq!(
+                    request.take_no_curve(),
+                    None,
+                    "nobody has asked for a clock"
+                );
+            }
             let start = request.startup(ndiv.into(), ndiv, (ndiv, uv), (650_000, 1_050_000));
             assert_eq!(start, (ndiv, uv), "{fuse:?}");
             let applied = (ndiv, Some(uv));
@@ -1298,6 +1304,22 @@ fn the_line_names_the_rail_when_the_rail_is_the_reason() {
     // A clock that runs as asked for has none.
     ask(&mut request, 172, UNLOCKED, MAX_SAFE_VOLT_UV);
     assert_eq!(lines(&mut request, 172, rail, false), []);
+}
+
+/// Without a curve the voltage limit, for example a fixed `v100_p0_volt_uv`, is named and does not change the lock.
+#[test]
+fn without_a_curve_the_line_names_the_voltage_limit() {
+    let mut request = CardRequest::NONE;
+    let tick = ask(&mut request, AUTO, lgc(1530, 1530), 850_000);
+    assert_eq!(
+        (tick.lock, tick.ndiv),
+        (lgc(1530, 1530).to_ndiv_lock(), 204)
+    );
+    assert_eq!(
+        lines(&mut request, 193, RailControl::Works, false),
+        [(0, LoweredReason::Limit)]
+    );
+    assert_eq!(request.highest, 193);
 }
 
 /// The voltage control works and the PMU refuses the voltage: its answer resets `VoltAskPacing`, so the last command

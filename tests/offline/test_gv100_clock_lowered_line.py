@@ -36,7 +36,8 @@ class Gv100ClockLoweredLine(unittest.TestCase):
             subprocess.run(build, input=MAIN % functions, text=True, check=True)
             out = subprocess.run([f"{tmp}/line"], check=True, timeout=5, capture_output=True, text=True).stdout
         line = "nvidia_rs: GV100 GPC clock lowered gpu=0x00008100: "
-        every = ("nvidia_rs: GV100 GPC clock request gpu=0x00008100: voltage and highest clock are those of every card, "
+        every = ("nvidia_rs: GV100 GPC voltage gpu=0x00008100: the V/F curve of this card is not used, the voltage and the highest "
+                 "clock are those of every card, "
                  "because ")
         self.assertEqual(out.splitlines(), [
             line + "1600.0 MHz asked for, 1290.0 MHz used; this card needs more than the limit of 1043.75 mV for "
@@ -46,8 +47,8 @@ class Gv100ClockLoweredLine(unittest.TestCase):
             line + "1425.0 MHz asked for, 1290.0 MHz used; the driver can't raise the voltage, because the voltage "
                    "control of the PMU is not loaded or has failed",
             line + "1425.0-1530.0 MHz asked for, 1290.0 MHz used; the PMU has not confirmed a higher voltage",
-            every + "the speed fuse of this card was not read",
-            every + "the speed fuse of this card is outside the range of its VBIOS",
+            every + "the speed fuse of this card is not usable: not read, blank or zero",
+            every + "the speed fuse of this card is not usable: outside the range of its VBIOS",
             every + "the driver found no voltage curve in the VBIOS of this card"])
 
 
@@ -67,8 +68,9 @@ class CardRailWiring(unittest.TestCase):
             "start, rail that was reached": "rail_supports_ndiv(volt_raised, live_volt_uv, req_gpc, "
                                             "card_volt_uv(io.parts, req_gpc));",
             "tick": "let CardTick { lock: gpc_lock, ndiv: raw_new_req_gpc, raise } = card_rail_tick( regs.pci_token(), "
-                    "parts_ptr, gpc_range, vbios_vf, (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv), );",
-            "tick, one read": "card.update(parameter, base, range, vmax, applied)",
+                    "parts_ptr, gpc_range, vbios_vf, (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv), "
+                    "volt_limit_uv(override_uv, vbios_vf_volt_bounds(vbios_vf).1), );",
+            "tick, one read": "card.update(parameter, base, range, max_uv, applied)",
             "same clock": "if raise && (is_1hz_tick || lock_changed) && volt_raised && p0_state.pmu_volt_loaded { // "
                           "The retune of this tick raises the rail, also for the same clock. In a tick // without one the "
                           "power limit would only write the running clock again. p0_state.boost_dirty = true; }",
@@ -103,10 +105,12 @@ class CardRailWiring(unittest.TestCase):
                 "0).then_some(NoCurve::Tables); if no_curve.is_none() || vbios_vf.is_none() { field!(io, "
                 "card_rail).forget_card(no_curve); }",
             "report, no curve": "if let Some(reason) = with_card_rail(parts_ptr, CardRequest::take_no_curve) {",
-            "tick, limit of the VBIOS": "let vmax = vbios_vf_volt_bounds(vbios_vf).1; let mut tick = with_card_rail(",
+            "limit of a fixed voltage, else of the VBIOS": "fn volt_limit_uv(override_uv: u32, "
+                "vbios_vmax: u32) -> u32 { if override_uv != 0 { pmu_volt::clamp_safe_volt_uv(override_uv) } else { "
+                "vbios_vmax } }",
             "report, only of a clock that runs, after every step": "if clock_active && raw_new_req_gpc != 0 && "
                 "!p0_state.boost_dirty && let Some(st) = &p0_state.restore { let vmax = "
-                "vbios_vf_volt_bounds(vbios_vf).1; let control = (p0_state.pmu_volt_loaded, volt_raised); "
+                "volt_limit_uv(override_uv, vbios_vf_volt_bounds(vbios_vf).1); let control = (p0_state.pmu_volt_loaded, volt_raised); "
                 "let limited = reasons != 0 && !rail_holds; let ndiv = st.cur_gpc_ndiv; "
                 "log_card_lowered(regs.pci_token(), parts_ptr, ndiv, control, limited, vmax); } "
                 "#[cfg(not(nv_rs_edu_guest))] set_parts_budget(parts_ptr, None); // SAFETY: `regs` retains the live "

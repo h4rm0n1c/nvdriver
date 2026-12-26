@@ -16,7 +16,8 @@ use crate::gpu::gv100_p0_boost::{
 };
 use crate::gpu::pmu_clk_groups::ClkTables;
 use crate::gpu::pmu_volt::{
-    target_volt_uv_for_ndiv, MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV, VOLT_STEP_UV,
+    max_ndiv_for_volt_ceiling, target_volt_uv_for_ndiv, MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV,
+    VOLT_STEP_UV,
 };
 
 /// Added to the curve. Stock lowers a clock in hardware when the rail droops; a clock of this driver is fixed
@@ -36,7 +37,7 @@ const LIMIT: i64 = 1 << 50;
 /// Why no clock uses a curve. The numbers are those of `nv_rs_p0_gpc_no_curve_log`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoCurve {
-    /// The PMU gave no speed fuse: it was not asked, it did not answer, or the fuse is blank.
+    /// The PMU gave no speed fuse that counts: it was not asked, it did not answer, or the fuse is blank or zero.
     FuseNotRead = 0,
     /// The PMU's value is outside the range that the VBIOS has for the fuse.
     FuseOutOfRange = 1,
@@ -246,9 +247,10 @@ impl CardRequest {
         self.no_curve = why;
     }
 
-    /// Why a clock that somebody asks for gets the rail that every card gets, once after a start.
+    /// Why the card's curve is not used, once after a start. A speed fuse that can't be used is reported at once,
+    /// unknown tables only when somebody asks for a clock.
     pub fn take_no_curve(&mut self) -> Option<NoCurve> {
-        if self.wanted == 0 {
+        if self.wanted == 0 && self.no_curve == Some(NoCurve::Tables) {
             return None;
         }
         self.no_curve.take()
@@ -291,10 +293,14 @@ impl CardRequest {
         }
         self.asked_khz = asked_khz;
         self.highest = match &self.card {
-            Some(card) if self.wanted != 0 => card.max_ndiv(max_uv),
-            _ => MAX_SAFE_GPC_NDIV,
+            _ if self.wanted == 0 => MAX_SAFE_GPC_NDIV,
+            Some(card) => card.max_ndiv(max_uv),
+            // For the line only: without a curve this does not limit the clock.
+            None => {
+                max_ndiv_for_volt_ceiling(MAX_SAFE_GPC_NDIV, max_uv).unwrap_or(MIN_SAFE_GPC_NDIV)
+            }
         };
-        if self.highest < MAX_SAFE_GPC_NDIV {
+        if self.card.is_some() && self.highest < MAX_SAFE_GPC_NDIV {
             lock.min_ndiv = lock.min_ndiv.min(self.highest);
             lock.max_ndiv = match lock.max_ndiv {
                 0 => self.highest,
