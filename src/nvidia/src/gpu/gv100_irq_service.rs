@@ -1408,10 +1408,12 @@ impl StormGuardedServicer {
                     break;
                 };
                 // On a GV100 the non-stall interrupt acknowledges this bit and posts its event. Stock's stall
-                // service (`_nv028265rm`) leaves it only because `0x2140` does not enable it.
+                // service (`_nv028265rm`) leaves it only because `0x2140` does not enable it. Without a valid
+                // `PMC_BOOT_0` it stays too: an acknowledge here would lose the event.
                 if fifo & PFIFO_INTR_0_CHANNEL_INTR != 0
-                    && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0)?, 0).boot0_arch
-                        == 0x140
+                    && read_non_pri_fault(io, PMC_BOOT_0)?.is_none_or(|v| {
+                        crate::gpu::chip_arch::BootId::decode(v, 0).boot0_arch == 0x140
+                    })
                 {
                     fifo &= !PFIFO_INTR_0_CHANNEL_INTR;
                 }

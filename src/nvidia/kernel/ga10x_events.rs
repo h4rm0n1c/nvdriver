@@ -2756,8 +2756,9 @@ impl Gv100 {
                 got |= 1 << SLOT_FIFO;
                 after = rd(pci, PFIFO_INTR_0);
             }
-            if shown(s) && !shown(after) && !is_pri_fault_word(after) {
-                self.fifo_left.store(0, Ordering::Relaxed); // only interrupts in a row count
+            if !shown(after) && !is_pri_fault_word(after) {
+                // Bit 31 is clear, before or after the acknowledge: only interrupts in a row that leave it count.
+                self.fifo_left.store(0, Ordering::Relaxed);
             } else if self.fifo_left_too_often() {
                 stuck |= PMC_BIT_PFIFO;
                 ga10x_gsp::error(

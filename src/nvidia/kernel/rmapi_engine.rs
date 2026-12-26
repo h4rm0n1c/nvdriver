@@ -15605,6 +15605,8 @@ mod tests {
         fn fixture_irq_regs(model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>);
         fn fixture_irq_top() -> u32;
         fn fixture_irq_thread();
+        fn fixture_gp102_engine_events_set(rc: i32);
+        fn fixture_gp102_engine_events_counts(posts: *mut u32, last_mask: *mut u32, later: *mut u32);
         /// For each listener: its slots in the high half, the GPU in the low half, and its file.
         #[allow(clashing_extern_declarations)]
         fn nv_rs_rmapi_nonstall_fast_sync(of: *const [u64; 2], n: u32, gpus: *const c_void, m: u32, waiters: bool, full: bool);
@@ -15716,7 +15718,22 @@ mod tests {
         irq.pfifo(|p| p.pending = 0x8000_0000);
         // SAFETY: a call into the fixture.
         unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
-        assert_eq!(irq.top().0, WAKE_THREAD);
+        assert_eq!(irq.top(), (WAKE_THREAD, [2, 2, 0]));
+        // It gives the RM node the HOST engine's slot (28), once, and leaves nothing for a retry.
+        let handed_over = || {
+            let (mut calls, mut slots, mut later) = (0, 0, 0);
+            // SAFETY: `new` bound the interrupt, and the fixture fills the three words.
+            unsafe {
+                fixture_irq_thread();
+                fixture_gp102_engine_events_counts(&mut calls, &mut slots, &mut later);
+            }
+            (calls, slots, later)
+        };
+        // SAFETY: a call into the fixture: the node answers that it posted one event.
+        unsafe { fixture_gp102_engine_events_set(1) };
+        assert_eq!([handed_over(), handed_over()], [(1, 1 << 28, 0); 2]);
+        // SAFETY: as above.
+        unsafe { fixture_gp102_engine_events_set(0) };
         // Only bit 31 is written back: the other bits belong to the stall service.
         irq.pfifo(|p| p.pending = 0x8000_0100);
         irq.top();
@@ -15740,6 +15757,17 @@ mod tests {
             unsafe { fixture_irq_thread() };
             assert_eq!((irq.acknowledged(), irq.pfifo(|p| p.pending)), (Some(written), left));
         }
+        // `PMC_BOOT_0` does not answer: the event stays for the non-stall interrupt.
+        for word in [u32::MAX, 0xbadf_1100] {
+            irq.pfifo(|p| p.pending = 1);
+            assert_eq!(irq.top(), (WAKE_THREAD, [0; 3]));
+            irq.pfifo(|p| p.pending |= 0x8000_0000);
+            irq.0.with(|m| m.plain_regs.insert(0, word));
+            // SAFETY: `new` bound the interrupt.
+            unsafe { fixture_irq_thread() };
+            assert_eq!((irq.acknowledged(), irq.pfifo(|p| p.pending)), (Some(1), 0x8000_0000), "{word:#x}");
+        }
+        irq.0.with(|m| m.plain_regs.insert(0, 0x1400_00a1));
         assert_eq!(irq.top(), (crate::irq::HANDLED, [1, 1, 0]));
         // The polled acknowledgements: of a channel stop, and of a fault recovery.
         let mut eng = LiveEngine::new();
@@ -15770,6 +15798,13 @@ mod tests {
         let line = |irq: &Gv100Irq, stays| irq.pfifo(|p| (p.stays, p.pending) = (stays, 0x8000_0000));
         // A clear read-back does not count, and starts the count again.
         for _ in 0..20_000 { line(&irq, 0); irq.top(); }
+        assert_eq!(state(&irq), (0x1100, 0));
+        // Nor does an interrupt that finds bit 31 clear already.
+        irq.pfifo(|p| p.pending = 0);
+        for _ in 0..20_000 {
+            irq.0.with(|m| m.read_seq.insert(0x104, [0x100].into()));
+            assert_eq!(irq.top().0, crate::irq::HANDLED);
+        }
         assert_eq!(state(&irq), (0x1100, 0));
         line(&irq, 0x8000_0000);
         for second in 0..2 {
