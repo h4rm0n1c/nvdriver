@@ -3844,6 +3844,61 @@ fn rc_retry_delivers_the_latest_recovery_record() {
     assert_eq!(world.os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
 }
 
+/// Xid 48 stays in the error notifier of a stopped channel, whichever error comes later, also if the
+/// program writes over the notifier or the writes wait.
+#[test]
+fn an_ecc_error_stays_in_the_notifier_of_a_stopped_channel() {
+    let cases = [
+        (&[13, 48][..], 48),
+        (&[48, 13], 48),
+        (&[48, 31], 48),
+        (&[31, 13], 13),
+    ];
+    for (codes, kept) in cases {
+        for busy in [false, true] {
+            let (mut world, code) = notifier_world();
+            world.os.busy_write = busy;
+            for &xid in codes {
+                world.os.stored.insert(code, vec![0; 4]);
+                recover_ch0(&mut world, xid);
+            }
+            if busy {
+                assert_eq!(world.os.stored[&code], [0; 4]);
+                world.os.busy_write = false;
+                let channels = &mut world.node.classes.channels;
+                channels.retry_xid_notifications(&mut world.os);
+            }
+            let written = &world.os.stored[&code];
+            assert_eq!(*written, u32::to_le_bytes(kept), "{codes:?} {busy}");
+        }
+    }
+}
+
+/// The next start of the channel, or a new channel in its place, ends the rule for Xid 48.
+#[test]
+fn an_ecc_error_does_not_outlive_the_stop_of_the_channel() {
+    for freed in [false, true] {
+        let (mut world, _) = notifier_world();
+        recover_ch0(&mut world, 48);
+        if freed {
+            assert_eq!(world.free(CH0), 0);
+            let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+            assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+        } else {
+            assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+        }
+        recover_ch0(&mut world, 13);
+        let channel = world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .unwrap();
+        let code = (channel.notifier.unwrap().pages, 8);
+        assert_eq!(world.os.stored[&code], 13u32.to_le_bytes(), "{freed}");
+    }
+}
+
 /// A scheduled group with the channels [`CH0`] and [`CH1`], and the place of the Xid in the notifier
 /// of the first.
 fn notifier_world() -> (World, (OsToken, u64)) {

@@ -15498,25 +15498,38 @@ static bool nv_rs_pgraph_rc_inflight_is_stale(void)
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work);
 static DECLARE_WORK(nv_rs_pgraph_rc_work, nv_rs_pgraph_rc_work_fn);
 
-/* Folds another request for the same runtime, instance and Xid into a queued one. An Xid 31
- * (Pascal MMU fault) record is one fault: VA_HI:VA_LO in ex_mask:detail and INFO in warp_esr, so
- * the first record is kept whole rather than combining address words of different faults. */
-static void nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot,
-                                       u32 ex_mask, u32 detail, u32 warp_esr)
+/* Folds another request for the same runtime and instance into a queued one, if the Xid is the same
+ * or both are graphics errors (13 and 48). An Xid 31 (Pascal MMU fault) record is one fault:
+ * VA_HI:VA_LO in ex_mask:detail and INFO in warp_esr, so the first record is kept whole rather than
+ * combining address words of different faults. */
+static bool nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot, u64 runtime_gen,
+                                       u64 inst_ptr, u32 xid_code, u32 ex_mask, u32 detail,
+                                       u32 warp_esr)
 {
+    bool ecc = slot->xid_code == 13u && xid_code == 48u;
+
+    if (slot->runtime_gen != runtime_gen || slot->inst_ptr != inst_ptr ||
+        (slot->xid_code != xid_code && !ecc && !(slot->xid_code == 48u && xid_code == 13u)))
+        return false;
     if (slot->xid_code == 31u)
-        return;
+        return true;
     slot->ex_mask |= ex_mask;
     if (slot->xid_code == 32u) {
         slot->detail |= detail;
         slot->warp_esr |= warp_esr;
-        return;
+        return true;
     }
-    if (!slot->detail)
+    /* Xid 48 stays with the place of its error, whichever came first. An MMU_NACK (0x20) gives its
+     * place to any other error, and takes none. */
+    if (ecc || (slot->xid_code == xid_code && warp_esr != 0x20u &&
+                (!slot->detail || slot->warp_esr == 0x20u)))
         slot->detail = detail;
-    /* MMU_NACK (0x20) stays only if nothing else is there. 0 is an error without a warp ESR. */
+    if (ecc)
+        slot->xid_code = xid_code;
+    /* MMU_NACK stays only if nothing else is there. 0 is an error without a warp ESR. */
     if (slot->warp_esr == 0x20u || (!slot->warp_esr && warp_esr != 0x20u))
         slot->warp_esr = warp_esr;
+    return true;
 }
 
 static void nv_rs_pgraph_rc_fill_req(struct nv_rs_pgraph_rc_req *dst,
@@ -15699,9 +15712,8 @@ static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req,
     for (i = 0; i < q->count; i++) {
         u32 idx = (q->head + i) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
         struct nv_rs_pgraph_rc_req *slot = &q->ring[idx];
-        if (slot->runtime_gen == req->runtime_gen && slot->inst_ptr == req->inst_ptr &&
-            slot->xid_code == req->xid_code) {
-            nv_rs_pgraph_rc_merge_slot(slot, req->ex_mask, req->detail, req->warp_esr);
+        if (nv_rs_pgraph_rc_merge_slot(slot, req->runtime_gen, req->inst_ptr, req->xid_code,
+                                       req->ex_mask, req->detail, req->warp_esr)) {
             if (req->retries > slot->retries)
                 slot->retries = req->retries;
             queued = true;
@@ -15962,10 +15974,8 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
         /* Diagnostic-only records (no valid FECS_CURRENT_CTX) use the GPU's dedicated
          * slot so they never consume actionable recovery capacity or overwrite another GPU. */
         if (inst_ptr == 0) {
-            if (q->diag_valid && q->diag_req.runtime_gen == runtime_gen &&
-                q->diag_req.xid_code == xid_code) {
-                nv_rs_pgraph_rc_merge_slot(&q->diag_req, ex_mask, detail, warp_esr);
-            } else {
+            if (!q->diag_valid || !nv_rs_pgraph_rc_merge_slot(&q->diag_req, runtime_gen, 0, xid_code,
+                                                              ex_mask, detail, warp_esr)) {
                 nv_rs_pgraph_rc_fill_req(&q->diag_req, gpu_id, runtime_gen, 0, xid_code,
                                          ex_mask, detail, warp_esr, 0);
                 q->diag_valid = true;
@@ -15976,10 +15986,8 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
         }
         for (i = 0; i < q->count; i++) {
             u32 idx = (q->head + i) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
-            struct nv_rs_pgraph_rc_req *slot = &q->ring[idx];
-            if (slot->runtime_gen == runtime_gen && slot->inst_ptr == inst_ptr &&
-                slot->xid_code == xid_code) {
-                nv_rs_pgraph_rc_merge_slot(slot, ex_mask, detail, warp_esr);
+            if (nv_rs_pgraph_rc_merge_slot(&q->ring[idx], runtime_gen, inst_ptr, xid_code, ex_mask,
+                                           detail, warp_esr)) {
                 queued = true;
                 break;
             }

@@ -1582,6 +1582,20 @@ a new entry starts at SD-26.
   `stock divergence SD-212`).
 - **Status:** open.
 
+### SD-216: a later error of a stopped channel does not replace Xid 48 in the error notifier
+
+- **Stock:** the last error wins. The error recovery of 580.178.04 (`_nv053789rm`, then `_nv053785rm`) does not ask if
+  the channel already had an error. It writes the error notifier of each channel of the group again (`_nv042146rm`,
+  `_nv042148rm`, `_nv046720rm`), and `_nv046736rm` stores the new code over the old one.
+- **nvdriver:** after an Xid 48 (uncorrectable ECC error) the notifier keeps 48 until the channel starts again. The time
+  and the engine are those of the later error. The log has a line for each error. An Xid 13 and an Xid 48 of one context
+  that wait together for the recovery are one request: Xid 48, with the place of the ECC error.
+- **Why:** the ECC error is the one that a program must not run on after. A shader error that follows it can be its result.
+- **Stock's likely reason:** guess: a stopped channel seldom has a second error, so no rule was made for it.
+- **Suspect it when:** the error notifier of a channel says 48 and the last Xid of that channel in the log is another one.
+- **Code:** `src/nvidia/src/rmapi/channel.rs` (`rc_recover_by_instance`, comment `Stock divergence SD-216`).
+- **Status:** open.
+
 ## Timer
 
 ### SD-71: a GPU time that cannot be read is an error, except in the time correlation

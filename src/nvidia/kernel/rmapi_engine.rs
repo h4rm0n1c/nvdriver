@@ -223,10 +223,13 @@ impl FatalFaultBatch {
         let count = usize::from(self.count).min(MAX_FATAL_FAULTS_PER_SERVICE);
         for i in 0..count {
             let slot = unsafe { self.faults[i].assume_init_mut() };
-            // A later attempt can read an ECC error that the one with the Xid 13 could not.
+            // One request for the graphics errors of a context: Xid 48 stays, whichever came first.
             let worse = (slot.xid_code, xid_code) == (xid::GR_EXCEPTION, xid::DOUBLE_BIT_ECC);
-            if slot.inst_ptr == inst_ptr && (slot.xid_code == xid_code || worse) {
-                slot.xid_code = xid_code;
+            let less = (slot.xid_code, xid_code) == (xid::DOUBLE_BIT_ECC, xid::GR_EXCEPTION);
+            if slot.inst_ptr == inst_ptr && (slot.xid_code == xid_code || worse || less) {
+                if worse {
+                    slot.xid_code = xid_code;
+                }
                 slot.ex_mask |= summary.exception;
                 if xid_code == XID_PBDMA_ERROR {
                     slot.detail |= summary.gpc_detail;
@@ -17872,30 +17875,6 @@ mod tests {
         assert_eq!(queued, expected);
     }
 
-    /// An ECC error that a later attempt reads takes the place of the Xid 13 of the same context, with
-    /// its own place on the chip. Not of another context, and not of no context.
-    #[test]
-    fn an_ecc_error_replaces_the_xid_13_of_the_same_context() {
-        let fault = |ctx, detail| PgraphExceptionSummary {
-            exception: 1,
-            gpc_detail: detail,
-            gpc_detail_valid: true,
-            gpc_detail_fatal: true,
-            current_ctx: ctx,
-            ..PgraphExceptionSummary::default()
-        };
-        let mut batch = FatalFaultBatch::new(0);
-        for (ctx, xid, detail) in
-            [(0x8000_0100, 13, 1), (0x8000_0200, 13, 2), (0, 13, 3), (0x8000_0100, 48, 4)]
-        {
-            batch.record(fault(ctx, detail), xid);
-        }
-        let faults: Vec<_> = (0..batch.len())
-            .filter_map(|index| batch.get(index).map(|f| (f.inst_ptr >> 12, f.xid_code, f.detail)))
-            .collect();
-        assert_eq!(faults, [(0x100, 48, 4), (0x200, 13, 2), (0, 13, 3)]);
-    }
-
     /// The recovery ends with this refresh. It turns PGRAPH on again if the storm breaker had turned it
     /// off before, so an error that the recovery left still reaches the interrupt.
     #[test]
@@ -28453,6 +28432,54 @@ mod tests {
             assert_eq!(batch.len(), 1);
             assert_eq!(batch.get(0).unwrap().warp_esr, kept, "{first:x} {second:x}");
         }
+    }
+
+    /// An uncorrectable ECC error (Xid 48) and another graphics error (Xid 13) of one context are one
+    /// request in both orders: Xid 48 with the place of the ECC error. The warp ESR of the other error
+    /// stays in it, but an MMU_NACK does not.
+    #[test]
+    fn an_ecc_error_and_another_error_of_a_context_are_one_request() {
+        for (warp_esr, kept) in [(0xe, 0xe), (0, 0), (0x20, 0)] {
+            for inst in [0, 0x10_0000] {
+                let context = if inst == 0 { 0 } else { 0x8000_0100 };
+                let ecc = PgraphExceptionSummary {
+                    exception: 1 << 24,
+                    gpc_detail: 0x2100_0100,
+                    gpc_detail_valid: true,
+                    gpc_detail_fatal: true,
+                    sm_ecc_uncorrected: 1,
+                    current_ctx: context,
+                    ..PgraphExceptionSummary::default()
+                };
+                let other = PgraphExceptionSummary {
+                    exception: 1 << 24 | 1,
+                    gpc_detail: 0x1300_0000,
+                    gpc_detail_valid: true,
+                    gpc_detail_fatal: warp_esr != 0x20,
+                    warp_esr,
+                    current_ctx: context,
+                    ..PgraphExceptionSummary::default()
+                };
+                for order in [[(ecc, 48), (other, 13)], [(other, 13), (ecc, 48)]] {
+                    let mut batch = FatalFaultBatch::new(1);
+                    for (summary, xid) in order {
+                        assert!(batch.can_accept());
+                        batch.record(summary, xid);
+                    }
+                    SCHEDULED_RC.take();
+                    // SAFETY: host test fixture; the mock of the queue is a list.
+                    unsafe { schedule_pgraph_rc_batch(1, 1, &mut batch) };
+                    let ex = 1 << 24 | 1;
+                    assert_eq!(SCHEDULED_RC.take(), [(inst, 48, ex, 0x2100_0100, kept)], "{warp_esr:x}");
+                }
+            }
+        }
+        // Not of another context, and not of no context.
+        let mut batch = FatalFaultBatch::new(1);
+        for (current_ctx, xid) in [(0x8000_0100, 48), (0x8000_0200, 13), (0, 13)] {
+            batch.record(PgraphExceptionSummary { current_ctx, ..Default::default() }, xid);
+        }
+        assert_eq!(batch.len(), 3);
     }
 
     struct RejectAllFaults;

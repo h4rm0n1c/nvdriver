@@ -28,6 +28,7 @@
 //! Storage is fixed-size; a full table answers INSUFFICIENT_RESOURCES where the original
 //! would allocate.
 use crate::fifo::{self, RamfcParameters, RamfcServices};
+use crate::gpu::rc_recovery::xid;
 use crate::gpu::sm_errors::{self, SmError, SmErrorWords};
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
@@ -2113,6 +2114,9 @@ pub struct Channel {
     pub(super) roots: Option<usize>,
     pub notifier: Option<Notifier>,
     pending_xid: Option<XidNotification>,
+    /// A recovery wrote Xid 48 to the notifier, and the channel did not start again since. Each later
+    /// error of the stopped channel writes 48 again (stock divergence SD-216).
+    ecc_error: bool,
     /// The interrupt's request for an MMU_NACK of this channel was dropped, because the recovery of
     /// the MMU fault was still to come ([`Table::take_dropped_mmu_nack`]).
     mmu_nack_dropped: bool,
@@ -2197,6 +2201,7 @@ impl Channel {
         self.enabled = enabled;
         self.enable_owed = false;
         if enabled {
+            self.ecc_error = false;
             self.mmu_nack_dropped = false;
         }
     }
@@ -3592,6 +3597,7 @@ impl<A: RmAlloc> Table<A> {
             roots,
             notifier,
             pending_xid: None,
+            ecc_error: false,
             mmu_nack_dropped: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             userd_memory,
@@ -5748,7 +5754,7 @@ impl<A: RmAlloc> Table<A> {
         }
         self.keep_sm_errors(engine, gpu, instance_address);
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
-        let xid = XidNotification {
+        let mut xid = XidNotification {
             time: engine.timestamp(gpu),
             code: xid_code,
             engine_type,
@@ -5758,6 +5764,13 @@ impl<A: RmAlloc> Table<A> {
             if ch.retire_pending || ch.client != client || ch.group != group_handle {
                 continue;
             }
+            // Stock divergence SD-216: a later error of a stopped channel does not hide its ECC error.
+            ch.ecc_error |= xid_code == xid::DOUBLE_BIT_ECC;
+            xid.code = if ch.ecc_error {
+                xid::DOUBLE_BIT_ECC
+            } else {
+                xid_code
+            };
             let Some(notifier) = ch.notifier else {
                 continue;
             };
@@ -7248,6 +7261,7 @@ mod unit_tests {
                 roots: None,
                 notifier: None,
                 pending_xid: None,
+                ecc_error: false,
                 mmu_nack_dropped: false,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
@@ -7586,6 +7600,7 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
             mmu_nack_dropped: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
@@ -7837,6 +7852,7 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
             mmu_nack_dropped: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
@@ -8077,6 +8093,7 @@ mod unit_tests {
                 roots: None,
                 notifier: None,
                 pending_xid: None,
+                ecc_error: false,
                 mmu_nack_dropped: false,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
@@ -8329,6 +8346,7 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
             mmu_nack_dropped: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
@@ -8413,6 +8431,7 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
             mmu_nack_dropped: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
@@ -8769,6 +8788,7 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
             mmu_nack_dropped: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
@@ -8818,6 +8838,7 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
             mmu_nack_dropped: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
@@ -8946,6 +8967,7 @@ mod unit_tests {
                     entries: 16,
                     notifier: None,
                     pending_xid: None,
+                    ecc_error: false,
                     mmu_nack_dropped: false,
                     token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                     disables: 0,
