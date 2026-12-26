@@ -11828,15 +11828,20 @@ impl LiveEnginePool {
             let _ = eng.fault_ring.resync(&mut IrqCheckedIo(eng.pci, None));
         }
         UVM_FAULT_INTR_OWNERS.set(gpu_id, own)?;
-        if let Some(eng) = self.by_gpu(gpu_id).filter(|eng| eng.fault_ring.enabled) {
+        if self.by_gpu(gpu_id).is_some_and(|eng| eng.fault_ring.enabled) {
             serviced_fault_ring(!own);
-            if own && eng.fault_ring.has_ready_cancelled() {
-                // The last ring stopped the worker, but it still has to deliver these. It leaves the ring alone.
-                // SAFETY: only queues the fault worker.
-                unsafe { nv_rs_uvm_fault_poll_start() };
-            }
+            self.keep_fault_worker();
         }
         Ok(())
+    }
+
+    /// The last ring that nvidia_rs services stopped the fault worker. It still has to deliver the cancels that
+    /// completed before stock took a ring, of any GPU. It leaves those rings alone.
+    fn keep_fault_worker(&self) {
+        if self.engines.iter().any(|e| e.active && e.fault_ring.enabled && e.fault_ring.has_ready_cancelled()) {
+            // SAFETY: only queues the fault worker.
+            unsafe { nv_rs_uvm_fault_poll_start() };
+        }
     }
 
     pub fn requeue_replayable_cancelled(
@@ -12084,6 +12089,7 @@ impl LiveEnginePool {
                 }
             }
         }
+        self.keep_fault_worker();
         all_clean && !self.has_retained_recovery(gpu_id)
     }
 
@@ -29736,6 +29742,80 @@ mod tests {
             pool().engines[1].irq_ctx_slot = 1;
             pool().clear_test_engine();
         }
+    }
+
+    /// Stock took the ring of GPU A while a cancel of A waits. Then the last ring goes too: stock takes that of GPU B,
+    /// or B shuts down. The worker still runs, so that the cancel of A is delivered.
+    #[test]
+    fn a_waiting_cancel_keeps_the_fault_worker_after_the_last_ring() {
+        const A: u32 = 0x0b00;
+        const B: u32 = 0x0c00;
+        for second_take in [true, false] {
+            let mock = MockPraminGuard::install();
+            let (mut ra, mut rb) = ([[0u32; 8]; 8], [[0u32; 8]; 8]);
+            let mut pool = LiveEnginePool::new();
+            install_replayable_fault_ring(&mut pool.engines[0], A, mock.pci(), &mut ra);
+            install_replayable_fault_ring(&mut pool.engines[1], B, mock.pci(), &mut rb);
+            let serviced = SERVICED_FAULT_RINGS.swap(2, Ordering::Relaxed);
+            FAULT_WORKER_RUNS.set(true);
+            assert!(pool.requeue_replayable_cancelled(A, 0x7_fc12_0000, 0x7000));
+            assert_eq!(pool.set_fault_intr_owner(A, true), Ok(()));
+            assert!(FAULT_WORKER_RUNS.get());
+            if second_take {
+                assert_eq!(pool.set_fault_intr_owner(B, true), Ok(()));
+            } else {
+                pool.engines[1].pci = core::ptr::null_mut();
+                pool.deactivate_gpu(B);
+            }
+            let runs = FAULT_WORKER_RUNS.get();
+            let ready = pool.engines[0].fault_ring.has_ready_cancelled();
+            assert_eq!(pool.set_fault_intr_owner(A, false), Ok(()));
+            assert_eq!(pool.set_fault_intr_owner(B, false), Ok(()));
+            SERVICED_FAULT_RINGS.store(serviced, Ordering::Relaxed);
+            assert!(ready && runs, "taken {second_take}: ready {ready}, the worker runs {runs}");
+        }
+    }
+
+    /// Two taken GPUs, several cancels each: each is handed out once, a requeued one again, the rest stays.
+    #[test]
+    fn each_waiting_cancel_of_a_taken_ring_is_delivered_once() {
+        const A: u32 = 0x0b00;
+        const B: u32 = 0x0c00;
+        let mock = MockPraminGuard::install();
+        let (mut ra, mut rb) = ([[0u32; 8]; 8], [[0u32; 8]; 8]);
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], A, mock.pci(), &mut ra);
+        install_replayable_fault_ring(&mut pool.engines[1], B, mock.pci(), &mut rb);
+        let serviced = SERVICED_FAULT_RINGS.swap(2, Ordering::Relaxed);
+        for i in 1..=3u64 {
+            assert!(pool.requeue_replayable_cancelled(A, i << 12, 0x7000));
+            assert!(pool.requeue_replayable_cancelled(B, i << 12, 0x7000));
+        }
+        for gpu in [A, B] {
+            assert_eq!(pool.set_fault_intr_owner(gpu, true), Ok(()));
+        }
+        let mut seen = Vec::new();
+        for pass in 0..5 {
+            let (s, g) = pool.service_all_replayable_faults(&mut RejectAllFaults).unwrap();
+            let f = s.first_cancelled.unwrap();
+            if pass == 1 {
+                assert!(pool.requeue_replayable_cancelled(g, f.inst_ptr, f.page_va));
+            } else {
+                seen.push((g, f.inst_ptr));
+            }
+        }
+        // Two are left at the give-back.
+        for gpu in [A, B] {
+            assert_eq!(pool.set_fault_intr_owner(gpu, false), Ok(()));
+        }
+        while let Some((s, g)) = pool.service_all_replayable_faults(&mut RejectAllFaults) {
+            let Some(f) = s.first_cancelled else { break };
+            seen.push((g, f.inst_ptr));
+        }
+        SERVICED_FAULT_RINGS.store(serviced, Ordering::Relaxed);
+        seen.sort_unstable();
+        let want: Vec<_> = [A, B].into_iter().flat_map(|g| (1..=3u64).map(move |i| (g, i << 12))).collect();
+        assert_eq!(seen, want);
     }
 
     /// An MMU_NACK stops the channel if no recovery of an MMU fault does: the GPU does not confirm the
