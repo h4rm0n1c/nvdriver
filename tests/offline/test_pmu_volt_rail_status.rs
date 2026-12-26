@@ -3802,38 +3802,50 @@ fn a_failed_power_reading_keeps_the_ceiling_of_a_board_without_input_limits() {
     });
 }
 
-/// A limit set below the default (`nvidia-smi -pl`): without a reading a change of the limit moves the clock in
-/// neither direction. A board that never had a reading still follows the limit.
+/// A limit set below the default (`nvidia-smi -pl`): without a reading the clock is the lower of the kept cap and the
+/// estimate from the limit, 74 + 98 * (limit - 100 W) / 200 W. It never goes above the kept cap. A board that never had
+/// a reading follows the estimate alone.
 #[test]
-fn a_power_limit_change_without_a_reading_does_not_move_a_kept_ceiling() {
+fn a_power_limit_without_a_reading_lowers_but_never_raises_a_kept_ceiling() {
     runtime_case(693_750, |io| {
         let mut run = started(io, 750_000);
-        ask(|asked| asked.power_limit_mw = 150_000);
         io.copy_out_power = vec![(0, 320_000)];
-        seconds(io, &mut run, 5);
-        assert_eq!(io.registers.gpc_ndiv(), 74);
+        seconds(io, &mut run, 2);
+        // Ten readings 20 W over the limit, 5 steps down each.
+        assert_eq!(io.registers.gpc_ndiv(), 122);
         io.copy_out_read_fails = Some(0);
         io.registers.gpc_writes.clear();
-        for power_limit_mw in [150_000, 125_000, 250_000, 300_000] {
+        // The estimates of 250 and 300 W are 147 and none: they change nothing.
+        for (power_limit_mw, ndiv) in
+            [(300_000, 122), (150_000, 98), (125_000, 86), (250_000, 122), (150_000, 98), (300_000, 122)]
+        {
             ask(|asked| asked.power_limit_mw = power_limit_mw);
             seconds(io, &mut run, 2);
-            assert_eq!(io.registers.gpc_ndiv(), 74, "{power_limit_mw}");
+            assert_eq!(io.registers.gpc_ndiv(), ndiv, "{power_limit_mw}");
         }
-        no_write_above(io, 74);
-    });
-    runtime_case(693_750, |io| {
-        let mut run = started(io, 750_000);
-        io.copy_out_power = vec![(0, 100_000)];
-        seconds(io, &mut run, 1);
-        io.copy_out_read_fails = Some(0);
+        no_write_above(io, 122);
+        // A wake does not go above the estimate either.
         ask(|asked| asked.power_limit_mw = 150_000);
         seconds(io, &mut run, 2);
-        assert_eq!(io.registers.gpc_ndiv(), 172);
-        (io.copy_out_read_fails, io.copy_out_power) = (None, vec![(0, 200_000)]);
-        seconds(io, &mut run, 40);
-        assert_eq!(io.registers.gpc_ndiv(), 74);
+        io.registers.gpc_writes.clear();
+        ask(|asked| asked.gpu_pct = 0);
+        seconds(io, &mut run, 3);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+        ask(|asked| (asked.gpu_pct, asked.activity) = (100, asked.activity + 1));
+        seconds(io, &mut run, 5);
+        assert_eq!(io.registers.gpc_ndiv(), 98);
+        no_write_above(io, 98);
+        // The first reading, 50 W under the limit, raises it by 3 steps and not to the kept cap.
+        (io.copy_out_read_fails, io.copy_out_power) = (None, vec![(0, 100_000)]);
+        for _ in 0..5 * 40 {
+            tick_once(io, &mut run);
+            if io.registers.gpc_ndiv() != 98 {
+                break;
+            }
+        }
+        assert_eq!(io.registers.gpc_ndiv(), 101);
     });
-    // Never a reading: 555 MHz plus 50 of 200 W of the way to the target.
+    // Never a reading.
     runtime_case(693_750, |io| {
         let mut run = started(io, 750_000);
         io.copy_out_read_fails = Some(0);

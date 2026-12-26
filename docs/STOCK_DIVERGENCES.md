@@ -2939,14 +2939,16 @@ a new entry starts at SD-26.
   answered; then the cap rises in the usual steps. A PMU that stays silent, is known to have halted or refused the power
   tables gets no request, and the cap stays until the runtime starts again. A halt that no earlier request has shown is
   seen after one power request, or at the next try if none may be sent. On a board without input limits, a tick without
-  a reading keeps the cap of the last reading, within the target, as a skipped read does: a change of the power limit
-  does not move it, so a lower limit lowers the clock only with the next reading. This needs a tick with a reading since
-  the runtime started. Before that, as without any power sensor, the cap follows the limit and there is none at the
-  default limit. If no reading comes back, the cap stays until the runtime starts again. It can be one that a thermal
-  step or a clock lock set, and it stays after those end. Its readings can come back too. After a start that missed its
-  voltage raise, a tick has one deadline for all PMU waits (SD-47). A read that no longer fits is skipped and is not a
-  failed one: the cap stays, and the next tick reads. On a board with input limits a failure from before still counts:
-  then the cap is the lowest one, also in a tick that skips its read.
+  a reading keeps the cap of the last reading, within the target. If the power limit alone gives a lower cap (the
+  estimate that a board without any power sensor uses), that one applies, so a lower limit still lowers the clock. It is
+  not stored: with the limit back up the clock returns to the kept cap and no higher. A skipped read computes no
+  estimate and stays where the clock is. With the next reading the cap goes on from there in the usual steps. This needs
+  a tick with a reading since the runtime started. Before that only the estimate applies, and there is none at the
+  default limit. If no reading comes back, the kept cap stays until the runtime starts again. It can be one that a
+  thermal step or a clock lock set, and it stays after those end. Its readings can come back too. After a start that
+  missed its voltage raise, a tick has one deadline for all PMU waits (SD-47). A read that no longer fits is skipped and
+  is not a failed one: the cap stays, and the next tick reads. On a board with input limits a failure from before still
+  counts: then the cap is the lowest one, also in a tick that skips its read.
 - **A late reply that is irregular**, with a wrong frame number or a bad checksum, still ends the wait for a power
   request that timed out, as in stock, where any matched reply does (`_nv052433rm` `0xa07689`). Only the voltage SET,
   the VF status and the group SETs of the thermal unit and the fan refuse it (SD-36, SD-107, SD-142). Such a reply is no
@@ -3543,10 +3545,11 @@ a new entry starts at SD-26.
   reference point k from any cause (`_nv050860rm`), not a time for each reason.
 - **nvdriver:** on GV100 bit 0 is set while `PowerCapGovernor` holds the GPC clock below its target, from the first
   power reading above the limit until the cap is at the target again. After a thermal step it is also set while the
-  power is at most 10 W below the limit, because the cap does not rise then. Without a power sensor it is set while
-  the limit is low enough to lower the clock, and without a reading for the input limits (SD-186). Bit 1 (SW Thermal
-  Slowdown) is set while the thermal tier (75 C, 81 C) is the lower cap. An idle GPU has no reason. Of the times, only
-  `+0x68` counts, from 0 at the start of the runtime worker. It counts the time between two ticks of the worker (5 Hz)
+  power is at most 10 W below the limit, because the cap does not rise then. Without a power sensor, or in a tick
+  without a reading, it is set while the limit is low enough to lower the clock, and without a reading for the input
+  limits (SD-186). Bit 1 (SW Thermal Slowdown) is set while the thermal tier (75 C, 81 C) is the lower cap. An idle GPU
+  has no reason. Of the times, only `+0x68` counts, from 0 at the start of the runtime worker. It counts the time
+  between two ticks of the worker (5 Hz)
   if at the first only the power held the clock, from a power reading, with a cap below the rated clock, and at the
   second the clock was still not above that cap. So the reason can be active while the time does not move. The number
   misses some of the time for which the power holds the clock below the rated clock: a thermal step, a missing reading
