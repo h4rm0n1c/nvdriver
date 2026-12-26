@@ -5732,7 +5732,8 @@ impl<A: RmAlloc> Table<A> {
 
     /// Reports `xid_code` for a channel that a recovery already stopped, as the end of
     /// [`Self::rc_recover_by_instance`] does, and leaves the hardware alone: there is nothing left to
-    /// stop, and other channels can run on the engine by now. `None` if its stop is not confirmed.
+    /// stop, and other channels can run on the engine by now. `None` if the stop of its group is not
+    /// confirmed or a channel of the group started again.
     pub fn report_stopped_instance(
         &mut self,
         engine: &mut dyn Engine,
@@ -5748,6 +5749,10 @@ impl<A: RmAlloc> Table<A> {
             .flatten()
             .find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.stop_confirmed)
             .map(|ch| (ch.client, ch.group, ch.id, ch.runlist))?;
+        // Another channel of the group can have started again without this one.
+        if !self.members(client, group).all(|ch| ch.stop_confirmed) {
+            return None;
+        }
         let group_id = self.group(client, group)?.id;
         self.keep_sm_errors(engine, gpu, instance_address);
         let notified = self.notify_xid(engine, os, gpu, (client, group), xid_code, engine_type);

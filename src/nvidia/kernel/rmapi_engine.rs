@@ -29356,7 +29356,7 @@ mod tests {
         const GPU: u32 = 0x0b00;
         const ECC: u32 = nv_rs_core::gpu::rc_recovery::xid::DOUBLE_BIT_ECC;
         let _lock = crate::rmapi_node::lock_test_engine_pool();
-        for (trigger, mask_unread) in [(13, false), (13, true), (31, false), (31, true)] {
+        for (trigger, mask_unread) in [(13, false), (13, true), (31, false), (31, true), (ECC, false)] {
             let mock = MockPraminGuard::install();
             mock.with(|m| m.fecs_golden_ok = true);
             let node = crate::rmapi_node::test_rmapi_node();
@@ -29403,7 +29403,9 @@ mod tests {
                 SCHEDULED_RC.take().iter().map(|fault| (fault.0, fault.1)).collect::<Vec<_>>()
             };
             let case = (trigger, mask_unread);
-            assert_eq!(recover(trigger), [(inst, ECC)], "{case:?}");
+            // A recovery for an Xid 48 has reported the error already.
+            let queued = if trigger == ECC { vec![] } else { vec![(inst, ECC)] };
+            assert_eq!(recover(trigger), queued, "{case:?}");
             assert_eq!(recover(ECC), [], "{case:?}");
             // SAFETY: as above.
             unsafe { (&mut *crate::rmapi_node::test_engine_pool()).clear_test_engine() };

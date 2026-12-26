@@ -1776,11 +1776,12 @@ a new entry starts at SD-26.
   that wait together for the recovery are one request: Xid 48, with the place of the ECC error. When the sweep of a
   recovery for another Xid finds an uncorrectable ECC error in the channel that it stops, it queues an Xid 48 for that
   channel: the log gets a second line, and the notifier changes from the first code to 48. If the first recovery
-  confirmed the stop, the Xid 48 is only reported: it does not stop, preempt or reset anything again.
+  confirmed the stop and no channel of the group started since, the Xid 48 is only reported: it does not stop, preempt
+  or reset anything again, and does not turn on a PGRAPH interrupt that the storm breaker turned off.
 - **Why:** the ECC error is the one that a program must not run on after. A shader error that follows it can be its result.
 - **Stock's likely reason:** guess: a stopped channel seldom has a second error, so no rule was made for it.
 - **Suspect it when:** the error notifier of a channel says 48 and the last Xid of that channel in the log is another one.
-- **Code:** `src/nvidia/src/rmapi/channel.rs` (`rc_recover_by_instance`, comment `Stock divergence SD-216`).
+- **Code:** `src/nvidia/src/rmapi/channel.rs` (`notify_xid`, comment `Stock divergence SD-216`).
 - **Status:** open.
 
 ## Timer

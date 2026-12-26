@@ -3969,6 +3969,34 @@ fn a_stop_counts_only_if_each_channel_of_the_group_is_confirmed() {
     }
 }
 
+/// A stopped channel gets only a report as long as its whole group is off. After two recoveries the
+/// next schedule of the group starts a new channel, but not yet the stopped ones.
+#[test]
+fn a_stopped_channel_gets_no_mere_report_while_another_of_its_group_runs() {
+    const NEW: u32 = CH1 + 0x100;
+    let (mut world, _) = notifier_world();
+    let report = |world: &mut World| {
+        let (engine, os) = (&mut world.engine, &mut world.os);
+        let channels = &mut world.node.classes.channels;
+        let ch = channels.channel(world.client, CH0).unwrap();
+        channels.report_stopped_instance(engine, os, ch.gpu, ch.instance.address, 48, 1)
+    };
+    recover_ch0(&mut world, 13);
+    recover_ch0(&mut world, 13);
+    assert!(report(&mut world).is_some());
+    let params = ChannelParams::workload(2, 0, SHARE);
+    assert_eq!(world.channel(TSG, NEW, &params).0, 0);
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(world.client, NEW, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let channels = &world.node.classes.channels;
+    let [old, new] = [CH0, NEW].map(|h| channels.channel(world.client, h).unwrap());
+    assert_eq!((old.enabled, new.enabled), (false, true));
+    assert!(report(&mut world).is_none());
+    let channels = &world.node.classes.channels;
+    assert!(!channels.stop_confirmed(new.gpu, new.instance.address));
+}
+
 /// A channel whose disable failed can be loaded again after the preempt. The recovery does not
 /// confirm the stop of its group: nothing is unbound, and a later recovery completes it.
 #[test]
