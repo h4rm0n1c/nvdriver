@@ -39,6 +39,7 @@ class Gv100ClockLoweredLine(unittest.TestCase):
         every = ("nvidia_rs: GV100 GPC voltage gpu=0x00008100: the V/F curve of this card is not used, the voltage and the highest "
                  "clock are those of every card, "
                  "because ")
+        nothing = "; without a requested clock this changes nothing"
         self.assertEqual(out.splitlines(), [
             line + "1600.0 MHz asked for, 1290.0 MHz used; this card needs more than the limit of 1043.75 mV for "
                    "1530.0 MHz, the highest clock within the limit is 1492.5 MHz",
@@ -47,9 +48,9 @@ class Gv100ClockLoweredLine(unittest.TestCase):
             line + "1425.0 MHz asked for, 1290.0 MHz used; the driver can't raise the voltage, because the voltage "
                    "control of the PMU is not loaded or has failed",
             line + "1425.0-1530.0 MHz asked for, 1290.0 MHz used; the PMU has not confirmed a higher voltage",
-            every + "the speed fuse of this card is not usable: not read, blank or zero",
-            every + "the speed fuse of this card is not usable: outside the range of its VBIOS",
-            every + "the driver found no voltage curve in the VBIOS of this card"])
+            every + "the driver got no speed fuse of this card from the PMU (not asked, no answer, blank or zero)" + nothing,
+            every + "the speed fuse of this card is outside the range of its VBIOS" + nothing,
+            every + "the driver found no voltage curve in the VBIOS of this card" + nothing])
 
 
 class CardRailWiring(unittest.TestCase):

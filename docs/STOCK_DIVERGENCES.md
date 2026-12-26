@@ -3113,8 +3113,8 @@ a new entry starts at SD-26.
   droop is needed.
 - **Suspect it when:** a V100 with an explicit clock uses more power than before or reaches less than was asked for.
   The PMU power log has the speed fuse with what the curve asks for at 1290 and 1530 MHz (stage 24). If stage 25 is
-  missing, that is the default of the VBIOS and not this die, and no clock uses it. A line
-  `GV100 GPC clock lowered` has the clock or the range asked for, the clock used and the reason: the voltage limit (also
+  missing, or the line `GV100 GPC voltage` names the fuse, that is not the curve of this die, and no clock uses it.
+  A line `GV100 GPC clock lowered` has the clock or the range asked for, the clock used and the reason: the voltage limit (also
   that of a fixed `v100_p0_volt_uv`), a
   voltage control that is not loaded or has failed, or a PMU that has not confirmed a higher voltage. It does not name a
   power or thermal limit; those are clock event reasons. With a fixed

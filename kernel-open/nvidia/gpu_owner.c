@@ -806,10 +806,10 @@ void nv_rs_p0_gpc_lowered_log(u32 gpu_id, u32 reason, u32 asked_min_khz, u32 ask
 /* `reason` is `NoCurve` of gv100_card_rail.rs. */
 void nv_rs_p0_gpc_no_curve_log(u32 gpu_id, u32 reason)
 {
-    pr_info("nvidia_rs: GV100 GPC voltage gpu=0x%08x: the V/F curve of this card is not used, the voltage and the highest clock are those of every card, because %s\n",
+    pr_info("nvidia_rs: GV100 GPC voltage gpu=0x%08x: the V/F curve of this card is not used, the voltage and the highest clock are those of every card, because %s; without a requested clock this changes nothing\n",
             gpu_id,
-            reason == 0 ? "the speed fuse of this card is not usable: not read, blank or zero" :
-            reason == 1 ? "the speed fuse of this card is not usable: outside the range of its VBIOS" :
+            reason == 0 ? "the driver got no speed fuse of this card from the PMU (not asked, no answer, blank or zero)" :
+            reason == 1 ? "the speed fuse of this card is outside the range of its VBIOS" :
                           "the driver found no voltage curve in the VBIOS of this card");
 }
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
