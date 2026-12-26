@@ -5719,6 +5719,51 @@ impl<A: RmAlloc> Table<A> {
         }
         self.keep_sm_errors(engine, gpu, instance_address);
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
+        let notified = self.notify_xid(
+            engine,
+            os,
+            gpu,
+            (client, group_handle),
+            xid_code,
+            engine_type,
+        );
+        Some((fault_chid, group_id, runlist, notified))
+    }
+
+    /// Reports `xid_code` for a channel that a recovery already stopped, as the end of
+    /// [`Self::rc_recover_by_instance`] does, and leaves the hardware alone: there is nothing left to
+    /// stop, and other channels can run on the engine by now. `None` if its stop is not confirmed.
+    pub fn report_stopped_instance(
+        &mut self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        instance_address: u64,
+        xid_code: u32,
+        engine_type: u16,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let (client, group, chid, runlist) = self
+            .channels
+            .iter()
+            .flatten()
+            .find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.stop_confirmed)
+            .map(|ch| (ch.client, ch.group, ch.id, ch.runlist))?;
+        let group_id = self.group(client, group)?.id;
+        self.keep_sm_errors(engine, gpu, instance_address);
+        let notified = self.notify_xid(engine, os, gpu, (client, group), xid_code, engine_type);
+        Some((chid, group_id, runlist, notified))
+    }
+
+    /// Writes the error notifier of each channel of a group. Returns how many got it.
+    fn notify_xid(
+        &mut self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        (client, group_handle): (u32, u32),
+        xid_code: u32,
+        engine_type: u16,
+    ) -> u32 {
         let mut xid = XidNotification {
             time: engine.timestamp(gpu),
             code: xid_code,
@@ -5769,7 +5814,7 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        Some((fault_chid, group_id, runlist, notified))
+        notified
     }
 
     pub fn retry_xid_notifications(&mut self, os: &mut dyn OsMemory) {

@@ -29408,6 +29408,79 @@ mod tests {
         }
     }
 
+    /// The Xid 48 that a recovery queued for its own channel. The report of it touches no engine
+    /// register, also beside another program. If the channel goes first, the next one with its instance
+    /// block goes on.
+    #[test]
+    fn the_ecc_error_of_a_stopped_channel_stops_nothing_else() {
+        const GPU: u32 = 0x0b00;
+        const ECC: u32 = nv_rs_core::gpu::rc_recovery::xid::DOUBLE_BIT_ECC;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        for (beside, freed) in [(false, false), (true, false), (true, true)] {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.fecs_golden_ok = true);
+            let node = crate::rmapi_node::test_rmapi_node();
+            // SAFETY: the test holds the pool lock and owns the node. Each use of the closure ends
+            // before the next one and before the worker's entry runs.
+            let parts = || unsafe {
+                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
+            };
+            let (pool, table) = parts();
+            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+            let plan = test_gv100_bar2_plan();
+            assert_eq!(
+                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
+                Ok(())
+            );
+            rc_channel(pool, table, GPU, 0x100);
+            if beside {
+                rc_channel(pool, table, GPU, 0x200);
+            }
+            let inst = table.channel(1, 0x101).unwrap().instance.address;
+            let runtime_gen = pool.by_gpu_mut(GPU).unwrap().runtime_gen;
+            mock.with(|m| {
+                m.plain_regs.insert(0x2640, 0);
+                m.plain_regs.extend(sm_ecc_regs(inst));
+            });
+            let recover = |xid: u32| {
+                let (mut chid, mut stale, mut retry) = (u32::MAX, false, true);
+                let none = core::ptr::null_mut::<u32>();
+                SCHEDULED_RC.take();
+                mock.with(|m| m.reg_writes.clear());
+                // SAFETY: host test fixture, then the worker's entry with writable out pointers. No
+                // borrow of the node or the pool is live.
+                let resets = unsafe {
+                    nv_rs_test_gr_reset_arm(true, 0);
+                    crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                        GPU, runtime_gen, inst, xid, 0, &mut chid, none, none, &mut stale, &mut retry,
+                    );
+                    let resets = nv_rs_test_gr_reset_calls();
+                    nv_rs_test_gr_reset_arm(false, 0);
+                    resets
+                };
+                assert!(chid != u32::MAX && !stale && !retry);
+                let engine = [TSG_PREEMPT_REG, RUNLIST_PREEMPT_REG, SCHED_DISABLE_REG, 0x2a30];
+                resets as usize + engine.iter().map(|&reg| mock_writes_to(reg).len()).sum::<usize>()
+            };
+            assert_ne!(recover(13), 0);
+            if freed {
+                let (pool, table) = parts();
+                table.channel_free(pool, 1, 0x101);
+                table.group_free(pool, 1, 0x100);
+                rc_channel(pool, table, GPU, 0x300);
+                assert_eq!(table.channel(1, 0x301).unwrap().instance.address, inst);
+                assert_eq!(SCHEDULED_RC.take(), []);
+                assert!(table.channel(1, 0x301).unwrap().enabled);
+            } else {
+                assert_eq!(recover(ECC), 0, "{beside}");
+                assert_eq!(SCHEDULED_RC.take(), []);
+            }
+            assert!(!beside || parts().1.channel(1, 0x201).unwrap().enabled);
+            // SAFETY: as above.
+            unsafe { (&mut *crate::rmapi_node::test_engine_pool()).clear_test_engine() };
+        }
+    }
+
     /// The ECC error of another channel goes to that channel, also when the recovery is for an Xid 48.
     /// An ECC error that only the sweep after a reset of the graphics engine finds is queued too.
     #[test]

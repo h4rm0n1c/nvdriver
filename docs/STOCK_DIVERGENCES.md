@@ -1670,12 +1670,13 @@ a new entry starts at SD-26.
     errors that it read, with the context that it read, and clears only those. Without the context or the chip it
     reads, reports and clears no error, unless it is the last one. If the chip id is still unread then, no SM register
     and no MPC error register (`TPC+0x430`, `0x419c30`) is written, as each chip has others or another start-up value.
-    Their errors keep the exception up for the next interrupt, which reads the chip id again; if the id never answers,
-    the storm breaker turns the PGRAPH interrupt off. The forced sweep of a recovery does the same. That recovery does
-    not reset the graphics engine of a shared GPU while bit 21 of `PGRAPH_INTR` is up, but the reset for a channel that
-    is alone on it takes the error with it, and only the note below names the chip id. A later attempt of the
-    interrupt that finds
-    `PGRAPH_INTR` at 0 turns the front end's FIFO access (`0x400500` bit 0) on, which the failed one did not reach.
+    Their errors keep the exception up, and the same interrupt sweeps again, up to 64 times, with a new read of the chip
+    id. If the id does not answer in that time (a few milliseconds), the storm breaker turns the PGRAPH interrupt off
+    until the next recovery of a channel or start of the GPU. The forced sweep of a recovery writes none of them either.
+    That recovery does not reset the graphics engine of a shared GPU while bit 21 of `PGRAPH_INTR` is up, but the reset
+    for a channel that is alone on it takes the error with it, and only the note below names the chip id. A later
+    attempt of the interrupt that finds `PGRAPH_INTR` at 0 turns the front end's FIFO access (`0x400500` bit 0) on,
+    which the failed one did not reach.
     If `0x400500` itself is unread, it is not written: the next attempt tries again, and after the last one the access
     can stay off, with the note below for `0x400500`.
   - The last attempt reports without a context if that is still unread, and no channel is stopped then. It also clears
@@ -1729,7 +1730,8 @@ a new entry starts at SD-26.
   and the engine are those of the later error. The log has a line for each error. An Xid 13 and an Xid 48 of one context
   that wait together for the recovery are one request: Xid 48, with the place of the ECC error. When the sweep of a
   recovery for another Xid finds an uncorrectable ECC error in the channel that it stops, it queues an Xid 48 for that
-  channel: the log gets a second line, and the notifier changes from the first code to 48.
+  channel: the log gets a second line, and the notifier changes from the first code to 48. If the first recovery
+  confirmed the stop, the Xid 48 is only reported: it does not stop, preempt or reset anything again.
 - **Why:** the ECC error is the one that a program must not run on after. A shader error that follows it can be its result.
 - **Stock's likely reason:** guess: a stopped channel seldom has a second error, so no rule was made for it.
 - **Suspect it when:** the error notifier of a channel says 48 and the last Xid of that channel in the log is another one.
