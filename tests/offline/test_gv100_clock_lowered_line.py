@@ -66,8 +66,8 @@ class CardRailWiring(unittest.TestCase):
                 "startup_volt_uv), &mut p0_state, (&mut volt_raised, &mut live_volt_uv), ) } else { req_gpc }; "
                 "runtime_startup_drop_vbios(io); // Gate the initial boost above `boot_volt_cap`",
             "start, clock and need": "let (ndiv, card_uv) = field!(io, card_rail).startup(parameter, base, today, bounds);",
-            "start, rail that was reached": "rail_supports_ndiv(volt_raised, live_volt_uv, req_gpc, "
-                                            "card_volt_uv(io.parts, req_gpc));",
+            "start, rail that was reached": "rail_supports_ndiv(volt_raised, live_volt_uv, start_gpc, "
+                                            "card_volt_uv(io.parts, start_gpc));",
             "tick": "let CardTick { lock: gpc_lock, ndiv: raw_new_req_gpc, raise } = card_rail_tick( regs.pci_token(), "
                     "parts_ptr, gpc_range, vbios_vf, (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv), "
                     "volt_limit_uv(override_uv, vbios_vf_volt_bounds(vbios_vf).1), );",
