@@ -1668,7 +1668,13 @@ a new entry starts at SD-26.
     (`GPC+0x2c90`) it reads all that is behind it. Without the word of a TPC (`TPC+0x508`) it reads the SM registers.
   - The sweep is tried again while a register is unread, up to four times (`SWEEP_ATTEMPTS`). Each attempt reports the
     errors that it read, with the context that it read, and clears only those. Without the context or the chip it
-    reads, reports and clears no error, unless it is the last one. A later attempt of the interrupt that finds
+    reads, reports and clears no error, unless it is the last one. If the chip id is still unread then, no SM register
+    and no MPC error register (`TPC+0x430`, `0x419c30`) is written, as each chip has others or another start-up value.
+    Their errors keep the exception up for the next interrupt, which reads the chip id again; if the id never answers,
+    the storm breaker turns the PGRAPH interrupt off. The forced sweep of a recovery does the same. That recovery does
+    not reset the graphics engine of a shared GPU while bit 21 of `PGRAPH_INTR` is up, but the reset for a channel that
+    is alone on it takes the error with it, and only the note below names the chip id. A later attempt of the
+    interrupt that finds
     `PGRAPH_INTR` at 0 turns the front end's FIFO access (`0x400500` bit 0) on, which the failed one did not reach.
     If `0x400500` itself is unread, it is not written: the next attempt tries again, and after the last one the access
     can stay off, with the note below for `0x400500`.

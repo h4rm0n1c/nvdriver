@@ -979,7 +979,9 @@ pub fn clear_pgraph_exceptions_capturing(
 
     let fatal_before_cleanup = out.gpc_detail_fatal;
     if (eff & PGRAPH_EX_GPC) != 0 {
-        let mpc_start = if volta { 0x403f_0000 } else { HWW_ENABLE };
+        // The start-up value of the MPC ESR of a TPC, which is not the same on each chip: without the
+        // chip id it is not written.
+        let mpc_start = chip_known.then_some(if volta { 0x403f_0000 } else { HWW_ENABLE });
         // Before the broadcast writes: the ESR of each unit that raised an error. Those writes do not
         // reach the ESRs of a PES (`PPC + 0x38`, up to three in a GPC, `_nv032513rm`) and of a PE
         // (`TPC + 0x84`), and an unread word can prevent them. With `all` also the ESRs of each
@@ -1023,16 +1025,19 @@ pub fn clear_pgraph_exceptions_capturing(
                     reset_hww(io, out, place(), (base + 0x84, HWW_ENABLE), exists)
                         .map_err(PgraphClearPhaseError::CleanupFailed)?;
                 }
-                if (mpc | unread_tpcs) & bit != 0 {
-                    reset_hww(io, out, place(), (base + 0x430, mpc_start), mpc & bit != 0)
+                if let Some(start) = mpc_start
+                    && (mpc | unread_tpcs) & bit != 0
+                {
+                    reset_hww(io, out, place(), (base + 0x430, start), mpc & bit != 0)
                         .map_err(PgraphClearPhaseError::CleanupFailed)?;
                 }
             }
         }
 
         // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU). Maxwell and
-        // Pascal have other SM registers at these offsets.
-        if !gp10x {
+        // Pascal have other SM registers at these offsets, so without the chip id no SM register is
+        // written: its errors stay for the next interrupt (stock divergence SD-184).
+        if chip_known && !gp10x {
             clear_sm_regs(io, sm_regs, 0..SM_ECC_REGS, &lost, read, all)
                 .map_err(PgraphClearPhaseError::CleanupFailed)?;
         }
@@ -1055,10 +1060,14 @@ pub fn clear_pgraph_exceptions_capturing(
         // (`_nv032293rm`) and TPC MPC HWW ESR (`+0x430`), which gets the value of the start-up.
         // It is `_nv032403rm` on GV100, and before Volta the one of `gp100_gr_init` and `gp106_gr_init`.
         let hww = if gp10x { 0 } else { SM_ECC_REGS };
-        clear_sm_regs(io, sm_regs, hww..sm_regs.len(), &lost, read, all)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
-        if all || lost.tpcs == 0 {
-            io.write32(0x0041_9c30, mpc_start)
+        if chip_known {
+            clear_sm_regs(io, sm_regs, hww..sm_regs.len(), &lost, read, all)
+                .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        }
+        if let Some(start) = mpc_start
+            && (all || lost.tpcs == 0)
+        {
+            io.write32(0x0041_9c30, start)
                 .map_err(PgraphClearPhaseError::CleanupFailed)?;
         }
 
@@ -3225,6 +3234,75 @@ mod tests {
                 .map(|&(reg, times)| (reg, answer, times))
                 .collect(),
             ..ErrorGpu::default()
+        }
+    }
+
+    /// Without the chip id no SM register and no MPC ESR is written, also by the last attempt and by
+    /// the forced sweep: each chip has others. The unit and GPC registers are written as before.
+    #[test]
+    fn an_sm_register_is_written_only_on_a_known_chip() {
+        let sm: std::vec::Vec<u32> = GV100_SM_REGS
+            .iter()
+            .chain(&GP10X_SM_REGS)
+            .map(|reg| reg.0)
+            .chain([0x430])
+            .collect();
+        // The offset in a TPC of a write to the SM range, broadcast or of one TPC.
+        let sm_write = |reg: u32| {
+            let broadcast = (0x41_9800..0x41_a000).contains(&reg);
+            let tpc = (0x50_0000..0x53_0000).contains(&reg) && reg & 0x7fff >= 0x4000;
+            (broadcast || tpc) && sm.contains(&(reg & 0x7ff))
+        };
+        for boot0 in [0x1400_00a1, 0x1370_00a1, 0x1170_00a1] {
+            for force_all in [false, true] {
+                for known in [false, true] {
+                    // An SM error, an MPC error and a TPC with an unread word.
+                    let warp = HERE + if boot0 == 0x1400_00a1 { 0x730 } else { 0x648 };
+                    let errors = [(warp, 0xe), (HERE + 0x430, 1)];
+                    let mut unread = std::vec![(THERE + 0x508, u32::MAX)];
+                    if !known {
+                        unread.extend([(PMC_BOOT_0, u32::MAX), (PMC_BOOT_42, u32::MAX)]);
+                    }
+                    let mut gpu = error_gpu(&errors, &unread, Ok(u32::MAX));
+                    gpu.boot0 = boot0;
+                    let mut summary = PgraphExceptionSummary::default();
+                    let result = clear_pgraph_exceptions_capturing(
+                        &mut gpu,
+                        force_all,
+                        &|_| false,
+                        &mut summary,
+                    );
+                    assert_eq!(result, Ok(()));
+                    let written = gpu.writes.iter().filter(|&&reg| sm_write(reg)).count();
+                    let case = (boot0, force_all, known);
+                    assert_eq!(written != 0, known, "{case:x?}: {:x?}", gpu.writes);
+                    assert_eq!(gpu.writes.contains(&0x41_9c30), known, "{case:x?}");
+                    assert!(gpu.writes.contains(&0x41_8900), "{case:x?}");
+                    assert_eq!(summary.unread == PMC_BOOT_42, !known, "{case:x?}");
+                    // What is left is still there for the next read.
+                    assert_eq!(gpu.errors.contains_key(&warp), !known, "{case:x?}");
+                }
+            }
+        }
+    }
+
+    /// The interrupt with a chip id that never answers: it reports no SM error and keeps it, and the
+    /// storm breaker turns PGRAPH off. If the id answers at the next interrupt, that one reports it.
+    #[test]
+    fn an_sm_error_of_an_unknown_chip_stays_for_the_next_interrupt() {
+        let warp = HERE + 0x730;
+        for answer in ANSWERS {
+            let unread = [(PMC_BOOT_0, u32::MAX), (PMC_BOOT_42, u32::MAX)];
+            let mut gpu = error_gpu(&[(warp, 0xe)], &unread, answer);
+            let (faults, on, outcome) = serve(&mut gpu);
+            assert_eq!(
+                (faults, on, outcome.pgraph_unread),
+                (std::vec![], false, PMC_BOOT_42)
+            );
+            assert!(gpu.errors.contains_key(&warp), "{answer:x?}");
+            gpu.unread.clear();
+            assert_eq!(serve(&mut gpu).0, [(13, ErrorGpu::CONTEXT)], "{answer:x?}");
+            assert!(gpu.errors.is_empty(), "{answer:x?}");
         }
     }
 
