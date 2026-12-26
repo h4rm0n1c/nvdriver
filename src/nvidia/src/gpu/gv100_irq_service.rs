@@ -679,8 +679,9 @@ fn keep_sm_error(io: &mut impl RegisterIo, owner: Option<(u64, u64)>, tpc: u32, 
 /// `retry` gets the instance block of the context that this attempt read: `Some(None)` if no context
 /// is loaded, `None` if that could not be read. If it says yes, a register
 /// that can't be read is left as it is, and the attempt fails. All that is in `out` is cleared, so the
-/// next attempt finds only what is still there, for the context of its own time. Without the context or
-/// the chip it reads and clears no error at all.
+/// next attempt finds only what is still there, for the context of its own time. An SM of a GV100 whose
+/// read warp or global ESR can be just an MMU_NACK, with the other one unread, is not in `out` and
+/// keeps both. Without the context or the chip it reads and clears no error at all.
 ///
 /// Without a retry everything is cleared. When `force_all` is true, sticky ESRs are swept
 /// unconditionally after the registers are read.
@@ -899,8 +900,29 @@ pub fn clear_pgraph_exceptions_capturing(
                     if uncorr != 0 {
                         out.add_ecc_error(uncorr, detail, unit_detail);
                     }
-                    let w0 = sm0_warp & 0x0000_ffff;
-                    let w1 = sm1_warp & 0x0000_ffff;
+                    // In an attempt that is tried again, an SM is held if the word that was read can
+                    // be just the answer to an MMU_NACK and the other word of the pair is unread:
+                    // nothing of the pair is reported and neither word is cleared.
+                    let mut held = |sm: usize, warp: u32, global: u32| {
+                        let pair = [SM_ECC_REGS + sm, SM_ECC_REGS + 2 + sm];
+                        let [warp_unread, global_unread] = pair
+                            .map(|index| lost.sm.get(index).is_some_and(|tpcs| tpcs & place != 0));
+                        let fatal = global & SM_HWW_GLOBAL_ESR_FATAL_MASK;
+                        let held = retry
+                            && ((is_mmu_nack(warp) && global_unread)
+                                || (warp_unread && fatal == SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS));
+                        if !held {
+                            return (warp, global);
+                        }
+                        for index in pair {
+                            if let Some(tpcs) = lost.sm.get_mut(index) {
+                                *tpcs |= place;
+                            }
+                        }
+                        (0, 0)
+                    };
+                    let (w0, sm0_global) = held(0, sm0_warp & 0x0000_ffff, sm0_global);
+                    let (w1, sm1_global) = held(1, sm1_warp & 0x0000_ffff, sm1_global);
                     let w = first_warp_error(w0, w1);
                     if w != 0 {
                         out.warp_esr = first_warp_error(out.warp_esr, w);
@@ -2575,7 +2597,8 @@ mod tests {
                     &mut first,
                 );
                 // The last attempt goes on. It finds the same, except that the first one does not start
-                // without a context.
+                // without a context, and holds an SM of a GV100 with "multiple warp errors" (bit 2) next
+                // to an unread warp ESR.
                 let mut summary = PgraphExceptionSummary::default();
                 let last = clear_pgraph_exceptions_capturing(
                     &mut gpu,
@@ -2584,8 +2607,20 @@ mod tests {
                     &mut summary,
                 );
                 assert_eq!(last, Ok(()));
+                // Held: the first attempt has nothing of the pair in its report.
+                let held = [(0x730, 0x734), (0x7b0, 0x7b4)]
+                    .iter()
+                    .any(|&(warp, global)| {
+                        summary.unread == TPC3 + warp && gpu.regs.get(&(TPC3 + global)) == Some(&4)
+                    });
+                let expected = PgraphExceptionSummary {
+                    sm_global_esr: 0,
+                    sm_global_esr_fatal: 0,
+                    gpc_detail_fatal: false,
+                    ..summary
+                };
                 if summary.unread != FECS_CURRENT_CTX {
-                    assert_eq!(first, summary);
+                    assert_eq!(first, if held { expected } else { summary });
                 }
                 (once, summary, first_gpu)
             };
@@ -3252,6 +3287,189 @@ mod tests {
                 .map(|&(reg, times)| (reg, answer, times))
                 .collect(),
             ..ErrorGpu::default()
+        }
+    }
+
+    /// The requests of one interrupt: Xid, context and the warp ESR of the request.
+    #[derive(Default)]
+    struct Requests(std::vec::Vec<(u32, u32, u32)>);
+
+    impl FatalFaultSink for Requests {
+        fn can_accept(&mut self) -> bool {
+            true
+        }
+        fn record(&mut self, summary: PgraphExceptionSummary, xid: u32) {
+            self.0
+                .push((xid, summary.current_ctx, summary.requested_warp_esr()));
+        }
+    }
+
+    /// The attempts `from..=SWEEP_ATTEMPTS` of the interrupt thread, up to `to`.
+    fn attempts(gpu: &mut ErrorGpu, from: u32, to: u32, requests: &mut Requests) -> bool {
+        let mut outcome = ServiceOutcome::default();
+        for attempt in from..=to {
+            outcome.last_attempt = attempt == SWEEP_ATTEMPTS;
+            let mut servicer = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+            if servicer
+                .thread_service_into_with_sink(gpu, &mut outcome, requests)
+                .is_ok()
+            {
+                return servicer.active_mask == PMC_BIT_PGRAPH;
+            }
+        }
+        false
+    }
+
+    /// The warp ESR and the global ESR of SM0 and of SM1 of the TPC [`HERE`].
+    const PAIRS: [(u32, u32); 2] = [(HERE + 0x730, HERE + 0x734), (HERE + 0x7b0, HERE + 0x7b4)];
+
+    /// The warp ESR of an SM with an MMU_NACK can't be read at first. "Multiple warp errors" next to it
+    /// is not known to be an error of its own: each request to stop the channel says MMU_NACK.
+    #[test]
+    fn multiple_warp_errors_next_to_an_unread_warp_esr_is_no_other_error() {
+        for (warp, global) in PAIRS {
+            for answer in ANSWERS {
+                for times in 1..SWEEP_ATTEMPTS {
+                    let errors = [(warp, MMU_NACK), (global, 4)];
+                    let mut gpu = error_gpu(&errors, &[(warp, times)], answer);
+                    let mut requests = Requests::default();
+                    let on = attempts(&mut gpu, 1, SWEEP_ATTEMPTS, &mut requests);
+                    let case = std::format!("{warp:x} {answer:x?} {times}");
+                    assert_eq!(requests.0, [(13, ErrorGpu::CONTEXT, MMU_NACK)], "{case}");
+                    assert!(on && gpu.errors.is_empty(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The global ESR of an SM with an MMU_NACK can't be read. The warp ESR waits for it, and is
+    /// not reported twice. The last attempt reports and clears what it has.
+    #[test]
+    fn an_mmu_nack_with_an_unread_global_esr_waits() {
+        for (warp, global) in PAIRS {
+            for answer in ANSWERS {
+                for times in 1..=SWEEP_ATTEMPTS {
+                    let errors = [(warp, MMU_NACK), (global, 4)];
+                    let mut gpu = error_gpu(&errors, &[(global, times)], answer);
+                    let mut requests = Requests::default();
+                    let on = attempts(&mut gpu, 1, SWEEP_ATTEMPTS, &mut requests);
+                    let case = std::format!("{global:x} {answer:x?} {times}");
+                    assert_eq!(requests.0, [(13, ErrorGpu::CONTEXT, MMU_NACK)], "{case}");
+                    assert!(on && gpu.errors.is_empty(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// Bits 5 (`trap`) and 8 (error in a trap handler) are reported and cleared by the attempt that
+    /// reads them, also next to an unread warp ESR. So is another warp error next to an unread
+    /// global ESR. A later attempt, with another context, gets none of it.
+    #[test]
+    fn a_real_error_of_a_half_read_pair_is_reported_once() {
+        for (warp, global) in PAIRS {
+            for answer in ANSWERS {
+                let trap = [0x20, 0x100, 0x24, 0x104].map(|bits| ((global, bits), warp, 0));
+                let other = ((warp, 0xd), global, 0xd);
+                for (error, unread, warp_esr) in trap.into_iter().chain([other]) {
+                    let mut gpu = error_gpu(&[error], &[(unread, 1)], answer);
+                    gpu.moving = true;
+                    let mut requests = Requests::default();
+                    let on = attempts(&mut gpu, 1, SWEEP_ATTEMPTS, &mut requests);
+                    let case = std::format!("{error:x?} {answer:x?}");
+                    let request = (13, ErrorGpu::CONTEXT + 1, warp_esr);
+                    assert_eq!(requests.0, [request], "{case}");
+                    assert!(on && gpu.errors.is_empty(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// A held pair makes the attempt fail and stays, also if the context changes. The attempt that
+    /// reads both words makes one request. The other SM and an ECC error of the TPC are not held.
+    #[test]
+    fn a_held_sm_pair_makes_one_request() {
+        for (pair, (warp, global)) in PAIRS.into_iter().enumerate() {
+            let other = PAIRS[1 - pair];
+            for answer in ANSWERS {
+                for unread in [warp, global] {
+                    let errors = [(warp, MMU_NACK), (global, 4)];
+                    let mut gpu = error_gpu(&errors, &[(unread, 1)], answer);
+                    gpu.moving = true;
+                    let mut requests = Requests::default();
+                    let case = std::format!("{unread:x} {answer:x?}");
+                    assert!(!attempts(&mut gpu, 1, 1, &mut requests), "{case}");
+                    assert_eq!(requests.0, [], "{case}");
+                    assert_eq!(gpu.errors.len(), 2, "{case}");
+                    attempts(&mut gpu, 2, SWEEP_ATTEMPTS, &mut requests);
+                    // The mock counts the contexts from the first attempt.
+                    let request = (13, ErrorGpu::CONTEXT + 2, MMU_NACK);
+                    assert_eq!(requests.0, [request], "{case}");
+
+                    let near = [(other.0, 0xe), (HERE + 0x358, 0x2000)];
+                    let all = [&errors[..], &near[..]].concat();
+                    let mut gpu = error_gpu(&all, &[(unread, 1)], answer);
+                    let mut requests = Requests::default();
+                    attempts(&mut gpu, 1, 1, &mut requests);
+                    assert_eq!(requests.0, [(48, ErrorGpu::CONTEXT, 0xe)], "{case}");
+                    let left: std::vec::Vec<u32> = gpu.errors.keys().copied().collect();
+                    assert_eq!(left, [warp, global], "{case}");
+                }
+            }
+        }
+    }
+
+    /// The sweep of a recovery, which resets every unit. A held pair stays while the interrupt can
+    /// still serve it. Else the last attempt reports it with its context and clears it.
+    #[test]
+    fn a_forced_sweep_keeps_a_held_sm_pair_or_reports_it() {
+        for (warp, global) in PAIRS {
+            for answer in ANSWERS {
+                for (unread, warp_esr) in [(warp, 0), (global, MMU_NACK)] {
+                    let errors = [(warp, MMU_NACK), (global, 4)];
+                    for served_later in [true, false] {
+                        let mut gpu = error_gpu(&errors, &[(unread, u32::MAX)], answer);
+                        let mut requests = Requests::default();
+                        let result = sweep_pgraph_exceptions(
+                            &mut gpu,
+                            true,
+                            &|_| served_later,
+                            &mut requests,
+                            &mut 0,
+                            || {},
+                        );
+                        let case = std::format!("{unread:x} {answer:x?} {served_later}");
+                        assert_eq!(result.is_ok(), !served_later, "{case}");
+                        if served_later {
+                            assert_eq!(requests.0, [], "{case}");
+                            assert_eq!(gpu.errors.len(), 2, "{case}");
+                        } else {
+                            let request = (13, ErrorGpu::CONTEXT, warp_esr);
+                            assert_eq!(requests.0, [request], "{case}");
+                            assert!(gpu.errors.is_empty(), "{case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The warp ESR stays unread. Only the last attempt takes "multiple warp errors" for an error of
+    /// its own: it clears the pair, so without the request the fault would be lost.
+    #[test]
+    fn multiple_warp_errors_next_to_a_warp_esr_that_stays_unread_stops_the_channel() {
+        for (warp, global) in PAIRS {
+            for answer in ANSWERS {
+                let errors = [(warp, MMU_NACK), (global, 4)];
+                let mut gpu = error_gpu(&errors, &[(warp, u32::MAX)], answer);
+                let case = std::format!("{warp:x} {answer:x?}");
+                let mut requests = Requests::default();
+                attempts(&mut gpu, 1, SWEEP_ATTEMPTS - 1, &mut requests);
+                assert_eq!(requests.0, [], "{case}");
+                assert_eq!(gpu.errors.len(), 2, "{case}");
+                let on = attempts(&mut gpu, SWEEP_ATTEMPTS, SWEEP_ATTEMPTS, &mut requests);
+                assert_eq!(requests.0, [(13, ErrorGpu::CONTEXT, 0)], "{case}");
+                assert!(on && gpu.errors.is_empty(), "{case}");
+            }
         }
     }
 

@@ -1739,7 +1739,10 @@ a new entry starts at SD-26.
     (`GPC+0x2c90`) it reads all that is behind it. Without the word of a TPC (`TPC+0x508`) it reads the SM registers.
   - The sweep is tried again while a register is unread, up to four times (`SWEEP_ATTEMPTS`). Each attempt reports the
     errors that it read, with the context that it read, and clears only those. Without the context or the chip it
-    reads, reports and clears no error, unless it is the last one. If the chip id is still unread then, no SM register
+    reads, reports and clears no error, unless it is the last one. An SM of a GV100 has a warp ESR and a global ESR. If
+    one of them is unread and the other one can be just an MMU_NACK (warp ESR `0x20`, or of the fatal global bits only
+    "multiple warp errors"), the attempt reports nothing of the two and clears neither. The last attempt reports and
+    clears what it has. Else the read one is reported and cleared at once. If the chip id is still unread then, no SM register
     and no MPC error register (`TPC+0x430`, `0x419c30`) is written, as each chip has others or another start-up value.
     Their errors keep the exception up, and the same interrupt sweeps again, up to 64 times, with a new read of the chip
     id. If the id does not answer in that time (a few milliseconds), the storm breaker turns the PGRAPH interrupt off
