@@ -5516,8 +5516,8 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// Returns `true` if the recovery of an MMU fault turned off the live channel with this instance
-    /// block, and nothing turned it on again.
+    /// Returns `true` if the live channel with this instance block is off and its group had the
+    /// recovery of an MMU fault.
     pub fn stopped_by_mmu_fault(&self, gpu: u32, instance_address: u64) -> bool {
         let mut live = self.channels.iter().flatten();
         live.find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))

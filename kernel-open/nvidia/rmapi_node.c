@@ -15304,9 +15304,9 @@ static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u64
 {
     char fault[64];
 
-    /* Only MMU_NACK: the answer to the cancel of an MMU fault, which has its own Xid 31. */
+    /* Only MMU_NACK: the answer of the SM to the cancel of an MMU fault. Xid 31 reports the fault. */
     if (xid_code == 13u && warp_esr == 0x20u) {
-        pr_info_ratelimited("NVRM: GPU %04x:%02x:%02x.0: inst=0x%llx warp_esr=0x%x: MMU_NACK of an MMU fault, no error of its own\n",
+        pr_info_ratelimited("NVRM: GPU %04x:%02x:%02x.0: inst=0x%llx warp_esr=0x%x: MMU_NACK, the answer to a cancelled MMU fault, stops no channel\n",
                             (gpu_id >> 16) & 0xffffu, (gpu_id >> 8) & 0xffu, gpu_id & 0xffu,
                             (unsigned long long)inst_ptr, warp_esr);
         return;

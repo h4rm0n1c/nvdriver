@@ -725,17 +725,13 @@ impl ReplayableFaultRing {
     }
 
     /// Whether a cancelled fault of a channel that `is_member` accepts still waits for its recovery.
+    /// One whose cancel the GPU did not confirm does not count: its recovery may never come.
     pub fn has_cancelled(&self, is_member: &dyn Fn(u64) -> bool) -> bool {
         let head = usize::from(self.cancelled_head);
-        (0..usize::from(self.cancelled_len))
+        (0..usize::from(self.cancelled_ready_len))
             .map(|offset| {
                 self.cancelled_queue[(head + offset) % MAX_QUEUED_CANCELLED_FAULTS].inst_ptr
             })
-            .chain(
-                self.pending_first_cancelled
-                    .iter()
-                    .map(|first| first.inst_ptr),
-            )
             .any(|inst| inst != 0 && is_member(inst))
     }
 

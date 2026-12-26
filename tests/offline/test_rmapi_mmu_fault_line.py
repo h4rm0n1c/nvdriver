@@ -50,7 +50,7 @@ class MmuFaultLine(unittest.TestCase):
                 # Requests that find no channel to stop. An MMU_NACK belongs to the Xid 31 of its fault: no Xid.
                 "recover xid=13 info=0x20",
                 "NVRM: GPU 0000:0a:00.0: inst=0x12345000 warp_esr=0x20: "
-                "MMU_NACK of an MMU fault, no error of its own",
+                "MMU_NACK, the answer to a cancelled MMU fault, stops no channel",
                 "recover xid=13 info=0xe",
                 "NVRM: Xid (PCI:0000:0a:00.0): 13, no channel to stop, ExDetail 0xdeadbe0000 warp_esr=0xe",
                 "recover xid=48 info=0x20",
