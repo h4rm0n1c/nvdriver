@@ -277,14 +277,14 @@ void nv_rs_uvm_schedule_deferred_drain(void)
 {
     schedule_work(&nv_rs_uvm_drain_work);
 }
-/* Why the fault poll worker runs: the legacy fault rings (GV100 and the managed ranges on demand) and the GA10x
- * R620 replayable buffers registered with GSP-RM (`uvm_r620`, counted in `nv_rs_uvm_fault_poll_r620_count`). The
- * worker runs while either is set, so a stop meant for the legacy rings (the last ring nvidia_rs services disabled
- * or taken by stock nvidia-uvm.ko, `serviced_fault_ring` in rmapi_engine.rs) does not strand a buffer GSP-RM still
- * writes. The third reason: a cancelled
- * fault of a legacy ring still waits for its delivery while stock nvidia-uvm.ko may own every ring (`keep_fault_worker`
- * in rmapi_engine.rs). Changed under `nv_rs_uvm_fault_poll_mutex`, a leaf lock the worker never takes, except that
- * the worker clears the third reason itself, under the RM API node lock, which its setter holds too. */
+/* Why the fault poll worker runs: the legacy fault rings (GV100 and the managed ranges on demand) and the GA10x R620
+ * replayable buffers registered with GSP-RM (`uvm_r620`, counted in `nv_rs_uvm_fault_poll_r620_count`). The worker
+ * runs while any reason is set, so a stop meant for the legacy rings (the last ring nvidia_rs services disabled or
+ * taken by stock nvidia-uvm.ko, `serviced_fault_ring` in rmapi_engine.rs) does not strand a buffer GSP-RM still
+ * writes. The third reason: a cancelled fault of a legacy ring still waits for its delivery while stock nvidia-uvm.ko
+ * may own every ring (`keep_fault_worker` in rmapi_engine.rs). Changed under `nv_rs_uvm_fault_poll_mutex`, a leaf
+ * lock the worker never takes, except that the worker clears the third reason itself, under the RM API node lock,
+ * which its setter holds too. */
 #define NV_RS_UVM_FAULT_POLL_LEGACY 1
 #define NV_RS_UVM_FAULT_POLL_R620 2
 #define NV_RS_UVM_FAULT_POLL_CANCEL 4
@@ -491,9 +491,10 @@ void nv_rs_uvm_fault_poll_cancels(void)
     nv_rs_uvm_fault_poll_want(NV_RS_UVM_FAULT_POLL_CANCEL);
 }
 
-/* No legacy fault ring wants the worker any more: it stops unless an R620 buffer is still registered, and then
- * passes without the legacy rings. Either way no pass that may service them is in flight on return: the cancel
- * waits for a running one, or, with the worker kept for R620, `nv_rs_uvm_fault_legacy_mutex` does. */
+/* No legacy fault ring wants the worker any more: it stops unless an R620 buffer is still registered or a cancelled
+ * fault still waits. Then its passes leave the legacy rings alone, and only deliver such faults. Either way no pass
+ * that may service them is in flight on return: the cancel waits for a running one, or, with the worker kept,
+ * `nv_rs_uvm_fault_legacy_mutex` does. */
 void nv_rs_uvm_fault_poll_stop(void)
 {
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);

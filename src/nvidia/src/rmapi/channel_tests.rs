@@ -3928,16 +3928,16 @@ fn recover_ch0(world: &mut World, xid: u32) {
     assert!(recovered.is_some());
 }
 
-/// The stop by an MMU fault ends with the next start of the channel: a later stop that the hardware
+/// The confirmed stop ends with the next start of the channel: a later stop that the hardware
 /// refuses does not count as it.
 #[test]
-fn an_mmu_fault_stop_does_not_outlive_the_next_start() {
+fn a_confirmed_stop_does_not_outlive_the_next_start() {
     let (mut world, _) = notifier_world();
     let channels = &mut world.node.classes.channels;
     let ch = channels.channel(world.client, CH0).unwrap();
     let stopped = |world: &World| {
         let channels = &world.node.classes.channels;
-        channels.stopped_by_mmu_fault(ch.gpu, ch.instance.address)
+        channels.stop_confirmed(ch.gpu, ch.instance.address)
     };
     channels.keep_mmu_fault(ch.gpu, ch.instance.address, 0);
     recover_ch0(&mut world, 31);
@@ -3952,7 +3952,7 @@ fn an_mmu_fault_stop_does_not_outlive_the_next_start() {
 /// One channel of the group that is not confirmed to be off the hardware is enough: no channel of
 /// the group counts as stopped.
 #[test]
-fn an_mmu_fault_stops_a_group_only_if_each_channel_is_confirmed() {
+fn a_stop_counts_only_if_each_channel_of_the_group_is_confirmed() {
     for refused in [false, true] {
         let (mut world, _) = notifier_world();
         let channels = &world.node.classes.channels;
@@ -3960,10 +3960,12 @@ fn an_mmu_fault_stops_a_group_only_if_each_channel_is_confirmed() {
         world.engine.fail_unbind = refused.then_some(other.id);
         recover_ch0(&mut world, 31);
         let channels = &world.node.classes.channels;
-        assert_eq!(
-            channels.stopped_by_mmu_fault(ch.gpu, ch.instance.address),
-            !refused
-        );
+        for ch in [ch, other] {
+            assert_eq!(
+                channels.stop_confirmed(ch.gpu, ch.instance.address),
+                !refused
+            );
+        }
     }
 }
 

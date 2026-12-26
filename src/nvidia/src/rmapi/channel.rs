@@ -2117,10 +2117,10 @@ pub struct Channel {
     /// A recovery wrote Xid 48 to the notifier, and the channel did not start again since. Each later
     /// error of the stopped channel writes 48 again (stock divergence SD-216).
     ecc_error: bool,
-    /// The recovery of an MMU fault turned the channel off and confirmed that its whole group left
-    /// the hardware, and the channel did not start again since. `enabled` alone does not say that:
-    /// a recovery clears it first.
-    pub mmu_stopped: bool,
+    /// A recovery turned the channel off and confirmed that its whole group left the hardware, and
+    /// the channel did not start again since. `enabled` alone does not say that: a recovery clears
+    /// it first.
+    pub stop_confirmed: bool,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
     /// `0xc36f010a` (`SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX`; default `NOTIFY_WORK_SUBMIT_TOKEN` = 1).
     pub token_notif_index: u32,
@@ -2203,7 +2203,7 @@ impl Channel {
         self.enable_owed = false;
         if enabled {
             self.ecc_error = false;
-            self.mmu_stopped = false;
+            self.stop_confirmed = false;
         }
     }
 }
@@ -3599,7 +3599,7 @@ impl<A: RmAlloc> Table<A> {
             notifier,
             pending_xid: None,
             ecc_error: false,
-            mmu_stopped: false,
+            stop_confirmed: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             userd_memory,
             internal_userd: userd_memory == 0,
@@ -5531,10 +5531,10 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// [`Channel::mmu_stopped`] of the live channel with this instance block.
-    pub fn stopped_by_mmu_fault(&self, gpu: u32, instance_address: u64) -> bool {
+    /// [`Channel::stop_confirmed`] of the live channel with this instance block.
+    pub fn stop_confirmed(&self, gpu: u32, instance_address: u64) -> bool {
         let mut live = self.channels.iter().flatten();
-        live.any(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.mmu_stopped)
+        live.any(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.stop_confirmed)
     }
 
     /// Moves the errors that the interrupt found on the SMs from the engine into the group of the
@@ -5725,15 +5725,14 @@ impl<A: RmAlloc> Table<A> {
             engine_type,
         };
         let mut notified = 0u32;
-        let mmu_stopped = xid_code == xid::FIFO_MMU_FAULT
-            && self
-                .group(client, group_handle)
-                .is_some_and(|group| !self.recovery_unconfirmed(&group));
+        let stop_confirmed = self
+            .group(client, group_handle)
+            .is_some_and(|group| !self.recovery_unconfirmed(&group));
         for ch in self.channels.iter_mut().flatten() {
             if ch.retire_pending || ch.client != client || ch.group != group_handle {
                 continue;
             }
-            ch.mmu_stopped |= mmu_stopped;
+            ch.stop_confirmed |= stop_confirmed;
             // Stock divergence SD-216: a later error of a stopped channel does not hide its ECC error.
             ch.ecc_error |= xid_code == xid::DOUBLE_BIT_ECC;
             xid.code = if ch.ecc_error {
@@ -7232,7 +7231,7 @@ mod unit_tests {
                 notifier: None,
                 pending_xid: None,
                 ecc_error: false,
-                mmu_stopped: false,
+                stop_confirmed: false,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: false,
@@ -7571,7 +7570,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             ecc_error: false,
-            mmu_stopped: false,
+            stop_confirmed: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -7823,7 +7822,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             ecc_error: false,
-            mmu_stopped: false,
+            stop_confirmed: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -8064,7 +8063,7 @@ mod unit_tests {
                 notifier: None,
                 pending_xid: None,
                 ecc_error: false,
-                mmu_stopped: false,
+                stop_confirmed: false,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: true,
@@ -8317,7 +8316,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             ecc_error: false,
-            mmu_stopped: false,
+            stop_confirmed: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8402,7 +8401,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             ecc_error: false,
-            mmu_stopped: false,
+            stop_confirmed: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8759,7 +8758,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             ecc_error: false,
-            mmu_stopped: false,
+            stop_confirmed: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8809,7 +8808,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             ecc_error: false,
-            mmu_stopped: false,
+            stop_confirmed: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8938,7 +8937,7 @@ mod unit_tests {
                     notifier: None,
                     pending_xid: None,
                     ecc_error: false,
-                    mmu_stopped: false,
+                    stop_confirmed: false,
                     token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                     disables: 0,
                     bound: true,

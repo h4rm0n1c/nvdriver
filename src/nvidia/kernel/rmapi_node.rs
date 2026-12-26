@@ -10280,7 +10280,7 @@ unsafe fn rc_recover_fault_inner(
         // The cancel of an MMU fault makes the SM raise MMU_NACK, and the interrupt can queue that before
         // the recovery of the fault masks it. Such a request holds no other error
         // (`requested_warp_esr`). It is dropped with a log line that is no Xid if the channel is gone
-        // or the recovery of its MMU fault confirmed the stop. While that recovery is still to come it
+        // or a recovery already confirmed its stop. While the recovery of the MMU fault is still to come it
         // waits in the queue: another GPU's fault can go first, with the lock released between the two.
         // Else it stops the channel.
         // SAFETY: the lock serializes the node and the engine pool; both borrows are shared and end
@@ -10295,7 +10295,7 @@ unsafe fn rc_recover_fault_inner(
                 && engine.arch_mode == crate::rmapi_engine::EngineArchMode::VoltaGv100
             {
                 let drop = !table.has_live_instance(gpu_id, inst_ptr)
-                    || table.stopped_by_mmu_fault(gpu_id, inst_ptr);
+                    || table.stop_confirmed(gpu_id, inst_ptr);
                 let wait = !drop
                     && engine.runtime_gen == expected_runtime_gen
                     && engine.has_cancelled_fault(&member);

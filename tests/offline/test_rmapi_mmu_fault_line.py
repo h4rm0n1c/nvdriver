@@ -56,6 +56,7 @@ class MmuFaultLine(unittest.TestCase):
                 "recover xid=48 info=0x20",
                 "NVRM: Xid (PCI:0000:0a:00.0): 48, no channel to stop, ExDetail 0xdeadbe0000 warp_esr=0x20",
                 "recover xid=13 info=0x20",
+                "recover xid=13 info=0xe",
             ],
         )
 
@@ -74,7 +75,7 @@ typedef uint64_t u64;
 #define task_pid_nr(task) ((task)->pid)
 static struct { int pid; const char *comm; } task = {1, "worker"}, *current = &task;
 static int state, *nv_rs_rmapi_state = &state;
-static bool locked, gone, waiting;
+static bool locked, gone, waiting, busy;
 static void nv_rs_rmapi_lock_acquire(void) { locked = true; }
 static bool nv_rs_pgraph_rc_inflight_is_stale(void) { return false; }
 static u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code, bool cancelled,
@@ -88,6 +89,10 @@ static u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 
 {
     assert(locked && gpu_id == 0xa00 && runtime_gen == 7 && inst_ptr == 0x12345000);
     printf("recover xid=%u info=0x%x\n", xid_code, mmu_fault_info);
+    if (busy) {
+        *retry = true;
+        return 0;
+    }
     if (gone) {
         *stale = true;
         *retry = waiting;
@@ -127,6 +132,10 @@ int main(void)
     waiting = true;
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0x20, &retry, &waits) == 0);
     assert(retry && waits);
+    /* A busy interrupt handle is no wait: its three tries count. */
+    busy = true;
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0xe, &retry, &waits) == 0);
+    assert(retry && !waits);
     return 0;
 }
 """

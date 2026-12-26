@@ -14933,12 +14933,10 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_fault_poll_stop() {
-        FAULT_WORKER_RUNS.set(false);
     }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_fault_poll_start() {
-        FAULT_WORKER_RUNS.set(true);
     }
 
     /// The worker's reason of its own, which a stop of the legacy rings leaves.
@@ -14990,8 +14988,6 @@ mod tests {
         static SERVING: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
         /// The module parameter `live_pci_irq`.
         static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
-        /// If the worker of the MMU faults runs.
-        static FAULT_WORKER_RUNS: Cell<bool> = const { Cell::new(false) };
         static CANCELS_WANT_WORKER: Cell<bool> = const { Cell::new(false) };
         static POLL_REQUESTS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
         /// Makes the RC slot reservation fail, as with a full per-GPU ring.
@@ -29654,6 +29650,8 @@ mod tests {
                 assert!(recover(false) == STOPPED && !in_use(), "{case}");
                 assert_eq!(SCHEDULED_RC.take(), [], "{case}");
             }
+            // One that comes after a confirmed stop, whichever recovery confirmed it.
+            assert_eq!(recover(false), DROPPED, "{case}");
             // SAFETY: as above.
             unsafe {
                 nv_rs_test_gr_reset_arm(false, 0);
@@ -29723,9 +29721,13 @@ mod tests {
             // A shutdown of another GPU stops no ring of this one.
             assert_eq!(CANCELS_WANT_WORKER.get(), taken, "{case}");
             assert!(table().channel(1, 0x101).unwrap().enabled, "{case}");
+            // SAFETY: as above. The question of the fault worker, before and after the delivery.
+            let asked = || unsafe { crate::rmapi_node::nv_rs_rmapi_has_ready_cancelled() };
+            assert!(asked(), "{case}");
             let (summary, gpu) = pool().service_all_replayable_faults(&mut RejectAllFaults).expect(&case);
             let fault = summary.first_cancelled.unwrap();
             assert_eq!((gpu, fault.inst_ptr, fault.page_va), (GPU, inst, 0x7000), "{case}");
+            assert!(!asked(), "{case}");
             if taken {
                 assert!(pool().service_all_replayable_faults(&mut RejectAllFaults).is_none(), "{case}");
                 assert_eq!(ring[0], fatal_replayable_fault_packet(inst, 0x9000), "{case}: the packet is stock's");
@@ -29876,8 +29878,8 @@ mod tests {
                     let mut live = table.channels.iter_mut().flatten();
                     let channel = live.find(|ch| ch.handle == 0x101).unwrap();
                     // As a new start of the channel does.
-                    assert!(!channel.enabled && channel.mmu_stopped);
-                    (channel.enabled, channel.mmu_stopped) = (true, false);
+                    assert!(!channel.enabled && channel.stop_confirmed);
+                    (channel.enabled, channel.stop_confirmed) = (true, false);
                 }
                 crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
                     GPU, runtime_gen, inst, 13, 0x20, &mut chid, none, none, &mut stale, &mut retry,
