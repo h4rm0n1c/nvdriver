@@ -472,7 +472,7 @@ fn serviced_fault_ring(on: bool) {
         // SAFETY: only queues the fault worker.
         unsafe { nv_rs_uvm_fault_poll_start() };
     } else if SERVICED_FAULT_RINGS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
         == Ok(1)
     {
         // SAFETY: clears the worker's legacy reason; the worker never takes the RM API node lock blocking.
@@ -17744,7 +17744,7 @@ mod tests {
             0xa525ae3e, 0x8000004f, 0x101040ed, 0xa941303e, 0x8000004f, 0x141040f5, 0x94a2083e, 0x8000003b, 0x81d00a5,
         ];
         let mock = MockPraminGuard::install();
-        let mut runlists = |chip: ChipId, pci_id: u32| {
+        let runlists = |chip: ChipId, pci_id: u32| {
             let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
             eng.arch_mode = EngineArchMode::Pascal(chip);
             for (index, word) in PTOP.into_iter().enumerate() {

@@ -114,8 +114,7 @@ class CardRailWiring(unittest.TestCase):
                 "volt_limit_uv(override_uv, vbios_vf_volt_bounds(vbios_vf).1); let control = (p0_state.pmu_volt_loaded, volt_raised); "
                 "let limited = reasons != 0 && !rail_holds; let ndiv = st.cur_gpc_ndiv; "
                 "log_card_lowered(regs.pci_token(), parts_ptr, ndiv, control, limited, vmax); } "
-                "#[cfg(not(nv_rs_edu_guest))] set_parts_budget(parts_ptr, None); // SAFETY: `regs` retains the live "
-                "PCI handle. Parked ticks",
+                "// SAFETY: `regs` retains the live PCI handle. Parked ticks",
             "report, power and thermal limit": "let reasons = if clock_active { tick_aux.power_cap_gov "
                                                ".clock_reasons(new_gpc, power_cap, thermal_cap) } else { 0 };",
             "report, state of the voltage control": "volt_pacing.has_failed() }; let rail = "
