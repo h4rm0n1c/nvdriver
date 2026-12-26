@@ -9,16 +9,14 @@
 //! reproduce 14 curve points that stock reported on two Tesla V100 PCIe (#534), with one fitted fuse value for each
 //! card. Anything else in the tables gives `None`.
 
-use super::{fuse, parse_clk_prog_master_ratio, vfe, Vbios, Vfe};
-use crate::gpu::bar0_poll::is_pri_fault_word;
+use super::{parse_clk_prog_master_ratio, vfe, Vbios, Vfe};
 use crate::gpu::gv100_p0_boost::{
     ndiv_to_khz, GpcClockLock, LockedGpcRange, AUTO_OPEN_LOOP_MAX_GPC_NDIV, AUTO_VBIOS_GPC_NDIV,
     MAX_SAFE_GPC_NDIV, MIN_SAFE_GPC_NDIV, TEMP_HOT_ENTER_C,
 };
 use crate::gpu::pmu_clk_groups::ClkTables;
 use crate::gpu::pmu_volt::{
-    required_volt_uv_for_ndiv, target_volt_uv_for_ndiv, MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV,
-    VOLT_STEP_UV,
+    target_volt_uv_for_ndiv, MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV, VOLT_STEP_UV,
 };
 
 /// Added to the curve. Stock lowers a clock in hardware when the rail droops; a clock of this driver is fixed
@@ -35,6 +33,17 @@ const MAX_WORK: u32 = 256;
 const ONE: i64 = 1 << 16;
 const LIMIT: i64 = 1 << 50;
 
+/// Why no clock uses a curve. The numbers are those of `nv_rs_p0_gpc_no_curve_log`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoCurve {
+    /// The PMU gave no speed fuse: it was not asked, it did not answer, or the fuse is blank.
+    FuseNotRead = 0,
+    /// The PMU's value is outside the range that the VBIOS has for the fuse.
+    FuseOutOfRange = 1,
+    /// The VBIOS has no curve that this driver knows.
+    Tables = 2,
+}
+
 /// The clock that one card's curve reaches at each voltage step, for its worst temperature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CardRail {
@@ -50,10 +59,16 @@ impl CardRail {
         speed: 0,
     };
 
-    /// Reads the curve of one card. `read` reads a BAR0 register. `None`: do not use `self`. In place, because
-    /// the kernel object can't copy more than 64 bytes without `memcpy`.
+    /// Reads the curve of one card. `fuse` gives the PMU's value of a fuse variable. `None`: do not use `self`.
+    /// `Some` of a reason: `speed` is not the value of this die, and the curve is the one of the VBIOS default or of an
+    /// end of its range, for the log only. In place, because the kernel object can't copy more than 64 bytes without
+    /// `memcpy`; one more byte that is not 0 in [`Self::BLANK`] is enough for that.
     #[inline(never)]
-    pub fn read(&mut self, vb: &Vbios<'_>, read: impl FnMut(u32) -> Option<u32>) -> Option<()> {
+    pub fn read(
+        &mut self,
+        vb: &Vbios<'_>,
+        fuse: impl FnMut(usize) -> Option<u32>,
+    ) -> Option<Option<NoCurve>> {
         let (bit, base, expansion) = (vb.directory.offset as u32, vb.base, vb.expansion);
         let program = ClkTables::parse(vb.rom, bit, base, expansion)?.gpc_program();
         let program = parse_clk_prog_master_ratio(vb.rom, bit, base, expansion, program)?;
@@ -61,8 +76,9 @@ impl CardRail {
         let mut curve = Curve {
             vb,
             vfe: vfe(vb)?,
-            read,
+            fuse,
             speed: None,
+            not_this_die: None,
             temp_c: 0,
             uv: 0,
             work: 0,
@@ -83,7 +99,7 @@ impl CardRail {
             *ndiv = ((2 * mhz.max(0) + 1) / 15).min(255) as u8;
         }
         self.speed = (curve.speed?.1 / ONE) as u16;
-        Some(())
+        Some(curve.not_this_die)
     }
 
     /// The curve's voltage for `ndiv`: the first step that reaches it, as stock takes it.
@@ -153,7 +169,10 @@ pub enum LoweredReason {
 /// nothing.
 #[derive(Clone, Copy, Debug)]
 pub struct CardRequest {
+    /// The curve of this die. `None`: clock and rail are those that every card gets.
     card: Option<CardRail>,
+    /// Why `card` is `None`, until [`Self::take_no_curve`] reported it.
+    no_curve: Option<NoCurve>,
     /// The NDIV that the request gives on a card without a limit, 0 if nobody asks for a clock.
     wanted: u16,
     /// The highest NDIV that the card can run for a request.
@@ -190,6 +209,7 @@ pub struct Lowered {
 impl CardRequest {
     pub const NONE: Self = Self {
         card: None,
+        no_curve: Some(NoCurve::Tables),
         wanted: 0,
         highest: MAX_SAFE_GPC_NDIV,
         asked_khz: (0, 0),
@@ -198,21 +218,40 @@ impl CardRequest {
         waited: 0,
     };
 
-    /// Reads the card's curve as [`CardRail::read`] does. `None` if this driver can't use it.
+    /// Reads the card's curve as [`CardRail::read`] does, and uses it only with a speed fuse that the PMU has read and
+    /// that fits the VBIOS. Returns the fuse and the curve's voltages at 1290 and 1530 MHz for the log, also those of
+    /// the VBIOS default. `None` if this driver doesn't know the tables.
     pub fn read_card(
         &mut self,
         vb: &Vbios<'_>,
-        read: impl FnMut(u32) -> Option<u32>,
-    ) -> Option<&CardRail> {
-        if self.card.insert(CardRail::BLANK).read(vb, read).is_none() {
+        fuse: impl FnMut(usize) -> Option<u32>,
+    ) -> Option<[u32; 3]> {
+        let card = self.card.insert(CardRail::BLANK);
+        let read = card.read(vb, fuse);
+        let known = read.map(|_| {
+            let [base, highest] = [AUTO_OPEN_LOOP_MAX_GPC_NDIV, MAX_SAFE_GPC_NDIV]
+                .map(|ndiv| card.curve_uv(ndiv).unwrap_or(0));
+            [card.speed.into(), base, highest]
+        });
+        self.no_curve = read.unwrap_or(Some(NoCurve::Tables));
+        if self.no_curve.is_some() {
             self.card = None;
         }
-        self.card.as_ref()
+        known
     }
 
-    /// For a rail that this driver does not set from the clock: nothing changes any more.
-    pub fn forget_card(&mut self) {
+    /// Clock and rail stay as every card gets them. `why` is for the log, `None` if somebody chose that.
+    pub fn forget_card(&mut self, why: Option<NoCurve>) {
         self.card = None;
+        self.no_curve = why;
+    }
+
+    /// Why a clock that somebody asks for gets the rail that every card gets, once after a start.
+    pub fn take_no_curve(&mut self) -> Option<NoCurve> {
+        if self.wanted == 0 {
+            return None;
+        }
+        self.no_curve.take()
     }
 
     /// Takes the request of this tick. `parameter` is `v100_p0_gpc_ndiv` or its map entry and `base` the NDIV
@@ -359,10 +398,13 @@ impl CardRequest {
         }
     }
 
-    /// The rail for `ndiv` between `base_uv` and `max_uv`, with the need of the card. `None`: leave the rail.
-    pub fn step_uv(&self, ndiv: u16, base_uv: u32, max_uv: u32) -> Option<u32> {
-        let floor = base_uv.min(max_uv).max(self.volt_uv(ndiv));
-        required_volt_uv_for_ndiv(ndiv, floor, max_uv)
+    /// `rail_uv`, the rail that every card gets for `ndiv`, raised to the need of this card. `None` if that is above
+    /// `max_uv`: leave the rail.
+    pub fn raise_to_need(&self, ndiv: u16, rail_uv: u32, max_uv: u32) -> Option<u32> {
+        match self.volt_uv(ndiv) {
+            0 => Some(rail_uv),
+            need => Some(rail_uv.max(need)).filter(|&uv| uv <= max_uv),
+        }
     }
 
     /// Whether a retune to `ndiv` raises the rail before the clock. `applied` is the clock and the rail that are set.
@@ -427,16 +469,17 @@ fn scale(float: u32, value: i128, shift: i32) -> i64 {
 struct Curve<'v, 'a, F> {
     vb: &'v Vbios<'a>,
     vfe: Vfe,
-    read: F,
+    fuse: F,
     /// The fuse variable that the curve uses, and its value.
     speed: Option<(usize, i64)>,
+    not_this_die: Option<NoCurve>,
     temp_c: i64,
     uv: i64,
     /// Equations and variables that this point may still use.
     work: u32,
 }
 
-impl<F: FnMut(u32) -> Option<u32>> Curve<'_, '_, F> {
+impl<F: FnMut(usize) -> Option<u32>> Curve<'_, '_, F> {
     fn float(&self, at: usize) -> Option<i64> {
         Some(scale(self.vb.u32(at)?, i128::from(ONE), 0))
     }
@@ -468,15 +511,9 @@ impl<F: FnMut(u32) -> Option<u32>> Curve<'_, '_, F> {
         Some(())
     }
 
-    fn fuse_field(&mut self, id: u8) -> Option<u32> {
-        let (bits, register) = fuse(id)?;
-        let (high, low) = (bits >> 8, bits & 0xff);
-        let word = (self.read)(register).filter(|&word| !is_pri_fault_word(word))?;
-        Some((word >> low) & (u32::MAX >> (31 - (high - low))))
-    }
-
-    /// The die's speed fuse. The VBIOS default, which is the slow end of the range, replaces it when the fuse
-    /// version is another one or the fuse can't be read or is blank.
+    /// The die's speed fuse, in the PMU's whole numbers. The CPU can't read it (`0x214a8` answers with a bus
+    /// error). Without the PMU's value it is the VBIOS default, which is the slow end of the range, and
+    /// `not_this_die` says so.
     fn fuse_value(&mut self, index: usize, at: usize) -> Option<i64> {
         if let Some((known, value)) = self.speed {
             return (known == index).then_some(value);
@@ -485,17 +522,24 @@ impl<F: FnMut(u32) -> Option<u32>> Curve<'_, '_, F> {
         if self.vb.b(at + 12)? != 0 || self.vb.u32(at + 21)? != 0 {
             return None;
         }
-        let version = self.fuse_field(self.vb.b(at + 10)?);
-        let fused = self
-            .fuse_field(self.vb.b(at + 9)?)
-            .filter(|&raw| raw != 0 && raw != 0xfff);
-        let raw = match fused {
-            Some(raw) if version == Some(u32::from(self.vb.b(at + 11)?)) => raw,
-            _ => self.vb.u32(at + 13)?,
+        let (low, high) = self.range(at + 1)?;
+        let value = match (self.fuse)(index).filter(|&value| value != 0) {
+            Some(value) => {
+                let value = i64::from(value);
+                // The limits can have a fraction, which the PMU's number does not have.
+                if !(low / ONE..=high / ONE).contains(&value) {
+                    self.not_this_die = Some(NoCurve::FuseOutOfRange);
+                }
+                value
+            }
+            // The scale has 12 fraction bits.
+            None => {
+                self.not_this_die = Some(NoCurve::FuseNotRead);
+                let default = i64::from(self.vb.u32(at + 13)? & 0xffff);
+                (default * i64::from(self.vb.u32(at + 17)? & 0xff_ffff)) >> 12
+            }
         };
-        // The scale has 12 fraction bits.
-        let value = (i64::from(raw & 0xffff) * i64::from(self.vb.u32(at + 17)? & 0xff_ffff)) << 4;
-        let value = self.within(at + 1, value)?;
+        let value = (value * ONE).clamp(low, high);
         self.speed = Some((index, value));
         Some(value)
     }

@@ -2,6 +2,7 @@
 /* Character-device adapter for /dev/nvidia-rs-uvm. User memory is copied here;
  * all UVM ioctl and VA-space rules live in Rust (src/nvidia/src/uvm). */
 #include <linux/atomic.h>
+#include <linux/cdev.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -236,6 +237,20 @@ static int nv_rs_uvm_lock_with_node(bool interruptible)
     return 0;
 }
 
+/* For a holder of the RM node lock, which must not wait for a managed mmap. */
+bool nv_rs_uvm_trylock(void);
+void nv_rs_uvm_unlock(void);
+
+bool nv_rs_uvm_trylock(void)
+{
+    return mutex_trylock(&nv_rs_uvm_lock);
+}
+
+void nv_rs_uvm_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_lock);
+}
+
 bool nv_rs_uvm_drain_deferred_work(void)
 {
     bool pending;
@@ -262,8 +277,9 @@ void nv_rs_uvm_schedule_deferred_drain(void)
 }
 /* Why the fault poll worker runs: the legacy fault rings (GV100 and the managed ranges on demand) and the GA10x
  * R620 replayable buffers registered with GSP-RM (`uvm_r620`, counted in `nv_rs_uvm_fault_poll_r620_count`). The
- * worker runs while either is set, so a stop meant for the legacy rings (a ring disabled, stock nvidia-uvm.ko
- * taking the interrupt) does not strand a buffer GSP-RM still writes. Changed only under
+ * worker runs while either is set, so a stop meant for the legacy rings (the last ring nvidia_rs services disabled
+ * or taken by stock nvidia-uvm.ko, `serviced_fault_ring` in rmapi_engine.rs) does not strand a buffer GSP-RM still
+ * writes. Changed only under
  * `nv_rs_uvm_fault_poll_mutex`, a leaf lock the worker never takes. */
 #define NV_RS_UVM_FAULT_POLL_LEGACY 1
 #define NV_RS_UVM_FAULT_POLL_R620 2
@@ -299,7 +315,7 @@ static const struct file_operations nv_rs_uvm_fops;
 
 /* Zeroed 4 KiB sysmem page helpers for the 5-level GPU page-table tree
  * (streaming-mapped under the widened DMA mask) and UVM semaphore pools,
- * plus 16 KiB coherent contiguous ring for GV100 replayable faults. */
+ * plus a coherent contiguous ring for replayable faults. */
 void *nv_rs_uvm_dev_get(u32 gpu_id);
 void nv_rs_uvm_dev_put(void *dev_ptr);
 int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out,
@@ -308,9 +324,10 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     bool coherent);
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out);
 void nv_rs_uvm_free_pt_page(void *cpu_ptr);
-int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
-                               void **dev_out, u32 *entries_out);
-void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr);
+int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u32 entries, u64 *dma_out,
+                               void **cpu_out, void **dev_out);
+void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                               u32 entries);
 u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
 void nv_rs_uvm_fault_poll_start(void);
@@ -453,7 +470,7 @@ void nv_rs_uvm_fault_poll_start(void)
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
-/* The legacy fault rings no longer want the worker: it stops unless an R620 buffer is still registered, and then
+/* No legacy fault ring wants the worker any more: it stops unless an R620 buffer is still registered, and then
  * passes without the legacy rings. Either way no pass that may service them is in flight on return: the cancel
  * waits for a running one, or, with the worker kept for R620, `nv_rs_uvm_fault_legacy_mutex` does. */
 void nv_rs_uvm_fault_poll_stop(void)
@@ -632,43 +649,50 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
     }
 }
 
-int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
-                               void **dev_out, u32 *entries_out)
+/* Entries are 32 bytes. The caller names their number: the driver chooses it
+ * for the GV100, the hardware fixes it on Pascal. */
+static size_t nv_rs_uvm_fault_ring_bytes(u32 entries)
 {
+    return PAGE_ALIGN((size_t)entries * 32);
+}
+
+int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u32 entries, u64 *dma_out,
+                               void **cpu_out, void **dev_out)
+{
+    size_t bytes = nv_rs_uvm_fault_ring_bytes(entries);
     struct device *dev;
     dma_addr_t dma = 0;
     void *cpu;
     struct page *p;
 
-    if (!dma_out || !cpu_out || !dev_out || !entries_out)
+    if (!entries || !dma_out || !cpu_out || !dev_out)
         return -EINVAL;
     dev = nv_rs_uvm_dev_get(gpu_id);
     if (dev) {
-        cpu = dma_alloc_coherent(dev, 4 * PAGE_SIZE, &dma, GFP_KERNEL);
+        cpu = dma_alloc_coherent(dev, bytes, &dma, GFP_KERNEL);
         if (!cpu) {
             put_device(dev);
             return -ENOMEM;
         }
-        memset(cpu, 0, 4 * PAGE_SIZE);
+        memset(cpu, 0, bytes);
         *dma_out = (u64)dma;
         *cpu_out = cpu;
         *dev_out = dev;
-        *entries_out = (4 * PAGE_SIZE) / 32;
         return 0;
     }
-    /* Order 2 = 4 pages = 16 KiB = 512 x 32-byte NVC369_BUF_ENTRY slots. */
-    p = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO, 2);
+    p = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO, get_order(bytes));
     if (!p)
         return -ENOMEM;
     *dma_out = (u64)PFN_PHYS(page_to_pfn(p));
     *cpu_out = page_address(p);
     *dev_out = NULL;
-    *entries_out = (4 * PAGE_SIZE) / 32;
     return 0;
 }
 
-void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
+void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                               u32 entries)
 {
+    size_t bytes = nv_rs_uvm_fault_ring_bytes(entries);
     struct device *dev = dev_ptr;
     if (!cpu_ptr) {
         if (dev)
@@ -676,10 +700,10 @@ void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
         return;
     }
     if (dev) {
-        dma_free_coherent(dev, 4 * PAGE_SIZE, cpu_ptr, (dma_addr_t)dma_addr);
+        dma_free_coherent(dev, bytes, cpu_ptr, (dma_addr_t)dma_addr);
         put_device(dev);
     } else {
-        __free_pages(virt_to_page(cpu_ptr), 2);
+        __free_pages(virt_to_page(cpu_ptr), get_order(bytes));
     }
 }
 
@@ -3340,8 +3364,8 @@ out_interrupted:
     return -ERESTARTSYS;
 }
 
-/* Enters the gate (entry_gate.h) around the ioctl; .release below does the same. .mmap runs under mmap_lock and .open
- * under misc_mtx, where nobody may sleep for the gate; .open sets up host memory only. */
+/* Enters the gate (entry_gate.h) around the ioctl; .release below does the same. .mmap runs under mmap_lock and .open,
+ * when this is a misc device, under misc_mtx, where nobody may sleep for the gate; .open sets up host memory only. */
 static long nv_rs_uvm_ioctl_entry(struct file *file, unsigned int cmd, unsigned long arg)
 {
     long result = nv_rs_gate_enter();
@@ -3762,6 +3786,46 @@ static struct miscdevice nv_rs_uvm_device = {
     .fops = &nv_rs_uvm_fops,
 };
 
+/* Stock's device number (uvm_chardev_create in uvm.c, the minors in uvm_common.h). libnvidia-ml and libcuda look for
+ * the major of "nvidia-uvm" in /proc/devices and compare it with /dev/nvidia-uvm. When that fails, every start of a
+ * program runs the setuid nvidia-modprobe. Minor 1 (nvidia-uvm-tools) is reserved but not served: its open fails, and
+ * a failure here does not stop the load (stock divergence SD-252). */
+#define NV_RS_UVM_MINORS 2
+static dev_t nv_rs_uvm_devno;
+static struct cdev nv_rs_uvm_cdev;
+static struct device *nv_rs_uvm_chardev; /* NULL: nv_rs_uvm_device is registered instead */
+
+static int nv_rs_uvm_chardev_create(void)
+{
+    struct class *class = nv_rs_devnode_class();
+    int err = -ENOMEM;
+
+    if (class)
+        err = nv_rs_chrdev_add(&nv_rs_uvm_cdev, &nv_rs_uvm_fops, &nv_rs_uvm_devno, 1, NV_RS_UVM_MINORS, "nvidia-uvm");
+    if (!err) {
+        struct device *dev = device_create(class, NULL, nv_rs_uvm_devno, NULL, "%s", nv_rs_uvm_device.name);
+
+        if (!IS_ERR(dev)) {
+            nv_rs_uvm_chardev = dev;
+            return 0;
+        }
+        err = PTR_ERR(dev);
+        cdev_del(&nv_rs_uvm_cdev);
+        unregister_chrdev_region(nv_rs_uvm_devno, NV_RS_UVM_MINORS);
+    }
+    pr_warn("nvidia_rs: no nvidia-uvm character device (%d); /dev/%s becomes a misc device\n", err,
+            nv_rs_uvm_device.name);
+    return err;
+}
+
+static void nv_rs_uvm_chardev_destroy(void)
+{
+    device_unregister(nv_rs_uvm_chardev);
+    nv_rs_uvm_chardev = NULL;
+    cdev_del(&nv_rs_uvm_cdev);
+    unregister_chrdev_region(nv_rs_uvm_devno, NV_RS_UVM_MINORS);
+}
+
 /* /proc/driver/nvidia-uvm: the entries stock nvidia-uvm creates without uvm_enable_debug_procfs
  * (uvm_procfs.c, uvm_gpu.c init_parent_procfs_dir / init_procfs_dirs / init_procfs_files).
  * Rust (uvm::procfs, kernel/uvm_node.rs) chooses the GPU ids and names and counts retains, under
@@ -4128,7 +4192,7 @@ bool nv_rs_uvm_pt_location_vid(void)
 static bool uvm_sysfs_compat = true;
 module_param(uvm_sysfs_compat, bool, 0444);
 MODULE_PARM_DESC(uvm_sysfs_compat,
-                 "Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 1; set 0 to disable)");
+                 "Expose /sys/module/nvidia_uvm and the nvidia-uvm device major for built-in UVM when nvidia_rs owns major 195 (default 1; set 0 to disable)");
 static bool nv_rs_sysfs_nvidia_uvm_linked;
 static bool nv_rs_uvm_proc_module_nb_registered;
 
@@ -4182,7 +4246,8 @@ static u32 nv_rs_uvm_module_config(void)
 int nv_rs_uvm_node_init(void)
 {
     struct kobject *module = &THIS_MODULE->mkobj.kobj;
-    int status;
+    bool as_stock = uvm_sysfs_compat && nv_rs_rmapi_owns_standard_nodes();
+    int status = 0;
 
     nv_rs_uvm_device.mode = nv_rs_device_file_initial_mode();
     nv_rs_uvm_set_module_config(nv_rs_uvm_module_config());
@@ -4191,7 +4256,8 @@ int nv_rs_uvm_node_init(void)
     nv_rs_uvm_proc_module_nb_registered = register_module_notifier(&nv_rs_uvm_proc_module_nb) == 0;
     if (!nv_rs_uvm_proc_module_nb_registered)
         pr_warn("nvidia_rs: cannot watch for nvidia_uvm; a later stock nvidia_uvm load may fail while built-in UVM holds /proc/driver/nvidia-uvm\n");
-    status = misc_register(&nv_rs_uvm_device);
+    if (!as_stock || nv_rs_uvm_chardev_create())
+        status = misc_register(&nv_rs_uvm_device);
     if (status) {
         if (nv_rs_uvm_proc_module_nb_registered) {
             unregister_module_notifier(&nv_rs_uvm_proc_module_nb);
@@ -4201,7 +4267,7 @@ int nv_rs_uvm_node_init(void)
     }
 
     /* CUDA probes initstate before asking nvidia-modprobe to load stock UVM. */
-    if (uvm_sysfs_compat && nv_rs_rmapi_owns_standard_nodes() && module->parent)
+    if (as_stock && module->parent)
         nv_rs_sysfs_nvidia_uvm_linked =
             sysfs_create_link_nowarn(module->parent, module, "nvidia_uvm") == 0;
     return 0;
@@ -4238,7 +4304,10 @@ void nv_rs_uvm_node_exit(void)
         nv_rs_sysfs_nvidia_uvm_linked = false;
     }
     nv_rs_uvm_fault_poll_shutdown();
-    misc_deregister(&nv_rs_uvm_device);
+    if (nv_rs_uvm_chardev)
+        nv_rs_uvm_chardev_destroy();
+    else
+        misc_deregister(&nv_rs_uvm_device);
     cancel_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_rm_api_lock();
     nv_rs_rmapi_node_lock();

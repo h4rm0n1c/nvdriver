@@ -12,9 +12,15 @@ else:
 FUNCTIONS = [
     "pmu_write_copy_out",
     "pmu_send_built",
+    "pmu_request_status",
     "pmu_status_record",
+    "pmu_power_record",
     "runtime_pmu_power_poll_status",
+    "log_card_rail",
+    "pmu_write_group",
+    "pmu_ask_vfe_vars",
     "pmu_power_read_has_no_time",
+    "pmu_power_read_blocked",
     "pmu_power_read",
     "pmu_check_input_limits",
     "pmu_inputs_unwatched",
@@ -60,7 +66,13 @@ FUNCTIONS = [
     "retry_startup_volt",
     "card_rail_tick",
     "log_card_lowered",
+    "runtime_startup_volt",
+    "runtime_startup_card_rail",
+    "runtime_startup_drop_vbios",
     "runtime_startup_pmu_volt_and_pmgr",
+    "runtime_rail_uv_for_ndiv",
+    "card_rail_uv_for_ndiv",
+    "waiting_volt_drop",
     "runtime_pmu_volt_ensure_for_ndiv",
     "runtime_pmu_volt_step_dir",
     "runtime_pmu_volt_step_live",
@@ -159,8 +171,14 @@ def extract_production(bringup_path: Path) -> str:
         if name == "retry_startup_volt":
             body = body.replace("regs: &mut LockedGpuRegisters", "io: &mut PmuIo<'_, '_>")
             body = body.replace("        regs,\n", "        io,\n")
-        if name == "runtime_startup_pmu_volt_and_pmgr":
+        if name in ("runtime_rail_uv_for_ndiv", "card_rail_uv_for_ndiv"):
+            body = body.replace("crate::gpu::", "gpu::")
+        if name.startswith("runtime_startup_"):
             body = body.replace("crate::gpu::", "gpu::").replace("nv_rs_v100_pmu_power()", "true")
+        if name == "runtime_startup_card_rail":
+            body = body.replace("let parts_ptr: &State = &mut *io.parts;", "let parts_ptr = io.state;")
+            body = body.replace("runtime_pmu_volt_ensure_for_ndiv(\n        io.registers,",
+                                "runtime_pmu_volt_ensure_for_ndiv(\n        io,")
         if name == "runtime_pmu_volt_ensure_for_ndiv":
             # The host fixture owns the session IO. Replace the kernel projection
             # while exercising the caller's cache and retained-voltage decisions.
@@ -200,31 +218,26 @@ def extract_production(bringup_path: Path) -> str:
     for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {", no_fan):
         start = source.index(marker)
         chunks.append(source[start:source.index("\n}", start) + 2])
-    start = source.index("    if field!(io, fan).is_none() {")
-    chunks.append("fn startup_end(io: &mut PmuIo<'_, '_>) {\n" + source[start:source.index("    if let Some((mask", start)] + "}")
 
-    # The fan start in the start-up, up to the point where the image is dropped.
+    # The fan start in the start-up, and the point where the image is dropped.
     start = source.index("    if !runtime_pmu_fan_start(io) {")
     tail = source[start:source.index("    if let Some((mask", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
     chunks.append(
         "fn startup_fan(io: &mut PmuIo<'_, '_>, has_ina3221: bool, st: &mut StartP0,\n"
-        "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "power }"
+        "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "runtime_startup_drop_vbios(io); power }"
     )
 
-    # Reuse the made-up VBIOS tables of the core's tests of the card's own curve, with those of its clocks.
-    gpu = bringup_path.parent.parent / "src/gpu"
-    clocks = (gpu / "pmu_clk_groups_tests.rs").read_text(encoding="utf-8")
-    start = clocks.index("pub fn rom()")
-    consts = "\n".join(re.findall(r"^(?:pub )?const \w+: usize = \w+;$", clocks, re.M))
-    rom = clocks[start:clocks.index("\n}", start) + 2]
-    le = (gpu.parent / "le.rs").read_text(encoding="utf-8")
-    start = le.index("pub(crate) mod set {")
-    chunks.append("#[allow(dead_code)]\n" + le[start:le.index("\n}", start) + 2])
-    chunks.append(f"mod clocks {{\nuse super::set;\n{consts}\n{rom}\n}}")
-    card = (gpu / "gv100_card_rail_tests.rs").read_text(encoding="utf-8")
-    start = card.index("const VFE: usize")
-    rom = card[start:card.index("\n}", card.index("\nfn rom()")) + 2]
-    chunks.append("mod card_tables {\nuse super::clocks;\n" + rom.replace("\nfn rom()", "\npub fn rom()") + "\n}")
+    # The made-up voltage curve of the core's tests, and the clock tables under it.
+    clocks, curve = ((bringup_path.parent.parent / f"src/gpu/{name}_tests.rs").read_text(encoding="utf-8")
+                     for name in ("pmu_clk_groups", "gv100_card_rail"))
+    clocks = clocks[clocks.index("const C: usize"):clocks.index("const CAL:")] + clocks[clocks.index("pub fn rom("):]
+    setters = "".join(
+        f"pub fn {t}(b: &mut [u8], at: usize, v: {t}) {{ b[at..][..{n}].copy_from_slice(&v.to_le_bytes()) }} "
+        for t, n in (("u16", 2), ("u32", 4)))
+    clocks = clocks[:clocks.index("\n}", clocks.index("pub fn rom(")) + 2]
+    chunks.append(f"mod clocks {{ mod set {{ {setters} }}\n{clocks} }}")
+    curve = curve[curve.index("const VFE:"):curve.index("/// The curve with `speed`")].replace("fn rom(", "pub fn rom(")
+    chunks.append("mod curve_rom { use super::clocks;\n" + curve + "}")
 
     # Reuse the core's BAR2 model to exercise real map/release/claim state.
     bar2 = (bringup_path.parent.parent / "src/gpu/pmu_bar2_tests.rs").read_text(encoding="utf-8")
@@ -257,8 +270,12 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         check = "tick_limit_mw = pmu_check_input_limits(&mut pio, tick_limit_mw, mw);"
         # Without a reading, a board with input limits gets the floor, also while it is idle.
         unwatched = (
-            "let reading = pmu_power_read(&mut pio); inputs_unwatched = ina3221_loc.is_none() "
-            "&& pmu_inputs_unwatched(&mut pio); let mw = reading?; "
+            "power_not_asked = pmu_power_read_has_no_time(&mut pio); "
+            "let reading = if power_not_asked { None } else { pmu_power_read(&mut pio) }; "
+            "inputs_unwatched = ina3221_loc.is_none() "
+            "&& pmu_inputs_unwatched(&mut pio); let Some(mw) = reading else { "
+            "// Nor is a read that the deadline of the tick cut short, until // the next one (SD-47). "
+            "power_not_asked |= field!(pio, power_pacing).is_cut(); return None; }; "
         )
         # Asked from the first group on. Each runtime start begins without a failure.
         asked = "field!(io, power_pacing).ask(); let sets ="
@@ -269,13 +286,16 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         restore = (
             "eff_max = eff_max.min( tick_aux.power_cap_gov.ceiling(effective_pl_mw), ); "
             "st.max_gpc_ndiv = eff_max; "
-            "// The rail goes up before the clock: the power cap or the next // retune raises both. "
-            "p0_state.boost_dirty |= nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0_on_rail( regs, st, volt_raised,"
         )
-        self.assertIn(restore, source)
+        self.assertEqual(source.count(restore), 1)
+        # However that step is called: the cap comes first, and nothing else replaces it in between.
+        step = source.split(restore)[1].split("gv100_p0_boost::thermal_tick_gv100_p0", 1)
+        self.assertEqual((len(step), step[0].count("max_gpc_ndiv")), (2, 0))
         self.assertIn(
             "let unwatched_cap = inputs_unwatched .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc)); "
-            "let power_cap = if power_capping && power_not_asked { // The cap stays until the next tick reads the power. tick_aux.power_cap_gov.ceiling(effective_pl_mw).min(new_gpc) } else if !power_capping { u16::MAX } else if let Some(cap) = unwatched_cap { cap } "
+            "let power_cap = if !power_capping { u16::MAX } else if let Some(cap) = unwatched_cap { cap } "
+            "else if power_not_asked { // The cap stays until the next tick reads the power. "
+            "tick_aux.power_cap_gov.ceiling(effective_pl_mw).min(new_gpc) } "
             "else { tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw) };",
             source,
         )

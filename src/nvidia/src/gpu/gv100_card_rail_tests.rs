@@ -1,6 +1,6 @@
 extern crate std;
 use super::*;
-use crate::gpu::{pmu_clk_groups::tests as clocks, pmu_volt};
+use crate::gpu::{pmu_clk_groups::tests as clocks, pmu_volt, pmu_volt::required_volt_uv_for_ndiv};
 use std::vec::Vec;
 
 // Made-up tables in the shape of a GV100 VBIOS: a guard, clock limits, and a sum of quadratics over the speed
@@ -77,19 +77,23 @@ fn rom() -> Vec<u8> {
     rom
 }
 
-fn card_of(rom: &[u8], speed: Option<u32>, version: Option<u32>) -> Option<CardRail> {
+/// The curve with `speed` as the PMU's value of the fuse, which is variable 0, and why that is not the one of the die.
+fn read_of(rom: &[u8], speed: Option<u32>) -> Option<(CardRail, Option<NoCurve>)> {
     let vb = Vbios::new(rom, 0, rom.len() as u32, 0).unwrap();
     let mut card = CardRail::BLANK;
-    card.read(&vb, |register| match register {
-        0x214a8 => speed,
-        0x214a0 => version,
-        other => panic!("unexpected register {other:#x}"),
+    let why = card.read(&vb, |index| {
+        assert_eq!(index, 0, "not the fuse variable");
+        speed
     })?;
-    Some(card)
+    Some((card, why))
+}
+
+fn card_of(rom: &[u8], speed: Option<u32>) -> Option<CardRail> {
+    read_of(rom, speed).map(|(card, _)| card)
 }
 
 fn card(speed: u32) -> CardRail {
-    card_of(&rom(), Some(speed), Some(1)).unwrap()
+    card_of(&rom(), Some(speed)).unwrap()
 }
 
 /// From the Python evaluator of vbios-lab 0.9.5 with the same tables: the highest first step in uV over each
@@ -110,34 +114,36 @@ fn curve_follows_the_speed_fuse_and_the_worst_temperature() {
     }
 }
 
+/// The curve for the log is then the one of the VBIOS default, or of the end of the range.
 #[test]
-fn a_fuse_that_can_not_be_used_counts_as_the_slowest_die() {
-    let slow = card(1700);
-    for (speed, version) in [
-        (None, Some(1)),
-        (Some(0), Some(1)),
-        (Some(0xffff_ffff), Some(1)),
-        (Some(0x0fff), Some(1)),
-        (Some(0xbadf_1100), Some(1)),
-        (Some(2100), None),
-        (Some(2100), Some(0)),
-        (Some(2100), Some(0xbadf_1100)),
-        // The two registers swapped.
-        (Some(1), Some(2100)),
-        // Below the range of the VBIOS.
-        (Some(1500), Some(1)),
+fn a_fuse_that_can_not_be_used_is_not_the_one_of_this_die() {
+    use NoCurve::{FuseNotRead, FuseOutOfRange};
+    for (speed, logged, why) in [
+        // No answer, and a blank fuse.
+        (None, 1700, Some(FuseNotRead)),
+        (Some(0), 1700, Some(FuseNotRead)),
+        (Some(1), 1700, Some(FuseOutOfRange)),
+        (Some(1699), 1700, Some(FuseOutOfRange)),
+        (Some(1700), 1700, None),
+        (Some(2200), 2200, None),
+        (Some(2201), 2200, Some(FuseOutOfRange)),
+        (Some(0xffff), 2200, Some(FuseOutOfRange)),
+        (Some(u32::MAX), 2200, Some(FuseOutOfRange)),
     ] {
-        assert_eq!(
-            card_of(&rom(), speed, version),
-            Some(slow),
-            "{speed:x?} {version:x?}"
-        );
+        let same = (card(logged), why);
+        assert_eq!(read_of(&rom(), speed), Some(same), "{speed:x?}");
     }
-    // The fuse field is 12 bits wide: 2100 needs the highest one.
-    assert_eq!(
-        card_of(&rom(), Some(0xabcd_e000 | 2100), Some(0xf9)),
-        Some(card(2100))
-    );
+    // Limits with a fraction, as on real cards: 1716.78 is the lowest one there, and the PMU gives whole numbers.
+    let mut rom = rom();
+    put(&mut rom, VFE + 7 + 1, &[1700.78, 2199.5]);
+    for (speed, why) in [
+        (1699, Some(FuseOutOfRange)),
+        (1700, None),
+        (2199, None),
+        (2200, Some(FuseOutOfRange)),
+    ] {
+        assert_eq!(read_of(&rom, Some(speed)).unwrap().1, why, "{speed}");
+    }
 }
 
 #[test]
@@ -146,7 +152,7 @@ fn swapped_or_unknown_tables_are_noticed() {
         let mut rom = rom();
         assert_ne!(rom[at], value);
         rom[at] = value;
-        card_of(&rom, Some(1949), Some(1))
+        card_of(&rom, Some(1949))
     };
     let equation = |index: usize| EQUATIONS + index * 24;
     let variable = |index: usize| VFE + 7 + index * 25;
@@ -160,8 +166,6 @@ fn swapped_or_unknown_tables_are_noticed() {
         let other = changed(at, value);
         assert!(other.is_some() && other != good, "{at:#x}");
     }
-    // A fuse that is not known is one that can't be read.
-    assert_eq!(changed(variable(0) + 9, 0x55), Some(card(1700)));
     for (at, value) in [
         (equation(17) + 2, 9),         // the chain never ends
         (equation(9) + 2, 18),         // an equation after the last one
@@ -197,7 +201,7 @@ fn an_upside_down_range_of_large_or_equal_limits_is_noticed() {
         ] {
             let mut rom = rom();
             put(&mut rom, at, &range);
-            let card = card_of(&rom, Some(1949), Some(1));
+            let card = card_of(&rom, Some(1949));
             assert_eq!(card.is_some(), good, "{at:#x} {range:?}");
         }
     }
@@ -216,7 +220,7 @@ fn the_curve_is_the_one_of_the_gpc_domain() {
         rom[row + 1] += 1;
         rom[row + 2] += 1;
     }
-    assert_eq!(card_of(&rom, Some(1949), Some(1)), Some(good));
+    assert_eq!(card_of(&rom, Some(1949)), Some(good));
 }
 
 /// A curve that is low at one temperature only, 40 C.
@@ -228,10 +232,10 @@ fn each_degree_counts() {
     rom[at..at + 2].copy_from_slice(&[3, 5]);
     put(&mut rom, at + 11, &[40.0]);
     rom[at + 15..at + 18].copy_from_slice(&[4, 2, 0]);
-    let low = card_of(&rom, Some(1949), Some(1)).unwrap();
+    let low = card_of(&rom, Some(1949)).unwrap();
     assert_eq!((low.curve_uv(54), low.curve_uv(120)), (Some(650_000), None));
     put(&mut rom, at + 11, &[82.0]);
-    assert_eq!(card_of(&rom, Some(1949), Some(1)), Some(card(1949)));
+    assert_eq!(card_of(&rom, Some(1949)), Some(card(1949)));
 }
 
 /// Each equation asks for the next one two times.
@@ -248,11 +252,7 @@ fn tables_with_too_much_work_are_refused() {
     }
     for (first, used) in [(17, true), (12, true), (11, false)] {
         rom[clocks::PROG + 8 + 25] = first;
-        assert_eq!(
-            card_of(&rom, Some(1949), Some(1)).is_some(),
-            used,
-            "{first}"
-        );
+        assert_eq!(card_of(&rom, Some(1949)).is_some(), used, "{first}");
     }
 }
 
@@ -317,13 +317,103 @@ fn a_card_runs_what_its_curve_and_the_margin_allow() {
     // A lower limit of the VBIOS lowers the clock further: 1949 needs 868.75 + 43.75 mV for NDIV 190.
     assert_eq!(card(1949).max_ndiv(912_500), 190);
     assert_eq!(card(1949).max_ndiv(912_499), 189);
-    let mut unusable = CardRequest::NONE;
+}
+
+/// What master 0ba5bef1f sets for a request: NDIV and uV, from the table in the comment of `target_volt_uv_for_ndiv`
+/// and, for 184, its line between 172 and 190, rounded to 6.25 mV.
+const MASTER: [(u16, u32); 4] = [
+    (172, 750_000),
+    (184, 806_250),
+    (190, 837_500),
+    (204, 900_000),
+];
+
+/// Each way in which the real speed fuse of the die is missing gives the clock and the rail of master, and one reason.
+#[test]
+fn without_the_fuse_of_the_die_a_request_runs_as_on_every_card() {
+    let rom = rom();
+    let good = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let cut = Vbios::new(&rom[..VFE + 2], 0, VFE as u32 + 2, 0).unwrap();
+    for (vb, fuse, why) in [
+        (&good, None, NoCurve::FuseNotRead),
+        (&good, Some(0), NoCurve::FuseNotRead),
+        (&good, Some(1500), NoCurve::FuseOutOfRange),
+        (&good, Some(60_000), NoCurve::FuseOutOfRange),
+        (&cut, Some(1949), NoCurve::Tables),
+    ] {
+        for (ndiv, uv) in MASTER {
+            assert_eq!(target_volt_uv_for_ndiv(ndiv), uv);
+            // Also in the place of the value of an earlier start.
+            let mut request = request(1949);
+            let logged = request.read_card(vb, |_| fuse);
+            assert_eq!(logged.is_some(), why != NoCurve::Tables);
+            assert_eq!(
+                request.take_no_curve(),
+                None,
+                "nobody has asked for a clock"
+            );
+            let start = request.startup(ndiv.into(), ndiv, (ndiv, uv), (650_000, 1_050_000));
+            assert_eq!(start, (ndiv, uv), "{fuse:?}");
+            let applied = (ndiv, Some(uv));
+            let tick = request.update(ndiv.into(), ndiv, UNLOCKED, 1_050_000, applied);
+            assert_eq!((tick.ndiv, tick.raise), (ndiv, false));
+            assert_eq!(request.raise_to_need(ndiv, uv, 1_050_000), Some(uv));
+            assert_eq!(line(&mut request, ndiv), None);
+            assert_eq!(request.take_no_curve(), Some(why));
+            assert_eq!(request.take_no_curve(), None, "one line for each start");
+        }
+    }
+}
+
+/// Two GPUs, and one GPU that starts twice: each start counts only its own fuse.
+#[test]
+fn each_gpu_and_each_start_has_its_own_fuse() {
     let rom = rom();
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
-    assert_eq!(unusable.read_card(&vb, |_| Some(1949)).unwrap().speed, 1700); // no valid version
-    let broken = rom[..VFE + 2].to_vec();
-    let vb = Vbios::new(&broken, 0, broken.len() as u32, 0).unwrap();
-    assert!(unusable.read_card(&vb, |_| Some(1949)).is_none() && unusable.card.is_none());
+    let limits = (650_000, MAX_SAFE_VOLT_UV);
+    let (mut first, mut second) = (CardRequest::NONE, CardRequest::NONE);
+    assert_eq!(
+        first.read_card(&vb, |_| Some(1949)),
+        Some([1949, 781_250, 0])
+    );
+    assert_eq!(second.read_card(&vb, |_| None), Some([1700, 912_500, 0]));
+    let start = |request: &mut CardRequest| request.startup(190, 190, (190, 837_500), limits);
+    assert_eq!(start(&mut first), (190, 868_750 + 43_750));
+    assert_eq!(start(&mut second), (190, 837_500));
+    assert_eq!(first.take_no_curve(), None);
+    // The first GPU starts again and its PMU doesn't answer, the second one now has a value.
+    first = CardRequest::NONE;
+    first.read_card(&vb, |_| None);
+    second = CardRequest::NONE;
+    second.read_card(&vb, |_| Some(1949));
+    assert_eq!(start(&mut first), (190, 837_500));
+    assert_eq!(start(&mut second), (190, 868_750 + 43_750));
+    assert_eq!(first.take_no_curve(), Some(NoCurve::FuseNotRead));
+    assert_eq!(second.take_no_curve(), None);
+}
+
+/// For each die and each clock: never less than master's rail for the clock that runs.
+#[test]
+fn the_rail_is_never_below_the_one_of_master() {
+    for speed in (1700..=2200).step_by(50) {
+        let (card, mut request) = (card(speed), request(speed));
+        for ndiv in MIN_SAFE_GPC_NDIV + 1..=MAX_SAFE_GPC_NDIV {
+            let master_uv = target_volt_uv_for_ndiv(ndiv);
+            let limits = (650_000, MAX_SAFE_VOLT_UV);
+            let (runs, uv) = request.startup(ndiv.into(), ndiv, (ndiv, master_uv), limits);
+            assert!(runs <= ndiv && uv >= master_uv, "{speed} {ndiv}");
+            let need = card.curve_uv(runs).unwrap() + 43_750;
+            assert!(uv >= need, "{speed} {ndiv}");
+            assert!(
+                runs == ndiv
+                    || card
+                        .curve_uv(runs + 1)
+                        .is_none_or(|uv| uv + 43_750 > MAX_SAFE_VOLT_UV)
+            );
+            let rail = request.raise_to_need(runs, target_volt_uv_for_ndiv(runs), limits.1);
+            assert!(rail.is_some_and(|uv| uv >= target_volt_uv_for_ndiv(runs)));
+        }
+    }
 }
 
 /// The clocks up to the automatic one, 1290 MHz, are all that runs without a request.
@@ -366,10 +456,7 @@ fn without_a_request_no_clock_and_no_voltage_changes() {
                             (825_000, max_uv),
                         );
                         assert_eq!(start, (ndiv, uv));
-                        assert_eq!(
-                            request.step_uv(ndiv, uv, max_uv),
-                            required_volt_uv_for_ndiv(ndiv, uv.min(max_uv), max_uv)
-                        );
+                        assert_eq!(request.raise_to_need(ndiv, uv, max_uv), Some(uv));
                         let line = target_volt_uv_for_ndiv(ndiv);
                         assert_eq!(request.may_drop_to(uv, ndiv, 700_000), uv >= line);
                     }
@@ -379,7 +466,7 @@ fn without_a_request_no_clock_and_no_voltage_changes() {
     }
     // A card whose tables are not known, or whose voltage is fixed, keeps today's clock and voltage for a request.
     let mut fixed = request(1700);
-    fixed.forget_card();
+    fixed.forget_card(None);
     for mut unknown in [CardRequest::NONE, fixed] {
         let range = lgc(1425, 1530);
         let tick = ask(&mut unknown, 204, range, 950_000);
@@ -552,8 +639,7 @@ impl Gpu {
 
     /// `runtime_pmu_volt_ensure_for_ndiv`
     fn ensure(&mut self, ndiv: u16) -> bool {
-        let floor = MIN_SAFE_VOLT_UV.max(self.request.volt_uv(ndiv));
-        let Some(need) = required_volt_uv_for_ndiv(ndiv, floor, self.max_uv) else {
+        let Some(need) = self.rail_for(ndiv) else {
             return false;
         };
         if self.live_uv.is_none_or(|uv| need > uv) {
@@ -593,6 +679,16 @@ impl Gpu {
         }
         self.written += 1;
         (self.applied, self.running, self.dirty) = (ndiv, ndiv, false);
+        // `waiting_volt_drop`: a later step takes the rail down with the clock.
+        self.pending_drop = self
+            .rail_for(ndiv)
+            .filter(|&uv| self.live_uv.is_none_or(|live| uv < live));
+    }
+
+    /// `card_rail_uv_for_ndiv`
+    fn rail_for(&self, ndiv: u16) -> Option<u32> {
+        let uv = required_volt_uv_for_ndiv(ndiv, MIN_SAFE_VOLT_UV, self.max_uv)?;
+        self.request.raise_to_need(ndiv, uv, self.max_uv)
     }
 
     /// `slow`: the 1 Hz tick. `busy`: work wakes the GPU, or none has run for a while. `cools`: the thermal guard
@@ -699,7 +795,7 @@ impl Gpu {
             (self.applied, self.dirty) = (self.running, false);
         } else if step != 0 && step < self.running {
             (self.applied, self.running, self.dirty) = (step, step, false);
-            let uv = self.request.step_uv(step, MIN_SAFE_VOLT_UV, self.max_uv);
+            let uv = self.rail_for(step);
             if let Some(uv) = uv.filter(|&uv| self.live_uv.is_some_and(|live| uv < live)) {
                 self.step(uv, false);
                 self.pending_drop = self.live_uv.is_none_or(|live| live > uv).then_some(uv);
@@ -715,7 +811,7 @@ impl Gpu {
         }
     }
 
-    /// The step to the idle clock. Above 555 MHz the fabric clocks stay up, and the rail comes first if it is too low.
+    /// The step to the idle clock. Above 555 MHz the rail comes first if it is too low.
     fn sleep(&mut self, ndiv: u16) {
         self.idle_uv = MIN_SAFE_VOLT_UV;
         if ndiv > MIN_SAFE_GPC_NDIV {
@@ -854,9 +950,9 @@ const RAIL_1949_NDIV_172: u32 = 781_250 + 43_750;
 const RAIL_1949_NDIV_190: u32 = 868_750 + 43_750;
 
 /// 1425 MHz runs, 1530 MHz is asked for and the PMU does not answer the first step up. Then 1200 MHz is asked for and
-/// the PMU answers again: the clock goes down, and the rail stays up until the next idle spell.
+/// the PMU answers again: the clock goes down, and then the rail follows it (#2892).
 #[test]
-fn a_rail_that_is_not_known_stays_until_the_clock_is_lower() {
+fn a_rail_that_is_not_known_goes_down_only_after_the_clock() {
     for (pmu, rail_uv) in [
         (Pmu::LosesSet(false), RAIL_1949_NDIV_190),
         (Pmu::LosesSet(true), RAIL_1949_NDIV_190 + 25_000),
@@ -872,11 +968,6 @@ fn a_rail_that_is_not_known_stays_until_the_clock_is_lower() {
         // Long enough for the next request to the PMU.
         (gpu.parameter, gpu.pmu) = (160, Pmu::Answers);
         gpu.now_ns += 2 * SECOND;
-        gpu.tick(true, true, false);
-        assert_eq!((gpu.running, gpu.rail_uv), (160, rail_uv));
-        gpu.tick(true, true, false);
-        assert_eq!((gpu.running, gpu.rail_uv), (160, rail_uv));
-        gpu.tick(true, false, false);
         gpu.tick(true, true, false);
         assert_eq!((gpu.running, gpu.rail_uv), (160, RAIL_1949_NDIV_160));
     }
@@ -896,9 +987,7 @@ fn a_rail_that_is_not_known_stays_until_the_clock_is_lower() {
     let mut gpu = Gpu::start(Some(card(1949)), 172, MAX_SAFE_VOLT_UV);
     (gpu.parameter, gpu.live_uv, gpu.wake_cap) = (160, None, 172);
     gpu.tick(true, true, false);
-    assert_eq!((gpu.running, gpu.rail_uv), (160, RAIL_1949_NDIV_172));
-    gpu.tick(true, true, false);
-    assert_eq!((gpu.running, gpu.rail_uv), (160, RAIL_1949_NDIV_172));
+    assert_eq!((gpu.running, gpu.rail_uv), (160, RAIL_1949_NDIV_160));
     assert_eq!(gpu.wake_cap, u16::MAX);
 }
 
@@ -1261,7 +1350,7 @@ fn a_start_raise_is_tried_again_for_each_clock_that_needs_it() {
         let tries = |request: &CardRequest| request.needs_start_raise(ndiv, 172, live_uv);
         assert_eq!(tries(&request), needed, "{parameter} {live_uv:?}");
         // As before for a card whose curve is not known.
-        request.forget_card();
+        request.forget_card(None);
         assert_eq!(tries(&request), ndiv > 172, "{parameter} {live_uv:?}");
     }
     // The boot rail of some cards is too low for the automatic clock.

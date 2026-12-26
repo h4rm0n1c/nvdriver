@@ -217,11 +217,11 @@ MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
 static bool pascal_cold_post_unverified;
 module_param(pascal_cold_post_unverified, bool, 0400);
-MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
+MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on unverified GP102, GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1080 Ti, GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
 bool nv_rs_pascal_cold_post_unverified(void) { return pascal_cold_post_unverified; }
 static bool gp100_cold_post;
 module_param(gp100_cold_post, bool, 0400);
-MODULE_PARM_DESC(gp100_cold_post, "Opt-in: POST a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT on the PMU before the runtime starts (Nouveau gm200_devinit_post order; refuses anything not exactly cold; one attempt per device per module load; default: 0)");
+MODULE_PARM_DESC(gp100_cold_post, "Opt-in: POST a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT on the PMU before the runtime starts (Nouveau gm200_devinit_post order; refuses anything not exactly cold; one attempt per device per module load, another after a system sleep if it succeeded; default: 0)");
 bool nv_rs_gp100_cold_post(void) { return gp100_cold_post; }
 static unsigned int gp100_cold_fb = 7;
 module_param(gp100_cold_fb, uint, 0400);
@@ -802,6 +802,15 @@ void nv_rs_p0_gpc_lowered_log(u32 gpu_id, u32 reason, u32 asked_min_khz, u32 ask
             gpu_id, from,
             asked_max_khz / 1000, (asked_max_khz % 1000) / 100,
             used_khz / 1000, (used_khz % 1000) / 100, why);
+}
+/* `reason` is `NoCurve` of gv100_card_rail.rs. */
+void nv_rs_p0_gpc_no_curve_log(u32 gpu_id, u32 reason)
+{
+    pr_info("nvidia_rs: GV100 GPC clock request gpu=0x%08x: voltage and highest clock are those of every card, because %s\n",
+            gpu_id,
+            reason == 0 ? "the speed fuse of this card was not read" :
+            reason == 1 ? "the speed fuse of this card is outside the range of its VBIOS" :
+                          "the driver found no voltage curve in the VBIOS of this card");
 }
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
                           u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after)

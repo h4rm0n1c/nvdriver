@@ -1,4 +1,5 @@
-"""Host check of the line for a GPC clock that a GV100 can't have: its text and the order of the values."""
+"""Host check of the lines for a GPC clock that a GV100 can't have or gets without its own curve: their text and the order of
+the values."""
 
 from pathlib import Path
 import re
@@ -18,6 +19,9 @@ int main(void)
     nv_rs_p0_gpc_lowered_log(0x8100, 0, 750000, 1530000, 1237500, 1290000, 900000, 1237500);
     nv_rs_p0_gpc_lowered_log(0x8100, 1, 1425000, 1425000, 1290000, 1425000, 1050000, 1530000);
     nv_rs_p0_gpc_lowered_log(0x8100, 2, 1425000, 1530000, 1290000, 1530000, 1050000, 1492500);
+    nv_rs_p0_gpc_no_curve_log(0x8100, 0);
+    nv_rs_p0_gpc_no_curve_log(0x8100, 1);
+    nv_rs_p0_gpc_no_curve_log(0x8100, 2);
 }
 """
 
@@ -25,12 +29,15 @@ int main(void)
 class Gv100ClockLoweredLine(unittest.TestCase):
     def test_text(self):
         owner = (ROOT / "kernel-open/nvidia/gpu_owner.c").read_text(encoding="utf-8")
-        function = re.search(r"(?m)^void nv_rs_p0_gpc_lowered_log\([^{]*\{[\s\S]*?\n\}", owner).group()
+        functions = "\n".join(re.search(rf"(?m)^void nv_rs_p0_gpc_{name}_log\([^{{]*\{{[\s\S]*?\n\}}", owner).group()
+                              for name in ("lowered", "no_curve"))
         with tempfile.TemporaryDirectory() as tmp:
             build = ["cc", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", f"{tmp}/line"]
-            subprocess.run(build, input=MAIN % function, text=True, check=True)
+            subprocess.run(build, input=MAIN % functions, text=True, check=True)
             out = subprocess.run([f"{tmp}/line"], check=True, timeout=5, capture_output=True, text=True).stdout
         line = "nvidia_rs: GV100 GPC clock lowered gpu=0x00008100: "
+        every = ("nvidia_rs: GV100 GPC clock request gpu=0x00008100: voltage and highest clock are those of every card, "
+                 "because ")
         self.assertEqual(out.splitlines(), [
             line + "1600.0 MHz asked for, 1290.0 MHz used; this card needs more than the limit of 1043.75 mV for "
                    "1530.0 MHz, the highest clock within the limit is 1492.5 MHz",
@@ -38,7 +45,10 @@ class Gv100ClockLoweredLine(unittest.TestCase):
                    "1290.0 MHz, the highest clock within the limit is 1237.5 MHz",
             line + "1425.0 MHz asked for, 1290.0 MHz used; the driver can't raise the voltage, because the voltage "
                    "control of the PMU is not loaded or has failed",
-            line + "1425.0-1530.0 MHz asked for, 1290.0 MHz used; the PMU has not confirmed a higher voltage"])
+            line + "1425.0-1530.0 MHz asked for, 1290.0 MHz used; the PMU has not confirmed a higher voltage",
+            every + "the speed fuse of this card was not read",
+            every + "the speed fuse of this card is outside the range of its VBIOS",
+            every + "the driver found no voltage curve in the VBIOS of this card"])
 
 
 class CardRailWiring(unittest.TestCase):
@@ -49,8 +59,11 @@ class CardRailWiring(unittest.TestCase):
 
     def test_each_step_asks_the_card(self):
         for step, code in {
-            "start": "let (req_gpc, startup_volt_uv) = field!(io, card_rail).startup( gpc_parameter, base_gpc, today, "
-                     "vbios_vf_volt_bounds(vbios_vf), );",
+            "start, after the voltage of every card and before the clock": "let req_gpc = if runtime_result.is_ok() { "
+                "runtime_startup_card_rail( io, vbios_vf_volt_bounds(vbios_vf), (gpc_parameter, base_gpc), (req_gpc, "
+                "startup_volt_uv), &mut p0_state, (&mut volt_raised, &mut live_volt_uv), ) } else { req_gpc }; "
+                "runtime_startup_drop_vbios(io); // Gate the initial boost above `boot_volt_cap`",
+            "start, clock and need": "let (ndiv, card_uv) = field!(io, card_rail).startup(parameter, base, today, bounds);",
             "start, rail that was reached": "rail_supports_ndiv(volt_raised, live_volt_uv, req_gpc, "
                                             "card_volt_uv(io.parts, req_gpc));",
             "tick": "let CardTick { lock: gpc_lock, ndiv: raw_new_req_gpc, raise } = card_rail_tick( regs.pci_token(), "
@@ -67,20 +80,29 @@ class CardRailWiring(unittest.TestCase):
                                                  "!transport_has_failed(parts_ptr) { // The clock that runs stays",
             "retune, PMU that takes no voltage": "if p0_state.pmu_volt_loaded { 0 } else { card_volt_uv(parts_ptr, "
                                                  "immediate_req_gpc) },",
-            "raise": "let floor = base_floor.max(card_volt_uv(parts_ptr, target_ndiv));",
+            "rail of a clock": "let rail_uv = runtime_rail_uv_for_ndiv(bounds, override_uv, pending_pmu_volt, ndiv)?; "
+                               "with_card_rail(parts_ptr, |card| card.raise_to_need(ndiv, rail_uv, bounds.1))",
+            "raise": "let Some(dst_v) = card_rail_uv_for_ndiv( parts_ptr, (vbios_vmin, vbios_vmax), override_uv, "
+                     "pending_pmu_volt.as_ref(), target_ndiv, ) else { return false;",
+            "retune, down": "let rail_uv = card_rail_uv_for_ndiv( parts_ptr, (vbios_vmin, vbios_vmax), override_uv, "
+                            "p0_state.pending_pmu_volt.as_ref(), gpc_step.applied, );",
             "wake": "wake_ndiv, card_volt_uv(parts_ptr, wake_ndiv), )",
             "idle above 555 MHz": "let card_uv = card_volt_uv(parts_ptr, capped_ndiv);",
             "idle above 555 MHz, floor": ".max(card_uv) .min(vbios_vmax);",
             "thermal guard": "volt_raised, tick_aux.live_volt_uv, card_volt_uv(parts_ptr, eff_max),",
             "power limit, up": "eff_pl_gpc, card_volt_uv(parts_ptr, eff_pl_gpc), )",
-            "power limit, down": "card.step_uv(eff_pl_gpc, base_uv, vbios_vmax)",
+            "power limit, down": "card_rail_uv_for_ndiv( parts_ptr, (vbios_vmin, vbios_vmax), override_uv, "
+                                 "p0_state.pending_pmu_volt.as_ref(), eff_pl_gpc, )",
+            "power limit, time that the rail holds the clock": "rail_holds = !volt_up_ok; if rail_holds && "
+                "card_volt_uv(parts_ptr, eff_pl_gpc) != 0 { tick_aux.power_cap_gov.rail_holds_the_clock(); }",
             "late drop": "card.may_drop_to(drop_v, live_gpc, base_volt_floor) }); if !may_drop ||",
-            "curve of the card, read before the start": "read_card_rail(io, pwr_gpu_id);",
-            "curve of the card, from its VBIOS": "let request = field!(io, card_rail); let card = field!(io, pmu_vbios)"
-                                                 ".as_ref().and_then(|cap| { request.read_card(&cap.tables()?, "
-                                                 "|register| { io.registers.read32(register).ok() }) });",
-            "fixed voltage, no automatic one, or no known tables": "if !auto_volt_enabled || override_uv != 0 || "
-                "vbios_vf.is_none() { field!(io, card_rail).forget_card(); } let (req_gpc, startup_volt_uv) =",
+            "curve of the card, with the fuse of the PMU": "let request = field!(io, card_rail); let known = field!(io, "
+                "pmu_vbios).as_ref().and_then(|cap| { let vb = cap.tables()?; let answered = ask && *field!(io, "
+                "replies_clean) && pmu_ask_vfe_vars(io, gpu_id, &vb); request.read_card(&vb, |index| {",
+            "fixed voltage, no automatic one, or no known tables": "let no_curve = (auto_volt_enabled && override_uv == "
+                "0).then_some(NoCurve::Tables); if no_curve.is_none() || vbios_vf.is_none() { field!(io, "
+                "card_rail).forget_card(no_curve); }",
+            "report, no curve": "if let Some(reason) = with_card_rail(parts_ptr, CardRequest::take_no_curve) {",
             "tick, limit of the VBIOS": "let vmax = vbios_vf_volt_bounds(vbios_vf).1; let mut tick = with_card_rail(",
             "report, only of a clock that runs, after every step": "if clock_active && raw_new_req_gpc != 0 && "
                 "!p0_state.boost_dirty && let Some(st) = &p0_state.restore { let vmax = "

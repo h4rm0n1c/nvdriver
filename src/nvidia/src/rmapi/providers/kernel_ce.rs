@@ -40,6 +40,9 @@ use nv_rs_abi::NvStatus;
 /// Physical copy engines of a GV100 (OBJCE HAL +0x338 `_nv018952rm`).
 pub const PCE_COUNT: usize = 9;
 const GP100_PCE_COUNT: usize = 6;
+/// The logical copy engines that stock 580.178.04 reports on a PCIe Tesla P100 (`10de:15f8`). PTOP
+/// lists LCE 3 to 5 too, but no PCE serves them.
+pub const GP100_PCIE_PRESENT: u32 = 0x07;
 /// Graphics copy engines (OBJCE HAL +0x330).
 pub const GRCE_COUNT: usize = 2;
 /// Logical copy engines the GPU object constructs (GPU+0xdf4).
@@ -263,6 +266,14 @@ impl CeMapping {
             0x130 | 0x150 => ((1u32 << Self::pce_window(arch).0) - 1) | grce,
             _ => all,
         }
+    }
+
+    /// The words that the map of this chip is made from and that `values` holds.
+    pub(crate) fn words_read(arch: [u32; 3], values: &[u32; REGISTERS.len()]) -> u32 {
+        (0..REGISTERS.len())
+            .filter(|&i| !register_unreadable(values[i]))
+            .fold(0, |read, i| read | 1 << i)
+            & Self::words_used(arch)
     }
 
     /// The PCE words and the copy engines that a Pascal or GV11B chip has.
