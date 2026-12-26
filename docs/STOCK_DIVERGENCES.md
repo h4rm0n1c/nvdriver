@@ -1670,6 +1670,8 @@ a new entry starts at SD-26.
     errors that it read, with the context that it read, and clears only those. Without the context or the chip it
     reads, reports and clears no error, unless it is the last one. A later attempt of the interrupt that finds
     `PGRAPH_INTR` at 0 turns the front end's FIFO access (`0x400500` bit 0) on, which the failed one did not reach.
+    If `0x400500` itself is unread, it is not written: the next attempt tries again, and after the last one the access
+    can stay off, with the note below for `0x400500`.
   - The last attempt reports without a context if that is still unread, and no channel is stopped then. It also clears
     what can't be read, so that the storm breaker does not turn the interrupt of the whole GPU off. Note `0x49520006`
     gives the address of an unread register.

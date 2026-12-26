@@ -1144,13 +1144,22 @@ pub fn sweep_pgraph_exceptions(
     }
 }
 
-/// Turns the access of the front end to the FIFO on, if it is off.
-fn enable_front_end(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
-    let ctl = io.read32(PGRAPH_FIFO)?;
-    if (ctl & 1) == 0 {
-        io.write32(PGRAPH_FIFO, ctl | 1)?;
+/// Turns the access of the front end to the FIFO on, if it is off. An unread word is not written
+/// back: the next attempt tries again, and the last one only names the register for the log. A failure
+/// there would turn the interrupt of the whole GPU off.
+fn enable_front_end(
+    io: &mut impl RegisterIo,
+    outcome: &mut ServiceOutcome,
+) -> Result<(), NvStatus> {
+    match read_word(io, PGRAPH_FIFO) {
+        Ok(ctl) if (ctl & 1) == 0 => io.write32(PGRAPH_FIFO, ctl | 1),
+        Ok(_) => Ok(()),
+        Err(_) if outcome.last_attempt => {
+            outcome.pgraph_unread = PGRAPH_FIFO;
+            Ok(())
+        }
+        Err(status) => Err(status),
     }
-    Ok(())
 }
 
 /// Sink receiving fatal PGRAPH exceptions cleared during an IRQ service pass.
@@ -1392,7 +1401,8 @@ pub struct ServiceOutcome {
     pub pgraph_exception_detail_fatal: bool,
     pub pgraph_warp_esr: u32,
     pub pgraph_sm_global_esr: u32,
-    /// The first exception register that the last sweep with one could not read, 0 if there is none.
+    /// The first exception register that the last sweep with one could not read, or `PGRAPH_FIFO` if
+    /// the last attempt could not read that. 0 if there is none.
     pub pgraph_unread: u32,
     /// The caller makes no further attempt, so an unread register must not fail this one.
     pub last_attempt: bool,
@@ -1590,7 +1600,7 @@ impl StormGuardedServicer {
             if gr_intr == 0 {
                 // A failed attempt can have cleared the error before it turned the front end on.
                 if incomplete {
-                    enable_front_end(io)?;
+                    enable_front_end(io, outcome)?;
                 }
                 outcome.pgraph_incomplete = incomplete;
                 return Ok((true, false));
@@ -1682,7 +1692,7 @@ impl StormGuardedServicer {
             if other != 0 {
                 io.write32(PGRAPH_INTR, other)?;
             }
-            enable_front_end(io)?;
+            enable_front_end(io, outcome)?;
         }
         Ok((false, false))
     }
@@ -3524,6 +3534,26 @@ mod tests {
                     !errors.is_empty(),
                     "{answer:x?}"
                 );
+            }
+        }
+    }
+
+    /// The word that turns the front end on is not written while it is unread. A later attempt that
+    /// reads it does the write. If no attempt reads it, the interrupt stays on and the log gets the
+    /// register.
+    #[test]
+    fn an_unread_front_end_word_is_not_written_back() {
+        for answer in ANSWERS {
+            for times in [0, 1, SWEEP_ATTEMPTS - 1, u32::MAX] {
+                let mut gpu = error_gpu(&[(HERE + 0x730, 0xe)], &[(PGRAPH_FIFO, times)], answer);
+                let (faults, armed, outcome) = serve(&mut gpu);
+                assert_eq!(faults, [(13, ErrorGpu::CONTEXT)], "{times} {answer:x?}");
+                assert!(armed && gpu.errors.is_empty(), "{times} {answer:x?}");
+                let writes = gpu.writes.iter().filter(|&&reg| reg == PGRAPH_FIFO).count();
+                let read = times < SWEEP_ATTEMPTS;
+                assert_eq!(writes, usize::from(read), "{times} {answer:x?}");
+                let unread = if read { 0 } else { PGRAPH_FIFO };
+                assert_eq!(outcome.pgraph_unread, unread, "{times} {answer:x?}");
             }
         }
     }
