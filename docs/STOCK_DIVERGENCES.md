@@ -3047,10 +3047,11 @@ a new entry starts at SD-26.
   stays at 555 MHz under load and `nvidia-smi` shows no power: the kernel log says `no power reading from the PMU` (on
   an idle card this is about the clock of its next load), and stage 8 has the status of the failed read, or stage 4 if
   the start-up sent it. Or a board without input limits, or one whose total the CPU reads, keeps a low GPC clock under
-  load, `nvidia-smi` shows SW Power Cap and no power, until the runtime starts again: the same stages have the status.
-  0x63 means that it was not sent, because an earlier request has no answer, and 0x80000000 that the reply was short, or
-  that an irregular or rejected frame came during the call. If the driver could not read a row of a good reply, stage 8
-  has the status of that and a 1 at the end.
+  load, `nvidia-smi` shows SW Power Cap and no power, until the runtime starts again: the same stages have the status if
+  the PMU reads the power. If the CPU reads the total from an INA3221, a failed read logs nothing, and the PMU is asked,
+  and can log these stages, only with `v100_pmu_power=1`. 0x63 means that it was not sent, because an earlier request
+  has no answer, and 0x80000000 that the reply was short, or that an irregular or rejected frame came during the call.
+  If the driver could not read a row of a good reply, stage 8 has the status of that and a 1 at the end.
 - **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`limit_with_input`, `tick_without_reading`),
   `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy_input_limits`), `src/nvidia/src/gpu/pmu_fbq.rs`
   (`try_settle_timeouts`), `src/nvidia/kernel/pmu_bringup.rs` (`pmu_check_input_limits`, `pmu_power_read`,
