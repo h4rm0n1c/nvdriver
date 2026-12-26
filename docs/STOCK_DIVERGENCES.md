@@ -2930,14 +2930,15 @@ a new entry starts at SD-26.
   only after 4 s, and the cap of the last reading says nothing about the next load. So a board with input limits then
   gets the lowest cap of the governor, the boot clock of 555 MHz, also while it is idle and if the PMU never gave a
   reading. A start that got no reading, including when the PMU is already dead or not ready before its power tables are
-  due, does not raise the clock and seeds the governor at that floor. An idle clock set higher (`idle_pstate_gpc_khz`)
-  follows one tick later. A board whose PMU is not asked, because the driver does not understand its tables, keeps its
-  clock, also when the PMU halts. The clock reason is SW Power Cap. Until the failure is known, the last cap stays. No
-  read is sent while any request that timed out has no answer, also one for the voltage or the fan: that counts as a
-  failed read at once. The driver reads again after 1, 2, 4 and at most 32 s, but only once all of them are answered;
-  then the cap rises in the usual steps. A PMU that stays silent, is known to have halted or refused the power tables
-  gets no request, and the cap stays until the runtime starts again. A halt that no earlier request has shown is seen
-  after one power request, or at the next try if none may be sent. A board without input limits has no cap at the
+  due, does not raise the clock and seeds the governor at that floor. An idle clock set higher (`idle_pstate_gpc_khz` or
+  a clock lock) follows at the next one-second step, in which the governor for idle clocks works. A board whose PMU is
+  not asked, because the driver does not understand its tables, keeps its clock, also when the PMU halts. The clock
+  reason is SW Power Cap. An idle GPU has none, also if the cap lowers its clock. Until the failure is known, the last
+  cap stays. No read is sent while any request that timed out has no answer, also one for the voltage or the fan: that
+  counts as a failed read at once. The driver reads again after 1, 2, 4 and at most 32 s, but only once all of them are
+  answered; then the cap rises in the usual steps. A PMU that stays silent, is known to have halted or refused the power
+  tables gets no request, and the cap stays until the runtime starts again. A halt that no earlier request has shown is
+  seen after one power request, or at the next try if none may be sent. A board without input limits has no cap at the
   default limit without a reading, as before, but its readings can come back too. After a start that missed its voltage
   raise, a tick has one deadline for all PMU waits (SD-47). A read that no longer fits is skipped and is not a failed
   one: the cap stays, and the next tick reads. On a board with input limits a failure from before still counts: then the
