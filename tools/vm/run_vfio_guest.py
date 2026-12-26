@@ -338,6 +338,20 @@ def check_clean_unload(out: str, driver: str) -> bool:
 # writes) inherits them, so the lock lasts as long as a step stuck in the kernel does.
 HOST_STEP_FDS: List[int] = []
 HOST_STEP_KILL_WAIT_S = 5.0
+HOST_STEP_STDERR_MAX = 500
+
+
+class HostStepError(subprocess.CalledProcessError):
+    """CalledProcessError whose string form keeps a bounded stderr excerpt so reports do not lose it."""
+
+    def __str__(self) -> str:
+        base = super().__str__()
+        err = _as_text(self.stderr).strip()
+        if not err:
+            return base
+        if len(err) > HOST_STEP_STDERR_MAX:
+            err = err[:HOST_STEP_STDERR_MAX] + "..."
+        return f"{base} (stderr: {err})"
 
 
 def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) -> subprocess.CompletedProcess:
@@ -363,8 +377,8 @@ def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) ->
             if stream is not None:
                 stream.close()
     res = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
-    if check:
-        res.check_returncode()
+    if check and res.returncode:
+        raise HostStepError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
     return res
 
 
@@ -3773,9 +3787,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
 
     # The binding plans decide what is passed through, locked and bound: QEMU's companion functions come from
     # the same plans (never a second sysfs read), and ensure_all_vfio_bound re-checks them under the lock.
-    audio_bdfs: Dict[str, str] = {}
-    if args.pass_audio:  # a separately grouped .1 joins the plan (locked, bound, recorded); an in-group one is already in it
-        audio_bdfs = {b: a for b in bdfs if (a := find_audio_sibling_bdf(b, sys_root))}
+    audio_siblings: Dict[str, str] = {}
+    if args.pass_audio or args.with_companions:
+        audio_siblings = {b: a for b in bdfs if (a := find_audio_sibling_bdf(b, sys_root))}
+    # A separately grouped .1 joins the plan only when --pass-audio is given; an in-group one is already in it.
+    audio_bdfs: Dict[str, str] = audio_siblings if args.pass_audio else {}
     plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs or None)
     lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
     companions: Dict[str, List[str]] = {}
@@ -3787,6 +3803,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                      "--with-companions; request one function per slot (host phase: nothing was locked or unbound)")
     elif audio_bdfs:  # --pass-audio alone attaches only the HDA function, not the other same-slot functions
         companions = {b: [a] for b, a in audio_bdfs.items()}
+    pass_audio_effective = any(audio_siblings.get(b) in cs for b, cs in companions.items())
     pidfile = run_dir / "qemu.pid"
     rom_copy: Optional[Path] = None
     rom_sha256: Optional[str] = None
@@ -3839,7 +3856,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "modparams": args.modparams,
             "acpi_pr3": bool(args.acpi_pr3),
             "with_companions": bool(args.with_companions),
-            "pass_audio": bool(args.pass_audio),
+            "pass_audio": pass_audio_effective,  # what QEMU was actually given
             "rombar_off": bool(args.rombar_off or acpi_rom_copy),  # what QEMU was actually given
             "romfile": bool(args.romfile),  # the path stays out of the compared configuration; the bytes are hashed
             "romfile_sha256": rom_sha256,  # hash of the private copy QEMU was given

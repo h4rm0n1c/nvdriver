@@ -1174,6 +1174,37 @@ a new entry starts at SD-26.
   (`nv_rs_rmapi_gpu_remove`, `HMM_VRAM_CLIENT`).
 - **Status:** open.
 
+### SD-269: a GPU that stops confirming TLB invalidates during its end keeps HMM pages it may still write
+
+- **Stock:** UVM retains the GPU from RM while a VA space uses it, so the GPU never goes before
+  `uvm_hmm_unregister_gpu` (`uvm_hmm.c:322-375`, open-gpu-kernel-modules 615.71.09) unmapped it from every block,
+  with the GPU still running. A CPU invalidation waits for its unmap push without a limit (`uvm_tracker_wait`), ended
+  early only by a global fatal error (SD-92).
+- **nvidia_rs:** a GA10x GPU can end while VA spaces still use it (removal, a suspend's teardown). From before its slot
+  leaves `ACTIVE` until `nv_rs_uvm_vid_area_ending` returns, HMM can still reach it for TLB invalidates
+  (`ga10x::hmm_end_begins`, `nv_rs_uvm_hmm_gpu_flushable`). The fault service is closed first, so HMM maps nothing on it
+  again, then every HMM PTE of the GPU is cleared, a kept tree's and a closed file's block's too, and one TLB invalidate
+  confirmed for all of them (`nv_rs_uvm_hmm_gpu_unmap`), before its device pages move back. From then until its DMA stop
+  is confirmed the GPU holds no translation to a pageable page. A CPU invalidation in that time goes on trying while the
+  GPU is reachable. What differs: an invalidate the GPU does not confirm while still reachable is tried again, 1 ms
+  apart, for about one second in all, each try's own wait for the GPU included, the last one possibly ending after it
+  (`NV_RS_UVM_HMM_END_MS`), by the end's unmap, which holds the RM API node lock and `nv_rs_uvm_lock` meanwhile, and by
+  each callback. Then the callback returns, and the pages stay referenced and DMA-mapped (held) until the GPU's DMA stop
+  is confirmed, or for good. Such a GPU, and one whose hardware is gone, may still write through a translation it
+  cached: into a page the CPU write-protected, or after `fork()` into the copy-on-write page the other process keeps.
+  The log has "GPU ... ends with mappings whose TLB invalidate was not confirmed" or "HMM invalidate: GPU ... is
+  ending".
+- **Why:** the end waits for `nv_rs_uvm_lock` in `nv_rs_uvm_hmm_gpu_unmap`, and a task holding that lock can reclaim
+  into the callback; a callback that waited for the end without a limit could wait for itself. A GPU that answers
+  confirms the first invalidate.
+- **Stock's likely reason:** its GPU outlives every mapping of it, and its fatal error stops all UVM work.
+- **Suspect it when:** a process sees data it did not write after `fork()` or `mprotect()` while a GPU was being
+  removed or suspended, together with one of the log lines above.
+- **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_hmm_gpu_unmap`, `nv_rs_uvm_hmm_invalidate`,
+  `NV_RS_UVM_HMM_END_MS`, comment `stock divergence SD-269`); `src/nvidia/kernel/ga10x.rs` (`hmm_end_begins`,
+  `vid_area_ending`, `get_hmm`); `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_hmm_gpu_flushable`).
+- **Status:** open.
+
 ### SD-172: `UVM_MIGRATE` over pageable memory runs after the ioctl's locks, and not to a GPU yet
 - **Stock:** `uvm_api_migrate` (`uvm_migrate.c:839-1066`, open-gpu-kernel-modules 615.71.09) holds the VA space's
   mm (`mmap_lock`) and the VA space lock for the whole call. A range that no VA range covers is
@@ -3621,6 +3652,35 @@ a new entry starts at SD-26.
   a retired page is handed out, or the wrong one kept back, after a later activation read the ECC state differently.
 - **Code:** `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`, `nv_rs_rmapi_gpu_add`).
 - **Status:** open.
+
+### SD-237: an unread ECC mode on first activation excludes both retired-page addresses of each PBL entry
+
+- **Stock:** 580.178.04 `_nv043894rm` (`0x4e9e87..0x4e9f8c`) queries `0x20801322` (`0x4e9f18`, `_nv057676rm`
+  `0x474628..0x47463f` returning the two 28-bit PFNs) and tests the single boolean ECC state byte (`0x4e9f7a`; on
+  GV100 derived from `_nv041619rm` / FECS `0x409660` bits 16/15 in `_nv031834rm` `0x6782ab..0x6782cb`, per SD-113).
+  For each returned row it selects one address for reservation (`+0 << 12` at `0x4e9f50` when nonzero, `+8 << 12` at
+  `0x4e9f81` when zero; `_nv043851rm` `0x4d07b7` -> `_nv035539rm` `0x72de20` handles allocation failure, per SD-125).
+  There is no unknown-mode branch and no fallback to `0x9a050c` bit 0 (SD-113).
+  A page that stock itself retires on a board with HBM gets the same address in both places (`_nv045624rm`
+  `0x492ac4..0x492b21`, stored by `_nv037297rm` `0x774c32..0x774c54`), so such an entry adds no extra page here.
+- **nvdriver:** `refresh_ecc_enabled` reads `0x9a050c` (`NV_PFB_FBPA_ECC_CONTROL`), retrying once if the first read
+  fails or returns a PRI-fault word. If no valid reading has been seen yet (`GpuFacts::known_ecc_enabled() == None`),
+  activation still succeeds and `apply_live_inforom_retired_pages` excludes the deduplicated union of both the ECC-on
+  and ECC-off PFNs of every PBL entry (up to 128 distinct 4 KiB pages for a 64-entry PBL in `rmapi::memory::Table` and
+  in the GV100 downward runtime allocator `mmu::vram::RetiredPages`; the top 48 MiB, UVM, and legacy/Pascal runtime
+  window exceptions of SD-125 still apply). `0x20801322` keeps reporting the original PBL records, and per SD-111 the
+  first nonempty list stays in force until the GPU is removed.
+- **Why:** guessing ECC off when `0x9a050c` cannot be read on first activation leaves ECC-on retired pages allocatable
+  for the whole binding, risking repeated uncorrectable memory errors, whereas failing activation over a transient mode
+  read would refuse to open the card.
+- **Stock's likely reason:** guess: stock reads ECC state once during chip initialization before building the heap and
+  assumes that boolean is known when reserving PBL pages.
+- **Suspect it when:** up to twice as many 4 KiB pages (at most 512 KiB) are held out of the VRAM heap and runtime
+  window after a first activation whose `0x9a050c` reads failed.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`ecc_enabled_known`, `known_ecc_enabled`), `src/nvidia/src/rmapi/memory.rs`
+  (`set_retired_pfn_lists`), `src/nvidia/src/mmu/vram.rs` (`RETIRED_PAGES_MAX`, `RetiredPages`),
+  `src/nvidia/kernel/rmapi_node.rs` (`refresh_ecc_enabled_with`, `apply_live_inforom_retired_pages`), comment
+  `stock divergence SD-237`. **Status:** open.
 
 ### SD-128: a GeForce with a list of retired pages would keep them out of use
 - **Stock:** `_nv043894rm` asks for the list when it builds the heap only on a Tesla and on some Quadro boards
