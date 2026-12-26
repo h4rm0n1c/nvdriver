@@ -1566,6 +1566,22 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`read_word`, `reset_hww` and
   `clear_pgraph_exceptions_capturing`, comments `Stock divergence SD-184`).
 
+### SD-212: a shader trap stops the channel with Xid 13, not Xid 43
+
+- **Stock:** for the global ESR bit 5 (`BPT_PAUSE`) alone, the SM handler of 580.178.04 (`_nv032533rm`, `_nv032714rm`)
+  logs nothing and stops nothing. It tells the debugger session of the program. libcuda has one and asks for a reset of
+  its channel (control `0x906f0102`), and `_nv019340rm` logs that as Xid 43. On a V100 a `trap` gave one Xid 43 in three
+  of three runs.
+- **nvdriver:** the interrupt itself stops the channel, with Xid 13. It sends no event to the debugger session, and
+  `0x906f0102` is `NOT_SUPPORTED`. The error notifier of the channel gets 13. CUDA returns 719 with both drivers.
+- **Why:** the events and the reset control are not there yet. The number 43 alone would say that a program asked for the
+  reset. Without the stop the kernel never ends, because no one is told.
+- **Stock's likely reason:** guess: a debugger must be able to look at the SM and let it run on.
+- **Suspect it when:** a tool that reads the Xid or the error notifier expects 43, or a debugger waits for a trap event.
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`SM_HWW_GLOBAL_ESR_FATAL_MASK`, comment
+  `stock divergence SD-212`).
+- **Status:** open.
+
 ## Timer
 
 ### SD-71: a GPU time that cannot be read is an error, except in the time correlation

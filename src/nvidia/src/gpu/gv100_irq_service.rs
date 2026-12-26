@@ -84,9 +84,10 @@ const SM_CBU_ECC_UNCORRECTED_MASK: u32 = 0x0004_00f0;
 const TPC_SM_ECC_UNCORRECTED_BIT: u32 = 1 << 5;
 /// Fatal bits of an SM's `HWW_GLOBAL_ESR` (`base + 0x734` / `base + 0x7b4`, before Volta
 /// `base + 0x650`): bit 2 (`MULTIPLE_WARP_ERRORS`), bit 5 (`BPT_PAUSE`) and bit 8 (`ERROR_IN_TRAP`).
-/// A shader `trap` raises only bit 5, with a zero warp ESR; with no debugger to resume the SM the
-/// kernel never ends, and stock fails the channel (CUDA 719). Excludes the debugger bits 4 (`BPT_INT`)
-/// and 6 (`SINGLE_STEP_COMPLETE`).
+/// A shader `trap` raises only bit 5, with a zero warp ESR, and the kernel never ends unless someone
+/// acts. With stock libcuda asks for a reset of the channel (Xid 43, CUDA 719); here the interrupt
+/// stops it with Xid 13, stock divergence SD-212. Excludes the debugger bits 4 (`BPT_INT`) and 6
+/// (`SINGLE_STEP_COMPLETE`).
 pub const SM_HWW_GLOBAL_ESR_FATAL_MASK: u32 = (1 << 2) | (1 << 5) | (1 << 8);
 /// Another warp of the SM had an error too. The warp ESR has only the first one.
 const SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS: u32 = 1 << 2;
