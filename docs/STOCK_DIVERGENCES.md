@@ -4374,10 +4374,10 @@ a new entry starts at SD-26.
 
 - **Stock:** 580.178.04 `_nv057625rm` keeps one action for each notifier of the subdevice. SINGLE or REPEAT while the
   action is not DISABLE is `INVALID_STATE`. The channel's non-stall interrupt then posts the event to the listeners.
-- **nvdriver:** on GPUs without GSP-RM, notifier 0x23 with an event on the subdevice answers `OK` for DISABLE, SINGLE and
-  REPEAT, and keeps no action, so a second SINGLE or REPEAT is also `OK`. The HOST engine's non-stall interrupt is not
-  serviced there, so the event is never posted for GPU work; only `0x20800308` wakes its non-stall listeners. Other
-  notifiers keep `INVALID_STATE`.
+- **nvdriver:** on GPUs without GSP-RM, but not on GV11B, notifier 0x23 with an event on the subdevice answers `OK` for
+  DISABLE, SINGLE and REPEAT, and keeps no action, so a second SINGLE or REPEAT is also `OK`. The HOST engine's non-stall
+  interrupt is not serviced there, so the event is never posted for GPU work; only `0x20800308` wakes its non-stall
+  listeners. Other notifiers, and GV11B for each notifier, keep `INVALID_STATE`, also with an event.
 - **Why:** the Vulkan and OpenGL libraries stop device creation when this control fails.
 - **Stock's likely reason:** the action says if the next interrupt wakes the listener once, each time or not at all.
 - **Suspect it when:** a Vulkan or OpenGL program sleeps in `poll` on a semaphore or fence that the GPU has passed.
