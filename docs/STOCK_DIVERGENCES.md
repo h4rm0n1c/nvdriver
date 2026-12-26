@@ -423,18 +423,19 @@ a new entry starts at SD-26.
   point), the figures of the VBIOS clock program (`_nv012735rm`). The rail moved with the clock: on the Quadros 787.5
   and 812.5 mV at 1447.5 MHz, and 687.5 to 756.25 mV at 1177 to 1342 MHz while the card drew more than 200 W.
 - **nvdriver:** sets the fixed override (3) in all four domains. XBAR, SYS and NVD follow the GPC target at 95, 93 and
-  90 %, rounded down in whole MHz as in stock (`docs/gv100-fabric-clocks.md`), but not below 555 MHz and not above 1380,
-  1410 and 1350 MHz. The percentages are constants, not read from the VBIOS. The voltage for a GPC clock comes from
-  constants made for V100-SXM2 boards, and for a clock that somebody asked for also from the curve of the card (SD-198).
-  While the PMU has not confirmed the voltage, the driver counts the rail 25 mV below its PWM reading, and if that is
-  less than 718.75 mV, all four run at 555 MHz until the PMU confirms the voltage. With a halted PMU the reading counts
-  as it is. The default rail is 750 mV on a Quadro once confirmed, and the boot voltage on the Tesla. A step down for
-  heat that cannot read or move one of the three lowers the GPC and the rail without it, and the later ticks try the
-  three again. The voltage constants are 750 mV up to 1290 MHz, 837.5 mV at 1425 MHz and 900 mV from 1530 MHz on, with
-  straight lines between, for the request to the PMU and for the driver's own write of the rail's PWM. They lie above
-  stock: on a Tesla V100-SXM2 32 GB stock had 725 mV at 1297.5 MHz and 750 mV at 1342.5 MHz (figures from an earlier
-  comment in the code), and the constants give 756.25 and 781.25 mV. The driver's own write works only on a board that
-  does not lock the PWM. It has not been tested on one.
+  90 %, rounded down in whole MHz as in stock (`docs/gv100-fabric-clocks.md`), but not below 555 MHz and not above
+  1380, 1410 and 1350 MHz. The percentages are constants, not read from the VBIOS. The voltage for a GPC clock comes
+  from constants made for V100-SXM2 boards, and for a clock that somebody asked for also from the curve of the card
+  (SD-198). While the PMU has not confirmed the voltage, the driver counts the rail 25 mV below its PWM reading, and
+  if that is less than 718.75 mV, all four run at 555 MHz until the PMU confirms the voltage. With a halted PMU the
+  reading counts as it is. The default rail is 750 mV on a Quadro once confirmed, and the boot voltage on the Tesla. A
+  step down for heat that cannot read or move one of the three lowers the GPC and the rail without it, and the later
+  ticks try the three again. The voltage constants are 750 mV up to 1290 MHz, 837.5 mV at 1425 MHz and 900 mV from
+  1530 MHz on, with straight lines between, for the request to the PMU and for the driver's own write of the rail's
+  PWM. They lie above stock on the cards that were looked at; a slow die needs more (SD-198). On a Tesla V100-SXM2 32
+  GB stock had 725 mV at 1297.5 MHz and 750 mV at 1342.5 MHz (figures from an earlier comment in the code), and the
+  constants give 756.25 and 781.25 mV. The driver's own write works only on a board that does not lock the PWM. It has
+  not been tested on one.
 - **Why:** the driver does not upload the clock groups of `pmu_clk_groups.rs`. With open-loop clocks nothing lowers the
   clock when the rail droops, so the voltage has a margin.
 - **Stock's likely reason:** a closed loop can lower a clock when the rail droops, so the rail needs less margin. This
