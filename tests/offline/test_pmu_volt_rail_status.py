@@ -124,9 +124,9 @@ def extract_tick(source: str) -> str:
         fields
         + "\n#[allow(unused, clippy::all)]\nfn tick(io: &mut PmuIo<'_, '_>, run: &mut Runtime) {\n"
         "let parts_ptr = io.state;\n"
-        "let Runtime { p0_state, tick_aux, volt_raised: raised, boot_volt_cap } = run;\n"
+        "let Runtime { p0_state, tick_aux, volt_raised: raised, boot_volt_cap, ina3221_loc } = run;\n"
         "let (mut p0_state, mut volt_raised, boot_volt_cap) = (p0_state, *raised, *boot_volt_cap);\n"
-        "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, 0, 0, ASKED.get().ina3221_loc);\n"
+        "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, 0, 0, *ina3221_loc);\n"
         + on_host_io(body) + "\n*raised = volt_raised;\n}"
     )
 

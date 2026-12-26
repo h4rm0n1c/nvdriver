@@ -461,8 +461,7 @@ struct Asked {
     activity: u32,
     gpu_pct: u32,
     idle_khz: u32,
-    /// The INA3221 that the CPU found at the start, and the total that it reads now.
-    ina3221_loc: Option<(u32, u8)>,
+    /// The total that the CPU reads from its INA3221 now.
     ina3221_mw: Option<u32>,
 }
 
@@ -473,7 +472,6 @@ const DEFAULTS: Asked = Asked {
     activity: 0,
     gpu_pct: 100,
     idle_khz: 0,
-    ina3221_loc: None,
     ina3221_mw: None,
 };
 
@@ -3141,10 +3139,16 @@ struct Runtime {
     tick_aux: TickAux,
     volt_raised: bool,
     boot_volt_cap: u16,
+    /// The INA3221 that the CPU found at the start.
+    ina3221_loc: Option<(u32, u8)>,
 }
 
 /// A start that asks for 1290 MHz and `target_uv`, up to its first tick.
 fn started(io: &mut PmuIo<'_, '_>, target_uv: u32) -> Runtime {
+    started_with(io, target_uv, None)
+}
+
+fn started_with(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<(u32, u8)>) -> Runtime {
     ASKED.set(DEFAULTS);
     io.registers.set_boot_clocks();
     io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
@@ -3152,11 +3156,11 @@ fn started(io: &mut PmuIo<'_, '_>, target_uv: u32) -> Runtime {
     let boot_volt_cap = gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(pwm0, pwm1);
     let (mut p0_state, volt_raised, live_volt_uv) = start_up_to(io, target_uv);
     let ndiv = 172;
-    let start_ndiv = startup_gpc_within_power_cap(io, false, ndiv);
+    let start_ndiv = startup_gpc_within_power_cap(io, ina3221_loc.is_some(), ndiv);
     let supported = rail_supports_ndiv(volt_raised, live_volt_uv, start_ndiv);
     let regs = &mut io.registers;
     let step = runtime_startup_p0_boost(regs, start_ndiv, supported, boot_volt_cap, &mut p0_state, &mut None);
-    let tick_aux = TickAux {
+    let mut tick_aux = TickAux {
         slow_tick_div: 0,
         wake_pending: false,
         wake_fallback_cap: u16::MAX,
@@ -3175,7 +3179,8 @@ fn started(io: &mut PmuIo<'_, '_>, target_uv: u32) -> Runtime {
         applied_gpc_ndiv: step.applied,
         pending_volt_drop_uv: None,
     };
-    Runtime { p0_state, tick_aux, volt_raised, boot_volt_cap }
+    seed_power_cap_gov(io, ina3221_loc.is_some(), &mut tick_aux.power_cap_gov, step.applied);
+    Runtime { p0_state, tick_aux, volt_raised, boot_volt_cap, ina3221_loc }
 }
 
 /// One tick, 200 ms after the last one. Returns how long it takes.
@@ -3866,12 +3871,12 @@ fn a_power_limit_without_a_reading_lowers_but_never_raises_a_kept_ceiling() {
 fn a_cpu_sensor_and_pmu_read_that_both_fail_keep_the_ceiling() {
     for pmu_tables in [false, true] {
         runtime_case(693_750, |io| {
-            let mut run = started(io, 750_000);
+            let mut run = started_with(io, 750_000, Some((2, 0x40)));
             watch_an_input(io);
             if !pmu_tables {
                 *io.state.status_shape.borrow_mut() = None;
             }
-            ask(|asked| (asked.ina3221_loc, asked.ina3221_mw) = (Some((2, 0x40)), Some(320_000)));
+            ask(|asked| asked.ina3221_mw = Some(320_000));
             seconds(io, &mut run, 1);
             let held = io.registers.gpc_ndiv();
             assert!(74 < held && held < 148);
