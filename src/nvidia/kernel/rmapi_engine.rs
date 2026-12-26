@@ -9256,7 +9256,7 @@ impl LiveEngine {
     fn sweep_pgraph_exceptions(
         &mut self,
         force_all: bool,
-        served_later: &dyn Fn(Option<u64>) -> bool,
+        served_later: &dyn Fn(Option<Option<u64>>) -> bool,
         sink: &mut impl FatalFaultSink,
     ) -> PgraphClearStatus {
         let mut unread = 0;
@@ -9299,12 +9299,16 @@ impl LiveEngine {
         // What this pass can't read may be the error of another channel. The interrupt reads it again
         // after the recovery, so it is not cleared here. But while a channel of this recovery
         // (`is_recovering`) is the current one, the error is its own: left, it would stop the next channel.
+        // The same with no context loaded: a channel with an SM error does not switch out, so what is
+        // left is of a channel that is torn down. A context that can't be read says neither.
         // Without a bound interrupt (Maxwell and Pascal have none, and `live_pci_irq=0`) nobody comes
-        // back. In both cases the last attempt clears everything.
+        // back. In these cases the last attempt clears everything.
         // SAFETY: the function only reads a module parameter.
         let live = !self.irq_handle.is_null() && unsafe { nv_rs_live_pci_irq() };
         let leaves = !force_all && follow_up.is_some() && live;
-        let served_later = |inst: Option<u64>| leaves && !inst.is_some_and(is_recovering);
+        let served_later = |context: Option<Option<u64>>| {
+            leaves && context.is_none_or(|loaded| loaded.is_some_and(|inst| !is_recovering(inst)))
+        };
         let mut others = OtherContexts { batch: follow_up, skip_inst_ptr };
         let first = self.sweep_pgraph_exceptions(force_all, &served_later, &mut others);
         let mut ok = first == PgraphClearStatus::Cleared;
@@ -17664,16 +17668,29 @@ mod tests {
 
     /// A V100 whose SM can't be read when channel 0x100 is recovered, although the interrupt has
     /// reported its error. While 0x100 or its group is the current context, the recovery clears the
-    /// error, and the next channel is not stopped for it. The log names the register. An error of
-    /// another channel, also one that comes before the last attempt, is left to the interrupt.
+    /// error, and the next channel is not stopped for it. It does the same if the last attempt reads
+    /// that no context is loaded. The log names the register. If the last attempt reads another channel,
+    /// or can't read the context, the error is left to the interrupt. Only the last attempt counts:
+    /// B, B, B, A clears.
     #[test]
     fn a_recovery_does_not_leave_its_own_error_to_the_next_channel() {
         const WARP: u64 = 0x50_4730;
         const A: u32 = 0x8000_0100;
         const SIBLING: u32 = 0x8000_0101;
         const B: u32 = 0x8000_0200;
+        // Bit 31 is clear: no context is loaded.
+        const NONE: u32 = 0x0000_0200;
         for unread in [0xbadf_1300, u32::MAX] {
-            for (contexts, own) in [([A; 4], true), ([SIBLING; 4], true), ([B; 4], false), ([A, A, A, B], false)] {
+            for (contexts, clears) in [
+                ([A; 4], true),
+                ([SIBLING; 4], true),
+                ([B; 4], false),
+                ([A, A, A, B], false),
+                ([B, B, B, A], true),
+                ([NONE; 4], true),
+                ([B, B, B, NONE], true),
+                ([unread; 4], false),
+            ] {
                 let mock = MockPraminGuard::install();
                 let regs = [
                     (0x0, 0x1400_00a1),
@@ -17720,13 +17737,14 @@ mod tests {
                 LIVE_PCI_IRQ.set(false);
                 eng.irq_handle = core::ptr::null_mut();
                 assert_eq!(batch.len(), 0);
-                assert_eq!(status == PgraphClearStatus::Cleared, own, "{contexts:x?}");
-                assert!(NOTES.take().contains(&(NOTE_PGRAPH_UNREAD, WARP as u32)));
+                assert_eq!(status == PgraphClearStatus::Cleared, clears, "{contexts:x?}");
+                let named = if contexts == [unread; 4] { 0x40_9b00 } else { WARP as u32 };
+                assert!(NOTES.take().contains(&(NOTE_PGRAPH_UNREAD, named)), "{contexts:x?}");
 
                 // The SM answers again, for the next channel.
                 let cleared = !mock_writes_to(0x41_9f30).is_empty();
                 mock.with(|m| m.plain_regs.insert(WARP, if cleared { 0 } else { 0x10 }));
-                let stopped = if own { vec![] } else { vec![(0x200, 13)] };
+                let stopped = if clears { vec![] } else { vec![(0x200, 13)] };
                 assert_eq!(interrupt(B), stopped, "{contexts:x?} {unread:x}");
             }
         }

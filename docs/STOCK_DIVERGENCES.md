@@ -1539,7 +1539,8 @@ a new entry starts at SD-26.
     (`GPC+0x2c90`) it reads all that is behind it. Without the word of a TPC (`TPC+0x508`) it reads the SM registers.
   - The sweep is tried again while a register is unread, up to four times (`SWEEP_ATTEMPTS`). Each attempt reports the
     errors that it read, with the context that it read, and clears only those. Without the context or the chip it
-    reads, reports and clears no error, unless it is the last one.
+    reads, reports and clears no error, unless it is the last one. A later attempt of the interrupt that finds
+    `PGRAPH_INTR` at 0 turns the front end's FIFO access (`0x400500` bit 0) on, which the failed one did not reach.
   - The last attempt reports without a context if that is still unread, and no channel is stopped then. It also clears
     what can't be read, so that the storm breaker does not turn the interrupt of the whole GPU off. Note `0x49520006`
     gives the address of an unread register.
@@ -1548,8 +1549,11 @@ a new entry starts at SD-26.
     The forced sweep of a recovery resets every unit; there a readable `PGRAPH_EXCEPTION` decides which unit outside
     the GPCs has an error.
   - The recovery of a channel leaves what it can't read to the interrupt, and does not reset the graphics engine then.
-    Its last attempt clears everything if the current context is of the channel or group that it recovers (the error
-    would else stop the next channel), or without a bound interrupt (Maxwell, Pascal, `live_pci_irq=0`).
+    Its last attempt clears everything if the context that it reads is of the channel or group that it recovers, or
+    if it reads that no context is loaded (a channel with an SM error does not switch out, so what is left is of a
+    channel that is torn down; else the next channel is stopped for it), or without a bound interrupt (Maxwell,
+    Pascal, `live_pci_irq=0`). A context that can't be read leaves the error. Only the last attempt's context counts:
+    an error of another channel that was current only in earlier attempts is cleared without an Xid.
   - An unread register is not written back. In the last attempt it gets its start-up value with bit 30, if its unit is
     known to exist. The two ECC status words of a GP100's TPC (`TPC+0x6b8`, `TPC+0x4a0`) are the exception: only their
     own bits are known to clear them, so an unread one gets no write. If it can never be read and keeps the exception

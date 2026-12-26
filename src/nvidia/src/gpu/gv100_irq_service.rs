@@ -625,7 +625,8 @@ fn keep_sm_error(io: &mut impl RegisterIo, owner: Option<(u64, u64)>, tpc: u32, 
 /// this attempt read, before the first register is cleared, so the caller has them also if a later
 /// write fails.
 ///
-/// `retry` gets the instance block of the context that this attempt read. If it says yes, a register
+/// `retry` gets the instance block of the context that this attempt read: `Some(None)` if no context
+/// is loaded, `None` if that could not be read. If it says yes, a register
 /// that can't be read is left as it is, and the attempt fails. All that is in `out` is cleared, so the
 /// next attempt finds only what is still there, for the context of its own time. Without the context or
 /// the chip it reads and clears no error at all.
@@ -636,7 +637,7 @@ fn keep_sm_error(io: &mut impl RegisterIo, owner: Option<(u64, u64)>, tpc: u32, 
 pub fn clear_pgraph_exceptions_capturing(
     io: &mut impl RegisterIo,
     force_all: bool,
-    retry: &dyn Fn(Option<u64>) -> bool,
+    retry: &dyn Fn(Option<Option<u64>>) -> bool,
     out: &mut PgraphExceptionSummary,
 ) -> Result<(), PgraphClearPhaseError> {
     *out = PgraphExceptionSummary::default();
@@ -667,7 +668,7 @@ pub fn clear_pgraph_exceptions_capturing(
             .map_err(|status| lost.note(PMC_BOOT_42, status))
     };
     out.current_ctx = context.unwrap_or(0);
-    let retry = retry(out.faulting_inst_ptr());
+    let retry = retry(context.ok().map(|_| out.faulting_inst_ptr()));
     if retry && (context.is_err() || boot0.is_err()) {
         out.unread = lost.reg;
         return Err(PgraphClearPhaseError::CaptureFailed(lost.status));
@@ -1056,12 +1057,13 @@ pub fn clear_pgraph_exceptions(
 
 /// Up to [`SWEEP_ATTEMPTS`] attempts of [`clear_pgraph_exceptions_capturing`], with a `wait` between
 /// them, while a register can't be read. Each attempt gives its fatal error to `sink`, and does not
-/// start if that has no room. `served_later` gets the instance block of the context of the last attempt:
+/// start if that has no room. `served_later` gets the context of the last attempt, as `retry` of
+/// [`clear_pgraph_exceptions_capturing`] does:
 /// the caller leaves what that one can't read to the interrupt, so it can fail too. `unread` gets the register that the last failed attempt could not read.
 pub fn sweep_pgraph_exceptions(
     io: &mut impl RegisterIo,
     force_all: bool,
-    served_later: &dyn Fn(Option<u64>) -> bool,
+    served_later: &dyn Fn(Option<Option<u64>>) -> bool,
     sink: &mut impl FatalFaultSink,
     unread: &mut u32,
     mut wait: impl FnMut(),
@@ -1072,7 +1074,7 @@ pub fn sweep_pgraph_exceptions(
             // NV_ERR_BUSY_RETRY
             return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(3)));
         }
-        let retry = |inst| attempt < SWEEP_ATTEMPTS || served_later(inst);
+        let retry = |context| attempt < SWEEP_ATTEMPTS || served_later(context);
         let mut found = PgraphExceptionSummary::default();
         let result = clear_pgraph_exceptions_capturing(io, force_all, &retry, &mut found);
         if found.unread != 0 {
@@ -1089,6 +1091,15 @@ pub fn sweep_pgraph_exceptions(
         attempt += 1;
         wait();
     }
+}
+
+/// Turns the access of the front end to the FIFO on, if it is off.
+fn enable_front_end(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+    let ctl = io.read32(PGRAPH_FIFO)?;
+    if (ctl & 1) == 0 {
+        io.write32(PGRAPH_FIFO, ctl | 1)?;
+    }
+    Ok(())
 }
 
 /// Sink receiving fatal PGRAPH exceptions cleared during an IRQ service pass.
@@ -1526,6 +1537,10 @@ impl StormGuardedServicer {
                 return Err(NvStatus(0x0000_0065));
             }
             if gr_intr == 0 {
+                // A failed attempt can have cleared the error before it turned the front end on.
+                if incomplete {
+                    enable_front_end(io)?;
+                }
                 outcome.pgraph_incomplete = incomplete;
                 return Ok((true, false));
             }
@@ -1616,10 +1631,7 @@ impl StormGuardedServicer {
             if other != 0 {
                 io.write32(PGRAPH_INTR, other)?;
             }
-            let ctl = io.read32(PGRAPH_FIFO)?;
-            if (ctl & 1) == 0 {
-                io.write32(PGRAPH_FIFO, ctl | 1)?;
-            }
+            enable_front_end(io)?;
         }
         Ok((false, false))
     }
@@ -3392,6 +3404,25 @@ mod tests {
                 if fault.is_none() {
                     assert_eq!(outcome.pgraph_unread, LRF);
                 }
+            }
+        }
+    }
+
+    /// The first attempt clears an SM error and fails on an unread register, before it turns the
+    /// front end on. The next one finds `PGRAPH_INTR` at 0 and does it. A scan without an
+    /// interrupt leaves the front end alone.
+    #[test]
+    fn a_failed_attempt_does_not_leave_the_front_end_off() {
+        for answer in ANSWERS {
+            for errors in [&[(HERE + 0x730, 0xe)][..], &[]] {
+                let mut gpu = error_gpu(errors, &[(HERE + 0x358, u32::MAX)], answer);
+                let (_, armed, _) = serve(&mut gpu);
+                assert!(armed);
+                assert_eq!(
+                    gpu.writes.contains(&PGRAPH_FIFO),
+                    !errors.is_empty(),
+                    "{answer:x?}"
+                );
             }
         }
     }

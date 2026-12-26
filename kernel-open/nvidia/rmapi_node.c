@@ -15298,7 +15298,7 @@ static inline bool nv_rs_pgraph_rc_inflight_is_stale(void)
 }
 #endif
 
-/* For a fault that was queued and whose channel, or start of the GPU, went before the recovery. */
+/* For a queued fault with no channel to stop: no context was read, or the channel or start of the GPU went. */
 static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 fault_info, u32 warp_esr)
 {
     char fault[64];
@@ -15311,7 +15311,7 @@ static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 fault_info, u
         snprintf(fault, sizeof(fault), xid_code == 31u ? "VA 0x%llx INFO 0x%x"
                                                        : "ExDetail 0x%llx warp_esr=0x%x",
                  (unsigned long long)fault_info, warp_esr);
-    pr_err_ratelimited("NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, the channel was gone before its recovery, %s\n",
+    pr_err_ratelimited("NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, no channel to stop, %s\n",
                        (gpu_id >> 16) & 0xffffu, (gpu_id >> 8) & 0xffu, gpu_id & 0xffu, xid_code, fault);
 }
 
