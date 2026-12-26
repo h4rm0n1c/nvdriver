@@ -10050,9 +10050,11 @@ unsafe fn rc_recover_fault_inner(
         // The cancel of an MMU fault makes the SM raise MMU_NACK, and the interrupt can queue that before
         // the recovery of the fault masks it. Such a request holds no other error
         // (`requested_warp_esr`). It is dropped with a log line that is no Xid if the recovery of the
-        // MMU fault turned the channel off or is still to come: another GPU's fault can go first, with
-        // the lock released between the two. It stops a channel without an MMU fault.
-        // SAFETY: the lock serializes the node and the engine pool; the shared borrows end here.
+        // MMU fault is confirmed or still to come: another GPU's fault can go first, with the lock
+        // released between the two. It stops a channel without an MMU fault, and again one that the
+        // recovery could not confirm to be off the hardware.
+        // SAFETY: the lock serializes the node and the engine pool. The shared borrows end before the
+        // table is changed, and that one here.
         if deferred
             && xid_code == nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION
             && nv_rs_core::gpu::gv100_irq_service::is_mmu_nack(fault_word)
@@ -10065,6 +10067,7 @@ unsafe fn rc_recover_fault_inner(
                         || table.stopped_by_mmu_fault(gpu_id, inst_ptr)
                         || engine.has_cancelled_fault(&member))
             }) {
+                (&mut (*ptr).classes.channels).note_dropped_mmu_nack(gpu_id, inst_ptr);
                 if !stale_out.is_null() {
                     ptr::write(stale_out, true);
                 }
@@ -10227,6 +10230,9 @@ unsafe fn rc_recover_fault_inner(
                     if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
                         let channels = &mut node.classes.channels;
                         channels.keep_mmu_fault(gpu_id, inst_ptr, fault_word);
+                        if channels.take_dropped_mmu_nack(gpu_id, inst_ptr) {
+                            follow_up_faults.record_mmu_nack(inst_ptr);
+                        }
                     }
                     (res, diag)
                 };

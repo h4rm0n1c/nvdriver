@@ -3844,6 +3844,55 @@ fn rc_retry_delivers_the_latest_recovery_record() {
     assert_eq!(world.os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
 }
 
+/// A scheduled group with the channels [`CH0`] and [`CH1`], and the place of the Xid in the notifier
+/// of the first.
+fn notifier_world() -> (World, (OsToken, u64)) {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    for (n, ch, notifier) in [(0, CH0, NOTIFIER), (1, CH1, 0)] {
+        let params = ChannelParams::workload(n, notifier, SHARE);
+        assert_eq!(world.channel(TSG, ch, &params).0, 0);
+        let object = 0x5c00_0050 + n as u32;
+        let class = channel::CLASS_COMPUTE;
+        assert_eq!(world.alloc(ch, object, class, &[0; 16]).0, 0);
+        let channels = &mut world.node.classes.channels;
+        assert!(channels.set_context_bound(world.client, ch, true));
+    }
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let channels = &world.node.classes.channels;
+    let channel = channels.channel(world.client, CH0).unwrap();
+    (world, (channel.notifier.unwrap().pages, 8))
+}
+
+fn recover_ch0(world: &mut World, xid: u32) {
+    let (engine, os) = (&mut world.engine, &mut world.os);
+    let channels = &mut world.node.classes.channels;
+    let channel = channels.channel(world.client, CH0).unwrap();
+    let (gpu, inst) = (channel.gpu, channel.instance.address);
+    let recovered = channels.rc_recover_by_instance(engine, os, gpu, inst, xid, 1);
+    assert!(recovered.is_some());
+}
+
+/// A dropped MMU_NACK counts for the whole group, once, and not after the channel started again.
+#[test]
+fn a_dropped_mmu_nack_belongs_to_one_stop_of_the_group() {
+    for started_again in [false, true] {
+        let (mut world, _) = notifier_world();
+        let channels = &mut world.node.classes.channels;
+        let [ch, other] = [CH0, CH1].map(|h| channels.channel(world.client, h).unwrap());
+        channels.note_dropped_mmu_nack(other.gpu, other.instance.address);
+        recover_ch0(&mut world, 31);
+        if started_again {
+            assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+        }
+        world.engine.fail = Some(("disable", NvStatus(0x65)));
+        recover_ch0(&mut world, 31);
+        let channels = &mut world.node.classes.channels;
+        let mut take = || channels.take_dropped_mmu_nack(ch.gpu, ch.instance.address);
+        assert_eq!([take(), take()], [!started_again, false]);
+    }
+}
+
 /// A channel whose disable failed can be loaded again after the preempt. The recovery does not
 /// confirm the stop of its group: nothing is unbound, and a later recovery completes it.
 #[test]

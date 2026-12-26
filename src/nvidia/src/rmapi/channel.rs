@@ -2113,6 +2113,9 @@ pub struct Channel {
     pub(super) roots: Option<usize>,
     pub notifier: Option<Notifier>,
     pending_xid: Option<XidNotification>,
+    /// The interrupt's request for an MMU_NACK of this channel was dropped, because the recovery of
+    /// the MMU fault was still to come ([`Table::take_dropped_mmu_nack`]).
+    mmu_nack_dropped: bool,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
     /// `0xc36f010a` (`SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX`; default `NOTIFY_WORK_SUBMIT_TOKEN` = 1).
     pub token_notif_index: u32,
@@ -2189,9 +2192,13 @@ pub struct Channel {
 
 impl Channel {
     /// Records that the channel was switched on or off. Either way no enable is owed any more.
+    /// The errors of the time before a start say nothing about the channel after it.
     fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         self.enable_owed = false;
+        if enabled {
+            self.mmu_nack_dropped = false;
+        }
     }
 }
 
@@ -3585,6 +3592,7 @@ impl<A: RmAlloc> Table<A> {
             roots,
             notifier,
             pending_xid: None,
+            mmu_nack_dropped: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             userd_memory,
             internal_userd: userd_memory == 0,
@@ -5516,17 +5524,46 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// Returns `true` if the live channel with this instance block is off and its group had the
-    /// recovery of an MMU fault.
-    pub fn stopped_by_mmu_fault(&self, gpu: u32, instance_address: u64) -> bool {
+    /// The live channel with this instance block, and its group.
+    fn live_member(&self, gpu: u32, instance_address: u64) -> Option<(&Channel, Group)> {
         let mut live = self.channels.iter().flatten();
-        live.find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
-            .is_some_and(|ch| {
-                !ch.enabled
-                    && self
-                        .group(ch.client, ch.group)
-                        .is_some_and(|group| group.mmu_fault.is_some())
+        let ch = live.find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))?;
+        Some((ch, self.group(ch.client, ch.group)?))
+    }
+
+    /// Returns `true` if the recovery of an MMU fault turned the live channel with this instance block
+    /// off and confirmed that its whole group left the hardware. `enabled` alone does not say that:
+    /// the recovery clears it first.
+    pub fn stopped_by_mmu_fault(&self, gpu: u32, instance_address: u64) -> bool {
+        self.live_member(gpu, instance_address)
+            .is_some_and(|(ch, group)| {
+                !ch.enabled && group.mmu_fault.is_some() && !self.recovery_unconfirmed(&group)
             })
+    }
+
+    /// Notes that a request for an MMU_NACK of this live channel was dropped before the recovery of
+    /// its MMU fault.
+    pub fn note_dropped_mmu_nack(&mut self, gpu: u32, instance_address: u64) {
+        let mut live = self.channels.iter_mut().flatten();
+        if let Some(ch) = live.find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address)) {
+            ch.mmu_nack_dropped = true;
+        }
+    }
+
+    /// For the end of the recovery of an MMU fault: takes the dropped MMU_NACKs of the group and
+    /// returns `true` if there was one and the group is not confirmed to be off the hardware. The
+    /// MMU_NACK then has to stop it again, as it does if it comes after the recovery.
+    pub fn take_dropped_mmu_nack(&mut self, gpu: u32, instance_address: u64) -> bool {
+        let Some((_, group)) = self.live_member(gpu, instance_address) else {
+            return false;
+        };
+        let mut dropped = false;
+        for ch in self.channels.iter_mut().flatten() {
+            if !ch.retire_pending && (ch.client, ch.group) == (group.client, group.handle) {
+                dropped |= core::mem::take(&mut ch.mmu_nack_dropped);
+            }
+        }
+        dropped && self.recovery_unconfirmed(&group)
     }
 
     /// Moves the errors that the interrupt found on the SMs from the engine into the group of the
@@ -7211,6 +7248,7 @@ mod unit_tests {
                 roots: None,
                 notifier: None,
                 pending_xid: None,
+                mmu_nack_dropped: false,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: false,
@@ -7548,6 +7586,7 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            mmu_nack_dropped: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -7798,6 +7837,7 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            mmu_nack_dropped: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -8037,6 +8077,7 @@ mod unit_tests {
                 roots: None,
                 notifier: None,
                 pending_xid: None,
+                mmu_nack_dropped: false,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: true,
@@ -8288,6 +8329,7 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            mmu_nack_dropped: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8371,6 +8413,7 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            mmu_nack_dropped: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8726,6 +8769,7 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            mmu_nack_dropped: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8774,6 +8818,7 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            mmu_nack_dropped: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8901,6 +8946,7 @@ mod unit_tests {
                     entries: 16,
                     notifier: None,
                     pending_xid: None,
+                    mmu_nack_dropped: false,
                     token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                     disables: 0,
                     bound: true,

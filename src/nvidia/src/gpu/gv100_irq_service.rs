@@ -92,11 +92,13 @@ pub const SM_HWW_GLOBAL_ESR_FATAL_MASK: u32 = (1 << 2) | (1 << 5) | (1 << 8);
 /// Another warp of the SM had an error too. The warp ESR has only the first one.
 const SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS: u32 = 1 << 2;
 
-/// `true` for the warp error with which an SM of a GV100 answers the cancel of an MMU fault
-/// (580.178.04 `_nv032533rm`: "MMU NACK Errors"). It is no error of its own. Stock's function for the
-/// chips before Volta (`_nv032531rm`) does not know this error.
+/// The warp error with which an SM of a GV100 answers the cancel of an MMU fault (580.178.04
+/// `_nv032533rm`: "MMU NACK Errors"). It is no error of its own. Stock's function for the chips
+/// before Volta (`_nv032531rm`) does not know this error.
+pub const MMU_NACK: u32 = 0x20;
+
 pub const fn is_mmu_nack(warp_esr: u32) -> bool {
-    warp_esr == 0x20
+    warp_esr == MMU_NACK
 }
 
 /// The fatal bits in the global ESR of an SM with this warp ESR. All warps that wait for a page of
