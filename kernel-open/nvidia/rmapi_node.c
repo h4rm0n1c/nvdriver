@@ -15851,8 +15851,8 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                                            ((u64)req.ex_mask << 32) | (u64)req.detail,
                                            req.xid_code, req.warp_esr, &retry_needed, &waits);
             if (retry_needed) {
-                /* A wait for the recovery of a cancelled MMU fault is no try of the IRQ quiesce: it
-                 * ends with that recovery, or with the GPU, the channel or the fault ring. */
+                /* A wait for the recovery of a cancelled MMU fault is no try of the IRQ quiesce: it ends
+                 * with that recovery, another confirmed stop, the GPU, the channel or the fault ring. */
                 if (waits || req.retries < NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES) {
                     if (!waits)
                         req.retries++;

@@ -291,8 +291,9 @@ void nv_rs_uvm_schedule_deferred_drain(void)
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static DEFINE_MUTEX(nv_rs_uvm_fault_poll_mutex);
 /* Held by the worker across one pass and its fault recovery, under the RM API node lock, with the legacy reason read
- * inside it: a legacy stop that leaves the worker running for R620 takes it once after clearing the reason, so no pass
- * that saw the reason set is still in flight when the stop returns (stock nvidia-uvm.ko may own the ring next). */
+ * inside it: a legacy stop that leaves the worker running for R620 or a waiting cancel takes it once after clearing
+ * the reason, so no pass that saw the reason set is still in flight when the stop returns (stock nvidia-uvm.ko may own
+ * the ring next). */
 static DEFINE_MUTEX(nv_rs_uvm_fault_legacy_mutex);
 static u32 nv_rs_uvm_fault_poll_r620_count;
 /* The R620 fault service mutex (the core's Lock::FaultService, stock's per-GPU ISR lock, UVM_LOCK_ORDER_ISR): below

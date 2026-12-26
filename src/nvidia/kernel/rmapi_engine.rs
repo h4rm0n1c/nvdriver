@@ -29528,8 +29528,8 @@ mod tests {
 
     /// The recovery of an MMU fault turns the channel off first, and then the disable, the preempt, the
     /// removal from the runlist or the unbind can fail. The MMU_NACK then stops the channel again, also
-    /// one that waited because it came before the recovery. It is dropped once the MMU fault's stop is
-    /// confirmed, also if only the second preempt confirms that, after the reset of the graphics engine.
+    /// one that waited because it came before the recovery. It is dropped once a recovery confirmed the
+    /// stop, also if only the second preempt confirms that, after the reset of the graphics engine.
     #[test]
     fn an_mmu_nack_is_dropped_only_for_a_confirmed_stop() {
         const GPU: u32 = 0x0b00;
