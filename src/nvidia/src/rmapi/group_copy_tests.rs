@@ -244,6 +244,19 @@ fn heap_free(world: &mut World, object: u32) -> u32 {
 const GSP: u32 = 0x5c00_0070;
 const DEVICE2: u32 = 0x5c00_0060;
 
+type Free = fn(&mut World, u32) -> u32;
+const WAYS: [(&str, Free); 3] = [
+    ("RM_FREE", World::free),
+    ("video heap", heap_free),
+    ("subtree", |world, object| {
+        let (os, engine) = (&mut world.os, &mut world.engine);
+        world
+            .node
+            .free_native_subtree(os, engine, world.client, object);
+        0
+    }),
+];
+
 /// What the kernel side does at each allocation: a record for each group, and in it one for each channel.
 fn track(world: &mut World) {
     let (client, table) = (world.client, &world.node.classes.channels);
@@ -289,22 +302,10 @@ fn assert_tracked(world: &mut World, more: usize, what: &str) {
 }
 
 /// Whatever is freed, and through whichever entry: the records of the groups and channels that end go with them. The
-/// record of a group that goes on under another handle follows it. A group of GSP-RM, which RM's tables do not have,
-/// keeps its record until the client ends.
+/// record of a group that goes on under another handle follows it. A record of a group that the server does not know
+/// stays until the client ends, but the free of any object through RM_FREE drops it, as before.
 #[test]
 fn every_free_keeps_the_policy_records_equal_to_the_groups() {
-    type Free = fn(&mut World, u32) -> u32;
-    let ways: [(&str, Free); 3] = [
-        ("RM_FREE", World::free),
-        ("video heap", heap_free),
-        ("subtree", |world, object| {
-            let (os, engine) = (&mut world.os, &mut world.engine);
-            world
-                .node
-                .free_native_subtree(os, engine, world.client, object);
-            0
-        }),
-    ];
     const ALONE: u32 = 0x5c00_0072;
     let orders: [&[u32]; 9] = [
         &[TSG, COPY, COPY2],
@@ -353,14 +354,13 @@ fn every_free_keeps_the_policy_records_equal_to_the_groups() {
         );
         world
     };
-    for (way, free) in ways {
+    for (way, free) in WAYS {
         for order in orders {
             let mut world = world();
             let client = world.client;
             for &object in order {
                 let what = format!("{way} {order:x?} {object:x}");
                 assert_eq!(free(&mut world, object), 0, "{what}");
-                // RM_FREE itself drops every record whose group the server does not have, as before.
                 let gsp = usize::from(way != "RM_FREE");
                 assert_tracked(&mut world, gsp, &what);
             }
@@ -393,6 +393,36 @@ fn every_free_keeps_the_policy_records_equal_to_the_groups() {
         assert_eq!(world.node.gpu_nice.active_tsg_count(), 0);
         assert_eq!(world.count()[1..], [0; 3]);
         assert_eq!(world.node.classes.events.os_event_count(), 0);
+    }
+}
+
+/// The record of a group names a subdevice of its client. It loses that handle when the subdevice goes, alone or with
+/// its device, and stays itself.
+#[test]
+fn the_end_of_a_subdevice_leaves_no_handle_in_the_policy_record() {
+    const SUBDEVICE2: u32 = 0x5c00_0061;
+    for (way, free) in WAYS {
+        for freed in [SUBDEVICE2, DEVICE2] {
+            let mut world = World::new();
+            let client = world.client;
+            let mut device = [0u8; 56];
+            put(&mut device, 4, client);
+            device[48] = 2;
+            assert_eq!(world.alloc(client, DEVICE2, 0x80, &device).0, 0);
+            assert_eq!(world.alloc(DEVICE2, SUBDEVICE2, 0x2080, &[0; 4]).0, 0);
+            world.group(0);
+            let nice = &mut world.node.gpu_nice;
+            let made = nice.register_tsg(9, 1, 0, b"t", false, 0, GPU, client, TSG, SUBDEVICE2, 1);
+            assert!(made.is_some());
+            let named = |world: &mut World| {
+                let nice = &mut world.node.gpu_nice;
+                nice.attach_channel(client, TSG, CH0, false).unwrap();
+                nice.attach_channel_by_handle(client, CH0, false).unwrap().0
+            };
+            assert_eq!(named(&mut world), SUBDEVICE2);
+            assert_eq!(free(&mut world, freed), 0, "{way}");
+            assert_eq!(named(&mut world), 0, "{way} {freed:x}");
+        }
     }
 }
 

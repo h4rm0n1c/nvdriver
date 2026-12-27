@@ -5286,11 +5286,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             .prune_client_tsgs(client_h, |h| server.object(client_h, h).is_some());
                     }
                 }
-                // A freed client's OS events are purged (`_nv054153rm`).
-                if freed.client && freed.status == status::OK {
-                    self.gpu_nice.remove_client(client_h);
-                    self.classes.events.purge_client(client_h);
-                }
                 freed.status
             }
             escape::RM_CONTROL

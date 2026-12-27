@@ -15307,16 +15307,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
             }
-            // The client itself, after all its objects.
-            None if object.internal_class == super::server::CLIENT_CLASS_ID => {
-                self.nice.remove_client(object.client);
-                self.classes.events.purge_client(object.client);
-            }
-            // An internal child of a channel-class constructor (no entry of its own).
+            // An internal child of a channel-class constructor (no entry of its own), or a client.
             None => {
                 if object.class == channel::CLASS_GROUP {
                     self.end_group(object);
                 } else {
+                    // The client itself, after all its objects.
+                    if object.internal_class == super::server::CLIENT_CLASS_ID {
+                        self.nice.remove_client(object.client);
+                        // `_nv054153rm`
+                        self.classes.events.purge_client(object.client);
+                    }
                     self.classes.channels.internal_free_with_memory(
                         &mut *self.engine,
                         &mut self.classes.memory,
