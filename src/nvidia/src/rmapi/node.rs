@@ -1790,6 +1790,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    /// Frees `object`, and with it its record in GPU-nice.
+    #[inline(never)]
+    fn free_object(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        caller: &Caller,
+        client: u32,
+        object: u32,
+    ) -> server::Freed {
+        let channel = self.classes.channels.channel(client, object);
+        let rm_group = channel.map_or(0, |ch| ch.rm_group);
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os,
+            engine,
+            nested: &mut [],
+        };
+        let freed = self.server.free(caller, client, object, &mut bound);
+        if freed.status == status::OK {
+            self.policies_follow_groups(client);
+            self.gpu_nice.remove_object(client, object);
+            if rm_group != 0 {
+                self.gpu_nice.remove_tsg(client, rm_group);
+            }
+        }
+        freed
+    }
+
     /// After a free: the policy record of each group that lives on under another handle goes to that
     /// handle, also if the free was of a parent. A channel that ended in the free leaves the record. GSP-RM
     /// groups are not in the table and keep all.
@@ -4212,16 +4242,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let Some(h_mem) = vid_heap_free_handle(top) else {
                     return status::INVALID_ARGUMENT; // FREE without FREE_HANDLE_PROVIDED
                 };
-                let mut bound = Bound {
-                    classes: &mut self.classes,
-                    gpus: &mut self.gpus,
-                    os,
-                    engine,
-                    nested: &mut [],
-                };
-                let freed = self.server.free(caller, h_root, h_mem, &mut bound);
-                self.policies_follow_groups(h_root);
-                freed.status
+                self.free_object(os, engine, caller, h_root, h_mem).status
             }
             // NVOS32_FUNCTION_INFO (5): total(+0x18), free(+0x20), Info { attr(+0x28), offset(+0x30), size(+0x38), base(+0x40) }.
             5 => {
@@ -5253,32 +5274,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 result
             }
             escape::RM_FREE => {
-                let mut bound = Bound {
-                    classes: &mut self.classes,
-                    gpus: &mut self.gpus,
-                    os,
-                    engine,
-                    nested: &mut [],
-                };
                 let client_h = word(top, 0);
                 let obj_h = word(top, 8);
-                let rm_group = bound
-                    .classes
-                    .channels
-                    .channel(client_h, obj_h)
-                    .map_or(0, |ch| ch.rm_group);
-                let freed = self.server.free(caller, client_h, obj_h, &mut bound);
-                if freed.status == status::OK {
-                    self.policies_follow_groups(client_h);
-                    self.gpu_nice.remove_object(client_h, obj_h);
-                    if rm_group != 0 {
-                        self.gpu_nice.remove_tsg(client_h, rm_group);
-                    }
-                    if !freed.client {
-                        let server = &self.server;
-                        self.gpu_nice
-                            .prune_client_tsgs(client_h, |h| server.object(client_h, h).is_some());
-                    }
+                let freed = self.free_object(os, engine, caller, client_h, obj_h);
+                if freed.status == status::OK && !freed.client {
+                    let server = &self.server;
+                    self.gpu_nice
+                        .prune_client_tsgs(client_h, |h| server.object(client_h, h).is_some());
                 }
                 // A freed client's OS events are purged (`_nv054153rm`).
                 if freed.client && freed.status == status::OK {
