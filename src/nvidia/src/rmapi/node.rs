@@ -1826,9 +1826,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return st;
             }
         }
+        let key = source.copy_of.unwrap_or(handle);
         let group = channel::Group {
             handle: copy.handle,
-            copy_of: source.copy_of.or(Some(handle)),
+            copy_of: Some(key),
             error_notifier: 0,
             context: children[0],
             graphics_context: children[1],
@@ -1838,6 +1839,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if self.classes.channels.groups.insert(group).is_none() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        self.classes.channels.update_ids(client, key);
         status::OK
     }
 

@@ -259,6 +259,8 @@ fn the_scheduling_policy_finds_the_handle_that_is_left() {
         assert!(made.is_some());
         assert_eq!(world.dup(TSG, client, gone, COPY), 0);
         assert_eq!(world.dup(TSG, client, DEVICE2, COPY2), 0);
+        assert_eq!(world.share_in(COPY2, SHARE, 0), 0);
+        assert_eq!(world.join_in(COPY2, CH0, 0, SHARE), 0);
         assert_eq!(
             if heap {
                 heap_free(&mut world, gone)
@@ -270,6 +272,9 @@ fn the_scheduling_policy_finds_the_handle_that_is_left() {
         let table = &mut world.node.classes.channels;
         assert_eq!(table.group_key(client, COPY2), COPY2);
         assert_eq!(table.handed_over(client), None);
+        // Its channel goes on. Only with the device ends the address space, and the channel with it.
+        let channel = table.channel(client, CH0).map(|channel| channel.group);
+        assert_eq!(channel, (gone == TSG).then_some(COPY2));
         assert_eq!(world.count()[1], 1);
         let nice = &mut world.node.gpu_nice;
         assert_eq!(nice.active_tsg_count(), 1);
@@ -306,6 +311,12 @@ fn the_ids_of_a_legacy_group_come_back() {
             assert_eq!(world.share_in(TSG, SHARE, 0), 0x51);
             assert_eq!(world.free(COPY2), 0);
         }
+        // A new handle still gets its shares, so the ids are taken until it ends.
+        assert_eq!(world.copy(COPY, COPY2), 0);
+        for id in [0, 1] {
+            assert_eq!(world.share_in(COPY, SHARE1, id), 0x51);
+        }
+        assert_eq!(world.free(COPY2), 0);
         assert_eq!(world.share_in(TSG, SHARE, 0), 0);
         assert_eq!(world.share_in(COPY, SHARE1, 1), 0);
     }

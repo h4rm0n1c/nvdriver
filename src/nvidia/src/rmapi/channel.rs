@@ -151,6 +151,8 @@ pub const SHARE_ASYNC_PREFER_LOWER: u32 = 3;
 /// captured ASYNC allocation returned 0x3f) and in legacy mode.
 pub const MAX_SUBCONTEXTS: u32 = 64;
 pub const LEGACY_SUBCONTEXTS: u32 = 2;
+/// The ids of the two legacy shares.
+const LEGACY_IDS: u64 = (1 << LEGACY_SUBCONTEXTS) - 1;
 
 /// Pick a free VEID in the heap order of kctxshareInitCommon_IMPL (channel REA Q4.3).
 pub fn select_veid(occupied: u64, limit: u32, flags: u32, requested: u32) -> Result<u32, NvStatus> {
@@ -2956,7 +2958,7 @@ impl<A: RmAlloc> Table<A> {
         };
         let group = slot.take().expect("slot is live");
         if let Some(key) = group.copy_of.or_else(|| self.hand_over(group)) {
-            self.release_ids(client, key);
+            self.update_ids(client, key);
             return;
         }
         self.drop_sm_errors((client, handle), u32::MAX);
@@ -3121,12 +3123,12 @@ impl<A: RmAlloc> Table<A> {
         };
         let share = slot.take().expect("slot is live");
         let key = self.group_key(client, share.group);
-        self.release_ids(client, key);
+        self.update_ids(client, key);
     }
 
-    /// Of the group `key`: gives back each subcontext id that no share has under any handle. In a legacy
-    /// group they stay as long as a handle has not made its own two shares: stock made those with the copy.
-    fn release_ids(&mut self, client: u32, key: u32) {
+    /// Sets which subcontext ids of the group `key` are taken: the ones of its shares under every handle, and
+    /// in a legacy group both while a handle has not made its own two shares: stock made those with the copy.
+    pub fn update_ids(&mut self, client: u32, key: u32) {
         // A copy's own record does not say that the group is a legacy one.
         let legacy = self.group(client, key).is_some_and(|group| group.legacy);
         let mut groups = self.groups.iter().flatten();
@@ -3135,13 +3137,11 @@ impl<A: RmAlloc> Table<A> {
                 let same = group.client == client && group.copy_of.unwrap_or(group.handle) == key;
                 same && group.legacy_shares.is_none()
             });
-        if owed {
-            return;
-        }
+        let owed = if owed { LEGACY_IDS } else { 0 };
         let shares = self.shares.iter().flatten();
         let shares = shares
             .filter(|share| share.client == client && self.group_key(client, share.group) == key);
-        let used = shares.fold(0, |used, share| used | 1 << share.veid);
+        let used = shares.fold(owed, |used, share| used | 1 << share.veid);
         if let Some(group) = self.group_mut(client, key) {
             group.subcontexts = used;
         }
@@ -3416,7 +3416,7 @@ impl<A: RmAlloc> Table<A> {
                     .group_mut(request.client, group_handle)
                     .expect("found above");
                 group.legacy = true;
-                group.subcontexts = (1 << LEGACY_SUBCONTEXTS) - 1;
+                group.subcontexts = LEGACY_IDS;
                 let own = self.group_mut(request.client, parent);
                 own.expect("found above").legacy_shares = Some([sync, asynchronous]);
                 [sync, asynchronous]
