@@ -6816,6 +6816,9 @@ unsafe fn finish_runtime_activation(
             let gen_id = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
             set_live_ecc_expected_mask(gpu_id, gen_id, f.known_live_ecc_subp_mask());
             f.l2_layout = nv_rs_core::rmapi::l2_layout::L2Layout::read(f.arch()[0], try_rd);
+            if f.is_gv100() {
+                f.gv100_gr_partners = read_gv100_gr_partners(pci);
+            }
             let policy_slot = f.is_gv100().then_some(&mut thermal_policy);
             let (vbios, power_limits) =
                 read_vbios_facts(pci, f, rd, try_rd, true, None, policy_slot, None);
@@ -8167,6 +8170,20 @@ unsafe fn read_p4_ce_topology(
     // All-zero is a valid empty Topology. The allocation is exclusive and outlives the read.
     let table = unsafe { scratch.pointer.cast::<Topology>().as_mut() };
     unsafe { crate::gpu::with_pci_registers(pci, |io| Gp104Topology::read(io, table).ok()) }
+}
+
+/// GR0's partner copy engines from a GV100's FIFO table. `None` leaves `0x20800147` refused.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn read_gv100_gr_partners(pci: *mut core::ffi::c_void) -> Option<[u32; 2]> {
+    use nv_rs_core::mmu::engine_discovery::{gr_copy_partners, Topology};
+    let scratch = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<Topology>())
+        .filter(|storage| storage.aligned_for::<Topology>())?;
+    // SAFETY: the allocation is exclusive, sized and aligned for a `Topology`, for which all-zero is
+    // the valid empty value, and it outlives this borrow.
+    let table = unsafe { scratch.pointer.cast::<Topology>().as_mut() };
+    // SAFETY: the caller passes a live PCI handle of an activated GPU, and the reads only look.
+    unsafe { crate::gpu::with_pci_registers(pci, |io| gr_copy_partners(table, io)) }
 }
 
 /// Why [`activate_legacy_runtime`] failed: `error` is what to return, and `retirement` says whether
@@ -11698,6 +11715,82 @@ fn a_stopped_runtime_leaves_no_pes_masks_in_the_facts() {
     assert_eq!(result, Ok(()));
     // SAFETY: as above.
     assert_eq!(unsafe { (*node).gpus.facts(gpu_id).unwrap().gr_pes }, None);
+}
+
+/// The GPU start of a GV100 reads its device-info table, and `0x20800147` answers from that read.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_gv100_start_reads_the_graphics_partners_from_its_device_info_table() {
+    use nv_rs_core::rmapi::{escape, gpu::CeState, providers::kernel_ce::CeMapping};
+    unsafe extern "C" {
+        fn nv_rs_test_gpu_start_arm(on: bool);
+    }
+    let _lock = lock_test_engine_pool();
+    // SAFETY: a test switch of the C fixture.
+    unsafe { nv_rs_test_gpu_start_arm(true) };
+    // SAFETY: a fixture handle and MMIO table, used under the pool lock; no hardware.
+    let pci = unsafe { fixture_pci_create() };
+    let node = test_rmapi_node();
+    // SAFETY: the test thread becomes the current task for the current-task stubs.
+    unsafe { nv_rs_test_set_current_task(true, 4243, 1, 1000, 0, false) };
+    let gpu = add_test_gpu(node.node, 7, 0x1db1, 0x1400_00a1);
+    // SAFETY: the test owns the node; no reference into it lives.
+    let client = unsafe { test_client(node.node, 0, 1, 0, 0x2080_0001) };
+    // SAFETY: slot 0 of the test pool is this test's while it holds the lock.
+    let engine = unsafe { (*test_engine_pool()).test_engine() };
+    (engine.gpu_id, engine.active, engine.pci) = (gpu, true, pci);
+    // The words of a GV100 in stock's offline run: GR, CE0 and CE1 of its device-info table.
+    let table = [
+        0x8006183e, 0x80000003, 0x400205, 0xb4028c3e, 0x8000004f, 0x10407d, 0xb8030e3e, 0x8000004f, 0x4104085,
+    ];
+    let start_and_ask = |changes: &[(u64, u32)]| {
+        // SAFETY: the fixture table only; this clears it.
+        unsafe { fixture_mmio_enable() };
+        // PBDMA 0 and 1 serve runlist 0; each further one has a runlist of its own.
+        let masks = (0..14).map(|i: u64| (0x2390 + 4 * i, 1 << i.saturating_sub(1)));
+        let words = masks.chain((0..).map(|i| 0x22700 + 4 * i).zip(table));
+        for (register, word) in words.chain([(0x2004, 0x20000e)]).chain(changes.iter().copied()) {
+            // SAFETY: the fixture table only.
+            unsafe { fixture_mmio_set(register, word) };
+        }
+        // SAFETY: the test owns the node and the handle, and runs alone under the pool lock.
+        unsafe { finish_runtime_activation(node.node, pci, gpu, 1 << 34, (0, 0), false) }.unwrap();
+        // SAFETY: as above. The copy-engine map comes from the attach, which this test does not run.
+        unsafe { (*node.node).gpus.facts_mut(gpu).unwrap() }.ce = CeState::Loaded(CeMapping {
+            pce2lce: [2, 3, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf],
+            grce: [0x4000_0002, 0x4000_0003],
+        });
+        [0, 1].map(|runqueue| {
+            let mut top = test_block(32, &[(0, client), (4, 0x2080_0001), (8, 0x2080_0147), (16, 1), (24, 144)]);
+            let mut params = test_block(144, &[(0, 1), (4, 0xc36f), (8, runqueue)]);
+            // SAFETY: the test owns the node.
+            let rc = unsafe { test_execute(node.node, 1, escape::RM_CONTROL, &mut top, &mut params) };
+            assert_eq!(rc, 0);
+            let word = |at| nv_rs_core::le::idx::u32(&params, at);
+            (nv_rs_core::le::idx::u32(&top, 28), word(12), word(16))
+        })
+    };
+    // Stock: copy engine 0 for runqueue 0, copy engine 1 for runqueue 1.
+    assert_eq!(start_and_ask(&[]), [(0, 1, 9), (0, 1, 10)]);
+    let refused = [(0x56, 0, 0); 2];
+    // A count, a runlist mask and table words that can't be read. The count's low byte would pass.
+    for register in [0x2004, 0x2394, 0x22704, 0x227fc] {
+        for word in [u32::MAX, 0xbadf_000e] {
+            assert_eq!(start_and_ask(&[(register, word)]), refused, "{register:#x} {word:#x}");
+        }
+    }
+    // GR with one PBDMA; no copy engine for runqueue 1; a third one on GR's runlist.
+    assert_eq!(start_and_ask(&[(0x2394, 0)]), refused);
+    assert_eq!(start_and_ask(&[(0x22718, 0xb8c3_0e3e)]), refused);
+    let third = [(0x22724, 0x9803_aa3e), (0x22728, 0x8000_004f), (0x2272c, 0x0810_408d)];
+    assert_eq!(start_and_ask(&third), refused);
+    // SAFETY: under the pool lock: the test engine, the table and the handle are this test's.
+    unsafe {
+        (*test_engine_pool()).clear_test_engine();
+        fixture_mmio_disable();
+        nv_rs_test_gpu_start_arm(false);
+        let _ = fixture_pci_close(pci);
+    }
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]

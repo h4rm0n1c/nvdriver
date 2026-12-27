@@ -172,6 +172,58 @@ impl Topology {
         }
     }
 }
+/// The partner copy engines that stock names for GR0 (`kfifoGetEnginePartnerList_GM107`): for
+/// each of its two runqueues, the copy engine on GR's runlist that has the PBDMA of that runqueue,
+/// after each copy engine took one PBDMA ([`normalize_copy_pbdmas`]). NV2080 engine types.
+/// `None`: a failed read, or a table without exactly this shape.
+#[inline(never)]
+pub fn gr_copy_partners(table: &mut Topology, io: &mut impl RegisterIo) -> Option<[u32; 2]> {
+    use crate::gpu::{bar0_poll::is_pri_fault_word, clock_gating::GRAPHICS_DESCRIPTOR};
+    if is_pri_fault_word(io.read32(0x2004).ok()?) {
+        return None;
+    }
+    table.read_into(io, RuntimeVariant::PfMonolithic).ok()?;
+    let masks = table.runlist_masks.get(..usize::from(table.pbdma_count))?;
+    let mut words = masks.iter().chain(table.device_words.iter());
+    if words.any(|&word| is_pri_fault_word(word)) {
+        return None;
+    }
+    let mut graphics = None;
+    for engine in table.engines() {
+        let engine = engine.ok()?;
+        if engine.descriptor == GRAPHICS_DESCRIPTOR {
+            graphics = Some((engine.runlist, engine.pbdmas));
+        }
+    }
+    let (runlist, lanes) = graphics.filter(|(_, lanes)| lanes.count == 2)?;
+    let mut taken = 0u32;
+    let mut partners = [0u32; 2];
+    for engine in table.engines() {
+        let engine = engine.ok()?;
+        if engine.descriptor >> 8 != 0x793ceb {
+            // Stock would list any engine here. Only copy engines are known to share GR's runlist.
+            if engine.runlist == runlist && engine.descriptor != GRAPHICS_DESCRIPTOR {
+                return None;
+            }
+            continue;
+        }
+        let own = engine.pbdmas.ids.get(..usize::from(engine.pbdmas.count))?;
+        let free = own.iter().copied().find(|&id| taken & (1 << id) == 0);
+        taken |= free.map_or(0, |id| 1 << id);
+        if engine.runlist != runlist {
+            continue;
+        }
+        for (partner, lane) in partners.iter_mut().zip(lanes.ids) {
+            if free.map_or_else(|| own.contains(&lane), |id| id == lane) {
+                if *partner != 0 {
+                    return None;
+                }
+                *partner = engine.rm_type;
+            }
+        }
+    }
+    (!partners.contains(&0)).then_some(partners)
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pbdmas {
     pub ids: [u32; 2],

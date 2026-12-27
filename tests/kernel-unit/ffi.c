@@ -1004,6 +1004,7 @@ void nv_rs_test_set_current_task(
     }
 
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_dev_put, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_nvlink_link_log, u32, u32, u32, u32, u32, u32)
 CURRENT_TASK_STUB(u32, nv_rs_current_tgid, tgid)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_bug_check, void *, u32, const uint8_t *, u32)
 CURRENT_TASK_STUB(u64, nv_rs_current_start_time, start_time)
@@ -1084,6 +1085,8 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, 
 /* Armed: a port without PCIe link registers. Every word reads 0, which the callers take as "not known". */
 static bool test_link_caps_armed = false;
 void nv_rs_test_link_caps_arm(bool armed) { test_link_caps_armed = armed; }
+/* The same switch, for a test that runs the end of a GPU start. */
+void nv_rs_test_gpu_start_arm(bool armed) { test_link_caps_armed = armed; }
 void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status, u32 *root_ctrl_status, u32 *irq)
 {
     (void)pci;
@@ -1811,9 +1814,9 @@ void nv_rs_legacy_fw_log(void *, const uint8_t *what, int err)
 }
 void nv_rs_legacy_no_compute_log(void *, u32, int, u32) {}
 /* Only a start that activates its engines gets to these, and no kernel-unit test does. */
-void *nv_rs_pci_pdev(void *) { abort(); }
-int nv_rs_pci_bar0_info(void *, u64 *, u64 *, u64 *) { abort(); }
-u32 nv_rs_rmapi_gpu_dma_bits(u32) { abort(); }
+void *nv_rs_pci_pdev(void *) { if (!test_link_caps_armed) abort(); return 0; }
+int nv_rs_pci_bar0_info(void *, u64 *, u64 *, u64 *) { if (!test_link_caps_armed) abort(); return -1; }
+u32 nv_rs_rmapi_gpu_dma_bits(u32) { if (!test_link_caps_armed) abort(); return 47; }
 void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
 int nv_rs_runtime_park_wait(void *) { abort(); }
 void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }

@@ -4009,6 +4009,19 @@ Existing entries keep their original numbers.
 
 ## RM control translation
 
+### SD-PRNUM: the engine partner list is answered for the graphics engine of a GV100 only
+
+- **Stock:** 580.178.04 `0x20800147`, run offline for GV100, lists for any engine the other engines on its runlist that
+  share the PBDMA of the runqueue (`kfifoGetEnginePartnerList_GM107`): `OK` also for copy engines, video engines and
+  SEC2, `0x57` for an engine that is not there.
+- **nvdriver:** answers graphics engine 0 of a GV100 with the classes `0xc36f`, `0xa06c` and `0x9067`. All other queries
+  and chips are refused as before.
+- **Why:** the graphics engine is the case that this change covers.
+- **Stock's likely reason:** one rule for every engine.
+- **Suspect it when:** a program gets `0x56` or `0x1f` from `0x20800147` where stock returns a list.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`stock divergence SD-PRNUM`).
+- **Status:** open.
+
 ### SD-280 — Native RM reports an empty encoder list but does not enumerate live sessions
 
 - **Stock:** 580.178.04 `_nv057827rm` writes zero at `0x5c9c2f` when session reporting is disabled. With session reporting enabled, `0x5c9c50`–`0x5c9cae` returns the actual count for a null pointer or an empty list. The control ignores the count input in those two cases, but a user's call reaches it only with a list that the parameter copy accepts: `_nv026822rm` (`0x9a7a1`) and `_nv054260rm` (`0xa4e50`) return `INVALID_ARGUMENT` if only one of the count and the pointer is zero, or if the list is longer than 1 MiB (32,768 records). With a non-null pointer and active `A0BC` sessions, `_nv016121rm` (`0x5c9aa8`–`0x5c9b8f`) requires capacity 512 and returns the session records; a different capacity returns `INVALID_ARGUMENT`.
