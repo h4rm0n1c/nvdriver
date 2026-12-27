@@ -228,6 +228,71 @@ fn the_scheduling_policy_stays_with_the_group() {
     assert_eq!(world.node.gpu_nice.active_tsg_count(), 0);
 }
 
+/// The free of another object ends the first handle: its device, or a group with a copy below itself, which
+/// ends first. The copy with the channel keeps the policy record.
+#[test]
+fn the_scheduling_policy_finds_the_handle_that_is_left() {
+    const DEVICE2: u32 = 0x5c00_0060;
+    for below_device in [true, false] {
+        let mut world = World::new();
+        let client = world.client;
+        let mut device = [0u8; 56];
+        put(&mut device, 4, client);
+        device[48] = 2;
+        assert_eq!(world.alloc(client, DEVICE2, 0x80, &device).0, 0);
+        world.group(0);
+        let nice = &mut world.node.gpu_nice;
+        let made = nice.register_tsg(9, 1, 1000, b"mps", false, 0, GPU, client, TSG, 0, 1);
+        assert!(made.is_some());
+        let below = if below_device { DEVICE } else { TSG };
+        assert_eq!(world.dup(TSG, client, below, COPY), 0);
+        assert_eq!(world.dup(TSG, client, DEVICE2, COPY2), 0);
+        let gone = if below_device { DEVICE } else { TSG };
+        assert_eq!(world.free(gone), 0);
+        let table = &mut world.node.classes.channels;
+        assert_eq!(table.group_key(client, COPY2), COPY2);
+        assert_eq!(table.handed_over(client), None);
+        assert_eq!(world.count()[1], 1);
+        let nice = &mut world.node.gpu_nice;
+        assert_eq!(nice.active_tsg_count(), 1);
+        assert!(nice.attach_channel(client, COPY2, CH0, false).is_some());
+    }
+}
+
+/// The ids 0 and 1 of a legacy group are free again when no handle has a share or still gets one.
+#[test]
+fn the_ids_of_a_legacy_group_come_back() {
+    for last in [CH0, COPY2] {
+        let mut world = World::new();
+        world.group(SPACE);
+        assert_eq!(world.copy(TSG, COPY), 0);
+        assert_eq!(world.join_in(TSG, CH0, 0, 0), 0);
+        assert_eq!(world.join_in(COPY, CH1, 1, 0), 0);
+        // This handle never makes its shares.
+        assert_eq!(world.copy(TSG, COPY2), 0);
+        let table = &world.node.classes.channels;
+        let shares = [TSG, COPY].map(|group| table.group(world.client, group).unwrap());
+        assert_eq!((world.free(CH0), world.free(CH1)), (0, 0));
+        if last == CH0 {
+            assert_eq!(world.free(COPY2), 0);
+        }
+        let shares = shares.map(|group| group.legacy_shares.unwrap());
+        // The id 0 comes back with the second of its two shares.
+        for (n, share) in shares.as_flattened().iter().enumerate() {
+            if n < 3 || last == COPY2 {
+                assert_eq!(world.share_in(TSG, SHARE, 0), 0x51);
+            }
+            assert_eq!(world.free(*share), 0);
+        }
+        if last == COPY2 {
+            assert_eq!(world.share_in(TSG, SHARE, 0), 0x51);
+            assert_eq!(world.free(COPY2), 0);
+        }
+        assert_eq!(world.share_in(TSG, SHARE, 0), 0);
+        assert_eq!(world.share_in(COPY, SHARE1, 1), 0);
+    }
+}
+
 /// Channels without a context share. Stock makes the two shares of a copy with the copy, here the
 /// first channel under it does (SD-3312).
 #[test]
@@ -314,6 +379,7 @@ fn the_state_goes_to_the_copy_of_the_same_client() {
         assert_eq!(world.alloc(DEVICE, TSG, channel::CLASS_GROUP, &params).0, 0);
         assert_eq!(world.copy(TSG, COPY), 0);
     }
+    assert_eq!(world.share_in(COPY, SHARE, 0), 0);
     let slice = channel::CMD_SET_TIMESLICE;
     assert_eq!(world.control(COPY, slice, &5000u64.to_le_bytes()).0, 0);
     world.engine.take();
@@ -327,7 +393,8 @@ fn the_state_goes_to_the_copy_of_the_same_client() {
     let mut groups = world.node.classes.channels.groups.iter_mut().flatten();
     let first = groups.find(|group| (group.client, group.handle) == (clients[1], TSG));
     let first = first.unwrap();
-    (first.in_use, first.mmu_fault, first.subcontexts) = (true, Some(7), 4);
+    (first.in_use, first.mmu_fault) = (true, Some(7));
+    assert_ne!(first.subcontexts, 0);
     let first = *first;
     assert_eq!((first.id, first.timeslice_us), (1, 5000));
     assert_eq!(world.free(TSG), 0);

@@ -2021,6 +2021,8 @@ pub struct Group {
     /// `NV_PFIFO_INTR_MMU_FAULT_INFO` of the last MMU fault that stopped the group. Stock keeps it in
     /// the graphics context (+0x598, `_nv041138rm`): it ends with the context.
     pub mmu_fault: Option<u32>,
+    /// The handle that had this state until its free, for [`Table::handed_over`].
+    pub taken_from: Option<u32>,
 }
 
 /// What the next schedule of a group in use has left to do.
@@ -2940,6 +2942,7 @@ impl<A: RmAlloc> Table<A> {
             in_use: false,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
+            taken_from: None,
         });
         status::OK
     }
@@ -2952,7 +2955,8 @@ impl<A: RmAlloc> Table<A> {
             return;
         };
         let group = slot.take().expect("slot is live");
-        if group.copy_of.is_some() || self.hand_over(group) {
+        if let Some(key) = group.copy_of.or_else(|| self.hand_over(group)) {
+            self.release_ids(client, key);
             return;
         }
         self.drop_sm_errors((client, handle), u32::MAX);
@@ -2970,21 +2974,21 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// The handle that takes the group over when `handle`, the one with its state, is freed.
-    pub fn heir(&self, client: u32, handle: u32) -> Option<u32> {
-        let mut groups = self.groups.iter().flatten();
-        let heir = groups.find(|group| (group.client, group.copy_of) == (client, Some(handle)))?;
-        Some(heir.handle)
+    /// The next hand-over of a group of `client` since the last call: its old and its new handle.
+    pub fn handed_over(&mut self, client: u32) -> Option<(u32, u32)> {
+        let mut groups = self.groups.iter_mut().flatten();
+        let heir = groups.find(|group| group.client == client && group.taken_from.is_some())?;
+        Some((heir.taken_from.take()?, heir.handle))
     }
 
     /// The handle of the group `gone` was freed, and before it its channels and shares. If another
     /// handle still refers to the group, its record takes the state over (the reference count of
-    /// `kchangrpapiDestruct_IMPL`).
-    fn hand_over(&mut self, gone: Group) -> bool {
+    /// `kchangrpapiDestruct_IMPL`). Returns that handle.
+    fn hand_over(&mut self, gone: Group) -> Option<u32> {
         let old = (gone.client, gone.handle);
-        let Some(new) = self.heir(old.0, old.1) else {
-            return false;
-        };
+        let mut groups = self.groups.iter().flatten();
+        let heir = groups.find(|group| (group.client, group.copy_of) == (old.0, Some(old.1)))?;
+        let new = heir.handle;
         for group in self.groups.iter_mut().flatten() {
             if (group.client, group.copy_of) == (old.0, Some(old.1)) {
                 group.copy_of = Some(new);
@@ -2998,6 +3002,8 @@ impl<A: RmAlloc> Table<A> {
             context: heir.context,
             graphics_context: heir.graphics_context,
             legacy_shares: heir.legacy_shares,
+            // Two hand-overs in one free: the first handle counts.
+            taken_from: gone.taken_from.or(Some(old.1)),
             ..gone
         };
         for channel in self.channels.iter_mut().flatten() {
@@ -3010,7 +3016,7 @@ impl<A: RmAlloc> Table<A> {
                 kept.group.1 = new;
             }
         }
-        true
+        Some(new)
     }
 
     /// `kctxshareInitCommon_IMPL`: the subcontext id of a share with these flags.
@@ -3115,13 +3121,29 @@ impl<A: RmAlloc> Table<A> {
         };
         let share = slot.take().expect("slot is live");
         let key = self.group_key(client, share.group);
+        self.release_ids(client, key);
+    }
+
+    /// Of the group `key`: gives back each subcontext id that no share has under any handle. In a legacy
+    /// group they stay as long as a handle has not made its own two shares: stock made those with the copy.
+    fn release_ids(&mut self, client: u32, key: u32) {
+        // A copy's own record does not say that the group is a legacy one.
+        let legacy = self.group(client, key).is_some_and(|group| group.legacy);
         let mut groups = self.groups.iter().flatten();
-        let copied = groups.any(|group| (group.client, group.copy_of) == (client, Some(key)));
+        let owed = legacy
+            && groups.any(|group| {
+                let same = group.client == client && group.copy_of.unwrap_or(group.handle) == key;
+                same && group.legacy_shares.is_none()
+            });
+        if owed {
+            return;
+        }
+        let shares = self.shares.iter().flatten();
+        let shares = shares
+            .filter(|share| share.client == client && self.group_key(client, share.group) == key);
+        let used = shares.fold(0, |used, share| used | 1 << share.veid);
         if let Some(group) = self.group_mut(client, key) {
-            // Another handle of a legacy group can have a share with the same id.
-            if !(group.legacy && copied) {
-                group.subcontexts &= !(1 << share.veid);
-            }
+            group.subcontexts = used;
         }
     }
 
@@ -7288,6 +7310,7 @@ mod unit_tests {
                 in_use: false,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
+                taken_from: None,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -7627,6 +7650,7 @@ mod unit_tests {
             in_use: false,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
+            taken_from: None,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -8119,6 +8143,7 @@ mod unit_tests {
                 in_use: true,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
+                taken_from: None,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -8372,6 +8397,7 @@ mod unit_tests {
             in_use: true,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
+            taken_from: None,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -8769,6 +8795,7 @@ mod unit_tests {
             in_use: true,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
+            taken_from: None,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).
@@ -8991,6 +9018,7 @@ mod unit_tests {
                 in_use: true,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
+                taken_from: None,
             });
             for (handle, id) in [(0xc56f_0001u32, 7u32), (0xc56f_0002, 8)] {
                 let slot = table.channels.alloc_slot().unwrap();

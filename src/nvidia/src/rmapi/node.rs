@@ -5249,11 +5249,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .channels
                     .channel(client_h, obj_h)
                     .map_or(0, |ch| ch.rm_group);
-                let heir = bound.classes.channels.heir(client_h, obj_h);
                 let freed = self.server.free(caller, client_h, obj_h, &mut bound);
                 if freed.status == status::OK {
-                    if let Some(heir) = heir {
-                        self.gpu_nice.rename_tsg(client_h, obj_h, heir);
+                    // A group that lives on under another handle, also after the free of its parent.
+                    while let Some((old, new)) = self.classes.channels.handed_over(client_h) {
+                        self.gpu_nice.rename_tsg(client_h, old, new);
                     }
                     self.gpu_nice.remove_object(client_h, obj_h);
                     if rm_group != 0 {
