@@ -15513,7 +15513,10 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
     }
     if (stale) {
         nv_rs_pgraph_rc_log_gone(gpu_id, xid_code, inst_ptr, warp_esr);
-        if (mmu_fault[0])
+        if (mmu_fault[0] && notified) /* the channel had its Xid 31 */
+            pr_info_ratelimited("NVRM: GPU %s: another fault of a channel that its Xid 31 stopped: %s (info=0x%x inst=0x%llx)\n",
+                                bdf, mmu_fault, warp_esr, (unsigned long long)inst_ptr);
+        else if (mmu_fault[0])
             pr_err("NVRM: Xid (PCI:%s): %u, %s (info=0x%x inst=0x%llx) stops no channel: its channel is gone or started again since\n",
                    bdf, xid_code, mmu_fault, warp_esr, (unsigned long long)inst_ptr);
         return 0;

@@ -57,6 +57,10 @@ class MmuFaultLine(unittest.TestCase):
                 "recover xid=31 info=0x10100",
                 f"NVRM: Xid (PCI:0000:0a:00.0): 31, {TEXT} (info=0x10100 inst=0x12345000) "
                 "stops no channel: its channel is gone or started again since",
+                # The second MMU fault of a run that its Xid 31 ended: a line, but no second Xid.
+                "recover xid=31 info=0x10100",
+                f"NVRM: GPU 0000:0a:00.0: another fault of a channel that its Xid 31 stopped: {TEXT} "
+                "(info=0x10100 inst=0x12345000)",
                 "recover xid=13 info=0x20",
                 "recover xid=13 info=0x20",
                 "recover xid=13 info=0x20",
@@ -84,7 +88,7 @@ static int state, *nv_rs_rmapi_state = &state;
 /* A GV100. */
 static struct nv_rs_rmapi_gpu_node { bool live; u32 gpu_id, boot0; } nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS] = {
     {false, 0xa00, 0x140000a1}, {true, 0xa00, 0x140000a1}};
-static bool locked, gone, waiting, busy;
+static bool locked, gone, second, waiting, busy;
 static void nv_rs_rmapi_lock_acquire(void) { locked = true; }
 static bool nv_rs_pgraph_rc_inflight_is_stale(void) { return false; }
 static u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code, bool cancelled,
@@ -105,7 +109,7 @@ static u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 
     if (gone) {
         *stale = true;
         *retry = waiting;
-        return 0;
+        return second;
     }
     *ch = 8;
     *tsg = 3;
@@ -137,6 +141,9 @@ int main(void)
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0xe, 5, &retry, NULL) == 0);
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 48, 0x20, 5, &retry, NULL) == 0);
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 31, 0x10100, 5, &retry, NULL) == 0);
+    second = true;
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 31, 0x10100, 5, &retry, NULL) == 0);
+    second = false;
     /* On a GP104 0x20 is a warp error of its own, and a gone request of it logs nothing, as each other one.
      * The same for a GPU that is gone. */
     nv_rs_rmapi_gpu_nodes[1].boot0 = 0x134000a1;

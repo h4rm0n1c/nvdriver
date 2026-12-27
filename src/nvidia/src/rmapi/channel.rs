@@ -5675,17 +5675,25 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// The live channel with this instance block does not run since a confirmed stop, or started again
-    /// after [`restarts`] gave `restarts`, and its group runs now: an MMU fault with that number is from
-    /// before the stop and must not stop the group. Nor does a second one get another Xid 31 after the
-    /// stop that the first one gave.
+    /// after [`restarts`] gave `restarts`, and its group runs now: an error with that number is from
+    /// before the stop and must not stop the group.
     pub fn error_of_ended_run(&self, gpu: u32, instance_address: u64, restarts: u64) -> bool {
         let mut live = self.channels.iter().flatten();
         live.find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
             .is_some_and(|ch| {
-                let ended = ch.stop_confirmed || ch.restart > restarts;
-                let mut group = self.members(ch.client, ch.group);
-                ch.stopped_by_mmu_fault || ended && group.any(|member| member.enabled)
+                (ch.stop_confirmed || ch.restart > restarts)
+                    && self
+                        .members(ch.client, ch.group)
+                        .any(|member| member.enabled)
             })
+    }
+
+    /// The live channel with this instance block does not run since the confirmed stop that its own Xid 31
+    /// gave: another MMU fault of it is of the same run and gets no Xid 31.
+    pub fn stopped_by_mmu_fault(&self, gpu: u32, instance_address: u64) -> bool {
+        let mut live = self.channels.iter().flatten();
+        live.find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
+            .is_some_and(|ch| ch.stopped_by_mmu_fault)
     }
 
     /// Moves the errors that the interrupt found on the SMs from the engine into the group of the

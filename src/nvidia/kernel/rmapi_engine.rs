@@ -30374,16 +30374,19 @@ mod tests {
             m.plain_regs.insert(0x2640, 0);
             m.plain_regs.insert(0x10_0e44, 2);
         });
+        // Whether the last request was the second MMU fault of a run that the first one stopped.
+        let second = Cell::new(false);
         // The worker of the errors that the interrupt found: whether it stopped the channel.
         let recover_of = |inst: u64, xid: u32, word: u32, restarts: u64| {
             let (mut chid, mut stale, mut retry) = (u32::MAX, false, false);
             let none = core::ptr::null_mut::<u32>();
             // SAFETY: host test fixture; the entry gets writable out pointers.
-            unsafe {
+            let notified = unsafe {
                 crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
                     GPU, runtime_gen, inst, xid, word, restarts, &mut chid, none, none, &mut stale, &mut retry,
-                );
-            }
+                )
+            };
+            second.set(stale && notified == 1);
             assert_eq!((stale, retry), (chid == u32::MAX, false));
             !stale
         };
@@ -30395,7 +30398,7 @@ mod tests {
         assert!(on(0x101));
         assert_eq!(NOTES.take(), [(NOTE_MMU_FAULT_DROPPED, 1)], "the page that is not mapped yet");
 
-        assert!(!recover(31, 0x640, old), "queued before the start");
+        assert!(!recover(31, 0x640, old) && !second.get(), "queued before the start");
         let mut seen = Vec::new();
         while let Some((summary, _)) = pool().service_all_replayable_faults(&mut RejectAllFaults) {
             let Some(fault) = summary.first_cancelled else { break };
@@ -30418,7 +30421,8 @@ mod tests {
         assert!(recover_of(other, 13, 0xe, new));
         assert_eq!(table().schedule(pool(), &RcResolver, 1, 0x200, &[1, 0, 0]), status::OK);
         let later = nv_rs_core::rmapi::channel::restarts();
-        assert!(later > new && on(0x201) && !on(0x101) && !recover(31, 0x640, later));
+        assert!(later > new && on(0x201) && !on(0x101));
+        assert!(!recover(31, 0x640, later) && second.get());
 
         // Maxwell and Pascal: the number goes with the fault. One that is still in its register is queued before the
         // start, or dropped if the queue is full.
