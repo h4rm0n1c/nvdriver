@@ -3578,6 +3578,8 @@ Existing entries keep their original numbers.
 - **What ends it:** another value of `v100_p0_gpc_ndiv` or its map, another range of `nvidia-smi -lgc`, `-rgc`, a
   resume from suspend, or a reload of the module. A new request has two tries of its own, and until its rail is there
   the limit of the present rail holds. The same range or value again is no new request.
+- **While the next PMU command has to wait** and the rail is too low for the request, the same limit applies. Nothing is
+  sent then, so this is no try.
 - **When the PMU is not asked again**, also not for a new request: the voltage control did not load, the PMU has halted,
   or the voltage of the start got no answer until the 8 tries of the start were used up (about two minutes). The rail
   then stays until a resume from suspend or a reload of the module, and a new request runs within the curve on it.
@@ -3586,8 +3588,9 @@ Existing entries keep their original numbers.
   below the limit. The same holds for the automatic clock after the request ended.
 - **A wake from idle is no step.** It goes back to the clock from before the idle time, cut to what the curve allows on
   the rail, also without a power reading, as on `master`. The rules "only in steps" and "not without a reading" do not
-  cover it. A start that failed while nobody asks for a clock is as on master: 1290 MHz at most at the boot rail, and
-  more tries (SD-47). Without a failure nothing changes. On a card whose curve is not known a failed request also goes
+  cover it. A start or a wake that failed while nobody asks for a clock is as on master: 1290 MHz at most at the boot
+  rail, and more tries (SD-47). This includes a wake whose PMU answer comes late: the clock then goes to its value in
+  one step. Without a failure nothing changes. On a card whose curve is not known a failed request also goes
   up only in these steps; the rest is as on master.
 - **The clock can be higher than without these rules**: a limited clock uses less power, so the power limit lowers it
   later, and a PMU that is not asked again and again goes on giving the power. The clock of a request is not above the
