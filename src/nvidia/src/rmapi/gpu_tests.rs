@@ -23785,6 +23785,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
