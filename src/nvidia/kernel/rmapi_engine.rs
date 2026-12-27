@@ -573,6 +573,7 @@ struct LiveIrqContext {
     active_mask: AtomicU32,
     stuck_mask: AtomicU32,
     total_serviced: AtomicU32,
+    pfifo_left: AtomicU32,
     /// SM errors of contexts that the recovery has not stopped yet.
     sm_errors: SmErrors,
 }
@@ -587,6 +588,7 @@ impl LiveIrqContext {
             active_mask: AtomicU32::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
+            pfifo_left: AtomicU32::new(0),
             sm_errors: SmErrors::new(),
         }
     }
@@ -604,6 +606,7 @@ impl LiveIrqContext {
         self.stuck_mask.store(servicer.stuck_mask, Ordering::Release);
         self.total_serviced
             .store(servicer.total_serviced, Ordering::Release);
+        self.pfifo_left.store(servicer.pfifo_left, Ordering::Release);
         self.pci.store(pci, Ordering::Release);
     }
 
@@ -612,6 +615,7 @@ impl LiveIrqContext {
             active_mask: self.active_mask.load(Ordering::Acquire),
             stuck_mask: self.stuck_mask.load(Ordering::Acquire),
             total_serviced: self.total_serviced.load(Ordering::Acquire),
+            pfifo_left: self.pfifo_left.load(Ordering::Acquire),
         }
     }
 
@@ -2436,7 +2440,8 @@ impl LiveEngine {
             return;
         }
         self.disarm_pgraph_irq();
-        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
+            .leaving_pfifo(self.channel_intr_bit());
         let masked = StormGuardedServicer::mask_all(self).is_ok();
         let drained = if let Some(batch) = follow_up {
             batch.set_gpu_id(self.gpu_id);
@@ -2572,7 +2577,8 @@ impl LiveEngine {
         {
             return;
         }
-        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
+            .leaving_pfifo(self.channel_intr_bit());
         let _ = StormGuardedServicer::mask_all(self);
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
@@ -14937,9 +14943,11 @@ mod tests {
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(_gpu_id: u32, _inst_ptr: u64) {}
 
+    static LIVE_PCI_IRQ: AtomicBool = AtomicBool::new(false);
+
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {
-        false
+        LIVE_PCI_IRQ.load(Ordering::Relaxed)
     }
 
     #[unsafe(no_mangle)]
@@ -15625,6 +15633,13 @@ mod tests {
     struct Gv100Irq(MockPraminGuard);
 
     #[cfg(not(nv_rs_edu_guest))]
+    static GV100_IRQ: LiveIrqContext = LiveIrqContext::new();
+
+    /// The register whose write by the interrupt fails, as after a removal of the GPU.
+    #[cfg(not(nv_rs_edu_guest))]
+    static FAILED_WRITE: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(not(nv_rs_edu_guest))]
     impl Gv100Irq {
         const OWNER: *mut c_void = 0x51 as *mut c_void;
 
@@ -15632,20 +15647,20 @@ mod tests {
             unsafe extern "C" fn regs(pci: *mut c_void, offset: u64, v: *mut u32, write: bool) -> i32 {
                 // SAFETY: the fixture passes a valid word.
                 let v = unsafe { &mut *v };
+                if write && offset == FAILED_WRITE.load(Ordering::Relaxed) { return -19 }
                 // SAFETY: reads a counter of the fixture.
                 if write && offset == 0x2100 { POSTS_AT_ACK.store(unsafe { nv_rs_test_fast_nonstall_posted_count(1) }, Ordering::Relaxed) }
                 if write { mock_pci_write32(pci, offset, *v).unwrap().unwrap() } else { *v = mock_pci_read32(pci, offset).unwrap().unwrap() }
                 0
             }
-            static INNER: LiveIrqContext = LiveIrqContext::new();
             let mock = MockPraminGuard::install();
             mock.with(|m| {
                 m.pfifo = Some(PfifoIntr { pending, ..Default::default() });
                 // The chip, and GR of a V100 in `NV_PTOP_DEVICE_INFO`: PMC bit 12.
                 m.plain_regs.extend([(0, 0x1400_00a1), (0x2_2700, 0x8006_183e), (0x2_2704, 0x8000_0003), (0x2_2708, 0x40_0205)]);
             });
-            INNER.sync_from_engine(mock.pci(), 7, 1, StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH));
-            let ctx = core::ptr::from_ref(&INNER).cast_mut().cast();
+            Self::set_service(mock.pci(), PFIFO_INTR_0_CHANNEL_INTR);
+            let ctx = core::ptr::from_ref(&GV100_IRQ).cast_mut().cast();
             // Files 1 and 2 wait for the HOST engine, file 3 for GR0.
             let files = [[1 << 60 | 7, 1], [1 << 32 | 7, 3], [1 << 60 | 7, 2]];
             // SAFETY: the unit tests run one at a time, and `drop` takes the model and the files away. The context
@@ -15657,6 +15672,12 @@ mod tests {
                 assert_eq!(nv_rs_irq_arm(Self::OWNER), 0);
             }
             Self(mock)
+        }
+
+        /// The stall service of the interrupt thread, with the bits of `0x2100` that it leaves.
+        fn set_service(pci: *mut c_void, left: u32) {
+            let servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH).leaving_pfifo(left);
+            GV100_IRQ.sync_from_engine(pci, 7, 1, servicer);
         }
 
         /// A later open: the engine finds its interrupt bound and only arms it.
@@ -15686,6 +15707,7 @@ mod tests {
     #[cfg(not(nv_rs_edu_guest))]
     impl Drop for Gv100Irq {
         fn drop(&mut self) {
+            FAILED_WRITE.store(0, Ordering::Relaxed);
             crate::ga10x_events::gv100_owner_closed(Self::OWNER);
             // SAFETY: as in `new`.
             unsafe {
@@ -15747,25 +15769,20 @@ mod tests {
     #[test]
     fn gv100_stall_service_does_not_take_the_event_of_a_channel() {
         let irq = Gv100Irq::new(1);
-        // The method runs between the two halves. Another chip (GP100) keeps its service of all bits.
-        for (boot0, written, left) in [(0x1300_00a1, 0x8000_0001, 0), (0x1400_00a1, 1, 0x8000_0000)] {
+        // The method runs between the two halves. A chip whose service leaves no bit keeps it for all bits. The
+        // chip id is not read: it does not have to answer.
+        for boot0 in [0x1400_00a1, u32::MAX, 0xbadf_1100] {
             irq.0.with(|m| m.plain_regs.insert(0, boot0));
-            irq.pfifo(|p| p.pending = 1);
-            assert_eq!(irq.top(), (WAKE_THREAD, [0; 3]));
-            irq.pfifo(|p| p.pending |= 0x8000_0000);
-            // SAFETY: `new` bound the interrupt.
-            unsafe { fixture_irq_thread() };
-            assert_eq!((irq.acknowledged(), irq.pfifo(|p| p.pending)), (Some(written), left));
-        }
-        // `PMC_BOOT_0` does not answer: the event stays for the non-stall interrupt.
-        for word in [u32::MAX, 0xbadf_1100] {
-            irq.pfifo(|p| p.pending = 1);
-            assert_eq!(irq.top(), (WAKE_THREAD, [0; 3]));
-            irq.pfifo(|p| p.pending |= 0x8000_0000);
-            irq.0.with(|m| m.plain_regs.insert(0, word));
-            // SAFETY: `new` bound the interrupt.
-            unsafe { fixture_irq_thread() };
-            assert_eq!((irq.acknowledged(), irq.pfifo(|p| p.pending)), (Some(1), 0x8000_0000), "{word:#x}");
+            for (service, written, left) in [(0, 0x8000_0001, 0), (0x8000_0000, 1, 0x8000_0000)] {
+                Gv100Irq::set_service(irq.0.pci(), service);
+                irq.pfifo(|p| p.pending = 1);
+                assert_eq!(irq.top(), (WAKE_THREAD, [0; 3]));
+                irq.pfifo(|p| p.pending |= 0x8000_0000);
+                // SAFETY: `new` bound the interrupt.
+                unsafe { fixture_irq_thread() };
+                let state = (irq.acknowledged(), irq.pfifo(|p| p.pending));
+                assert_eq!(state, (Some(written), left), "{boot0:#x} {service:#x}");
+            }
         }
         irq.0.with(|m| m.plain_regs.insert(0, 0x1400_00a1));
         assert_eq!(irq.top(), (crate::irq::HANDLED, [1, 1, 0]));
@@ -15777,6 +15794,15 @@ mod tests {
             irq.pfifo(|p| p.pending = 0x8000_0001);
             eng.clear_pfifo_pbdma_intrs();
             assert_eq!(irq.pfifo(|p| p.pending), left);
+            LIVE_PCI_IRQ.store(true, Ordering::Relaxed);
+            // The service at the start of the interrupt, which later interrupts take over, and after a storm.
+            irq.pfifo(|p| p.pending = 0x8000_0001);
+            eng.arm_pgraph_irq();
+            assert_eq!((irq.pfifo(|p| p.pending), eng.irq_servicer.pfifo_left), (left, left));
+            irq.pfifo(|p| p.pending = 0x8000_0001);
+            eng.refresh_pgraph_irq_servicer(false, &mut FatalFaultBatch::new(7));
+            LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
+            assert_eq!((irq.pfifo(|p| p.pending), eng.irq_servicer.pfifo_left), (left, left));
             irq.pfifo(|p| p.pending = 0x8000_0001);
             let _ = eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, None);
             assert_eq!(irq.pfifo(|p| p.pending), left);
@@ -15825,10 +15851,23 @@ mod tests {
         }
         // A word that is no answer of PFIFO counts.
         irq.0.with(|m| m.read_seq.insert(0x2100, [0xbadf_1100].into()));
+        // A mask that fails is no mask: no line in the log, and the next interrupt masks.
+        FAILED_WRITE.store(0x184, Ordering::Relaxed);
         irq.top();
+        assert_eq!(state(&irq), (0x1100, 0));
+        FAILED_WRITE.store(0, Ordering::Relaxed);
+        assert_eq!(irq.top().0, crate::irq::HANDLED);
         // Only PFIFO is off, with one line in the log, and a later interrupt does not look at it.
         assert_eq!(state(&irq), (0x1000, 1));
         assert_eq!((irq.top().0, state(&irq)), (NONE, (0x1000, 1)));
+        // An open that cannot enable the interrupts fails, and PFIFO stays masked.
+        for reg in [0x8_8704, 0x164] {
+            FAILED_WRITE.store(reg, Ordering::Relaxed);
+            // SAFETY: `new` bound the interrupt.
+            assert_eq!(unsafe { (nv_rs_irq_quiesce(Gv100Irq::OWNER), nv_rs_irq_arm(Gv100Irq::OWNER)) }, (0, -19));
+            FAILED_WRITE.store(0, Ordering::Relaxed);
+            assert_eq!((irq.top().0, state(&irq)), (NONE, (0, 1)));
+        }
         // The next open, in the same second: PFIFO is on again and counts from 0.
         irq.reopen();
         assert_eq!(state(&irq), (0x1100, 1));

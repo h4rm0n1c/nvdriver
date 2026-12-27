@@ -2721,6 +2721,7 @@ impl Gv100 {
             return false;
         }
         let (mut got, mut stuck) = (0u32, 0u32);
+        let mut fifo = (0, 0);
         if self.gr_bit < 32 && p & (1 << self.gr_bit) != 0 {
             let s = rd(pci, 0x40_0120);
             // Acknowledge every pending W1C bit in `NV_PGRAPH_INTR_NONSTALL` (`NOTIFY` bit 0,
@@ -2761,20 +2762,23 @@ impl Gv100 {
                 self.fifo_left.store(0, Ordering::Relaxed);
             } else if self.fifo_left_too_often() {
                 stuck |= PMC_BIT_PFIFO;
+                fifo = (s, after);
+            }
+        }
+        // A write that fails masks nothing: the bits stay ours, and the next interrupt tries again.
+        if stuck != 0 && wr_rc(pci, PMC_INTR_EN_CLEAR_NONSTALL, stuck) == 0 {
+            self.mask.fetch_and(!stuck, Ordering::AcqRel);
+            self.stuck.fetch_or(stuck, Ordering::AcqRel);
+            if stuck & PMC_BIT_PFIFO != 0 {
                 ga10x_gsp::error(
                     pci,
                     b"gv100 events: PFIFO non-stall interrupt stays pending, masked (GPU, 0x2100, after the acknowledge, limit)\0",
                     u64::from(self.gpu.load(Ordering::Relaxed)),
-                    u64::from(s),
-                    u64::from(after),
+                    u64::from(fifo.0),
+                    u64::from(fifo.1),
                     u64::from(FIFO_LEFT_LIMIT),
                 );
             }
-        }
-        if stuck != 0 {
-            wr(pci, PMC_INTR_EN_CLEAR_NONSTALL, stuck);
-            self.mask.fetch_and(!stuck, Ordering::AcqRel);
-            self.stuck.fetch_or(stuck, Ordering::AcqRel);
         }
         if got != 0 {
             let rem = fast_post_nonstall(self.gpu.load(Ordering::Acquire), got);
@@ -2813,21 +2817,26 @@ impl Gv100 {
     }
 
     fn unmask_hw(&self) -> i32 {
-        let mut m = self.mask.load(Ordering::Acquire);
         // A masked PFIFO gets a new try. An open after the first one comes only here, not to `ptop`.
-        if self.stuck.fetch_and(!PMC_BIT_PFIFO, Ordering::AcqRel) & PMC_BIT_PFIFO != 0 {
-            m |= PMC_BIT_PFIFO;
-            self.mask.store(m, Ordering::Release);
-        }
+        let retry = self.stuck.fetch_and(!PMC_BIT_PFIFO, Ordering::AcqRel) & PMC_BIT_PFIFO;
+        let m = self.mask.fetch_or(retry, Ordering::AcqRel) | retry;
         self.fifo_left.store(0, Ordering::Relaxed); // a new owner does not inherit the count of the last one
         if m == 0 {
             return ENODEV;
         }
         self.on.store(true, Ordering::Release);
         let pci = self.pci.load(Ordering::Relaxed);
-        wr(pci, MSI_REARM, 0);
-        wr(pci, PMC_INTR_EN_SET_NONSTALL, m);
-        0
+        let mut rc = wr_rc(pci, MSI_REARM, 0);
+        if rc == 0 {
+            rc = wr_rc(pci, PMC_INTR_EN_SET_NONSTALL, m);
+        }
+        if rc != 0 {
+            // Nothing was enabled: a masked PFIFO stays masked for the next arm.
+            self.on.store(false, Ordering::Release);
+            self.mask.fetch_and(!retry, Ordering::AcqRel);
+            self.stuck.fetch_or(retry, Ordering::AcqRel);
+        }
+        rc
     }
 
     /// Enabled stall interrupts still pending (`NV_PMC_INTR(0)` & `NV_PMC_INTR_EN(0)`); 0 when the GPU is gone.

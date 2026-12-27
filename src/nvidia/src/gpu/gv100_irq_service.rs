@@ -1213,6 +1213,8 @@ pub struct StormGuardedServicer {
     pub active_mask: u32,
     pub stuck_mask: u32,
     pub total_serviced: u32,
+    /// Bits of [`PFIFO_INTR_0`] that this service leaves alone, because another interrupt acknowledges them.
+    pub pfifo_left: u32,
 }
 
 impl StormGuardedServicer {
@@ -1221,7 +1223,15 @@ impl StormGuardedServicer {
             active_mask: initial_mask,
             stuck_mask: 0,
             total_serviced: 0,
+            pfifo_left: 0,
         }
+    }
+
+    /// The same service without `pfifo_left`. On a GV100 the non-stall interrupt acknowledges
+    /// [`PFIFO_INTR_0_CHANNEL_INTR`] and posts its event. Stock's stall service (`_nv028265rm`) leaves that bit only
+    /// because `0x2140` does not enable it.
+    pub const fn leaving_pfifo(self, pfifo_left: u32) -> Self {
+        Self { pfifo_left, ..self }
     }
 
     /// Masks all PMC stall and non-stall interrupts and flushes the write.
@@ -1404,19 +1414,10 @@ impl StormGuardedServicer {
             // Bounded 2-pass drain so a late PFIFO arrival right after the first
             // snapshot is serviced before the PMC storm recheck runs.
             for _ in 0..2u8 {
-                let Some(mut fifo) = read_non_pri_fault(io, PFIFO_INTR_0)? else {
+                let Some(fifo) = read_non_pri_fault(io, PFIFO_INTR_0)? else {
                     break;
                 };
-                // On a GV100 the non-stall interrupt acknowledges this bit and posts its event. Stock's stall
-                // service (`_nv028265rm`) leaves it only because `0x2140` does not enable it. Without a valid
-                // `PMC_BOOT_0` it stays too: an acknowledge here would lose the event.
-                if fifo & PFIFO_INTR_0_CHANNEL_INTR != 0
-                    && read_non_pri_fault(io, PMC_BOOT_0)?.is_none_or(|v| {
-                        crate::gpu::chip_arch::BootId::decode(v, 0).boot0_arch == 0x140
-                    })
-                {
-                    fifo &= !PFIFO_INTR_0_CHANNEL_INTR;
-                }
+                let fifo = fifo & !self.pfifo_left;
                 if fifo == 0 {
                     break;
                 }
