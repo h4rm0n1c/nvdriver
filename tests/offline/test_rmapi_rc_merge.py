@@ -263,6 +263,7 @@ int main(void)
         quiesce_busy = false;
         aborted = abandons = sleeps = asked = others = other_gpu = asked_after_end = 0;
         nacks_without_context = xids_without_context = 0;
+        add_after(7, WAITER, 0x20, 3);
         add_after(7, WAITER, 0x20, 4);
         add_after(7, WAITER, 0x20, 3);
         add(7, 0, 0x20);
