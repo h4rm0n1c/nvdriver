@@ -182,6 +182,52 @@ fn the_channels_under_two_handles_are_in_one_group() {
     }
 }
 
+/// Whether a group is a legacy group is the same for all its handles once it has a channel. The error
+/// notifier of a group is that of its first handle only: a copy has none.
+#[test]
+fn a_mode_for_the_group_and_a_notifier_for_the_handle() {
+    let mut world = World::new();
+    let params = group_params(NOTIFIER, 0, ENGINE);
+    assert_eq!(world.alloc(DEVICE, TSG, channel::CLASS_GROUP, &params).0, 0);
+    assert_eq!(world.copy(TSG, COPY), 0);
+    assert_eq!(world.share_in(TSG, SHARE, 0), 0);
+    assert_eq!(world.share_in(COPY, SHARE1, 1), 0);
+    assert_eq!(world.join_in(TSG, CH0, 0, SHARE), 0);
+    assert_eq!(world.join_in(COPY, CH1, 1, 0), 0x1f);
+    assert_eq!(world.join_in(COPY, CH1, 1, SHARE1), 0);
+    let table = &world.node.classes.channels;
+    let notifies = [CH0, CH1].map(|ch| table.channel(world.client, ch).unwrap().notifier.is_some());
+    assert_eq!(notifies, [true, false]);
+}
+
+/// GPU-nice has one record for a group, under the handle that has the state.
+#[test]
+fn the_scheduling_policy_stays_with_the_group() {
+    let mut world = World::new();
+    let client = world.client;
+    world.group(0);
+    let nice = &mut world.node.gpu_nice;
+    let made = nice.register_tsg(9, 1, 1000, b"mps", false, 0, GPU, client, TSG, 0, 1);
+    assert!(made.is_some());
+    assert_eq!((world.copy(TSG, COPY), world.copy(TSG, COPY2)), (0, 0));
+    assert_eq!(world.share_in(TSG, SHARE, 0), 0);
+    assert_eq!(world.share_in(COPY, SHARE1, 1), 0);
+    for (n, group, share, channel) in [(0, TSG, SHARE, CH0), (1, COPY, SHARE1, CH1)] {
+        assert_eq!(world.join_in(group, channel, n, share), 0);
+        let nice = &mut world.node.gpu_nice;
+        nice.attach_channel(client, TSG, channel, false);
+    }
+    for (gone, left, channels) in [(TSG, COPY, 1), (COPY, COPY2, 0)] {
+        assert_eq!(world.free(gone), 0);
+        let nice = &world.node.gpu_nice;
+        assert_eq!(nice.active_tsg_count(), 1);
+        assert_eq!(nice.tsg_channels(client, gone, &mut [0; 4]), 0);
+        assert_eq!(nice.tsg_channels(client, left, &mut [0; 4]), channels);
+    }
+    assert_eq!(world.free(COPY2), 0);
+    assert_eq!(world.node.gpu_nice.active_tsg_count(), 0);
+}
+
 /// Channels without a context share. Stock makes the two shares of a copy with the copy, here the
 /// first channel under it does (SD-3312).
 #[test]
@@ -423,6 +469,22 @@ fn a_share_under_a_copy_sees_the_channels_of_the_group() {
     }
     assert_eq!(world.free(CH0), 0);
     assert_eq!(world.share_in(COPY, SHARE1, 5), 0);
+}
+
+/// No handle that a client can choose stands for "no share was made".
+#[test]
+fn a_share_of_the_client_can_have_the_last_handle() {
+    let mut world = World::new();
+    world.group(SPACE);
+    assert_eq!(world.share_in(TSG, u32::MAX, 0), 0);
+    // A channel under the device that fails after its group was made.
+    let mut params = ChannelParams::workload(0, 0, 0);
+    (params.space, params.userd) = (SPACE, SHARE1);
+    assert_ne!(world.channel(DEVICE, CH0, &params).0, 0);
+    assert_eq!(world.count()[1..], [1, 1, 0]);
+    // The client frees the share: the group can still make its own two.
+    assert_eq!(world.free(u32::MAX), 0);
+    assert_eq!(world.join_in(TSG, CH0, 0, 0), 0);
 }
 
 /// Another group of the client has a share with the same id in another address space, and another

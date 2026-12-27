@@ -2009,8 +2009,9 @@ pub struct Group {
     pub context: u32,
     pub graphics_context: u32,
     /// The two context shares `kchangrpapiSetLegacyMode_IMPL` made (SYNC, ASYNC), internal
-    /// 0x9067 children of the group; 0 outside legacy mode.
-    pub legacy_shares: [u32; 2],
+    /// 0x9067 children of the group; 0 for a share that the client freed. `None`: no channel without
+    /// a context share was made under this handle.
+    pub legacy_shares: Option<[u32; 2]>,
     /// The group state word's "in use" bit (`*(group+0x1b0)[sd]` bit 1): set by the enable
     /// path of a schedule. A channel that joins such a group is scheduled at once.
     pub in_use: bool,
@@ -2033,9 +2034,6 @@ pub enum SchedulePending {
     /// still miss (for example the enable after bSkipEnable) and submits again.
     Stage,
 }
-
-/// [`Group::legacy_shares`] of a handle under which no channel without a context share was made.
-pub const LEGACY_SHARES_NOT_MADE: [u32; 2] = [u32::MAX; 2];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Share {
@@ -2651,7 +2649,7 @@ impl<A: RmAlloc> Table<A> {
     /// Of a handle of a group: its [`Self::group_key`], its own notifier and legacy shares. Not a
     /// second [`Group`] in the frame of `channel_alloc`.
     #[inline(never)]
-    fn group_own(&self, client: u32, handle: u32) -> Option<(u32, u32, [u32; 2])> {
+    fn group_own(&self, client: u32, handle: u32) -> Option<(u32, u32, Option<[u32; 2]>)> {
         let mut groups = self.groups.iter().flatten();
         let own = groups.find(|group| (group.client, group.handle) == (client, handle))?;
         let key = own.copy_of.unwrap_or(handle);
@@ -2938,7 +2936,7 @@ impl<A: RmAlloc> Table<A> {
             method_buffers,
             context,
             graphics_context,
-            legacy_shares: LEGACY_SHARES_NOT_MADE,
+            legacy_shares: None,
             in_use: false,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
@@ -2972,17 +2970,27 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// The handle that takes the group over when `handle`, the one with its state, is freed.
+    pub fn heir(&self, client: u32, handle: u32) -> Option<u32> {
+        let mut groups = self.groups.iter().flatten();
+        let heir = groups.find(|group| (group.client, group.copy_of) == (client, Some(handle)))?;
+        Some(heir.handle)
+    }
+
     /// The handle of the group `gone` was freed, and before it its channels and shares. If another
     /// handle still refers to the group, its record takes the state over (the reference count of
     /// `kchangrpapiDestruct_IMPL`).
     fn hand_over(&mut self, gone: Group) -> bool {
         let old = (gone.client, gone.handle);
-        let copies = self.groups.iter_mut().flatten();
-        let mut copies =
-            copies.filter(|group| (group.client, group.copy_of) == (old.0, Some(old.1)));
-        let Some(heir) = copies.next() else {
+        let Some(new) = self.heir(old.0, old.1) else {
             return false;
         };
+        for group in self.groups.iter_mut().flatten() {
+            if (group.client, group.copy_of) == (old.0, Some(old.1)) {
+                group.copy_of = Some(new);
+            }
+        }
+        let heir = self.group_mut(old.0, new).expect("found above");
         *heir = Group {
             handle: heir.handle,
             copy_of: None,
@@ -2992,8 +3000,6 @@ impl<A: RmAlloc> Table<A> {
             legacy_shares: heir.legacy_shares,
             ..gone
         };
-        let new = heir.handle;
-        copies.for_each(|group| group.copy_of = Some(new));
         for channel in self.channels.iter_mut().flatten() {
             if (channel.client, channel.group) == old {
                 channel.group = new;
@@ -3112,7 +3118,7 @@ impl<A: RmAlloc> Table<A> {
         let mut groups = self.groups.iter().flatten();
         let copied = groups.any(|group| (group.client, group.copy_of) == (client, Some(key)));
         if let Some(group) = self.group_mut(client, key) {
-            // Every handle of a legacy group has a share with each of the two ids.
+            // Another handle of a legacy group can have a share with the same id.
             if !(group.legacy && copied) {
                 group.subcontexts &= !(1 << share.veid);
             }
@@ -3261,7 +3267,7 @@ impl<A: RmAlloc> Table<A> {
         let cleanup_rm_group = |table: &mut Self, engine: &mut dyn Engine| {
             if rm_group != 0 {
                 if let Some(g) = table.group(request.client, rm_group) {
-                    for s in g.legacy_shares {
+                    for s in g.legacy_shares.into_iter().flatten() {
                         if s != 0 {
                             table.share_free(request.client, s);
                         }
@@ -3273,7 +3279,7 @@ impl<A: RmAlloc> Table<A> {
         // `parent` has its own notifier and legacy shares, `group_handle` the state of the group.
         let parent = group_handle;
         let own = self.group_own(request.client, parent);
-        let (group_handle, own_notifier, own_shares) = own.unwrap_or((0, 0, [0; 2]));
+        let (group_handle, own_notifier, own_shares) = own.unwrap_or((0, 0, None));
         let Some(group) = self.group(request.client, group_handle) else {
             cleanup_rm_group(self, engine);
             return status::INVALID_STATE;
@@ -3335,14 +3341,14 @@ impl<A: RmAlloc> Table<A> {
             let space = group
                 .space
                 .and_then(|handle| resolver.space(request.client, handle).ok());
-            let legacy_shares = if group.legacy && own_shares != LEGACY_SHARES_NOT_MADE {
+            let legacy_shares = if let Some(own_shares) = own_shares {
                 own_shares
             } else {
                 // kchangrpapiSetLegacyMode: needs an empty subcontext heap; it allocates
                 // the SYNC and the ASYNC share in the group's space as internal children
                 // of the group, and the group stays in legacy mode whatever happens to
                 // this channel afterwards. Another handle of a legacy group gets its own references
-                // to the two shares.
+                // to the two shares (stock divergence SD-3312: here with its first channel).
                 if group.subcontexts != 0 && !group.legacy {
                     cleanup_rm_group(self, engine);
                     return status::INVALID_STATE;
@@ -3390,7 +3396,7 @@ impl<A: RmAlloc> Table<A> {
                 group.legacy = true;
                 group.subcontexts = (1 << LEGACY_SUBCONTEXTS) - 1;
                 let own = self.group_mut(request.client, parent);
-                own.expect("found above").legacy_shares = [sync, asynchronous];
+                own.expect("found above").legacy_shares = Some([sync, asynchronous]);
                 [sync, asynchronous]
             };
             let thread = usize::from(flags >> CHANNEL_FLAG_THREAD_SHIFT & 3 != SHARE_SYNC);
@@ -6739,7 +6745,7 @@ impl<A: RmAlloc> Table<A> {
             if group.graphics_context == handle {
                 group.graphics_context = 0;
             }
-            for share in group.legacy_shares.iter_mut() {
+            for share in group.legacy_shares.iter_mut().flatten() {
                 if *share == handle {
                     *share = 0;
                 }
@@ -7278,7 +7284,7 @@ mod unit_tests {
                 method_buffers: [0x2000, 0x3000],
                 context: 0,
                 graphics_context: 0,
-                legacy_shares: [0; 2],
+                legacy_shares: None,
                 in_use: false,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
@@ -7617,7 +7623,7 @@ mod unit_tests {
             method_buffers: [0x2000, 0x3000],
             context: 0,
             graphics_context: 0,
-            legacy_shares: [0; 2],
+            legacy_shares: None,
             in_use: false,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
@@ -8109,7 +8115,7 @@ mod unit_tests {
                 method_buffers: [0x2000, 0x3000],
                 context: 0,
                 graphics_context: 0,
-                legacy_shares: [0; 2],
+                legacy_shares: None,
                 in_use: true,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
@@ -8362,7 +8368,7 @@ mod unit_tests {
             method_buffers: [0x2000, 0x3000],
             context: 0,
             graphics_context: 0,
-            legacy_shares: [0; 2],
+            legacy_shares: None,
             in_use: true,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
@@ -8759,7 +8765,7 @@ mod unit_tests {
             method_buffers: [0x2000, 0x3000],
             context: 0,
             graphics_context: 0,
-            legacy_shares: [0; 2],
+            legacy_shares: None,
             in_use: true,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
@@ -8981,7 +8987,7 @@ mod unit_tests {
                 method_buffers: [0x2000, 0x3000],
                 context: 0,
                 graphics_context: 0,
-                legacy_shares: [0; 2],
+                legacy_shares: None,
                 in_use: true,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,

@@ -1824,7 +1824,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             error_notifier: 0,
             context: children[0],
             graphics_context: children[1],
-            legacy_shares: channel::LEGACY_SHARES_NOT_MADE,
+            legacy_shares: None,
             ..source
         };
         if self.classes.channels.groups.insert(group).is_none() {
@@ -5249,8 +5249,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .channels
                     .channel(client_h, obj_h)
                     .map_or(0, |ch| ch.rm_group);
+                let heir = bound.classes.channels.heir(client_h, obj_h);
                 let freed = self.server.free(caller, client_h, obj_h, &mut bound);
                 if freed.status == status::OK {
+                    if let Some(heir) = heir {
+                        self.gpu_nice.rename_tsg(client_h, obj_h, heir);
+                    }
                     self.gpu_nice.remove_object(client_h, obj_h);
                     if rm_group != 0 {
                         self.gpu_nice.remove_tsg(client_h, rm_group);

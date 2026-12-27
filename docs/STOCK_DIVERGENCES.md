@@ -3574,7 +3574,7 @@ Existing entries keep their original numbers.
   `src/nvidia/kernel/rmapi_engine.rs` (`live_irq_unmask`).
 - **Status:** open.
 
-### SD-3312: a channel group is copied only in its own client
+### SD-3312: a channel group is copied only in its own client, and a copy gets its legacy shares later
 
 - **Stock**: `kchangrpapiCopyConstruct_IMPL` (`_nv039886rm`) makes the copy of a channel group a reference to the same
   group. The copy can be in another client and below any parent. Each handle of a legacy group (channels without a
@@ -3584,8 +3584,10 @@ Existing entries keep their original numbers.
   group's GPU, is refused (`NOT_SUPPORTED`). The first channel without a share under a handle makes the two legacy shares
   of that handle, so RM generates other handle numbers.
 - **Why**: a group of several clients is not built yet, and a refusal is better than an OK for a copy that does not work.
+  The later shares keep the copy itself free of a step that can fail for lack of room.
 - **Stock's likely reason**: Guess: MPS needs channels of several clients in one group.
-- **Suspect it when**: a program copies a channel group (class `a06c`) and gets `NOT_SUPPORTED`.
+- **Suspect it when**: a program copies a channel group (class `a06c`) and gets `NOT_SUPPORTED`, or it expects a certain
+  number for a handle that RM generates after such a copy.
 - **Code**: `src/nvidia/src/rmapi/node.rs` (`copy_channel_group`), `src/nvidia/src/rmapi/channel.rs` (`channel_alloc`).
 - **Status**: Open. Compared with an offline run of stock's code; not run on a card.
 
