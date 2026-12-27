@@ -380,6 +380,7 @@ pub(crate) unsafe fn schedule_pgraph_rc_batch(
                 } else {
                     0
                 };
+            // SAFETY: the queue of the recoveries takes the values by copy, from any context.
             unsafe {
                 nv_rs_rmapi_schedule_pgraph_rc_fault(
                     gpu_id,
@@ -9781,6 +9782,7 @@ impl LiveEngine {
                 if epoch == 0 {
                     continue;
                 }
+                // SAFETY: the queue of the recoveries takes the values by copy, from any context.
                 unsafe {
                     nv_rs_rmapi_schedule_pgraph_rc_fault(
                         self.gpu_id,

@@ -11066,6 +11066,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
         0
     }
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: the caller keeps the contract of `rc_recover_fault_inner`: the lock and the out pointers.
     unsafe {
         rc_recover_fault_inner(
             gpu_id,
