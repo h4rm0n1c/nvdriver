@@ -109,8 +109,6 @@ pub(super) struct RecordingEngine {
     pub irq: Option<u32>,
     /// The peer ids the next P2P link gets on its two GPUs; `None` refuses it.
     pub peer_ids: Option<(u8, u8)>,
-    /// The channels whose waiting MMU faults were ended.
-    pub ended_faults: Vec<u64>,
     /// The P2P link: (local GPU, remote GPU, peer id) of each side.
     pub p2p_link: Option<[(u32, u32, u8); 2]>,
 }
@@ -158,7 +156,6 @@ impl Default for RecordingEngine {
             bar0: BTreeMap::new(),
             irq: None,
             peer_ids: None,
-            ended_faults: Vec::new(),
             p2p_link: None,
         }
     }
@@ -181,7 +178,7 @@ impl RecordingEngine {
 
 impl Engine for RecordingEngine {
     fn end_mmu_faults(&mut self, _: u32, instance: u64) {
-        self.ended_faults.push(instance);
+        self.log.push(format!("end faults inst={instance:x}"));
     }
     fn present(&self, _: u32) -> bool {
         self.present
@@ -3908,20 +3905,35 @@ fn a_confirmed_stop_does_not_outlive_the_next_start() {
     assert!(!stopped(&world));
 }
 
-/// The start of a group after a confirmed stop ends the MMU faults of its channels first. Any other
-/// start leaves them.
+/// The start of a group after a confirmed stop ends the MMU faults of its channels first, also of one
+/// that stays off. Any other start leaves them.
 #[test]
 fn a_new_start_ends_the_mmu_faults_of_the_group() {
     let (mut world, _) = notifier_world();
     let channels = &world.node.classes.channels;
-    let mut insts = [CH0, CH1].map(|h| channels.channel(world.client, h).unwrap().instance.address);
-    assert!(world.engine.ended_faults.is_empty());
+    let [first, second] = [CH0, CH1].map(|h| channels.channel(world.client, h).unwrap());
     recover_ch0(&mut world, 13);
-    assert!(world.engine.ended_faults.is_empty());
+    let log = world.engine.take();
+    assert!(
+        log.iter().any(|line| line.starts_with("enable")),
+        "the first start"
+    );
+    assert!(!log.iter().any(|line| line.starts_with("end faults")));
+    let mut channels = world.node.classes.channels.channels.iter_mut().flatten();
+    let ch1 = channels.find(|ch| ch.handle == CH1).unwrap();
+    ch1.disables += 1;
     assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
-    world.engine.ended_faults.sort_unstable();
-    insts.sort_unstable();
-    assert_eq!(world.engine.ended_faults, insts);
+    let log = world.engine.take();
+    let at = |line: String| log.iter().position(|entry| *entry == line);
+    let start = at(format!("enable ch={:x}", first.id)).unwrap();
+    assert_eq!(
+        at(format!("enable ch={:x}", second.id)),
+        None,
+        "it stays off"
+    );
+    for inst in [first, second].map(|ch| ch.instance.address) {
+        assert!(at(format!("end faults inst={inst:x}")).is_some_and(|end| end < start));
+    }
 }
 
 /// Also an error of a channel that stays off must not stop the ones of its group that run again.

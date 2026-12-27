@@ -1135,6 +1135,9 @@ const NOTE_PGRAPH_EXCEPTION_DETAIL: u32 = 0x4952_0004;
 /// An SM error was dropped: the table of the GPU was full, or the recovery had no memory for it. The
 /// value is the SM number.
 const NOTE_SM_ERROR_DROPPED: u32 = 0x4952_0005;
+/// MMU faults of a channel that starts again were dropped without an Xid 31: they asked for a page that the
+/// stopped run no longer needs, or the queue for their report was full. The value is their number.
+const NOTE_MMU_FAULT_DROPPED: u32 = 0x4952_0006;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 /// Internal VRAM window: size in KiB (`..._0001`) and bytes consumed so far in KiB (`..._0002`).
@@ -9829,7 +9832,7 @@ impl LiveEngine {
     /// recovery finds the channel by the instance address: captured after the reuse, the record
     /// would stop the new owner. Stock's service `_nv027958rm` leaves no unit pending [A]. The units of other
     /// instances stay for the next poll. A record that cannot be read stays too.
-    fn drop_pascal_mmu_faults_of(&self, instance: u64) {
+    fn drop_pascal_mmu_faults_of(&self, instance: u64) -> u32 {
         let units = self.read_pri_register(0x259c).unwrap_or(0);
         let own = (0..32u32).filter(|&unit| {
             units & (1 << unit) != 0
@@ -9841,6 +9844,7 @@ impl LiveEngine {
         if own != 0 {
             let _ = self.write_pascal_register(0x259c, own);
         }
+        own.count_ones()
     }
 
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
@@ -11366,9 +11370,10 @@ impl Engine for LiveEngine {
 
     fn end_mmu_faults(&mut self, _gpu: u32, instance: u64) {
         self.fault_ring.invalidate_cancelled_inst(instance);
+        let mut lost = 0;
         // The packets in a ring that stock has are stock's.
         if !uvm_owns_fault_intr(self.gpu_id) {
-            self.with_unread_faults(|ring, entries| ring.end_unread_ring_inst(entries, instance));
+            self.with_unread_faults(|ring, entries| lost = ring.end_unread_ring_inst(entries, instance));
         }
         // Queued now, a fault gets a number from before the start.
         if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell())
@@ -11376,7 +11381,11 @@ impl Engine for LiveEngine {
             && self.queue_pascal_mmu_faults() != 0
         {
             // The queue is full.
-            self.drop_pascal_mmu_faults_of(instance);
+            lost += self.drop_pascal_mmu_faults_of(instance);
+        }
+        if lost != 0 {
+            // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_MMU_FAULT_DROPPED, lost) };
         }
     }
 
@@ -30359,8 +30368,10 @@ mod tests {
         };
         let old = nv_rs_core::rmapi::channel::restarts();
         assert!(recover(13, 0xe, old) && !on(0x101));
+        NOTES.take();
         assert_eq!(table().schedule(pool(), &RcResolver, 1, 0x100, &[1, 0, 0]), status::OK);
         assert!(on(0x101));
+        assert_eq!(NOTES.take(), [(NOTE_MMU_FAULT_DROPPED, 1)], "the page that is not mapped yet");
 
         assert!(!recover(31, 0x640, old), "queued before the start");
         let mut seen = Vec::new();
@@ -30384,17 +30395,27 @@ mod tests {
 
         // Maxwell and Pascal: the number goes with the fault. One that is still in its register is queued before the
         // start, or dropped if the queue is full.
-        for full in [false, true] {
+        for (passes, full) in [false, true].into_iter().enumerate() {
             let mut pascal = pascal_engine_with_mmu_fault(&mock, &[]);
             RC_RING_FULL.set(full);
             SCHEDULED_RESTARTS.set(0);
+            NOTES.take();
             pascal.end_mmu_faults(pascal.gpu_id, 0x1234_5000);
             RC_RING_FULL.set(false);
             let queued: Vec<_> = SCHEDULED_RC.take().iter().map(|fault| (fault.0, fault.1)).collect();
             assert_eq!(queued, if full { vec![] } else { vec![(0x1234_5000, 31)] });
             assert_eq!(SCHEDULED_RESTARTS.get(), if full { 0 } else { new });
-            assert_eq!(mock_writes_to(0x259c).last(), Some(&(1 << 3)));
+            assert_eq!(mock_writes_to(0x259c), vec![1 << 3; passes + 1]);
+            assert_eq!(NOTES.take(), if full { vec![(NOTE_MMU_FAULT_DROPPED, 1)] } else { vec![] });
         }
+        // The fault ring with a full queue.
+        for page in 0..16 {
+            assert!(pool().requeue_replayable_cancelled(GPU, other, 0x10_0000 + page * 0x1000));
+        }
+        ring[3] = fatal_replayable_fault_packet(inst, 0xc000);
+        nv_rs_core::rmapi::channel::Engine::end_mmu_faults(pool().by_gpu_mut(GPU).unwrap(), GPU, inst);
+        assert_eq!(NOTES.take(), [(NOTE_MMU_FAULT_DROPPED, 1)]);
+        assert_eq!(core::hint::black_box(&ring)[3][0] >> 12, 0, "scrubbed");
         let engine = pool().by_gpu_mut(GPU).unwrap();
         engine.fault_ring = ReplayableFaultRing::new();
         engine.fault_ring_cpu = core::ptr::null_mut();
