@@ -5479,7 +5479,18 @@ fn a_channel_that_joins_an_emptied_group_is_freed_from_its_runlist() {
     world.engine.take();
     let joined = ChannelParams::workload(1, 0, 0);
     assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
-    assert_eq!(world.engine.take().last().unwrap(), "runlist-submit rl=2");
+    let log = world.engine.take();
+    assert_eq!(log.last().unwrap(), "runlist-submit rl=2");
+    // This start too ends an MMU fault from before it, before the channel can run.
+    let started = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH1)
+        .unwrap();
+    let at = |line: String| log.iter().position(|entry| *entry == line).unwrap();
+    let ended = at(format!("end faults inst={:x}", started.instance.address));
+    assert!(ended < at(format!("enable ch={:x}", started.id)));
 
     let client = world.client;
     let channels = &mut world.node.classes.channels;

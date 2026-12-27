@@ -3772,6 +3772,8 @@ impl<A: RmAlloc> Table<A> {
         else {
             return status::INVALID_STATE;
         };
+        // As before the start of a group: an MMU fault from before this start must not stop the channel.
+        engine.end_mmu_faults(channel.gpu, channel.instance.address);
         if let Some(channel) = self.channel_mut(client, handle) {
             channel.flag_3b0 = false;
             channel.number_start();
