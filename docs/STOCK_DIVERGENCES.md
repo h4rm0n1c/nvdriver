@@ -3566,7 +3566,7 @@ Existing entries keep their original numbers.
 - **No power reading beside it:** if the answer to such a command, or to a read of the rail status, is missing for two
   ticks in a row, and no power reading comes either, a requested clock with a power limit goes to 555 MHz, also if it
   was within the limit (`tick_without_reading`). It goes up again in the usual steps when readings come back. If the PMU
-  never answers, the clock stays there until a reload of the module. An answer that comes before the second tick
+  never answers, or never gives a reading again, the clock stays there until a reload of the module. An answer that comes before the second tick
   changes nothing. This does not cover a PMU that has halted with no such command open, a fixed `v100_p0_volt_uv`, and
   a request that has ended: there the last limit holds, as on master.
 - **A voltage that failed:** the voltage control or the voltage of the start failed, a raise failed, or the PMU has
