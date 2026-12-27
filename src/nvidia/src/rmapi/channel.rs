@@ -656,8 +656,8 @@ pub trait Engine {
     }
 
     /// The group of the channel that has this instance block starts again after a confirmed stop of the
-    /// channel. Each MMU fault of it that still waits for its recovery is from before the stop: it is
-    /// reported, and stops no channel.
+    /// channel. Each MMU fault of it that still waits for its recovery is from before the stop: it stops no
+    /// channel, and has a report or a line in the log.
     fn end_mmu_faults(&mut self, _gpu: u32, _instance: u64) {}
 
     /// Hands out the errors that the interrupt found on the shader processors (SM) for the channel

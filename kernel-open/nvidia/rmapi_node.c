@@ -15648,8 +15648,8 @@ static DECLARE_WORK(nv_rs_pgraph_rc_work, nv_rs_pgraph_rc_work_fn);
 
 /* Folds another request for the same runtime, instance and Xid into a queued one. An Xid 31
  * (Pascal MMU fault) record is one fault: VA_HI:VA_LO in ex_mask:detail and INFO in warp_esr, so
- * the first record is kept whole rather than combining address words of different faults. A fault of
- * another run of the channel is not folded in. */
+ * the first record is kept whole rather than combining address words of different faults. One from after
+ * another start of a channel is not folded in: it can be of the next run. */
 static bool nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot, u64 runtime_gen,
                                        u64 inst_ptr, u32 xid_code, u32 ex_mask, u32 detail,
                                        u32 warp_esr, u64 restarts)

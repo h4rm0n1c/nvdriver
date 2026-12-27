@@ -1138,8 +1138,9 @@ const NOTE_SM_ERROR_DROPPED: u32 = 0x4952_0005;
 /// MMU faults of a channel that starts again were dropped without an Xid 31: they asked for a page that the
 /// stopped run no longer needs. The value is their number.
 const NOTE_MMU_FAULT_DROPPED: u32 = 0x4952_0006;
-/// The queue had no room for an MMU fault of a Maxwell or Pascal channel that ends or starts again. Three
-/// notes: the high and the low word of its address, and its INFO.
+/// The queue had no room for the report of an MMU fault of a channel that starts again, or on Maxwell and
+/// Pascal also of one that ends. Three notes: the high and the low word of its address, and its information
+/// word (GV100: word 7 of the packet).
 const NOTE_MMU_FAULT_UNQUEUED: u32 = 0x4952_0007;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
@@ -11382,7 +11383,15 @@ impl Engine for LiveEngine {
         let mut dropped = 0;
         // The packets in a ring that stock has are stock's.
         if !uvm_owns_fault_intr(self.gpu_id) {
-            self.with_unread_faults(|ring, entries| dropped = ring.end_unread_ring_inst(entries, instance));
+            let pci = self.pci;
+            self.with_unread_faults(|ring, entries| {
+                dropped = ring.end_unread_ring_inst(entries, instance, |packet| {
+                    for word in [3, 2, 7] {
+                        // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
+                        unsafe { nv_rs_bringup_note(pci, NOTE_MMU_FAULT_UNQUEUED, packet[word]) };
+                    }
+                });
+            });
         }
         // Queued now, a fault gets a number from before the start.
         if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell())
@@ -30386,16 +30395,13 @@ mod tests {
         assert_eq!(NOTES.take(), [(NOTE_MMU_FAULT_DROPPED, 1)], "the page that is not mapped yet");
 
         assert!(!recover(31, 0x640, old), "queued before the start");
-        let reported = || {
-            let mut seen = Vec::new();
-            while let Some((summary, _)) = pool().service_all_replayable_faults(&mut RejectAllFaults) {
-                let Some(fault) = summary.first_cancelled else { break };
-                seen.push((fault.inst_ptr, fault.page_va));
-            }
-            seen.sort_unstable();
-            seen
-        };
-        assert_eq!(reported(), [(0, 0x7000), (0, 0x9000), (other, 0x6000)]);
+        let mut seen = Vec::new();
+        while let Some((summary, _)) = pool().service_all_replayable_faults(&mut RejectAllFaults) {
+            let Some(fault) = summary.first_cancelled else { break };
+            seen.push((fault.inst_ptr, fault.page_va));
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, [(0, 0x7000), (0, 0x9000), (other, 0x6000)]);
         let engine = pool().by_gpu_mut(GPU).unwrap();
         assert_eq!(engine.fault_ring.total_cancels, 0, "a cancel would hit the faults of other channels");
         assert!(on(0x101));
@@ -30424,21 +30430,17 @@ mod tests {
             let lost = [0, 0xdead_0000, 0x80].map(|word| (NOTE_MMU_FAULT_UNQUEUED, word));
             assert_eq!(NOTES.take(), lost[..if full { 3 } else { 0 }]);
         }
-        // The fault ring with a full queue: the fault waits in the ring.
+        // The fault ring with a full queue: two packets of one page.
         for page in 0..16 {
             assert!(pool().requeue_replayable_cancelled(GPU, other, 0x10_0000 + page * 0x1000));
         }
         ring[3] = fatal_replayable_fault_packet(inst, 0xc000);
+        ring[4] = ring[3];
+        let word = ring[3][7];
         let engine = pool().by_gpu_mut(GPU).unwrap();
         nv_rs_core::rmapi::channel::Engine::end_mmu_faults(engine, GPU, inst);
-        assert_eq!(NOTES.take(), []);
-        mock.with(|m| m.plain_regs.insert(0x10_0e44, 4));
-        let cancels = engine.fault_ring.total_cancels;
-        let mut seen = reported();
-        assert_eq!((seen.len(), seen.remove(0)), (17, (0, 0xc000)));
-        assert!(core::hint::black_box(&ring)[3][7] >> 31 == 0, "read");
-        let engine = pool().by_gpu_mut(GPU).unwrap();
-        assert_eq!(engine.fault_ring.total_cancels, cancels);
+        assert_eq!(NOTES.take(), [0, 0xc000, word].map(|word| (NOTE_MMU_FAULT_UNQUEUED, word)));
+        assert_eq!(core::hint::black_box(&ring)[3][0] >> 12, 0, "scrubbed");
         engine.fault_ring = ReplayableFaultRing::new();
         engine.fault_ring_cpu = core::ptr::null_mut();
         engine.fault_ring_entries = 0;
