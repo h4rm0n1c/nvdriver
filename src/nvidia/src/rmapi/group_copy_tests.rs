@@ -243,7 +243,8 @@ fn heap_free(world: &mut World, object: u32) -> u32 {
 
 /// The free of another object ends the first handle: its device, or a group with a copy below itself, which
 /// ends first. The free can also come through the video heap. The copy with the channel keeps the policy record,
-/// without the channel that ended with the first handle.
+/// without the channels that ended. A free through the video heap leaves a group that
+/// the channel table does not have (GSP-RM's).
 #[test]
 fn the_scheduling_policy_finds_the_handle_that_is_left() {
     const DEVICE2: u32 = 0x5c00_0060;
@@ -268,6 +269,13 @@ fn the_scheduling_policy_finds_the_handle_that_is_left() {
             let nice = &mut world.node.gpu_nice;
             assert!(nice.attach_channel(client, TSG, channel, false).is_some());
         }
+        const GSP: u32 = 0x5c00_0070;
+        if heap {
+            let nice = &mut world.node.gpu_nice;
+            let made = nice.register_tsg(9, 1, 1000, b"mps", false, 0, 9, client, GSP, 0, 1);
+            assert!(made.is_some());
+            assert!(nice.attach_channel(client, GSP, GSP + 1, false).is_some());
+        }
         assert_eq!(
             if heap {
                 heap_free(&mut world, gone)
@@ -284,10 +292,14 @@ fn the_scheduling_policy_finds_the_handle_that_is_left() {
         assert_eq!(channel, (gone == TSG).then_some(COPY2));
         assert_eq!(world.count()[1], 1);
         let nice = &mut world.node.gpu_nice;
-        assert_eq!(nice.active_tsg_count(), 1);
+        assert_eq!(nice.active_tsg_count(), 1 + usize::from(heap));
+        assert_eq!(
+            nice.tsg_channels(client, GSP, &mut [0; 4]),
+            usize::from(heap)
+        );
         let mut left = [0; 4];
         let count = nice.tsg_channels(client, COPY2, &mut left);
-        assert_eq!(left[..count], [CH0]);
+        assert_eq!(left[..count], [CH0][usize::from(gone == DEVICE)..]);
         assert!(nice.attach_channel(client, COPY2, CH0, false).is_some());
     }
 }

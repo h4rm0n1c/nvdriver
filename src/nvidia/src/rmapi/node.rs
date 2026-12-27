@@ -1791,14 +1791,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// After a free: the policy record of each group that lives on under another handle goes to that
-    /// handle, also if the free was of a parent. Then the records of all freed groups and channels go.
+    /// handle, also if the free was of a parent. A channel that ended in the free leaves the record. GSP-RM
+    /// groups are not in the table and keep all.
     fn policies_follow_groups(&mut self, client: u32) {
         while let Some((old, new)) = self.classes.channels.handed_over(client) {
             self.gpu_nice.rename_tsg(client, old, new);
         }
-        let server = &self.server;
+        let table = &self.classes.channels;
         self.gpu_nice
-            .prune_client_tsgs(client, |h| server.object(client, h).is_some());
+            .prune_client_channels(client, |group, channel| {
+                table.group(client, group).is_none() || table.channel(client, channel).is_some()
+            });
     }
 
     /// `kchangrpapiCopyConstruct_IMPL` (`_nv039886rm`): `copy` refers to the same group, with its own
@@ -5270,6 +5273,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     self.gpu_nice.remove_object(client_h, obj_h);
                     if rm_group != 0 {
                         self.gpu_nice.remove_tsg(client_h, rm_group);
+                    }
+                    if !freed.client {
+                        let server = &self.server;
+                        self.gpu_nice
+                            .prune_client_tsgs(client_h, |h| server.object(client_h, h).is_some());
                     }
                 }
                 // A freed client's OS events are purged (`_nv054153rm`).
