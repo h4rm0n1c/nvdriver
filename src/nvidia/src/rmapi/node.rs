@@ -4242,6 +4242,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let Some(h_mem) = vid_heap_free_handle(top) else {
                     return status::INVALID_ARGUMENT; // FREE without FREE_HANDLE_PROVIDED
                 };
+                // The server frees nothing for an unknown handle, with OK. It can be a group of GSP-RM, which
+                // goes on.
+                if self.server.object(h_root, h_mem).is_none() {
+                    return status::OK;
+                }
                 self.free_object(os, engine, caller, h_root, h_mem).status
             }
             // NVOS32_FUNCTION_INFO (5): total(+0x18), free(+0x20), Info { attr(+0x28), offset(+0x30), size(+0x38), base(+0x40) }.

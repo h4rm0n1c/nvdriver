@@ -302,8 +302,9 @@ fn the_scheduling_policy_finds_the_handle_that_is_left() {
         assert_eq!(left[..count], [CH0][usize::from(gone == DEVICE)..]);
         assert!(nice.attach_channel(client, COPY2, CH0, false).is_some());
         if heap {
-            // The last handle takes the record with it.
+            // The last handle takes the record with it. This free does not reach a group of GSP-RM.
             assert_eq!(heap_free(&mut world, COPY2), 0);
+            assert_eq!(heap_free(&mut world, GSP), 0);
             let nice = &world.node.gpu_nice;
             assert_eq!(nice.active_tsg_count(), 1);
             let groups = [COPY2, GSP].map(|group| nice.tsg_channels(client, group, &mut [0; 4]));
