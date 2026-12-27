@@ -178,16 +178,11 @@ impl Topology {
 /// `None`: a failed read, or a table without exactly this shape.
 #[inline(never)]
 pub fn gr_copy_partners(table: &mut Topology, io: &mut impl RegisterIo) -> Option<[u32; 2]> {
-    use crate::gpu::{bar0_poll::is_pri_fault_word, clock_gating::GRAPHICS_DESCRIPTOR};
-    if is_pri_fault_word(io.read32(0x2004).ok()?) {
-        return None;
-    }
-    table.read_into(io, RuntimeVariant::PfMonolithic).ok()?;
-    let masks = table.runlist_masks.get(..usize::from(table.pbdma_count))?;
-    let mut words = masks.iter().chain(table.device_words.iter());
-    if words.any(|&word| is_pri_fault_word(word)) {
-        return None;
-    }
+    use crate::gpu::{clock_gating::GRAPHICS_DESCRIPTOR, gp104_framebuffer::CheckedRegisterIo};
+    let mut io = CheckedRegisterIo(io);
+    table
+        .read_into(&mut io, RuntimeVariant::PfMonolithic)
+        .ok()?;
     let mut graphics = None;
     for engine in table.engines() {
         let engine = engine.ok()?;
@@ -880,6 +875,39 @@ mod tests {
                 count: 2
             }
         );
+    }
+    /// Each read of the table in turn gives an error word, with a low byte that is a valid count.
+    #[test]
+    fn no_read_of_the_partner_table_can_be_an_error_word() {
+        struct Bad(usize, Option<usize>);
+        impl RegisterIo for Bad {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.0 += 1;
+                if self.1 == Some(self.0) {
+                    return Ok(0xbadf_000e);
+                }
+                // GR, CE0 and CE1 of a GV100 in stock's offline run; PBDMA 0 and 1 serve runlist 0.
+                const TABLE: [u32; 9] = [
+                    0x8006183e, 0x80000003, 0x400205, 0xb4028c3e, 0x8000004f, 0x10407d, 0xb8030e3e,
+                    0x8000004f, 0x4104085,
+                ];
+                Ok(match offset {
+                    0x2004 => 0x20000e,
+                    0x2390..0x23d0 => 1 << ((offset - 0x2390) / 4).saturating_sub(1),
+                    _ => *TABLE.get((offset - 0x22700) as usize / 4).unwrap_or(&0),
+                })
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                panic!("a write")
+            }
+        }
+        let mut table = Topology::EMPTY;
+        let mut good = Bad(0, None);
+        assert_eq!(gr_copy_partners(&mut table, &mut good), Some([9, 10]));
+        for bad in 1..=good.0 {
+            let partners = gr_copy_partners(&mut table, &mut Bad(0, Some(bad)));
+            assert_eq!(partners, None, "read {bad} of {}", good.0);
+        }
     }
     struct Io {
         topology: Topology,
