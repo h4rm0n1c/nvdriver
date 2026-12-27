@@ -3648,6 +3648,12 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/rom_bit/gp104_ram.rs` (`read_strap`), comment `stock divergence SD-3222`.
 - **Status:** open.
 
+### SD-3368: GP104 startup framebuffer probe omits stock JTAG-asserted diagnostic log
+
+- **Stock:** 580.178.04 `_nv029045rm` logs an assertion (`0x8e`) when `0x1373a0` bit 3 is clear (JTAG asserted) during fuse reads and continues reading the fuse.
+- **nvdriver:** `DevinitIo::jtag_asserted` returns `Ok(())` without emitting a diagnostic note because `DevinitIo` wraps only `LockedGpuRegisters` and carries no `Notes` sink. **Why:** Keeps `DevinitIo` lightweight across all devinit/PMU callers while preserving stock's non-fatal fuse-read continuation. **Stock's likely reason:** Stock logs the assertion through its global `NV_PRINTF`/assertion sink to aid bring-up diagnostics while continuing the fuse read. **Suspect it when:** a GP104 with JTAG asserted boots through `gp104_framebuffer_facts` without logging a `0x8e` diagnostic note.
+- **Code:** `src/nvidia/kernel/devinit_bringup.rs` (`DevinitIo::jtag_asserted`), comment `stock divergence SD-3368`. **Status:** open.
+
 ### SD-87 — BIT directory entries with `data_ptr == 0` are skipped
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv037435rm` (`0x262690..0x2626a8`) passes a token's raw `data_ptr` straight to `_nv060179rm` -> `_nv000068rm` (`0x24d519..0x24d54e`), which checks `data_ptr + packed_size <= image_size` without testing `data_ptr == 0`.
@@ -4730,8 +4736,10 @@ Existing entries keep their original numbers.
   DISABLE, SINGLE and REPEAT, and keeps no action, so a second SINGLE or REPEAT is also `OK`. A GV100 posts the event
   from the HOST engine's non-stall interrupt (`0x2100` bit 31), as stock does. Its GR and copy engine interrupts wake
   these listeners too, which stock does not do on a GV100. More than 10,000 interrupts in a row, within a second, that
-  leave PFIFO pending mask it until the next arm, with an error in the log. That is for the whole GPU: one channel that
-  sends the method again before each read-back can stop these events for all programs. On the other GPUs that interrupt
+  leave PFIFO pending mask it until an owner reopen, with an error in the log. A temporary rearm preserves the mask
+  and the count. On success it schedules delivery of saved events even if all non-stall sources are masked. That mask
+  is for the whole GPU: one channel that sends the method again before each read-back can stop these events for all
+  programs. On the other GPUs that interrupt
   is not serviced. A GP102 wakes these listeners from its GR and copy engine interrupts only; on the rest only `0x20800308`
   wakes them. Other notifiers, and GV11B for each notifier, keep `INVALID_STATE`, also with an event.
 - **Why:** the Vulkan and OpenGL libraries stop device creation when this control fails.
