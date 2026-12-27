@@ -3583,7 +3583,6 @@ Existing entries keep their original numbers.
 - **nvdriver**: a copy is a reference to the same group too. But a copy into another client, or not below a device of the
   group's GPU, is refused (`NOT_SUPPORTED`). The first channel without a share under a handle makes the two legacy shares
   of that handle, so RM generates other handle numbers.
-  A copy made after the program freed a legacy share of the group succeeds here; in stock it fails.
 - **Why**: a group of several clients is not built yet, and a refusal is better than an OK for a copy that does not work.
   The later shares keep the copy itself free of a step that can fail for lack of room.
 - **Stock's likely reason**: Guess: MPS needs channels of several clients in one group.

@@ -1811,6 +1811,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if copy.client != client || !same_device {
             return status::NOT_SUPPORTED;
         }
+        // Stock copies the two legacy shares too, and one that the client freed is not there. So no copy
+        // makes its own share with an id that another share of the group has.
+        if source.legacy_shares.is_some_and(|own| own.contains(&0)) {
+            return status::OBJECT_NOT_FOUND;
+        }
         let mut children = [0; 2];
         let classes = [
             channel::CLASS_GROUP_CONTEXT,

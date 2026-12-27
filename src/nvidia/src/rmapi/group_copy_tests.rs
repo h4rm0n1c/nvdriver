@@ -6,6 +6,7 @@ const COPY: u32 = 0x5c00_0013;
 const COPY2: u32 = 0x5c00_0014;
 const SHARE1: u32 = 0x5c00_0015;
 const CH2: u32 = 0x5c00_0022;
+const SPACE_B: u32 = 0x5c00_0016;
 /// A copy engine: a channel can join a running group there.
 const ENGINE: u32 = 15;
 const FULL: u32 = status::INSUFFICIENT_RESOURCES.0;
@@ -455,14 +456,40 @@ fn the_ids_of_a_legacy_group_come_back() {
             assert_eq!(world.share_in(TSG, SHARE, 0), 0x51);
             assert_eq!(world.free(COPY2), 0);
         }
-        // A new handle still gets its shares, so the ids are taken until it ends.
-        assert_eq!(world.copy(COPY, COPY2), 0);
-        for id in [0, 1] {
-            assert_eq!(world.share_in(COPY, SHARE1, id), 0x51);
+        for group in [TSG, COPY] {
+            assert_eq!(world.copy(group, COPY2), 0x57);
         }
-        assert_eq!(world.free(COPY2), 0);
         assert_eq!(world.share_in(TSG, SHARE, 0), 0);
         assert_eq!(world.share_in(COPY, SHARE1, 1), 0);
+    }
+}
+
+/// The program frees a legacy share and takes its id for a share of its own. Stock: the share is made, in the space of
+/// the group whatever space it names, and each copy after the free is refused (0x57). So no id has two shares.
+#[test]
+fn a_legacy_group_without_one_of_its_shares_is_not_copied() {
+    for (freed, own_share) in [(0, true), (0, false), (1, false)] {
+        let mut world = World::new();
+        world.group(SPACE);
+        assert_eq!(world.join_in(TSG, CH0, 0, 0), 0);
+        assert_eq!(world.free(CH0), 0);
+        let table = &world.node.classes.channels;
+        let shares = table.group(world.client, TSG).unwrap().legacy_shares;
+        assert_eq!(world.free(shares.unwrap()[freed]), 0);
+        if own_share {
+            let class = vaspace::CLASS_VASPACE;
+            assert_eq!(world.alloc(DEVICE, SPACE_B, class, &[0u8; 0x38]).0, 0);
+            let params = share_params(SPACE_B, 2, 0);
+            assert_eq!(world.alloc(TSG, SHARE, channel::CLASS_SHARE, &params).0, 0);
+            let table = &world.node.classes.channels;
+            let made = table.share(world.client, SHARE).unwrap();
+            assert_eq!((made.veid, made.space), (0, SPACE));
+            assert_eq!(world.share_in(TSG, SHARE1, 1), 0x51);
+        }
+        let before = world.count();
+        assert_eq!(world.copy(TSG, COPY), 0x57);
+        assert_eq!(world.count(), before);
+        assert_eq!((world.free(TSG), world.ended()), (0, 1));
     }
 }
 
@@ -804,4 +831,51 @@ fn a_group_takes_only_its_own_shares_and_channels() {
         members.map(|(client, group)| table.member_count(client, group)),
         [2, 1]
     );
+}
+
+/// The shares of two handles are in two address spaces. The subcontext table of each channel has the page directory of
+/// each share at its id, also after another handle has taken the group over.
+#[test]
+fn each_subcontext_has_the_page_directory_of_its_own_share() {
+    let mut world = World::new();
+    let client = world.client;
+    let mut external = [0; 0x38];
+    put(&mut external, 4, vaspace::FLAG_EXTERNALLY_OWNED);
+    let class = vaspace::CLASS_VASPACE;
+    assert_eq!(world.alloc(DEVICE, SPACE_B, class, &external).0, 0);
+    let other = PageDir {
+        address: DIRECTORY.address + 0x10_0000,
+        ..DIRECTORY
+    };
+    let classes = &mut world.node.classes;
+    assert_eq!(
+        classes.set_page_directory(client, SPACE_B, Some(other)),
+        status::OK
+    );
+    world.group(0);
+    assert_eq!(world.copy(TSG, COPY), 0);
+    assert_eq!(world.share_in(TSG, SHARE, 0), 0);
+    let params = share_params(SPACE_B, 2, 1);
+    assert_eq!(
+        world.alloc(COPY, SHARE1, channel::CLASS_SHARE, &params).0,
+        0
+    );
+    assert_eq!(world.join_in(TSG, CH0, 0, SHARE), 0);
+    assert_eq!(world.join_in(COPY, CH1, 1, SHARE1), 0);
+    let word = |world: &World, handle: u32, offset: u32| {
+        let table = &world.node.classes.channels;
+        let at = table.channel(client, handle).unwrap().instance.address;
+        world.engine.word(at, offset)
+    };
+    // The page directory that the channel itself runs on, then the entries of the ids 0 and 1.
+    let own = [CH0, CH1].map(|channel| word(&world, channel, 0x200));
+    assert_ne!(own[0], own[1]);
+    for channel in [CH0, CH1] {
+        assert_eq!([0x2a0, 0x2b0].map(|at| word(&world, channel, at)), own);
+    }
+    assert_eq!((world.free(TSG), world.ended()), (0, 0));
+    assert_eq!(world.join_in(COPY, CH2, 2, SHARE1), 0);
+    assert_eq!(word(&world, CH2, 0x200), own[1]);
+    assert_eq!(word(&world, CH2, 0x2b0), own[1]);
+    assert_ne!(word(&world, CH2, 0x2a0), own[0]);
 }
