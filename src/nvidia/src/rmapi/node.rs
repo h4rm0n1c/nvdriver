@@ -1790,6 +1790,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    /// After a free: the policy record of each group that lives on under another handle goes to that
+    /// handle, also if the free was of a parent.
+    fn policies_follow_groups(&mut self, client: u32) {
+        while let Some((old, new)) = self.classes.channels.handed_over(client) {
+            self.gpu_nice.rename_tsg(client, old, new);
+        }
+    }
+
     /// `kchangrpapiCopyConstruct_IMPL` (`_nv039886rm`): `copy` refers to the same group, with its own
     /// internal children. After a failure the caller frees `copy`, and with it what is made here.
     #[inline(never)]
@@ -4203,7 +4211,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     engine,
                     nested: &mut [],
                 };
-                self.server.free(caller, h_root, h_mem, &mut bound).status
+                let freed = self.server.free(caller, h_root, h_mem, &mut bound);
+                self.policies_follow_groups(h_root);
+                freed.status
             }
             // NVOS32_FUNCTION_INFO (5): total(+0x18), free(+0x20), Info { attr(+0x28), offset(+0x30), size(+0x38), base(+0x40) }.
             5 => {
@@ -5251,10 +5261,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .map_or(0, |ch| ch.rm_group);
                 let freed = self.server.free(caller, client_h, obj_h, &mut bound);
                 if freed.status == status::OK {
-                    // A group that lives on under another handle, also after the free of its parent.
-                    while let Some((old, new)) = self.classes.channels.handed_over(client_h) {
-                        self.gpu_nice.rename_tsg(client_h, old, new);
-                    }
+                    self.policies_follow_groups(client_h);
                     self.gpu_nice.remove_object(client_h, obj_h);
                     if rm_group != 0 {
                         self.gpu_nice.remove_tsg(client_h, rm_group);

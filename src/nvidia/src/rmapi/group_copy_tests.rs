@@ -228,12 +228,25 @@ fn the_scheduling_policy_stays_with_the_group() {
     assert_eq!(world.node.gpu_nice.active_tsg_count(), 0);
 }
 
+/// `NVOS32_FUNCTION_HW_FREE`, which frees any object.
+fn heap_free(world: &mut World, object: u32) -> u32 {
+    let mut top = [0u8; 0xb8];
+    put(&mut top, 0, world.client);
+    put(&mut top, 8, 20);
+    put(&mut top, 0x28, object);
+    let who = world.who;
+    let escape = escape::RM_VID_HEAP_CONTROL;
+    let (result, top, _) = world.call(&who, escape, true, &top, &[], &mut []);
+    assert_eq!(result, 0);
+    word(&top, 0x14)
+}
+
 /// The free of another object ends the first handle: its device, or a group with a copy below itself, which
-/// ends first. The copy with the channel keeps the policy record.
+/// ends first. The free can also come through the video heap. The copy with the channel keeps the policy record.
 #[test]
 fn the_scheduling_policy_finds_the_handle_that_is_left() {
     const DEVICE2: u32 = 0x5c00_0060;
-    for below_device in [true, false] {
+    for (gone, heap) in [(DEVICE, false), (TSG, false), (TSG, true)] {
         let mut world = World::new();
         let client = world.client;
         let mut device = [0u8; 56];
@@ -244,11 +257,16 @@ fn the_scheduling_policy_finds_the_handle_that_is_left() {
         let nice = &mut world.node.gpu_nice;
         let made = nice.register_tsg(9, 1, 1000, b"mps", false, 0, GPU, client, TSG, 0, 1);
         assert!(made.is_some());
-        let below = if below_device { DEVICE } else { TSG };
-        assert_eq!(world.dup(TSG, client, below, COPY), 0);
+        assert_eq!(world.dup(TSG, client, gone, COPY), 0);
         assert_eq!(world.dup(TSG, client, DEVICE2, COPY2), 0);
-        let gone = if below_device { DEVICE } else { TSG };
-        assert_eq!(world.free(gone), 0);
+        assert_eq!(
+            if heap {
+                heap_free(&mut world, gone)
+            } else {
+                world.free(gone)
+            },
+            0
+        );
         let table = &mut world.node.classes.channels;
         assert_eq!(table.group_key(client, COPY2), COPY2);
         assert_eq!(table.handed_over(client), None);
@@ -290,6 +308,36 @@ fn the_ids_of_a_legacy_group_come_back() {
         }
         assert_eq!(world.share_in(TSG, SHARE, 0), 0);
         assert_eq!(world.share_in(COPY, SHARE1, 1), 0);
+    }
+}
+
+/// The shares of another client, and the ones it has not made yet, keep no id, also with the same handles.
+#[test]
+fn another_client_keeps_no_id_of_a_legacy_group() {
+    let mut world = World::new();
+    let clients = [world.client, world.root(0x1000)];
+    world.populate(clients[1]);
+    for client in clients {
+        world.client = client;
+        world.group(SPACE);
+        assert_eq!(world.join_in(TSG, CH0, 0, 0), 0);
+    }
+    // A handle of the first client's group without its shares.
+    for copy in [false, true] {
+        world.client = clients[0];
+        assert!(!copy || world.copy(TSG, COPY) == 0);
+        world.client = clients[1];
+        if copy {
+            assert_eq!(world.free(TSG), 0);
+            world.group(SPACE);
+            assert_eq!(world.join_in(TSG, CH0, 0, 0), 0);
+        }
+        let group = world.node.classes.channels.group(clients[1], TSG);
+        assert_eq!(world.free(CH0), 0);
+        for share in group.unwrap().legacy_shares.unwrap() {
+            assert_eq!(world.free(share), 0);
+        }
+        assert_eq!(world.share_in(TSG, SHARE, 0), 0);
     }
 }
 
