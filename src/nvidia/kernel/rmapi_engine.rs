@@ -28767,32 +28767,51 @@ mod tests {
 
     /// A V100 answers TPC+0x64c with a PRI fault word. Next to nothing but the MMU_NACK of an SM it is no
     /// ECC error, so that the request is the one that the recovery of the MMU fault drops. Another error of
-    /// the TPC keeps the Xid 48 that it had.
+    /// the TPC keeps the Xid 48 that it had, and so does a word that is a value. The interrupt thread and
+    /// the poll ask for the same.
     #[test]
     fn the_nack_of_a_v100_sm_is_no_ecc_error() {
-        for (tpc_ex, warp, other_warp, global, expected) in [
-            (2, 0x20, 0, 0, (13, 0x20)),
-            (2, 0x20, 0x20, 4, (13, 0x20)),
-            (2, 0x20, 0xe, 0, (48, 0xe)),
-            (2, 0x20, 0, 0x100, (48, 0)),
-            (2, 0x20, 0, 0x20, (48, 0)),
-            (6, 0x20, 0, 0, (48, 0)),
+        for (tpc_ex, warp, other_warp, global, word, expected) in [
+            (2, 0x20, 0, 0, 0xbadf_5040, (13, 0x20)),
+            (2, 0x20, 0x20, 4, 0xbadf_5040, (13, 0x20)),
+            (2, 0x20, 0xe, 0, 0xbadf_5040, (48, 0xe)),
+            (2, 0x20, 0, 0x100, 0xbadf_5040, (48, 0)),
+            (2, 0x20, 0, 0x20, 0xbadf_5040, (48, 0)),
+            (6, 0x20, 0, 0, 0xbadf_5040, (48, 0)),
+            (2, 0x20, 0, 0, 0x40, (48, 0)),
         ] {
-            let mock = MockPraminGuard::install();
-            mock.with(|m| {
-                m.read_seq.insert(0x40_0100, [0x0020_0000].into());
-                m.plain_regs.extend([(0, 0x1400_00a1), (u64::from(PMC_INTR_0), 0), (0x40_0100, 0)]);
-                m.plain_regs.extend([(0x40_0108, 1 << 24), (0x40_0118, 1), (0x40_9b00, 0x8000_0100)]);
-                m.plain_regs.extend([(0x50_4508, tpc_ex), (0x50_464c, 0xbadf_5040)]);
-                m.plain_regs.extend([(0x50_4730, warp), (0x50_47b0, other_warp), (0x50_4734, global)]);
-            });
-            let irq = LiveIrqContext::new();
-            irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(PMC_BIT_PGRAPH));
-            irq.armed.store(true, Ordering::Release);
-            let mut batch = FatalFaultBatch::new(0x100);
-            irq.thread_service(&mut batch);
-            let fault = batch.get(0).map(|f| (f.xid_code, f.warp_esr));
-            assert_eq!((batch.len(), fault), (1, Some(expected)), "{tpc_ex} {warp:x} {other_warp:x} {global:x}");
+            for thread in [true, false] {
+                let case = std::format!("{tpc_ex} {warp:x} {other_warp:x} {global:x} {word:x}, thread: {thread}");
+                let mock = MockPraminGuard::install();
+                mock.with(|m| {
+                    m.read_seq.insert(0x40_0100, [0x0020_0000].into());
+                    m.plain_regs.extend([(0, 0x1400_00a1), (u64::from(PMC_INTR_0), 0), (0x40_0100, 0)]);
+                    m.plain_regs.extend([(0x40_0108, 1 << 24), (0x40_0118, 1), (0x40_9b00, 0x8000_0100)]);
+                    m.plain_regs.extend([(0x50_4508, tpc_ex), (0x50_464c, word)]);
+                    m.plain_regs.extend([(0x50_4730, warp), (0x50_47b0, other_warp), (0x50_4734, global)]);
+                });
+                let fault = if thread {
+                    let irq = LiveIrqContext::new();
+                    irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(PMC_BIT_PGRAPH));
+                    irq.armed.store(true, Ordering::Release);
+                    let mut batch = FatalFaultBatch::new(0x100);
+                    irq.thread_service(&mut batch);
+                    assert_eq!(batch.len(), 1, "{case}");
+                    batch.get(0).map(|f| (f.xid_code, f.warp_esr))
+                } else {
+                    SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+                    let mut eng = LiveEngine::new();
+                    eng.active = true;
+                    eng.pci = mock.pci();
+                    eng.arch_mode = EngineArchMode::VoltaGv100;
+                    eng.service_interrupts();
+                    eng.clear_and_free();
+                    let queued = SCHEDULED_RC.with(|v| v.borrow().clone());
+                    assert_eq!(queued.len(), 1, "{case}");
+                    queued.first().map(|f| (f.1, f.4))
+                };
+                assert_eq!(fault, Some(expected), "{case}");
+            }
         }
     }
 
@@ -29900,8 +29919,8 @@ mod tests {
             let engine = pool.by_gpu_mut(GPU).unwrap();
             let runtime_gen = engine.runtime_gen;
             let mut ring = [[0u32; 8]; 8];
-            install_replayable_fault_ring(engine, GPU, mock.pci(), &mut ring);
             ring[0] = fatal_replayable_fault_packet(inst, 0x7000);
+            install_replayable_fault_ring(engine, GPU, mock.pci(), &mut ring);
             mock.with(|m| {
                 m.plain_regs.insert(0x2640, 0);
                 m.plain_regs.insert(0x10_0e44, 1);
@@ -29948,6 +29967,7 @@ mod tests {
 
     /// A waiting MMU_NACK is asked again and again. It stops waiting when the GPU, its runtime, the
     /// channel or the fault ring goes. Only without the ring does it stop the channel: no Xid 31 comes.
+    /// On a chip before Volta it neither waits nor is it dropped.
     #[test]
     fn an_mmu_nack_stops_waiting_when_its_cancel_cannot_come() {
         const GPU: u32 = 0x0b00;
@@ -29957,9 +29977,10 @@ mod tests {
             Runtime,
             Channel,
             Ring,
+            OtherChip,
         }
         let _lock = crate::rmapi_node::lock_test_engine_pool();
-        for end in [End::Gpu, End::Runtime, End::Channel, End::Ring] {
+        for end in [End::Gpu, End::Runtime, End::Channel, End::Ring, End::OtherChip] {
             let mock = MockPraminGuard::install();
             mock.with(|m| m.fecs_golden_ok = true);
             let node = crate::rmapi_node::test_rmapi_node();
@@ -30002,13 +30023,18 @@ mod tests {
                     live.find(|ch| ch.handle == 0x101).unwrap().retire_pending = true;
                 }
                 End::Ring => pool.by_gpu_mut(GPU).unwrap().fault_ring = ReplayableFaultRing::new(),
+                End::OtherChip => {
+                    pool.by_gpu_mut(GPU).unwrap().arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+                }
             }
-            assert_eq!(nack(), (end != End::Ring, false), "{end:?}");
+            let stops = matches!(end, End::Ring | End::OtherChip);
+            assert_eq!(nack(), (!stops, false), "{end:?}");
             let on = table.channels.iter().flatten().find(|ch| ch.handle == 0x101).unwrap().enabled;
             // A shutdown of the GPU leaves the record alone here.
-            assert_eq!(on, end != End::Ring, "{end:?}");
+            assert_eq!(on, !stops, "{end:?}");
             if let Some(engine) = pool.by_gpu_mut(GPU) {
                 engine.fault_ring = ReplayableFaultRing::new();
+                engine.arch_mode = EngineArchMode::VoltaGv100;
             }
             pool.clear_test_engine();
         }

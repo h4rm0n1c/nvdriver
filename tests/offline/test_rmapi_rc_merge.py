@@ -96,9 +96,9 @@ typedef uint64_t u64;
 static struct nv_rs_pgraph_rc_gpu_queue nv_rs_pgraph_rc_gpus[NV_RS_RMAPI_MAX_GPUS];
 static bool nv_rs_pgraph_rc_stopping, nv_rs_pgraph_rc_inflight_stale;
 static u32 lines;
-static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u64 fault_info, u32 warp_esr)
+static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u32 warp_esr)
 {
-    lines += gpu_id == 7 && xid_code == 13 && inst_ptr == 0x1000 && fault_info == 0x100000002ull && warp_esr == 3;
+    lines += gpu_id == 7 && xid_code == 13 && inst_ptr == 0x1000 && warp_esr == 3;
 }
 /* RETRY */
 /* The queue has 2 reservations. Returns whether the request got the right result. */
@@ -153,9 +153,9 @@ static void pr_err_ratelimited(const char *format, ...) { (void)format; }
 static int state, *nv_rs_rmapi_state = &state;
 static void nv_rs_rmapi_lock_acquire(void) {}
 static void nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id) { (void)gpu_id; }
-static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u64 fault_info, u32 warp_esr)
+static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u32 warp_esr)
 {
-    (void)gpu_id; (void)xid_code; (void)inst_ptr; (void)fault_info; (void)warp_esr;
+    (void)gpu_id; (void)xid_code; (void)inst_ptr; (void)warp_esr;
 }
 /* CODE */
 static struct nv_rs_pgraph_rc_gpu_queue nv_rs_pgraph_rc_gpus[NV_RS_RMAPI_MAX_GPUS];

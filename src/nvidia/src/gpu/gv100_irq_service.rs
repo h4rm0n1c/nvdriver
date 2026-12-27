@@ -741,7 +741,8 @@ fn clear_pgraph_exceptions_impl(
                         // A V100 has no TPC+0x64c and answers with a PRI fault word. If the TPC shows
                         // only the MMU_NACK of its SMs, that word is no ECC error: else the cancel of
                         // an MMU fault gets an Xid 48 after its Xid 31.
-                        if (w0 | w1) == MMU_NACK
+                        if boot.boot0_arch == 0x140
+                            && (w0 | w1) == MMU_NACK
                             && (sm0_global | sm1_global) & !SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS == 0
                             && tpc_ex & !(1 << 1) == 0
                             && crate::gpu::bar0_poll::is_pri_fault_word(icache_st)

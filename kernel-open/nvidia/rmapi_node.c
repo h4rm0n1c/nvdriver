@@ -15433,30 +15433,15 @@ static inline bool nv_rs_pgraph_rc_inflight_is_stale(void)
 }
 #endif
 
-/* For a queued fault with no channel to stop: no context was read, or the channel or start of the GPU went. */
-static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u64 fault_info,
-                                     u32 warp_esr)
+/* For a queued MMU_NACK with no channel to stop: no context was read, or the channel or start of the GPU went.
+ * It is the answer of the SM to the cancel of an MMU fault, which Xid 31 reports. */
+static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u32 warp_esr)
 {
-    char fault[64];
-
-    /* Only MMU_NACK: the answer of the SM to the cancel of an MMU fault. Xid 31 reports the fault. */
-    if (xid_code == 13u && warp_esr == 0x20u) {
-        pr_info_ratelimited("NVRM: GPU %04x:%02x:%02x.0: inst=0x%llx warp_esr=0x%x: MMU_NACK, the answer to a cancelled MMU fault, stops no channel\n",
-                            (gpu_id >> 16) & 0xffffu, (gpu_id >> 8) & 0xffu, gpu_id & 0xffu,
-                            (unsigned long long)inst_ptr, warp_esr);
+    if (xid_code != 13u || warp_esr != 0x20u)
         return;
-    }
-
-    /* What the request holds for each Xid: see nv_rs_pgraph_rc_merge_slot. */
-    if (xid_code == 32u)
-        snprintf(fault, sizeof(fault), "pbdma_mask=0x%x intr0=0x%x intr1=0x%x", warp_esr,
-                 (u32)(fault_info >> 32), (u32)fault_info);
-    else
-        snprintf(fault, sizeof(fault), xid_code == 31u ? "VA 0x%llx INFO 0x%x"
-                                                       : "ExDetail 0x%llx warp_esr=0x%x",
-                 (unsigned long long)fault_info, warp_esr);
-    pr_err_ratelimited("NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, no channel to stop, %s\n",
-                       (gpu_id >> 16) & 0xffffu, (gpu_id >> 8) & 0xffu, gpu_id & 0xffu, xid_code, fault);
+    pr_info_ratelimited("NVRM: GPU %04x:%02x:%02x.0: inst=0x%llx warp_esr=0x%x: MMU_NACK, the answer to a cancelled MMU fault, stops no channel\n",
+                        (gpu_id >> 16) & 0xffffu, (gpu_id >> 8) & 0xffu, gpu_id & 0xffu,
+                        (unsigned long long)inst_ptr, warp_esr);
 }
 
 static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime_gen, u64 inst_ptr,
@@ -15475,7 +15460,7 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
     if (retry_out)
         *retry_out = false;
     if (!inst_ptr && deferred)
-        nv_rs_pgraph_rc_log_gone(gpu_id, xid_code, inst_ptr, fault_info, warp_esr);
+        nv_rs_pgraph_rc_log_gone(gpu_id, xid_code, inst_ptr, warp_esr);
     if (!nv_rs_rmapi_state || !inst_ptr)
         return 0;
     snprintf(bdf, sizeof(bdf), "%04x:%02x:%02x.0",
@@ -15505,7 +15490,7 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
         return 0;
     }
     if (stale) {
-        nv_rs_pgraph_rc_log_gone(gpu_id, xid_code, inst_ptr, fault_info, warp_esr);
+        nv_rs_pgraph_rc_log_gone(gpu_id, xid_code, inst_ptr, warp_esr);
         return 0;
     }
     if (deferred) {
@@ -15831,8 +15816,7 @@ static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req,
         /* While this retry slept, its queue was purged with the GPU runtime (then a new queue keeps
          * its reservations: `q` is NULL), or its channel instance was freed. Drop it, so a recycled
          * instance cannot inherit this fault. */
-        nv_rs_pgraph_rc_log_gone(req->gpu_id, req->xid_code, req->inst_ptr,
-                                 ((u64)req->ex_mask << 32) | (u64)req->detail, req->warp_esr);
+        nv_rs_pgraph_rc_log_gone(req->gpu_id, req->xid_code, req->inst_ptr, req->warp_esr);
         if (q && nv_rs_pgraph_rc_gpu_idle_locked(q))
             q->gpu_id = 0;
         spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
@@ -15957,7 +15941,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                     diag_req.gpu_id & 0xffu, diag_req.xid_code, diag_req.warp_esr,
                     diag_req.ex_mask, diag_req.detail);
             } else if (diag_req.xid_code == 13u && diag_req.warp_esr == 0x20u) {
-                nv_rs_pgraph_rc_log_gone(diag_req.gpu_id, 13u, 0, 0, diag_req.warp_esr);
+                nv_rs_pgraph_rc_log_gone(diag_req.gpu_id, 13u, 0, diag_req.warp_esr);
             } else {
                 pr_err_ratelimited(
                     "NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, PGRAPH fatal exception without valid FECS_CURRENT_CTX (ex=0x%x detail=0x%x warp_esr=0x%x)\n",
