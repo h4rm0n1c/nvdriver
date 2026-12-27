@@ -51,6 +51,9 @@ int main(void)
     struct nv_rs_pgraph_rc_req mmu = { .xid_code = 31, .ex_mask = 1, .detail = 0x4000, .warp_esr = 0x80 };
     bad |= !merge(&mmu, 31, 2, 0x8000, 0x10100);
     bad |= check("xid31 keeps the first fault", mmu, 1, 0x4000, 0x80);
+    /* One from after another start is a fault of its own. */
+    bad |= nv_rs_pgraph_rc_merge_slot(&mmu, 0, 0, 31, 2, 0x8000, 0x10100, 1) || mmu.restarts;
+    bad |= check("xid31 of another run", mmu, 1, 0x4000, 0x80);
     struct nv_rs_pgraph_rc_req gr = { .xid_code = 13, .ex_mask = 1, .detail = 0, .warp_esr = 0 };
     bad |= !merge(&gr, 13, 2, 0x55, 0x66);
     bad |= check("xid13 ORs the mask, fills empty words", gr, 3, 0x55, 0x66);

@@ -111,6 +111,8 @@ pub(super) struct RecordingEngine {
     pub peer_ids: Option<(u8, u8)>,
     /// The P2P link: (local GPU, remote GPU, peer id) of each side.
     pub p2p_link: Option<[(u32, u32, u8); 2]>,
+    /// `channel::restarts()` when a channel was last switched on.
+    pub restarts: u64,
 }
 
 impl Default for RecordingEngine {
@@ -157,6 +159,7 @@ impl Default for RecordingEngine {
             irq: None,
             peer_ids: None,
             p2p_link: None,
+            restarts: 0,
         }
     }
 }
@@ -425,6 +428,7 @@ impl Engine for RecordingEngine {
     }
     fn enable(&mut self, _: u32, channel: u32) -> NvStatus {
         self.log.push(format!("enable ch={channel:x}"));
+        self.restarts = channel::restarts();
         self.result("enable")
     }
     fn disable(&mut self, _: u32, channel: u32) -> NvStatus {
@@ -3906,7 +3910,7 @@ fn a_confirmed_stop_does_not_outlive_the_next_start() {
 }
 
 /// The start of a group after a confirmed stop ends the MMU faults of its channels first, also of one
-/// that stays off. Any other start leaves them.
+/// that stays off. Any other start leaves them. The start has its number before the channel can run.
 #[test]
 fn a_new_start_ends_the_mmu_faults_of_the_group() {
     let (mut world, _) = notifier_world();
@@ -3931,6 +3935,14 @@ fn a_new_start_ends_the_mmu_faults_of_the_group() {
         None,
         "it stays off"
     );
+    let restart = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .restart;
+    assert!(first.restart < restart && restart <= world.engine.restarts);
     for inst in [first, second].map(|ch| ch.instance.address) {
         assert!(at(format!("end faults inst={inst:x}")).is_some_and(|end| end < start));
     }
@@ -3952,6 +3964,7 @@ fn an_error_is_old_only_while_its_group_runs_again() {
     assert_eq!(old(&world, before), [false; 2], "nothing runs");
     let mut channels = world.node.classes.channels.channels.iter_mut().flatten();
     let second = channels.find(|ch| ch.handle == CH1).unwrap();
+    second.number_start();
     second.set_enabled(true);
     let restart = second.restart;
     assert_eq!(old(&world, restart - 1), [true; 2]);

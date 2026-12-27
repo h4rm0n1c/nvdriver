@@ -199,6 +199,9 @@ pub struct PutStatus {
 
 /// Fatal fault type (`PDE_SIZE`) that `invalidate_unread_ring_inst` stamps on a scrubbed packet.
 const SCRUBBED_FAULT_TYPE: u8 = 1;
+/// The type that `end_unread_ring_inst` stamps on a packet that is still to be reported. The hardware has no
+/// such type.
+const ENDED_FAULT_TYPE: u8 = 0x1f;
 
 /// Returns `true` if `fault_type` (`NV_PFAULT_FAULT_TYPE_*`, `hwref/volta/gv100/dev_fault.h:68-83`)
 /// is a fatal MMU fault that cannot be resolved by mapping a page.
@@ -806,9 +809,23 @@ impl ReplayableFaultRing {
     /// `FaultPageMapper` and modify another client's GPU page tables; instead
     /// `service_batch_with_cancel_delivery` consumes it without a cancel or a report.
     pub fn invalidate_unread_ring_inst(&self, ring: &mut [[u32; 8]], inst_ptr: u64) {
+        self.scrub_unread_ring_inst(ring, inst_ptr, false);
+    }
+
+    /// Before the channel of `inst_ptr` starts again after a confirmed stop. Its unread packets are from
+    /// before, and the GPU has no fault of it left to replay or cancel. A fatal one stays in the ring without
+    /// its channel, until the queue has room to report it as unattributable. The others are scrubbed: they ask
+    /// for a page that the stopped run no longer needs. Returns their number.
+    pub fn end_unread_ring_inst(&self, ring: &mut [[u32; 8]], inst_ptr: u64) -> u32 {
+        self.scrub_unread_ring_inst(ring, inst_ptr, true)
+    }
+
+    /// Takes the channel out of its unread packets. Returns how many of them get no report.
+    fn scrub_unread_ring_inst(&self, ring: &mut [[u32; 8]], inst_ptr: u64, report: bool) -> u32 {
         if inst_ptr == 0 || !self.enabled || self.max_entries == 0 {
-            return;
+            return 0;
         }
+        let mut dropped = 0;
         let limit = (self.max_entries as usize).min(ring.len());
         for slot in &mut ring[..limit] {
             if !FaultPacket::is_valid_raw(slot) {
@@ -821,38 +838,18 @@ impl ReplayableFaultRing {
             if pkt_inst == inst_ptr {
                 slot[0] = w0 & 0xfff;
                 slot[1] = 0;
-                // Mark fatal (`is_fatal_fault_type(SCRUBBED_FAULT_TYPE) == true`) while
-                // preserving VALID (bit 31) and all other packet metadata bits.
-                slot[7] = (slot[7] & !0x1f) | SCRUBBED_FAULT_TYPE as u32;
+                let report = report && is_fatal_fault_type((slot[7] & 0x1f) as u8);
+                dropped += u32::from(!report);
+                // Both types are fatal. VALID (bit 31) and all other packet metadata bits stay.
+                let mark = if report {
+                    ENDED_FAULT_TYPE
+                } else {
+                    SCRUBBED_FAULT_TYPE
+                };
+                slot[7] = (slot[7] & !0x1f) | u32::from(mark);
             }
         }
-    }
-
-    /// Before the channel of `inst_ptr` starts again after a confirmed stop. Its unread packets are from
-    /// before, and the GPU has no fault of it left to replay or cancel. Queues each fatal one without its
-    /// channel, so that it is reported as unattributable, then scrubs them all. Returns how many get no
-    /// report: they ask for a page that the stopped run no longer needs, or the queue is full.
-    pub fn end_unread_ring_inst(&mut self, ring: &mut [[u32; 8]], inst_ptr: u64) -> u32 {
-        if inst_ptr == 0 || !self.enabled {
-            return 0;
-        }
-        let mut lost = 0;
-        let limit = (self.max_entries as usize).min(ring.len());
-        for slot in &ring[..limit] {
-            if !FaultPacket::is_valid_raw(slot) {
-                continue;
-            }
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-            let instance = (u64::from(slot[1]) << 32) | u64::from(slot[0] & !0xfff);
-            if instance == inst_ptr {
-                let mut fault = CoalescedFault::empty();
-                fault.page_va = (u64::from(slot[3]) << 32) | u64::from(slot[2] & !0xfff);
-                let fatal = is_fatal_fault_type((slot[7] & 0x1f) as u8);
-                lost += u32::from(!(fatal && self.requeue_ready_cancelled(fault)));
-            }
-        }
-        self.invalidate_unread_ring_inst(ring, inst_ptr);
-        lost
+        dropped
     }
 
     fn pop_ready_cancelled(&mut self) -> Option<CoalescedFault> {
@@ -1502,6 +1499,10 @@ impl ReplayableFaultRing {
             // cancel the serviceable faults of every other context instead. A fatal packet with
             // instance 0 and another fault type did not come from the scrub: it is cancelled.
             if fault.inst_ptr == 0 && fault.fault_type == SCRUBBED_FAULT_TYPE {
+                continue;
+            }
+            if fault.inst_ptr == 0 && fault.fault_type == ENDED_FAULT_TYPE {
+                let _ = self.requeue_ready_cancelled(*fault);
                 continue;
             }
             if fault.is_fatal {

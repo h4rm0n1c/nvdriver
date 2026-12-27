@@ -2227,7 +2227,13 @@ impl Channel {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         self.enable_owed = false;
-        if enabled && core::mem::take(&mut self.stop_confirmed) {
+        self.stop_confirmed &= !enabled;
+    }
+
+    /// Before the channel is switched on: after a confirmed stop this start gets its number. The channel can
+    /// run, and fail, before the call that switches it on returns.
+    pub fn number_start(&mut self) {
+        if self.stop_confirmed {
             self.restart = RESTARTS.fetch_add(1, Ordering::AcqRel) + 1;
         }
     }
@@ -3761,6 +3767,7 @@ impl<A: RmAlloc> Table<A> {
         };
         if let Some(channel) = self.channel_mut(client, handle) {
             channel.flag_3b0 = false;
+            channel.number_start();
         }
         let result = engine.bind(channel.gpu, channel.id, word);
         if result != status::OK {
@@ -4935,6 +4942,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 channel.disables = channel.disables.saturating_sub(1);
                 if channel.disables == 0 {
+                    channel.number_start();
                     let result = engine.enable(channel.gpu, channel.id);
                     if result != status::OK {
                         touched += 1;

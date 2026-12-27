@@ -1136,8 +1136,11 @@ const NOTE_PGRAPH_EXCEPTION_DETAIL: u32 = 0x4952_0004;
 /// value is the SM number.
 const NOTE_SM_ERROR_DROPPED: u32 = 0x4952_0005;
 /// MMU faults of a channel that starts again were dropped without an Xid 31: they asked for a page that the
-/// stopped run no longer needs, or the queue for their report was full. The value is their number.
+/// stopped run no longer needs. The value is their number.
 const NOTE_MMU_FAULT_DROPPED: u32 = 0x4952_0006;
+/// The queue had no room for an MMU fault of a Maxwell or Pascal channel that ends or starts again. Three
+/// notes: the high and the low word of its address, and its INFO.
+const NOTE_MMU_FAULT_UNQUEUED: u32 = 0x4952_0007;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 /// Internal VRAM window: size in KiB (`..._0001`) and bytes consumed so far in KiB (`..._0002`).
@@ -9832,7 +9835,7 @@ impl LiveEngine {
     /// recovery finds the channel by the instance address: captured after the reuse, the record
     /// would stop the new owner. Stock's service `_nv027958rm` leaves no unit pending [A]. The units of other
     /// instances stay for the next poll. A record that cannot be read stays too.
-    fn drop_pascal_mmu_faults_of(&self, instance: u64) -> u32 {
+    fn drop_pascal_mmu_faults_of(&self, instance: u64) {
         let units = self.read_pri_register(0x259c).unwrap_or(0);
         let own = (0..32u32).filter(|&unit| {
             units & (1 << unit) != 0
@@ -9840,11 +9843,17 @@ impl LiveEngine {
                     .read_pri_register(0x2800 + unit * 0x10)
                     .is_some_and(|inst| u64::from(inst & 0x0fff_ffff) << 12 == instance)
         });
-        let own = own.fold(0, |mask, unit| mask | 1 << unit);
+        let own = own.fold(0, |mask, unit| {
+            for word in [8, 4, 0xc] {
+                let value = self.read_pci_checked(u64::from(0x2800 + unit * 0x10 + word));
+                // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_MMU_FAULT_UNQUEUED, value.unwrap_or(u32::MAX)) };
+            }
+            mask | 1 << unit
+        });
         if own != 0 {
             let _ = self.write_pascal_register(0x259c, own);
         }
-        own.count_ones()
     }
 
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
@@ -11370,10 +11379,10 @@ impl Engine for LiveEngine {
 
     fn end_mmu_faults(&mut self, _gpu: u32, instance: u64) {
         self.fault_ring.invalidate_cancelled_inst(instance);
-        let mut lost = 0;
+        let mut dropped = 0;
         // The packets in a ring that stock has are stock's.
         if !uvm_owns_fault_intr(self.gpu_id) {
-            self.with_unread_faults(|ring, entries| lost = ring.end_unread_ring_inst(entries, instance));
+            self.with_unread_faults(|ring, entries| dropped = ring.end_unread_ring_inst(entries, instance));
         }
         // Queued now, a fault gets a number from before the start.
         if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell())
@@ -11381,11 +11390,11 @@ impl Engine for LiveEngine {
             && self.queue_pascal_mmu_faults() != 0
         {
             // The queue is full.
-            lost += self.drop_pascal_mmu_faults_of(instance);
+            self.drop_pascal_mmu_faults_of(instance);
         }
-        if lost != 0 {
+        if dropped != 0 {
             // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_MMU_FAULT_DROPPED, lost) };
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_MMU_FAULT_DROPPED, dropped) };
         }
     }
 
@@ -30136,7 +30145,9 @@ mod tests {
             assert!(!table().channel(1, 0x101).unwrap().enabled, "{case}");
             assert_eq!(nack(), (true, false), "{case}");
             // The program starts the channel again while the request still waits.
-            table().channels.iter_mut().flatten().find(|ch| ch.handle == 0x101).unwrap().set_enabled(true);
+            let channel = table().channels.iter_mut().flatten().find(|ch| ch.handle == 0x101).unwrap();
+            channel.number_start();
+            channel.set_enabled(true);
             assert_eq!(nack(), (true, false), "{case}, started again");
             assert!(table().channel(1, 0x101).unwrap().enabled, "{case}, started again");
             assert_eq!(pool().set_fault_intr_owner(GPU, false), Ok(()));
@@ -30290,6 +30301,7 @@ mod tests {
                     let mut live = table.channels.iter_mut().flatten();
                     let channel = live.find(|ch| ch.handle == 0x101).unwrap();
                     assert!(!channel.enabled && channel.stop_confirmed);
+                    channel.number_start();
                     channel.set_enabled(true);
                 }
                 if !begun_before {
@@ -30374,13 +30386,16 @@ mod tests {
         assert_eq!(NOTES.take(), [(NOTE_MMU_FAULT_DROPPED, 1)], "the page that is not mapped yet");
 
         assert!(!recover(31, 0x640, old), "queued before the start");
-        let mut seen = Vec::new();
-        while let Some((summary, _)) = pool().service_all_replayable_faults(&mut RejectAllFaults) {
-            let Some(fault) = summary.first_cancelled else { break };
-            seen.push((fault.inst_ptr, fault.page_va));
-        }
-        seen.sort_unstable();
-        assert_eq!(seen, [(0, 0x7000), (0, 0x9000), (other, 0x6000)]);
+        let reported = || {
+            let mut seen = Vec::new();
+            while let Some((summary, _)) = pool().service_all_replayable_faults(&mut RejectAllFaults) {
+                let Some(fault) = summary.first_cancelled else { break };
+                seen.push((fault.inst_ptr, fault.page_va));
+            }
+            seen.sort_unstable();
+            seen
+        };
+        assert_eq!(reported(), [(0, 0x7000), (0, 0x9000), (other, 0x6000)]);
         let engine = pool().by_gpu_mut(GPU).unwrap();
         assert_eq!(engine.fault_ring.total_cancels, 0, "a cancel would hit the faults of other channels");
         assert!(on(0x101));
@@ -30406,17 +30421,24 @@ mod tests {
             assert_eq!(queued, if full { vec![] } else { vec![(0x1234_5000, 31)] });
             assert_eq!(SCHEDULED_RESTARTS.get(), if full { 0 } else { new });
             assert_eq!(mock_writes_to(0x259c), vec![1 << 3; passes + 1]);
-            assert_eq!(NOTES.take(), if full { vec![(NOTE_MMU_FAULT_DROPPED, 1)] } else { vec![] });
+            let lost = [0, 0xdead_0000, 0x80].map(|word| (NOTE_MMU_FAULT_UNQUEUED, word));
+            assert_eq!(NOTES.take(), lost[..if full { 3 } else { 0 }]);
         }
-        // The fault ring with a full queue.
+        // The fault ring with a full queue: the fault waits in the ring.
         for page in 0..16 {
             assert!(pool().requeue_replayable_cancelled(GPU, other, 0x10_0000 + page * 0x1000));
         }
         ring[3] = fatal_replayable_fault_packet(inst, 0xc000);
-        nv_rs_core::rmapi::channel::Engine::end_mmu_faults(pool().by_gpu_mut(GPU).unwrap(), GPU, inst);
-        assert_eq!(NOTES.take(), [(NOTE_MMU_FAULT_DROPPED, 1)]);
-        assert_eq!(core::hint::black_box(&ring)[3][0] >> 12, 0, "scrubbed");
         let engine = pool().by_gpu_mut(GPU).unwrap();
+        nv_rs_core::rmapi::channel::Engine::end_mmu_faults(engine, GPU, inst);
+        assert_eq!(NOTES.take(), []);
+        mock.with(|m| m.plain_regs.insert(0x10_0e44, 4));
+        let cancels = engine.fault_ring.total_cancels;
+        let mut seen = reported();
+        assert_eq!((seen.len(), seen.remove(0)), (17, (0, 0xc000)));
+        assert!(core::hint::black_box(&ring)[3][7] >> 31 == 0, "read");
+        let engine = pool().by_gpu_mut(GPU).unwrap();
+        assert_eq!(engine.fault_ring.total_cancels, cancels);
         engine.fault_ring = ReplayableFaultRing::new();
         engine.fault_ring_cpu = core::ptr::null_mut();
         engine.fault_ring_entries = 0;
