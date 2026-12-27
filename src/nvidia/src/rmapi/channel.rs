@@ -2023,8 +2023,6 @@ pub struct Group {
     /// `NV_PFIFO_INTR_MMU_FAULT_INFO` of the last MMU fault that stopped the group. Stock keeps it in
     /// the graphics context (+0x598, `_nv041138rm`): it ends with the context.
     pub mmu_fault: Option<u32>,
-    /// The handle that had this state until its free, for [`Table::handed_over`].
-    pub taken_from: Option<u32>,
 }
 
 /// What the next schedule of a group in use has left to do.
@@ -2944,22 +2942,20 @@ impl<A: RmAlloc> Table<A> {
             in_use: false,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
-            taken_from: None,
         });
         status::OK
     }
 
-    /// `kchangrpapiDestruct_IMPL` after its channels are gone: `kchangrpDestroy`.
-    pub fn group_free(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) {
-        let Some(slot) = self.groups.iter_mut().find(|slot| {
+    /// `kchangrpapiDestruct_IMPL` after its channels are gone: `kchangrpDestroy`. Returns the handle that has the
+    /// state of the group if another handle still refers to it, `None` if the group has ended.
+    pub fn group_free(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) -> Option<u32> {
+        let slot = self.groups.iter_mut().find(|slot| {
             slot.is_some_and(|group| group.client == client && group.handle == handle)
-        }) else {
-            return;
-        };
+        })?;
         let group = slot.take().expect("slot is live");
         if let Some(key) = group.copy_of.or_else(|| self.hand_over(group)) {
             self.update_ids(client, key);
-            return;
+            return Some(key);
         }
         self.drop_sm_errors((client, handle), u32::MAX);
         // Keep the group's fault method buffers mapped until every unretired
@@ -2974,13 +2970,7 @@ impl<A: RmAlloc> Table<A> {
             engine.method_buffers_free(group.gpu, group.id);
             engine.method_buffers_reuse(group.gpu, group.method_buffers);
         }
-    }
-
-    /// The next hand-over of a group of `client` since the last call: its old and its new handle.
-    pub fn handed_over(&mut self, client: u32) -> Option<(u32, u32)> {
-        let mut groups = self.groups.iter_mut().flatten();
-        let heir = groups.find(|group| group.client == client && group.taken_from.is_some())?;
-        Some((heir.taken_from.take()?, heir.handle))
+        None
     }
 
     /// The handle of the group `gone` was freed, and before it its channels and shares. If another
@@ -3004,8 +2994,6 @@ impl<A: RmAlloc> Table<A> {
             context: heir.context,
             graphics_context: heir.graphics_context,
             legacy_shares: heir.legacy_shares,
-            // Two hand-overs in one free: the first handle counts.
-            taken_from: gone.taken_from.or(Some(old.1)),
             ..gone
         };
         for channel in self.channels.iter_mut().flatten() {
@@ -7310,7 +7298,6 @@ mod unit_tests {
                 in_use: false,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
-                taken_from: None,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -7650,7 +7637,6 @@ mod unit_tests {
             in_use: false,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
-            taken_from: None,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -8143,7 +8129,6 @@ mod unit_tests {
                 in_use: true,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
-                taken_from: None,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -8397,7 +8382,6 @@ mod unit_tests {
             in_use: true,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
-            taken_from: None,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -8795,7 +8779,6 @@ mod unit_tests {
             in_use: true,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
-            taken_from: None,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).
@@ -9018,7 +9001,6 @@ mod unit_tests {
                 in_use: true,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
-                taken_from: None,
             });
             for (handle, id) in [(0xc56f_0001u32, 7u32), (0xc56f_0002, 8)] {
                 let slot = table.channels.alloc_slot().unwrap();

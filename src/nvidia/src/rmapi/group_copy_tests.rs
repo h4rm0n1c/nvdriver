@@ -241,14 +241,85 @@ fn heap_free(world: &mut World, object: u32) -> u32 {
     word(&top, 0x14)
 }
 
-/// The free of another object ends the first handle: its device, or a group with a copy below itself, which
-/// ends first. The free can also come through the video heap. The copy with the channel keeps the policy record,
-/// without the channels that ended. A free through the video heap leaves a group that
-/// the channel table does not have (GSP-RM's).
+const GSP: u32 = 0x5c00_0070;
+const DEVICE2: u32 = 0x5c00_0060;
+
+/// What the kernel side does at each allocation: a record for each group, and in it one for each channel.
+fn track(world: &mut World) {
+    let (client, table) = (world.client, &world.node.classes.channels);
+    let nice = &mut world.node.gpu_nice;
+    let groups = table.groups.iter().flatten();
+    for group in groups.filter(|group| group.copy_of.is_none()) {
+        let made = nice.register_tsg(9, 1, 0, b"mps", false, 0, GPU, client, group.handle, 0, 1);
+        assert!(made.is_some());
+    }
+    for channel in table.channels.iter().flatten() {
+        let made = nice.attach_channel(client, channel.group, channel.handle, false);
+        assert!(made.is_some());
+    }
+}
+
+/// GPU-nice has a record for each group of the channel table, with the channels that are in it now, and `more`.
+fn assert_tracked(world: &mut World, more: usize, what: &str) {
+    let (client, table) = (world.client, &world.node.classes.channels);
+    let nice = &mut world.node.gpu_nice;
+    let groups = table.groups.iter().flatten();
+    let groups: Vec<u32> = groups
+        .filter(|group| group.copy_of.is_none())
+        .map(|group| group.handle)
+        .collect();
+    assert_eq!(nice.active_tsg_count(), groups.len() + more, "{what}");
+    for group in groups {
+        let mut has = [0; 4];
+        let count = nice.tsg_channels(client, group, &mut has);
+        let channels = table.channels.iter().flatten();
+        let mut there: Vec<u32> = channels
+            .filter(|channel| channel.group == group)
+            .map(|channel| channel.handle)
+            .collect();
+        has[..count].sort_unstable();
+        there.sort_unstable();
+        assert_eq!(has[..count], there, "{what}");
+        // The record itself is there, also without a channel.
+        const PROBE: u32 = 0x5c00_0071;
+        let found = nice.attach_channel(client, group, PROBE, false);
+        assert!(found.is_some(), "{what}");
+        nice.remove_channel(client, PROBE);
+    }
+}
+
+/// Whatever is freed, and through whichever entry: the records of the groups and channels that end go with them. The
+/// record of a group that goes on under another handle follows it. A group of GSP-RM, which RM's tables do not have,
+/// keeps its record until the client ends.
 #[test]
-fn the_scheduling_policy_finds_the_handle_that_is_left() {
-    const DEVICE2: u32 = 0x5c00_0060;
-    for (gone, heap) in [(DEVICE, false), (TSG, false), (TSG, true)] {
+fn every_free_keeps_the_policy_records_equal_to_the_groups() {
+    type Free = fn(&mut World, u32) -> u32;
+    let ways: [(&str, Free); 3] = [
+        ("RM_FREE", World::free),
+        ("video heap", heap_free),
+        ("subtree", |world, object| {
+            let (os, engine) = (&mut world.os, &mut world.engine);
+            world
+                .node
+                .free_native_subtree(os, engine, world.client, object);
+            0
+        }),
+    ];
+    const ALONE: u32 = 0x5c00_0072;
+    let orders: [&[u32]; 9] = [
+        &[TSG, COPY, COPY2],
+        &[COPY2, COPY, TSG],
+        &[DEVICE, DEVICE2],
+        &[DEVICE2, DEVICE],
+        // The copy below the group ends first, and hands the group on again.
+        &[TSG, DEVICE2],
+        &[CH0, CH1, ALONE, TSG],
+        // The channels end with their address space, the groups go on.
+        &[SPACE, COPY2, TSG],
+        &[SHARE, SHARE1],
+        &[],
+    ];
+    let world = || {
         let mut world = World::new();
         let client = world.client;
         let mut device = [0u8; 56];
@@ -256,60 +327,72 @@ fn the_scheduling_policy_finds_the_handle_that_is_left() {
         device[48] = 2;
         assert_eq!(world.alloc(client, DEVICE2, 0x80, &device).0, 0);
         world.group(0);
-        let nice = &mut world.node.gpu_nice;
-        let made = nice.register_tsg(9, 1, 1000, b"mps", false, 0, GPU, client, TSG, 0, 1);
-        assert!(made.is_some());
-        assert_eq!(world.dup(TSG, client, gone, COPY), 0);
+        assert_eq!(world.dup(TSG, client, TSG, COPY), 0);
         assert_eq!(world.dup(TSG, client, DEVICE2, COPY2), 0);
         assert_eq!(world.share_in(COPY2, SHARE, 0), 0);
         assert_eq!(world.share_in(TSG, SHARE1, 1), 0);
         assert_eq!(world.join_in(COPY2, CH0, 0, SHARE), 0);
         assert_eq!(world.join_in(TSG, CH1, 1, SHARE1), 0);
-        for channel in [CH0, CH1] {
-            let nice = &mut world.node.gpu_nice;
-            assert!(nice.attach_channel(client, TSG, channel, false).is_some());
-        }
-        const GSP: u32 = 0x5c00_0070;
-        if heap {
-            let nice = &mut world.node.gpu_nice;
-            let made = nice.register_tsg(9, 1, 1000, b"mps", false, 0, 9, client, GSP, 0, 1);
-            assert!(made.is_some());
-            assert!(nice.attach_channel(client, GSP, GSP + 1, false).is_some());
-        }
-        assert_eq!(
-            if heap {
-                heap_free(&mut world, gone)
-            } else {
-                world.free(gone)
-            },
-            0
-        );
-        let table = &mut world.node.classes.channels;
-        assert_eq!(table.group_key(client, COPY2), COPY2);
-        assert_eq!(table.handed_over(client), None);
-        // Its channel goes on. Only with the device ends the address space, and the channel with it.
-        let channel = table.channel(client, CH0).map(|channel| channel.group);
-        assert_eq!(channel, (gone == TSG).then_some(COPY2));
-        assert_eq!(world.count()[1], 1);
+        // A channel with an internal group of its own.
+        let params = ChannelParams {
+            space: SPACE,
+            ..ChannelParams::workload(2, 0, 0)
+        };
+        assert_eq!(world.channel(DEVICE, ALONE, &params).0, 0);
+        track(&mut world);
+        assert_tracked(&mut world, 0, "made");
         let nice = &mut world.node.gpu_nice;
-        assert_eq!(nice.active_tsg_count(), 1 + usize::from(heap));
+        let made = nice.register_tsg(9, 1, 0, b"gsp", false, 0, 9, client, GSP, 0, 1);
+        assert!(made.is_some());
+        let mut event = [0u8; 16];
+        put(&mut event, 0, client);
+        put(&mut event, 8, 5);
         assert_eq!(
-            nice.tsg_channels(client, GSP, &mut [0; 4]),
-            usize::from(heap)
+            world.node.classes.events.alloc_os_event(1, &mut event),
+            Ok(())
         );
-        let mut left = [0; 4];
-        let count = nice.tsg_channels(client, COPY2, &mut left);
-        assert_eq!(left[..count], [CH0][usize::from(gone == DEVICE)..]);
-        assert!(nice.attach_channel(client, COPY2, CH0, false).is_some());
-        if heap {
-            // The last handle takes the record with it. This free does not reach a group of GSP-RM.
-            assert_eq!(heap_free(&mut world, COPY2), 0);
-            assert_eq!(heap_free(&mut world, GSP), 0);
-            let nice = &world.node.gpu_nice;
-            assert_eq!(nice.active_tsg_count(), 1);
-            let groups = [COPY2, GSP].map(|group| nice.tsg_channels(client, group, &mut [0; 4]));
-            assert_eq!(groups, [0, 1]);
+        world
+    };
+    for (way, free) in ways {
+        for order in orders {
+            let mut world = world();
+            let client = world.client;
+            for &object in order {
+                let what = format!("{way} {order:x?} {object:x}");
+                assert_eq!(free(&mut world, object), 0, "{what}");
+                // RM_FREE itself drops every record whose group the server does not have, as before.
+                let gsp = usize::from(way != "RM_FREE");
+                assert_tracked(&mut world, gsp, &what);
+            }
+            assert_eq!(world.node.classes.events.os_event_count(), 1);
+            if way == "subtree" {
+                continue; // not for a client
+            }
+            assert_eq!(free(&mut world, client), 0, "{way}");
+            assert_eq!(
+                world.node.gpu_nice.active_tsg_count(),
+                0,
+                "{way} {order:x?}"
+            );
+            assert_eq!(world.node.classes.events.os_event_count(), 0, "{way}");
         }
+    }
+    let ends: [fn(&mut World); 2] = [
+        |world| {
+            let who = world.who.owner;
+            world.node.close_full(&mut world.os, &mut world.engine, who);
+        },
+        |world| {
+            let (os, engine) = (&mut world.os, &mut world.engine);
+            assert!(world.node.close_client_full(os, engine, world.client));
+        },
+    ];
+    for end in ends {
+        let mut world = world();
+        end(&mut world);
+        assert_eq!(world.node.gpu_nice.active_tsg_count(), 0);
+        assert_eq!(world.count()[1..], [0; 3]);
+        assert_eq!(world.node.classes.events.os_event_count(), 0);
     }
 }
 

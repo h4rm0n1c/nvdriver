@@ -23959,7 +23959,7 @@ mod tests {
         let alias = 4;
         {
             let mut bound = Bound {
-                classes: &mut node.classes, gpus: &mut node.gpus,
+                classes: &mut node.classes, gpus: &mut node.gpus, nice: &mut node.gpu_nice,
                 os: &mut NoOs, engine: &mut NoEngine, nested: &mut [],
             };
             let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
@@ -24052,7 +24052,7 @@ mod tests {
                 },
             }).unwrap();
             let mut bound = Bound {
-                classes: &mut node.classes, gpus: &mut node.gpus,
+                classes: &mut node.classes, gpus: &mut node.gpus, nice: &mut node.gpu_nice,
                 os: &mut NoOs, engine: eng, nested: &mut [],
             };
             let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
@@ -25509,7 +25509,7 @@ mod tests {
         let (client, dev) = (1, 2);
         {
             let mut bound = Bound {
-                classes: &mut node.classes, gpus: &mut node.gpus,
+                classes: &mut node.classes, gpus: &mut node.gpus, nice: &mut node.gpu_nice,
                 os: &mut NoOs, engine: &mut NoEngine, nested: &mut [],
             };
             let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
@@ -25576,6 +25576,7 @@ mod tests {
         UvmFfiFixture::add_rm_gpu(node);
 
         let (client, dev, vas, group, share, ch, userd) = (1u32, 2u32, 3u32, 5u32, 6u32, 7u32, 8u32);
+        // SAFETY: `fixture` owns the pool, and this is the only borrow of it until the block ends.
         let (pde3, pde0, bundle_phys, pagepool_phys, inst) = unsafe {
             let eng = &mut (*fixture.pool).engines[0];
             let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
@@ -25618,6 +25619,7 @@ mod tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut NoOs,
                 engine: eng,
                 nested: &mut [],

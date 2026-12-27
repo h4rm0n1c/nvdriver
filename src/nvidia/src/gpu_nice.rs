@@ -2479,25 +2479,18 @@ impl GpuNiceTable {
             }
             i += 1;
         }
-        self.prune_client_channels(client, |_, channel| is_live(channel));
+        let mut c = 0usize;
+        while c < MAX_TRACKED_CHANNELS {
+            if self.channels[c].active
+                && self.channels[c].client == client
+                && !is_live(self.channels[c].channel_handle)
+            {
+                self.channels[c] = ChannelEntry::empty();
+            }
+            c += 1;
+        }
         if changed {
             self.recompute_pid_tsg_counts();
-        }
-    }
-
-    /// Removes the channels of `client` for which `is_live(tsg_handle, channel_handle)` is false.
-    pub fn prune_client_channels(
-        &mut self,
-        client: u32,
-        mut is_live: impl FnMut(u32, u32) -> bool,
-    ) {
-        for entry in &mut self.channels {
-            if entry.active
-                && entry.client == client
-                && !is_live(entry.tsg_handle, entry.channel_handle)
-            {
-                *entry = ChannelEntry::empty();
-            }
         }
     }
 
