@@ -4015,7 +4015,8 @@ Existing entries keep their original numbers.
   share the PBDMA of the runqueue (`kfifoGetEnginePartnerList_GM107`): `OK` also for copy engines, video engines and
   SEC2, `0x57` for an engine that is not there.
 - **nvdriver:** answers graphics engine 0 of a GV100 with the classes `0xc36f`, `0xa06c` and `0x9067`. All other queries
-  and chips are refused as before.
+  and chips are refused as before. It also refuses if the device-info table can't be read or has another shape, or if
+  either of the two copy engines has no PCE.
 - **Why:** the graphics engine is the case that this change covers.
 - **Stock's likely reason:** one rule for every engine.
 - **Suspect it when:** a program gets `0x56` or `0x1f` from `0x20800147` where stock returns a list.

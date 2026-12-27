@@ -11784,6 +11784,9 @@ fn a_gv100_start_reads_the_graphics_partners_from_its_device_info_table() {
     assert_eq!(start_and_ask(&[(0x22718, 0xb8c3_0e3e)]), refused);
     let third = [(0x22724, 0x9803_aa3e), (0x22728, 0x8000_004f), (0x2272c, 0x0810_408d)];
     assert_eq!(start_and_ask(&third), refused);
+    // An encoder on GR's runlist, with a PBDMA that no copy engine has.
+    let encoder = [(0x22724, 0x9803_aa3e), (0x22728, 0x8000_003b), (0x2272c, 0x0810_408d)];
+    assert_eq!(start_and_ask(&encoder), refused);
     // SAFETY: under the pool lock: the test engine, the table and the handle are this test's.
     unsafe {
         (*test_engine_pool()).clear_test_engine();

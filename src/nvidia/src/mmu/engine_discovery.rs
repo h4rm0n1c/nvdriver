@@ -196,7 +196,7 @@ pub fn gr_copy_partners(table: &mut Topology, io: &mut impl RegisterIo) -> Optio
         }
     }
     let (runlist, lanes) = graphics.filter(|(_, lanes)| lanes.count == 2)?;
-    let mut taken = 0u32;
+    let mut taken = [0u64; 8];
     let mut partners = [0u32; 2];
     for engine in table.engines() {
         let engine = engine.ok()?;
@@ -208,8 +208,7 @@ pub fn gr_copy_partners(table: &mut Topology, io: &mut impl RegisterIo) -> Optio
             continue;
         }
         let own = engine.pbdmas.ids.get(..usize::from(engine.pbdmas.count))?;
-        let free = own.iter().copied().find(|&id| taken & (1 << id) == 0);
-        taken |= free.map_or(0, |id| 1 << id);
+        let free = take_free_pbdma(&mut taken, own);
         if engine.runlist != runlist {
             continue;
         }
@@ -526,6 +525,15 @@ impl EngineRecord {
         &self.name
     }
 }
+/// The first PBDMA of a copy engine that no engine before it took; it is taken now. IDs are below 512.
+fn take_free_pbdma(used: &mut [u64; 8], ids: &[u32]) -> Option<u32> {
+    let id = ids
+        .iter()
+        .copied()
+        .find(|&id| used[id as usize / 64] & (1u64 << (id % 64)) == 0)?;
+    used[id as usize / 64] |= 1u64 << (id % 64);
+    Some(id)
+}
 /// Original _nv027765rm selects the first not-yet-used PBDMA for each copy
 /// engine in table order. It changes ID0/count only, retaining fault-ID words
 /// exactly as the original; no host scheduler state or HW mapping is modified.
@@ -540,15 +548,9 @@ pub fn normalize_copy_pbdmas(records: &mut [EngineRecord]) -> Result<(), Error> 
         .iter_mut()
         .filter(|r| r.descriptor() >> 8 == 0x793ceb)
     {
-        if let Some(id) = row
-            .pbdmas()
-            .iter()
-            .copied()
-            .find(|&id| used[id as usize / 64] & (1u64 << (id % 64)) == 0)
-        {
+        if let Some(id) = take_free_pbdma(&mut used, row.pbdmas()) {
             row.words[16] = id;
             row.words[20] = 1;
-            used[id as usize / 64] |= 1u64 << (id % 64);
         }
     }
     Ok(())
