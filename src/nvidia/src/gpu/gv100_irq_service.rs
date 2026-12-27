@@ -103,6 +103,39 @@ const TPC_SM_ECC_UNCORRECTED_BIT: u32 = 1 << 5;
 /// bit 2 (`MULTIPLE_WARP_ERRORS`) | bit 8 (`ERROR_IN_TRAP`). Excludes debugger trap bits
 /// 4/5/6 (`BPT_INT`, `BPT_PAUSE`, `SINGLE_STEP_COMPLETE`).
 pub const SM_HWW_GLOBAL_ESR_FATAL_MASK: u32 = (1 << 2) | (1 << 8);
+/// Another warp of the SM had an error too. The warp ESR has only the first one.
+const SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS: u32 = 1 << 2;
+
+/// The warp error with which an SM of a GV100 answers the cancel of an MMU fault (580.178.04
+/// `_nv032533rm`: "MMU NACK Errors"). It is no error of its own. Stock's function for the chips
+/// before Volta (`_nv032531rm`) does not know this error.
+pub const MMU_NACK: u32 = 0x20;
+
+pub const fn is_mmu_nack(warp_esr: u32) -> bool {
+    warp_esr == MMU_NACK
+}
+
+/// The fatal bits in the global ESR of an SM with this warp ESR. All warps that wait for a page of
+/// the MMU fault get the MMU_NACK, so "multiple warp errors" next to it is no other error.
+const fn fatal_global_bits(warp_esr: u32, global_esr: u32) -> u32 {
+    let same = if is_mmu_nack(warp_esr) {
+        SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS
+    } else {
+        0
+    };
+    global_esr & SM_HWW_GLOBAL_ESR_FATAL_MASK & !same
+}
+
+/// The warp ESR to keep of two SMs: the first one with an error, but not an MMU_NACK if the other one
+/// has another error.
+const fn first_warp_error(kept: u32, next: u32) -> u32 {
+    if kept == 0 || (is_mmu_nack(kept) && next != 0) {
+        next
+    } else {
+        kept
+    }
+}
+
 /// Bit positions inside [`PgraphExceptionSummary::sm_ecc_uncorrected`].
 pub const SM_ECC_UNIT_LRF: u32 = 1 << 0;
 pub const SM_ECC_UNIT_L1_DATA: u32 = 1 << 1;
@@ -321,6 +354,20 @@ impl PgraphExceptionSummary {
             Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
         } else {
             None
+        }
+    }
+
+    /// The warp ESR for a request to stop the channel: an MMU_NACK only if there is no other error,
+    /// because the recovery of the MMU fault answers such a request. 0 is an error without a warp
+    /// ESR, as after a shader `trap`.
+    pub const fn requested_warp_esr(&self) -> u32 {
+        let other = (self.exception & PGRAPH_EX_NON_GPC_HWW_MASK) != 0
+            || self.sm_global_esr_fatal != 0
+            || self.sm_ecc_uncorrected != 0;
+        if is_mmu_nack(self.warp_esr) && other {
+            0
+        } else {
+            self.warp_esr
         }
     }
 
@@ -669,28 +716,17 @@ fn clear_pgraph_exceptions_impl(
                         if (g_esr & TPC_SM_ECC_UNCORRECTED_BIT) != 0 {
                             uncorr |= SM_ECC_UNIT_TPC_SUMMARY;
                         }
-                        if uncorr != 0 {
-                            merge_gpc_detail_fields(
-                                &mut out.gpc_detail,
-                                &mut out.gpc_detail_valid,
-                                &mut out.gpc_detail_fatal,
-                                detail,
-                                true,
-                            );
-                            out.sm_ecc_uncorrected |= uncorr;
-                        }
                         // Re-evaluate after uncorrectable SM ECC capture so same-TPC warp
                         // reads also stay tolerant once fatal Xid 48 evidence is present.
-                        let strict_warp = strict_capture && out.fatal_xid_code().is_none();
+                        let strict_warp =
+                            strict_capture && out.fatal_xid_code().is_none() && uncorr == 0;
                         let sm0_warp = read_required_snapshot_reg(io, base + 0x730, strict_warp)?;
                         let sm1_warp = read_required_snapshot_reg(io, base + 0x7b0, strict_warp)?;
                         let w0 = sm0_warp & 0x0000_ffff;
                         let w1 = sm1_warp & 0x0000_ffff;
-                        let w = if w0 != 0 { w0 } else { w1 };
+                        let w = first_warp_error(w0, w1);
                         if w != 0 {
-                            if out.warp_esr == 0 {
-                                out.warp_esr = w;
-                            }
+                            out.warp_esr = first_warp_error(out.warp_esr, w);
                             merge_gpc_detail_fields(
                                 &mut out.gpc_detail,
                                 &mut out.gpc_detail_valid,
@@ -702,7 +738,28 @@ fn clear_pgraph_exceptions_impl(
                         let sm0_global = read_optional_snapshot_reg(io, base + 0x734);
                         let sm1_global = read_optional_snapshot_reg(io, base + 0x7b4);
                         out.sm_global_esr |= sm0_global | sm1_global | g_esr;
-                        let g_fatal = (sm0_global | sm1_global) & SM_HWW_GLOBAL_ESR_FATAL_MASK;
+                        // A V100 has no TPC+0x64c and answers with a PRI fault word. If the TPC shows
+                        // only the MMU_NACK of its SMs, that word is no ECC error: else the cancel of
+                        // an MMU fault gets an Xid 48 after its Xid 31.
+                        if (w0 | w1) == MMU_NACK
+                            && (sm0_global | sm1_global) & !SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS == 0
+                            && tpc_ex & !(1 << 1) == 0
+                            && crate::gpu::bar0_poll::is_pri_fault_word(icache_st)
+                        {
+                            uncorr &= !SM_ECC_UNIT_ICACHE;
+                        }
+                        if uncorr != 0 {
+                            merge_gpc_detail_fields(
+                                &mut out.gpc_detail,
+                                &mut out.gpc_detail_valid,
+                                &mut out.gpc_detail_fatal,
+                                detail,
+                                true,
+                            );
+                            out.sm_ecc_uncorrected |= uncorr;
+                        }
+                        let g_fatal =
+                            fatal_global_bits(w0, sm0_global) | fatal_global_bits(w1, sm1_global);
                         for (sm, warp, global) in [(0, w0, sm0_global), (1, w1, sm1_global)] {
                             if warp != 0 || global & SM_HWW_GLOBAL_ESR_FATAL_MASK != 0 {
                                 keep_sm_error(io, sm_owner, base, Some(sm));
