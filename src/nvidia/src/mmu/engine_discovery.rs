@@ -219,7 +219,8 @@ pub fn gr_copy_partners(table: &mut Topology, io: &mut impl RegisterIo) -> Optio
             }
         }
     }
-    (!partners.contains(&0)).then_some(partners)
+    // One copy engine for both is a table with two rows for it.
+    (!partners.contains(&0) && partners[0] != partners[1]).then_some(partners)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pbdmas {

@@ -258,6 +258,8 @@ unsafe extern "C" {
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn nv_rs_test_fast_nonstall_total_posts() -> u32;
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn nv_rs_test_link_caps_arm(on: bool);
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn nv_rs_test_set_current_task(
         active: bool,
         tgid: u32,
@@ -7679,7 +7681,6 @@ fn the_clock_log_takes_only_changed_clocks_that_were_read() {
         fn fixture_mmio_enable();
         fn fixture_mmio_disable();
         fn fixture_mmio_set(offset: u64, value: u32);
-        fn nv_rs_test_link_caps_arm(on: bool);
         fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
     }
     const BAD: u32 = 0xbadf_5040;
@@ -7746,7 +7747,6 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         fn fixture_mmio_enable();
         fn fixture_mmio_disable();
         fn fixture_mmio_set(offset: u64, value: u32);
-        fn nv_rs_test_link_caps_arm(on: bool);
         fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
     }
     let test_node = test_rmapi_node();
@@ -7857,7 +7857,6 @@ fn the_shared_pwm_pair_is_a_fan_speed_on_every_chip_but_gv100() {
         fn fixture_mmio_get(offset: u64) -> u32;
         fn fixture_mmio_after_reads(offset: u64, reads: u32, value: u32);
         fn fixture_mmio_after_reads_second(offset: u64, reads: u32, value: u32);
-        fn nv_rs_test_link_caps_arm(armed: bool);
     }
     const GV100: u32 = 0x1400_00a1;
     /// Stands in both registers of the pair until they are read.
@@ -11722,9 +11721,6 @@ fn a_stopped_runtime_leaves_no_pes_masks_in_the_facts() {
 #[test]
 fn a_gv100_start_reads_the_graphics_partners_from_its_device_info_table() {
     use nv_rs_core::rmapi::{escape, gpu::CeState, providers::kernel_ce::CeMapping};
-    unsafe extern "C" {
-        fn nv_rs_test_link_caps_arm(on: bool);
-    }
     let _lock = lock_test_engine_pool();
     // SAFETY: a test switch of the C fixture.
     unsafe { nv_rs_test_link_caps_arm(true) };
@@ -11790,6 +11786,9 @@ fn a_gv100_start_reads_the_graphics_partners_from_its_device_info_table() {
     // A second row for GR, equal to the first.
     let second = [(0x22724, table[0]), (0x22728, table[1]), (0x2272c, table[2])];
     assert_eq!(start_and_ask(&second), refused);
+    // Copy engine 0 again in the row of copy engine 1.
+    let twice = [(0x22718, table[3]), (0x2271c, table[4]), (0x22720, table[5])];
+    assert_eq!(start_and_ask(&twice), refused);
     // SAFETY: under the pool lock: the test engine, the table and the handle are this test's.
     unsafe {
         (*test_engine_pool()).clear_test_engine();
