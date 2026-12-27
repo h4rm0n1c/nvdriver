@@ -4009,7 +4009,7 @@ Existing entries keep their original numbers.
 
 ## RM control translation
 
-### SD-PRNUM: the engine partner list is answered for the graphics engine of a GV100 only
+### SD-3535: the engine partner list is answered for the graphics engine of a GV100 only
 
 - **Stock:** 580.178.04 `0x20800147`, run offline for GV100, lists for any engine the other engines on its runlist that
   share the PBDMA of the runqueue (`kfifoGetEnginePartnerList_GM107`): `OK` also for copy engines, video engines and
@@ -4020,7 +4020,7 @@ Existing entries keep their original numbers.
 - **Why:** the graphics engine is the case that this change covers.
 - **Stock's likely reason:** one rule for every engine.
 - **Suspect it when:** a program gets `0x56` or `0x1f` from `0x20800147` where stock returns a list.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`stock divergence SD-PRNUM`).
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`stock divergence SD-3535`).
 - **Status:** open.
 
 ### SD-280 — Native RM reports an empty encoder list but does not enumerate live sessions

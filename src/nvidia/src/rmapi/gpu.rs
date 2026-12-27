@@ -17176,7 +17176,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // Only for the engines of a running GPU whose copy-engine map has both partners:
             // stock leaves a copy engine without PCEs out of the list. Other engines: stock
-            // divergence SD-PRNUM.
+            // divergence SD-3535.
             ctrl_ext3::CMD_GPU_0147
                 if gpu.is_gv100()
                     && gpu.gv100_gr_static_info_loaded
