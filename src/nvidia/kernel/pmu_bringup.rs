@@ -6091,7 +6091,9 @@ fn card_rail_tick(
     // Each try for the rail writes the clock again, so it waits for the pace of the PMU requests.
     // SAFETY: as in `with_card_rail`; `volt_pacing` is another field of the same live `Persist`.
     let pacing = unsafe { &(*(*parts_ptr).persist.as_ptr()).volt_pacing };
-    tick.raise &= pacing.due(crate::clock::LinuxClock.monotonic_ns());
+    // Once also before that: the try sends nothing then, and the curve limits the clock.
+    tick.raise &= pacing.due(crate::clock::LinuxClock.monotonic_ns())
+        || !with_card_rail(parts_ptr, |card| card.voltage_failed(false));
     tick
 }
 
@@ -9321,6 +9323,12 @@ fn runtime_pmu_volt_step_dir(
         return (None, None);
     };
     if !field!(io, volt_pacing).due(crate::clock::LinuxClock.monotonic_ns()) || io.budget_spent() {
+        // The rail of a request has to wait: until a raise works, the curve limits the clock (SD-2872). No try, so no failure.
+        let rail_uv = if raise_only { rail_pwm_uv(io.registers) } else { u32::MAX };
+        let card = field!(io, card_rail);
+        if rail_uv < target_uv && card.max_on_rail(rail_uv) != u16::MAX {
+            card.voltage_failed(true);
+        }
         // stock divergence SD-47: never return cached `cur_uv` as confirmed authority
         // while a live voltage SET or VOLT_RAIL group SET remains unretired.
         return ((!has_debt).then_some(cur_uv).flatten(), None);

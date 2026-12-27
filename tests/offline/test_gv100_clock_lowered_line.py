@@ -85,7 +85,7 @@ class CardRailWiring(unittest.TestCase):
             "same clock": "if raise && (is_1hz_tick || lock_changed) && volt_raised && p0_state.pmu_volt_loaded { // "
                           "The retune of this tick raises the rail, also for the same clock. In a tick // without one the "
                           "power limit would only write the running clock again. p0_state.boost_dirty = true; }",
-            "same clock, pace of the PMU requests": "tick.raise &= pacing.due(crate::clock::LinuxClock.monotonic_ns());",
+            "same clock, pace of the PMU requests": "tick.raise &= pacing.due(crate::clock::LinuxClock.monotonic_ns()) || !with_card_rail(parts_ptr, |card| card.voltage_failed(false));",
             "retune": "card.retune_sets_rail( ndiv, (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv), ) }) "
                       "{ let ok = runtime_pmu_volt_ensure_for_ndiv(",
             "idle rail drop that is tried again": "ndiv <= permitted_ndiv && card_volt_uv(parts_ptr, ndiv) <= idle_v",

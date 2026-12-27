@@ -2994,6 +2994,31 @@ fn a_lost_power_reading_does_not_limit_a_request() {
     }
 }
 
+/// The PMU did not answer in time, so the driver waits before it asks again. A clock that somebody asks for in that time
+/// runs at most what the curve allows on the rail that is there. With the next try it gets its rail, in steps.
+#[test]
+fn a_request_before_the_next_try_runs_within_the_curve() {
+    for ticks in 0..5 {
+        runtime_case(693_750, |io| {
+            io.fuse_row = (57, 1949, false);
+            let mut run = started_as_in_the_driver(io, gv100_p0_boost::AUTO_VBIOS_GPC_NDIV);
+            io.copy_out_power = vec![(0, 100_000)];
+            seconds(io, &mut run, 2);
+            for _ in 0..ticks { tick_once(io, &mut run); }
+            // Three commands without an answer: the next try is 4 s later.
+            for _ in 0..3 { io.state.volt_pacing.borrow_mut().record(clock::NS.get(), false); }
+            ask(|asked| asked.lock = (GpcClockLock { min_ndiv: 172, max_ndiv: 172 }, 1));
+            for tick in 0..60 {
+                let before = io.registers.gpc_ndiv();
+                tick_once(io, &mut run);
+                let (ndiv, rail_uv) = (io.registers.gpc_ndiv(), io.registers.rail_uv());
+                assert!(carries(io.state, ndiv, rail_uv) && ndiv <= before + 6, "{ticks} {tick}: {ndiv} at {rail_uv}");
+            }
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv(), io.refused), (172, 825_000, 0), "{ticks}");
+        });
+    }
+}
+
 /// Another clock is asked for, and then `parameter` again: a new request, which gets its own tries.
 fn ask_again(io: &mut PmuIo<'_, '_>, run: &mut Runtime, parameter: u16) {
     ask(|asked| asked.gpc_ndiv = parameter - 1);
