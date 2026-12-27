@@ -3565,24 +3565,32 @@ Existing entries keep their original numbers.
   it (SD-47), so it can stay higher than the clock needs until the PMU answers again and the clock goes down.
 - **A voltage that failed:** the voltage control or the voltage of the start failed, a raise failed, or the PMU has
   halted or still holds a voltage command (`CardRequest::failed`). A clock that somebody asked for then runs at most
-  what the curve and the margin allow on the rail that the PWM shows; if the PWM can't be read, 555 MHz. The request
-  keeps that limit, also if the PMU would take its voltage later: the driver asks for no voltage above the rail on
-  which the raise failed (`CardRequest::held_uv`). Only another request ends that: another value of `v100_p0_gpc_ndiv`
-  or its map, another range of `nvidia-smi -lgc`, `-rgc`, or a reload of the module. It gets one try of its own voltage,
-  and until that rail is there the limit of the present rail holds. The same range or value again is no new request.
-- **The power limit after such a failure** goes on from the clock that really runs (`PowerCapGovernor::go_on_from`),
-  until a new request has its voltage: the clock goes up only in its usual steps of at most 45 MHz, each with a power
-  reading more than 10 W below the limit. The same holds for the automatic clock after the request ended. A wake from
-  idle goes back to the clock from before the idle time. A start that failed while nobody asks for a clock is as on
-  master: 1290 MHz at most at the boot rail, and more tries (SD-47). Without a failure nothing changes. On a card whose
-  curve is not known a failed request also goes up only in these steps; the rest is as on master.
-- **The clock can be higher than without this rule**, in a simulation by up to 735 MHz: a limited clock uses less power,
-  so the power limit lowers it later, and a PMU that is not asked again and again goes on giving the power. The clock of
-  a request is never above the curve on the present rail. With power readings it is not above the power limit for longer
-  than on a card without a failure. After a wake the request from before the idle time can run for up to a second, as on
-  a card without a failure.
-- **One failed reply is enough:** the request then keeps its lower clock, where the driver without this rule came back to
-  the requested one by itself.
+  what the curve and the margin allow on the rail that the PWM shows. If the PWM can't be read, the driver writes
+  555 MHz; if that write fails too, the clock that runs stays.
+- **Two tries for each request:** after the first failure the limit is there at once, and the driver asks once more.
+  It asks with the next step up of the clock, at a wake, or with the next try of a start that missed its raise. A raise
+  that gives the whole voltage of the request ends the first failure. After the second failure the request keeps the
+  limit, also if the PMU would take its voltage later: the driver asks for no voltage above the rail on which that raise
+  failed (`CardRequest::held_uv`). A raise that only waits for the answer to an old command does not count. A failure at
+  the start counts once. The two failures need not come one after the other in time: a lower voltage that works between
+  them does not end the first one.
+- **What ends it:** another value of `v100_p0_gpc_ndiv` or its map, another range of `nvidia-smi -lgc`, `-rgc`, a
+  resume from suspend, or a reload of the module. A new request has two tries of its own, and until its rail is there
+  the limit of the present rail holds. The same range or value again is no new request.
+- **The power limit after a failure** goes on from the clock that really runs (`PowerCapGovernor::go_on_from`), until a
+  raise works: the clock goes up only in its usual steps of at most 45 MHz, each with a power reading more than 10 W
+  below the limit. The same holds for the automatic clock after the request ended.
+- **A wake from idle is no step.** It goes back to the clock from before the idle time, cut to what the curve allows on
+  the rail, also without a power reading, as on `master`. The rules "only in steps" and "not without a reading" do not
+  cover it. A start that failed while nobody asks for a clock is as on master: 1290 MHz at most at the boot rail, and
+  more tries (SD-47). Without a failure nothing changes. On a card whose curve is not known a failed request also goes
+  up only in these steps; the rest is as on master.
+- **The clock can be higher than without these rules**: a limited clock uses less power, so the power limit lowers it
+  later, and a PMU that is not asked again and again goes on giving the power. The clock of a request is not above the
+  curve on the present rail. After a wake the request from before the idle time can run for up to a second, as on a card
+  without a failure.
+- **Two failures are enough:** the request then keeps its lower clock, where the driver without these rules came back
+  to the requested one by itself.
 - **The power capping time** (SD-136) does not count while the power allows a higher clock and the rail for a requested
   one is not there.
 - **The fuse:** only the value that the PMU gives counts. The CPU can't read the register: on two Quadro GV100 and one

@@ -1508,11 +1508,12 @@ fn a_request_runs_on_a_rail_that_stays_only_what_the_curve_allows_there() {
     assert_eq!(request.max_on_rail(0), u16::MAX);
 }
 
-/// The voltage of a request fails. The request stays at what the curve allows on the rail and is not tried again, also if a
-/// lower voltage works later. Another request has its own try, and its clock goes up in steps. The numbers are those of
-/// `curve_follows_the_speed_fuse_and_the_worst_temperature`: 1200 MHz (NDIV 160) needs 737.5 mV, and the margin.
+/// The voltage of a request fails twice. The request stays at what the curve allows on the rail and is not tried again,
+/// also if a lower voltage works later. Another request has its own tries, and its clock goes up in steps. The numbers are
+/// those of `curve_follows_the_speed_fuse_and_the_worst_temperature`: 1200 MHz (NDIV 160) needs 737.5 mV, and the margin.
 #[test]
-fn a_failed_voltage_holds_its_request_and_the_clock_goes_up_in_steps_until_another_one_works() {
+fn a_voltage_that_failed_twice_holds_its_request_and_the_clock_goes_up_in_steps_until_another_one_works(
+) {
     let mut request = request(1949);
     let asks = |request: &mut CardRequest, mhz| {
         let range = if mhz == 0 { UNLOCKED } else { lgc(mhz, mhz) };
@@ -1522,12 +1523,16 @@ fn a_failed_voltage_holds_its_request_and_the_clock_goes_up_in_steps_until_anoth
     assert_eq!((first.ndiv, first.in_steps_to), (172, u16::MAX));
     assert!(first.raise);
     request.raise_was_tried(false, 781_250);
+    // Once more, and a lower voltage that works does not end the first failure.
+    assert!(asks(&mut request, 1290).raise && request.needs_start_raise(172, 160, None));
+    request.raise_was_tried(true, 781_250);
+    request.raise_was_tried(false, 781_250);
     for _ in 0..3 {
         let tick = asks(&mut request, 1290);
         assert!((160..172).contains(&tick.ndiv));
         assert_eq!((tick.lock.max_ndiv, tick.in_steps_to), (tick.ndiv, 172));
-        assert!(!tick.raise, "one try");
-        assert!(!request.needs_start_raise(172, 160, None), "one try");
+        assert!(!tick.raise, "two tries");
+        assert!(!request.needs_start_raise(172, 160, None), "two tries");
         request.raise_was_tried(true, 781_250);
     }
     // Another request: all of it again, in steps until its own voltage came.
@@ -1537,6 +1542,7 @@ fn a_failed_voltage_holds_its_request_and_the_clock_goes_up_in_steps_until_anoth
     request.raise_was_tried(true, 825_000);
     assert_eq!(asks(&mut request, 1275).in_steps_to, u16::MAX);
     // The end of a request that was limited: the automatic clock goes up in steps too, until somebody asks again.
+    request.raise_was_tried(false, 781_250);
     request.raise_was_tried(false, 781_250);
     for _ in 0..3 {
         let end = asks(&mut request, 0);
@@ -1551,6 +1557,40 @@ fn a_failed_voltage_holds_its_request_and_the_clock_goes_up_in_steps_until_anoth
     );
     request.raise_was_tried(true, 825_000);
     assert_eq!(asks(&mut request, 1290).in_steps_to, u16::MAX);
+}
+
+/// A raise that gives the whole voltage of the request ends its first failure. A start counts once, also if it asked twice.
+#[test]
+fn the_first_failure_of_a_request_ends_with_its_whole_voltage() {
+    let mut request = request(1949);
+    let asks = |request: &mut CardRequest, mhz| {
+        request.update(
+            AUTO,
+            base(AUTO),
+            lgc(mhz, mhz),
+            MAX_SAFE_VOLT_UV,
+            (172, None),
+        )
+    };
+    asks(&mut request, 1290);
+    for _ in 0..3 {
+        request.raise_was_tried(false, 781_250);
+        assert!(asks(&mut request, 1290).raise);
+        request.raise_was_tried(true, 825_000);
+    }
+    // The start: its second voltage counted already.
+    asks(&mut request, 1275);
+    request.raise_was_tried(false, 781_250);
+    request.start_failed();
+    request.start_failed();
+    assert!(asks(&mut request, 1275).raise);
+    // The start failed in the load or in the first voltage, which no raise reports.
+    asks(&mut request, 1290);
+    request.voltage_failed(true);
+    request.start_failed();
+    assert!(asks(&mut request, 1290).raise);
+    request.raise_was_tried(false, 781_250);
+    assert!(!asks(&mut request, 1290).raise);
 }
 
 /// The first voltage of a start fails and nobody asks for a clock: as on every card. The next request is limited.

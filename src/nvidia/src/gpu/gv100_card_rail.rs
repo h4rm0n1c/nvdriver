@@ -184,10 +184,12 @@ pub struct CardRequest {
     reported: u8,
     /// The PMU did not give the last voltage that the driver needed. Until a raise works.
     failed: bool,
-    /// The rail on which the voltage of this request failed, else `u32::MAX`. The request stays at what the curve allows on
-    /// it, and no higher voltage is asked for. Only another request ends it. After the end of a request that was limited it
+    /// The rail on which the voltage of this request failed for the second time, else `u32::MAX`. The request stays at what
+    /// the curve allows on it, and no higher voltage is asked for. Another request, a resume or a reload ends it. After the end of a request that was limited it
     /// is `MAX_SAFE_VOLT_UV`: the clock goes up in steps.
     held_uv: u32,
+    /// A voltage of this request has failed, and its whole voltage was not there since: the next raise that fails holds it.
+    doubted: bool,
     /// The reason of the last look, and for how many looks it holds, up to [`REPORT_WAIT`].
     pending: Option<LoweredReason>,
     waited: u8,
@@ -242,6 +244,7 @@ impl CardRequest {
         reported: 0,
         failed: false,
         held_uv: u32::MAX,
+        doubted: false,
         pending: None,
         waited: 0,
     };
@@ -318,6 +321,7 @@ impl CardRequest {
         };
         if self.asked_khz != asked_khz {
             (self.reported, self.pending, self.held_uv) = (0, None, u32::MAX);
+            self.doubted = false;
             if in_steps && self.wanted == 0 {
                 self.held_uv = MAX_SAFE_VOLT_UV;
             }
@@ -365,18 +369,29 @@ impl CardRequest {
         self.held_uv != u32::MAX || self.failed && self.wanted != 0
     }
 
-    /// Whether the voltage of the request that is there has failed. It is not asked for again.
+    /// Whether the voltage of the request that is there has failed twice. It is not asked for again.
     fn had_its_try(&self) -> bool {
         self.held_uv != u32::MAX && self.wanted != 0
     }
 
-    /// The PMU was asked for a higher rail, and gave it or not. If not, `rail_uv` is the rail that is there. The request
-    /// then stays at what the curve allows on it.
+    /// The PMU was asked for a higher rail, and gave it or not. If not, the request runs what the curve allows on the rail
+    /// until a raise works, and the PMU is asked once more. After the second failure the request stays at what the curve
+    /// allows on `rail_uv`, the rail that is there then.
     pub fn raise_was_tried(&mut self, reached: bool, rail_uv: u32) {
         self.failed = !reached;
-        if !reached && self.wanted != 0 && self.card.is_some() {
+        if reached {
+            self.doubted &= rail_uv < self.volt_uv(self.wanted.min(self.highest));
+        } else if self.wanted != 0
+            && self.card.is_some()
+            && core::mem::replace(&mut self.doubted, true)
+        {
             self.held_uv = self.held_uv.min(rail_uv.max(MIN_SAFE_VOLT_UV));
         }
+    }
+
+    /// A voltage of the start failed: the first failure of the request, also if the start asked the PMU twice.
+    pub fn start_failed(&mut self) {
+        self.doubted |= self.wanted != 0 && self.card.is_some();
     }
 
     /// The highest NDIV that the request may run on `rail_uv`. No limit without a request or without the curve of this card.
@@ -488,7 +503,7 @@ impl CardRequest {
     }
 
     /// `rail_uv`, the rail that every card gets for `ndiv`, raised to the need of this card. `None` if that is above
-    /// `max_uv`: leave the rail. So it is for a voltage above the one on which the one try of the request failed.
+    /// `max_uv`: leave the rail. So it is for a voltage above the one on which the request failed for the second time.
     pub fn raise_to_need(&self, ndiv: u16, rail_uv: u32, max_uv: u32) -> Option<u32> {
         let need = self.volt_uv(ndiv);
         if self.had_its_try() && rail_uv.max(need) > self.held_uv {

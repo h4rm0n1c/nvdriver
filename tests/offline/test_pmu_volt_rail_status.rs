@@ -2801,8 +2801,7 @@ fn a_start_raises_the_rail_for_the_card_only_with_the_fuse_of_the_die() {
 fn held_at_the_start(io: &mut PmuIo<'_, '_>, ndiv: u16, raised: bool) -> u16 {
     let rail_max = card_rail_max(&mut io.registers, io.state, raised);
     if rail_max != u16::MAX {
-        let rail_uv = rail_pwm_uv(&mut io.registers);
-        with_card_rail(io.state, |card| card.raise_was_tried(false, rail_uv));
+        with_card_rail(io.state, CardRequest::start_failed);
     }
     ndiv.min(rail_max)
 }
@@ -2995,7 +2994,7 @@ fn a_lost_power_reading_does_not_limit_a_request() {
     }
 }
 
-/// Another clock is asked for, and then `parameter` again: a new request, which gets its own try.
+/// Another clock is asked for, and then `parameter` again: a new request, which gets its own tries.
 fn ask_again(io: &mut PmuIo<'_, '_>, run: &mut Runtime, parameter: u16) {
     ask(|asked| asked.gpc_ndiv = parameter - 1);
     tick_once(io, run);
@@ -3007,11 +3006,12 @@ fn lgc(ndiv: u16, epoch: u32) {
     ask(|asked| asked.lock = (GpcClockLock { min_ndiv: ndiv, max_ndiv: ndiv }, epoch));
 }
 
-/// The PMU refuses the voltage of a request once. The request then stays at what the curve allows, also when the PMU would
-/// take the voltage again, and does not ask for it again. Another request gets its own try, and the clock goes up in the
-/// steps of the power governor, only on a rail that is there. The end of the request is no jump either.
+/// The PMU refuses the voltage of a request, and refuses it again when it is asked once more. The request then stays at
+/// what the curve allows, also when the PMU would take the voltage again, and does not ask for it a third time. Another
+/// request has its own tries, and the clock goes up in the steps of the power governor, only on a rail that is there. The
+/// end of the request is no jump either.
 #[test]
-fn a_failed_voltage_holds_the_request_until_another_one_has_its_own_try() {
+fn a_voltage_that_failed_twice_holds_the_request_until_another_one() {
     for (speed, end) in [1717, 1949].into_iter().flat_map(|speed| [false, true].map(|end| (speed, end))) {
         runtime_case(693_750, |io| {
             io.fuse_row = (57, speed, false);
@@ -3022,11 +3022,12 @@ fn a_failed_voltage_holds_the_request_until_another_one_has_its_own_try() {
             lgc(172, 1);
             seconds(io, &mut run, 3);
             let runs = highest_on_rail(io, 172);
-            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv(), io.refused), (runs, 750_000, 1), "{speed}");
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv(), io.refused), (runs, 750_000, 2), "{speed}");
             assert!(runs < 166, "{speed}");
             io.refuses_from = u32::MAX;
             seconds(io, &mut run, 70);
-            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (runs, 750_000), "{speed}: no second try");
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (runs, 750_000), "{speed}: no third try");
+            assert_eq!(io.refused, 2, "{speed}");
             let mut before = runs;
             let mut follow = |io: &mut PmuIo<'_, '_>, automatic: bool, to: u16| {
                 for _ in 0..100 {
@@ -3047,6 +3048,107 @@ fn a_failed_voltage_holds_the_request_until_another_one_has_its_own_try() {
             }
         });
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OnceAtTheWake {
+    /// No reply in time. It comes some seconds later.
+    Late,
+    /// The command is not accepted.
+    Refused,
+    /// The PMU answers with status 1.
+    Status1,
+}
+
+/// A request for 1290 MHz runs at its 825 mV, the GPU is idle, and one voltage command of the wake fails. The driver asks
+/// once more, and the clock is back at 1290 MHz in the steps of the power governor, only on a rail that carries it. The
+/// same happens at the next wake: a raise that works ends the first failure.
+#[test]
+fn one_failed_voltage_at_a_wake_does_not_hold_the_request() {
+    use OnceAtTheWake::*;
+    for fault in [Late, Refused, Status1] {
+        runtime_case(718_750, |io| {
+            io.fuse_row = (57, 1949, false);
+            let mut run = started_as_in_the_driver(io, 172);
+            io.copy_out_power = vec![(0, 100_000)];
+            seconds(io, &mut run, 5);
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (172, 825_000), "{fault:?}");
+            for wake in 0..2 {
+                ask(|asked| asked.gpu_pct = 0);
+                seconds(io, &mut run, 5);
+                assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+                assert!(io.registers.rail_uv() < 825_000, "{fault:?} {wake}: the pause keeps the rail");
+                // The first voltage command of the wake.
+                let first = io.registers.rail_uv() + 25_000;
+                match fault {
+                    Late => io.set_fault = Some((first, SetFault::Silent)),
+                    Refused => io.set_fault = Some((first, SetFault::Reject)),
+                    Status1 => io.refuses_from = 0,
+                }
+                let refused = io.refused;
+                ask(|asked| (asked.gpu_pct, asked.activity) = (100, asked.activity + 1));
+                for _ in 0..20 {
+                    if with_card_rail(io.state, |card| card.voltage_failed(false)) { break; }
+                    tick_once(io, &mut run);
+                }
+                let (mut before, rail_uv) = (io.registers.gpc_ndiv(), io.registers.rail_uv());
+                assert!(with_card_rail(io.state, |card| card.voltage_failed(false)), "{fault:?} {wake}: no failure");
+                assert!(before < 172 && carries(io.state, before, rail_uv), "{fault:?} {wake}: {before} at {rail_uv}");
+                (io.set_fault, io.refuses_from) = (None, u32::MAX);
+                assert_eq!(io.refused - refused, usize::from(matches!(fault, Status1)), "{fault:?} {wake}");
+                let old = matches!(fault, Late).then(|| io.posts.last().unwrap().seq);
+                for tick in 0..200 {
+                    // The reply comes after the driver has looked for it again.
+                    if tick == 40 && let Some(seq) = old { io.enqueue_reply(seq); }
+                    tick_once(io, &mut run);
+                    let (ndiv, rail_uv) = (io.registers.gpc_ndiv(), io.registers.rail_uv());
+                    assert!(ndiv <= before + 6 && carries(io.state, ndiv, rail_uv), "{fault:?} {wake} {tick}: {before} to {ndiv} at {rail_uv}");
+                    before = ndiv;
+                }
+                assert_eq!((before, io.registers.rail_uv()), (172, 825_000), "{fault:?} {wake}");
+            }
+        });
+    }
+}
+
+/// A PMU that keeps refusing is asked twice for a request, at a wake and from the start on. The request then stays at what
+/// the curve allows, also when the PMU would accept the voltage again.
+#[test]
+fn a_pmu_that_keeps_refusing_is_asked_twice() {
+    // The request, and the lowest voltage that the PMU refuses. 1425 MHz: the voltage of master works, the card's own not.
+    for (parameter, from_uv) in [(172, 0), (190, 850_000), (190, 0)] {
+        runtime_case(718_750, |io| {
+            io.fuse_row = (57, 1949, false);
+            io.refuses_from = from_uv;
+            let mut run = started_as_in_the_driver(io, parameter);
+            io.copy_out_power = vec![(0, 100_000)];
+            seconds(io, &mut run, 120);
+            let ndiv = io.registers.gpc_ndiv();
+            assert!(ndiv < parameter && carries(io.state, ndiv, io.registers.rail_uv()), "{parameter} {from_uv}: {ndiv}");
+            assert_eq!(io.refused, 2, "{parameter} {from_uv}");
+            io.refuses_from = u32::MAX;
+            let sets = io.set_rpcs.len();
+            seconds(io, &mut run, 60);
+            assert_eq!((io.registers.gpc_ndiv(), io.set_rpcs.len()), (ndiv, sets), "{parameter} {from_uv}");
+        });
+    }
+    runtime_case(718_750, |io| {
+        io.fuse_row = (57, 1949, false);
+        let mut run = started_as_in_the_driver(io, 172);
+        io.copy_out_power = vec![(0, 100_000)];
+        seconds(io, &mut run, 5);
+        ask(|asked| asked.gpu_pct = 0);
+        seconds(io, &mut run, 5);
+        io.refuses_from = 0;
+        ask(|asked| (asked.gpu_pct, asked.activity) = (100, asked.activity + 1));
+        seconds(io, &mut run, 60);
+        assert_eq!(io.refused, 2);
+        io.refuses_from = u32::MAX;
+        let (ndiv, sets) = (io.registers.gpc_ndiv(), io.set_rpcs.len());
+        assert!(ndiv < 172 && carries(io.state, ndiv, io.registers.rail_uv()), "{ndiv}");
+        seconds(io, &mut run, 60);
+        assert_eq!((io.registers.gpc_ndiv(), io.set_rpcs.len()), (ndiv, sets));
+    });
 }
 
 /// The voltage command of a range gets no answer. The clock is within the curve in each tick, for a range that comes in
@@ -3096,7 +3198,7 @@ fn another_request_does_not_run_on_the_low_rail_before_its_own_voltage_came() {
                     tick_once(io, &mut run);
                     assert_eq!(io.registers.gpc_ndiv(), runs, "refused {speed} {ticks} {tick}");
                 }
-                assert_eq!(io.refused, 2, "one try each: {speed} {ticks}");
+                assert_eq!(io.refused, 4, "two tries each: {speed} {ticks}");
             });
         }
         runtime_case(693_750, |io| {

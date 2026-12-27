@@ -3188,10 +3188,10 @@ fn run_runtime_engines(
                                 let start_gpc = if runtime_result.is_ok() { req_gpc } else { 0 };
                                 let start_gpc =
                                     startup_gpc_within_power_cap(io, ina3221_loc.is_some(), start_gpc);
-                                // A request whose voltage failed at the start stays there, like one of a later tick.
+                                // A voltage that failed at the start counts once for the request: the tick asks once more.
                                 let rail_max = card_rail_max(io.registers, io.parts, volt_raised);
                                 if rail_max != u16::MAX {
-                                    field!(io, card_rail).raise_was_tried(false, rail_pwm_uv(io.registers));
+                                    field!(io, card_rail).start_failed();
                                 }
                                 let start_gpc = start_gpc.min(rail_max);
                                 let startup_volt_supports_req =
@@ -9333,7 +9333,9 @@ fn runtime_pmu_volt_step_dir(
     field!(io, volt_pacing).record(crate::clock::LinuxClock.monotonic_ns(), answered);
     let reached = result.is_some_and(|uv| uv >= target_uv);
     // A raise that ran out of time goes on in the next try: no failure if the PMU answered.
-    if raise_only && (reached || !answered || !io.budget_spent()) {
+    // Nor is one that waits for the answer to an old command: `card_rail_max` holds the clock until then.
+    let waits = has_debt && !pmu_volt_transport_clean(io);
+    if raise_only && (reached || !waits && (!answered || !io.budget_spent())) {
         field!(io, card_rail).raise_was_tried(reached, rail_pwm_uv(io.registers));
     }
     (result, upper_debt_uv)

@@ -77,7 +77,7 @@ class CardRailWiring(unittest.TestCase):
             "tick, limit without the voltage control": "let CardTick { lock: gpc_lock, ndiv: raw_new_req_gpc, raise, "
                 "in_steps_to } = card_tick.at_most(if p0_state.pmu_volt_loaded { u16::MAX } else { rail_max });",
             "start, limit after a failure": "let rail_max = card_rail_max(io.registers, io.parts, volt_raised); "
-                "if rail_max != u16::MAX { field!(io, card_rail).raise_was_tried(false, rail_pwm_uv(io.registers)); } let start_gpc = start_gpc.min(rail_max);",
+                "if rail_max != u16::MAX { field!(io, card_rail).start_failed(); } let start_gpc = start_gpc.min(rail_max);",
             "wake, limit after a failure": "wake_ndiv = wake_ndiv.min(card_rail_max(regs, parts_ptr, "
                 "volt_raised)).min(in_steps_to);",
             "idle, limit after a failure": "let eff_idle_ndiv = eff_idle_ndiv.min(rail_max).min(in_steps_to);",
