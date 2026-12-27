@@ -22,7 +22,7 @@ TAIL = "notified=1 gr_st=0xa ctx=0xb eng=0xc)"
 
 def handler() -> str:
     text = SOURCE.read_text()
-    begin = text.index("static void nv_rs_pgraph_rc_log_gone(")
+    begin = text.index("static bool nv_rs_gpu_has_mmu_nack(")
     assert text.index("static u32 nv_rs_rmapi_handle_rc_fault_ex(") > begin
     end = text.index("\n}\n", text.index("static u32 nv_rs_rmapi_handle_rc_fault_ex("))
     return text[begin:end + 3]
@@ -55,6 +55,8 @@ class MmuFaultLine(unittest.TestCase):
                 "recover xid=13 info=0xe",
                 "recover xid=48 info=0x20",
                 "recover xid=13 info=0x20",
+                "recover xid=13 info=0x20",
+                "recover xid=13 info=0x20",
                 "recover xid=13 info=0xe",
             ],
         )
@@ -74,6 +76,11 @@ typedef uint64_t u64;
 #define task_pid_nr(task) ((task)->pid)
 static struct { int pid; const char *comm; } task = {1, "worker"}, *current = &task;
 static int state, *nv_rs_rmapi_state = &state;
+#define READ_ONCE(x) (x)
+#define NV_RS_RMAPI_MAX_GPUS 2
+/* A GV100. */
+static struct nv_rs_rmapi_gpu_node { bool live; u32 gpu_id, boot0; } nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS] = {
+    {false, 0xa00, 0x140000a1}, {true, 0xa00, 0x140000a1}};
 static bool locked, gone, waiting, busy;
 static void nv_rs_rmapi_lock_acquire(void) { locked = true; }
 static bool nv_rs_pgraph_rc_inflight_is_stale(void) { return false; }
@@ -126,6 +133,12 @@ int main(void)
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0x20, &retry, NULL) == 0);
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0xe, &retry, NULL) == 0);
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 48, 0x20, &retry, NULL) == 0);
+    /* On a GP104 0x20 is a warp error of its own, and a gone request of it logs nothing, as each other one.
+     * The same for a GPU that is gone. */
+    nv_rs_rmapi_gpu_nodes[1].boot0 = 0x134000a1;
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0x20, &retry, NULL) == 0);
+    nv_rs_rmapi_gpu_nodes[1] = (struct nv_rs_rmapi_gpu_node){false, 0xa00, 0x140000a1};
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0x20, &retry, NULL) == 0);
     /* A wait logs nothing and is told apart from a busy IRQ handle. */
     bool waits = false;
     waiting = true;

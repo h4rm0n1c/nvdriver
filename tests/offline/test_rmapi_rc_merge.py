@@ -29,6 +29,9 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 /* REQ */
+/* Whether the GPU of each slot has MMU_NACK. */
+static bool gv100 = true;
+static bool nv_rs_gpu_has_mmu_nack(u32 gpu_id) { (void)gpu_id; return gv100; }
 /* MERGE */
 static int check(const char *what, struct nv_rs_pgraph_rc_req s, u32 ex, u32 det, u32 esr)
 {
@@ -61,6 +64,15 @@ int main(void)
         bad |= !merge(&sm, 13, 0, 2, esr[i][1]);
         bad |= check("an MMU_NACK hides no other error", sm, 0, esr[i][3], esr[i][2]);
     }
+    /* On a GP10x the first warp error stays, also 0x20. */
+    gv100 = false;
+    struct nv_rs_pgraph_rc_req old = { .xid_code = 13, .detail = 1, .warp_esr = 0x20 };
+    bad |= !merge(&old, 13, 0, 2, 0xe);
+    bad |= check("0x20 stays on a GP10x", old, 0, 1, 0x20);
+    old.warp_esr = 0;
+    bad |= !merge(&old, 13, 0, 2, 0x20);
+    bad |= check("0x20 fills an empty word on a GP10x", old, 0, 1, 0x20);
+    gv100 = true;
     struct nv_rs_pgraph_rc_req pbdma = { .xid_code = 32, .ex_mask = 1, .detail = 1, .warp_esr = 0x20 };
     bad |= !merge(&pbdma, 32, 2, 2, 2);
     bad |= check("xid32 ORs every word", pbdma, 3, 3, 0x22);
@@ -92,6 +104,7 @@ typedef uint64_t u64;
 #define spin_lock_irqsave(lock, flags) ((void)(flags = 0))
 #define spin_unlock_irqrestore(lock, flags) ((void)(flags))
 #define queue_work(queue, work) ((void)0)
+static bool nv_rs_gpu_has_mmu_nack(u32 gpu_id) { return gpu_id == 7; }
 /* CODE */
 static struct nv_rs_pgraph_rc_gpu_queue nv_rs_pgraph_rc_gpus[NV_RS_RMAPI_MAX_GPUS];
 static bool nv_rs_pgraph_rc_stopping, nv_rs_pgraph_rc_inflight_stale;
@@ -149,14 +162,22 @@ struct work_struct { int unused; };
 #define mutex_unlock(lock) ((void)0)
 static u32 aborted;
 static void pr_err(const char *format, ...) { (void)format; aborted++; }
-static void pr_err_ratelimited(const char *format, ...) { (void)format; }
+static u32 xids_without_context;
+static void pr_err_ratelimited(const char *format, ...)
+{
+    xids_without_context += strstr(format, "without valid FECS_CURRENT_CTX") != NULL;
+}
 static int state, *nv_rs_rmapi_state = &state;
 static void nv_rs_rmapi_lock_acquire(void) {}
 static void nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id) { (void)gpu_id; }
+/* The lines for an MMU_NACK that was read without a context. */
+static u32 nacks_without_context;
 static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u32 warp_esr)
 {
-    (void)gpu_id; (void)xid_code; (void)inst_ptr; (void)warp_esr;
+    nacks_without_context += gpu_id == 7 && xid_code == 13 && !inst_ptr && warp_esr == 0x20;
 }
+/* A GV100 is GPU 7, and GPU 8 is a GP10x. */
+static bool nv_rs_gpu_has_mmu_nack(u32 gpu_id) { return gpu_id == 7; }
 /* CODE */
 static struct nv_rs_pgraph_rc_gpu_queue nv_rs_pgraph_rc_gpus[NV_RS_RMAPI_MAX_GPUS];
 static bool nv_rs_pgraph_rc_stopping, nv_rs_pgraph_rc_inflight, nv_rs_pgraph_rc_inflight_stale;
@@ -235,10 +256,19 @@ int main(void)
         recovery_to_come = true;
         quiesce_busy = false;
         aborted = abandons = sleeps = asked = others = other_gpu = asked_after_end = 0;
+        nacks_without_context = xids_without_context = 0;
         add(7, WAITER, 0x20);
+        add(7, 0, 0x20);
+        /* On a GP10x the same request is an error: the Xid that it has without this change. */
+        add(8, 0, 0x20);
         for (i = 1; i < NV_RS_PGRAPH_RC_GPU_RING_CAP; i++)
             add(7, WAITER + 0x1000 * i, 0xe);
         nv_rs_pgraph_rc_work_fn(&work);
+        if (nacks_without_context != 1 || xids_without_context != 1) {
+            printf("end %d: %u MMU_NACK lines and %u Xids without a context\n", end, nacks_without_context,
+                   xids_without_context);
+            return 1;
+        }
         for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++)
             left += nv_rs_pgraph_rc_gpus[i].count + nv_rs_pgraph_rc_gpus[i].reserved +
                     nv_rs_pgraph_rc_gpus[i].dropped_count;

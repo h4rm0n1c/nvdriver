@@ -182,6 +182,7 @@ pub(crate) struct FatalFaultBatch {
     reserved: u8,
     detail_valid_mask: u8,
     detail_fatal_mask: u8,
+    mmu_nack_chip: bool,
 }
 
 impl FatalFaultBatch {
@@ -194,6 +195,7 @@ impl FatalFaultBatch {
             reserved: 0,
             detail_valid_mask: 0,
             detail_fatal_mask: 0,
+            mmu_nack_chip: false,
         }
     }
 
@@ -235,6 +237,7 @@ impl FatalFaultBatch {
     }
 
     pub(crate) fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+        self.mmu_nack_chip |= summary.mmu_nack_chip;
         let inst_ptr = summary.faulting_inst_ptr().unwrap_or(0);
         let count = usize::from(self.count).min(MAX_FATAL_FAULTS_PER_SERVICE);
         for i in 0..count {
@@ -264,7 +267,8 @@ impl FatalFaultBatch {
                 // As `nv_rs_pgraph_rc_merge_slot`: MMU_NACK stays only if nothing else is there.
                 // The 0 of an error without a warp ESR counts as another error.
                 let next = summary.requested_warp_esr();
-                if is_mmu_nack(slot.warp_esr) || (slot.warp_esr == 0 && !is_mmu_nack(next)) {
+                let nack = |warp_esr| self.mmu_nack_chip && is_mmu_nack(warp_esr);
+                if nack(slot.warp_esr) || (slot.warp_esr == 0 && !nack(next)) {
                     slot.warp_esr = next;
                 }
                 return;
@@ -28765,53 +28769,99 @@ mod tests {
         }
     }
 
+    /// The request (Xid, warp ESR) for a graphics error of TPC 0 on the chip `boot0`, from the interrupt
+    /// thread or the poll. `regs` are set on top of a GPC error of the channel `0x8000_0100`.
+    fn graphics_request(boot0: u32, regs: &[(u64, u32)], thread: bool) -> Option<(u32, u32)> {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.read_seq.insert(0x40_0100, [0x0020_0000].into());
+            m.plain_regs.extend([(0, boot0), (u64::from(PMC_INTR_0), 0), (0x40_0100, 0)]);
+            m.plain_regs.extend([(0x40_0108, 1 << 24), (0x40_0118, 1), (0x40_9b00, 0x8000_0100)]);
+            m.plain_regs.extend(regs.iter().copied());
+        });
+        if thread {
+            let irq = LiveIrqContext::new();
+            irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(PMC_BIT_PGRAPH));
+            irq.armed.store(true, Ordering::Release);
+            let mut batch = FatalFaultBatch::new(0x100);
+            irq.thread_service(&mut batch);
+            assert_eq!(batch.len(), 1);
+            batch.get(0).map(|f| (f.xid_code, f.warp_esr))
+        } else {
+            SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.service_interrupts();
+            eng.clear_and_free();
+            let queued = SCHEDULED_RC.with(|v| v.borrow().clone());
+            assert_eq!(queued.len(), 1);
+            queued.first().map(|f| (f.1, f.4))
+        }
+    }
+
+    /// TPC 0 of a V100 whose SM 0 shows an MMU_NACK, with `tpc_ex`, the words of the second SM and of the
+    /// global ESR of the first, and the answer of TPC+0x64c.
+    fn nack_regs(tpc_ex: u32, other_warp: u32, global: u32, word: u32) -> [(u64, u32); 5] {
+        [(0x50_4508, tpc_ex), (0x50_464c, word), (0x50_4730, 0x20), (0x50_47b0, other_warp), (0x50_4734, global)]
+    }
+
     /// A V100 answers TPC+0x64c with a PRI fault word. Next to nothing but the MMU_NACK of an SM it is no
     /// ECC error, so that the request is the one that the recovery of the MMU fault drops. Another error of
     /// the TPC keeps the Xid 48 that it had, and so does a word that is a value. The interrupt thread and
     /// the poll ask for the same.
     #[test]
     fn the_nack_of_a_v100_sm_is_no_ecc_error() {
-        for (tpc_ex, warp, other_warp, global, word, expected) in [
-            (2, 0x20, 0, 0, 0xbadf_5040, (13, 0x20)),
-            (2, 0x20, 0x20, 4, 0xbadf_5040, (13, 0x20)),
-            (2, 0x20, 0xe, 0, 0xbadf_5040, (48, 0xe)),
-            (2, 0x20, 0, 0x100, 0xbadf_5040, (48, 0)),
-            (2, 0x20, 0, 0x20, 0xbadf_5040, (48, 0)),
-            (6, 0x20, 0, 0, 0xbadf_5040, (48, 0)),
-            (2, 0x20, 0, 0, 0x40, (48, 0)),
+        for (tpc_ex, other_warp, global, word, expected) in [
+            (2, 0, 0, 0xbadf_5040, (13, 0x20)),
+            (2, 0x20, 4, 0xbadf_5040, (13, 0x20)),
+            (2, 0xe, 0, 0xbadf_5040, (48, 0xe)),
+            (2, 0, 0x100, 0xbadf_5040, (48, 0)),
+            (2, 0, 0x20, 0xbadf_5040, (48, 0)),
+            (6, 0, 0, 0xbadf_5040, (48, 0)),
+            (2, 0, 0, 0x40, (48, 0)),
         ] {
             for thread in [true, false] {
-                let case = std::format!("{tpc_ex} {warp:x} {other_warp:x} {global:x} {word:x}, thread: {thread}");
-                let mock = MockPraminGuard::install();
-                mock.with(|m| {
-                    m.read_seq.insert(0x40_0100, [0x0020_0000].into());
-                    m.plain_regs.extend([(0, 0x1400_00a1), (u64::from(PMC_INTR_0), 0), (0x40_0100, 0)]);
-                    m.plain_regs.extend([(0x40_0108, 1 << 24), (0x40_0118, 1), (0x40_9b00, 0x8000_0100)]);
-                    m.plain_regs.extend([(0x50_4508, tpc_ex), (0x50_464c, word)]);
-                    m.plain_regs.extend([(0x50_4730, warp), (0x50_47b0, other_warp), (0x50_4734, global)]);
-                });
-                let fault = if thread {
-                    let irq = LiveIrqContext::new();
-                    irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(PMC_BIT_PGRAPH));
-                    irq.armed.store(true, Ordering::Release);
-                    let mut batch = FatalFaultBatch::new(0x100);
-                    irq.thread_service(&mut batch);
-                    assert_eq!(batch.len(), 1, "{case}");
-                    batch.get(0).map(|f| (f.xid_code, f.warp_esr))
-                } else {
-                    SCHEDULED_RC.with(|v| v.borrow_mut().clear());
-                    let mut eng = LiveEngine::new();
-                    eng.active = true;
-                    eng.pci = mock.pci();
-                    eng.arch_mode = EngineArchMode::VoltaGv100;
-                    eng.service_interrupts();
-                    eng.clear_and_free();
-                    let queued = SCHEDULED_RC.with(|v| v.borrow().clone());
-                    assert_eq!(queued.len(), 1, "{case}");
-                    queued.first().map(|f| (f.1, f.4))
-                };
-                assert_eq!(fault, Some(expected), "{case}");
+                let fault = graphics_request(0x1400_00a1, &nack_regs(tpc_ex, other_warp, global, word), thread);
+                assert_eq!(fault, Some(expected), "{tpc_ex} {other_warp:x} {global:x} {word:x}, thread: {thread}");
             }
+        }
+    }
+
+    /// The word of TPC+0x64c is left out only if each word of the scan could be read and shows nothing
+    /// else. With a word that fails, or is all ones or a PRI fault word, the V100 keeps its Xid 48.
+    #[test]
+    fn an_unread_word_next_to_an_mmu_nack_keeps_the_ecc_error() {
+        // The second SM, the two global ESRs, the other ECC words of the TPC, the next TPC.
+        for reg in [0x50_47b0, 0x50_4734, 0x50_47b4, 0x50_4358, 0x50_436c, 0x50_4614, 0x50_4624, 0x50_4638, 0x50_4d08] {
+            for value in [u32::MAX, 0xbadf_0000] {
+                // A PRI fault word in the word of a TPC is a set of units and ends the TPC.
+                if reg == 0x50_4d08 && value != u32::MAX {
+                    continue;
+                }
+                let mut regs = nack_regs(2, 0, 0, 0xbadf_5040).to_vec();
+                regs.push((reg, value));
+                for thread in [true, false] {
+                    let fault = graphics_request(0x1400_00a1, &regs, thread);
+                    assert_eq!(fault.map(|f| f.0), Some(48), "{reg:x} {value:x}, thread: {thread}");
+                }
+            }
+        }
+    }
+
+    /// 0x20 is MMU_NACK only on a GV100. A GM107 or GP107 asks with it as with each other warp error,
+    /// also next to another error.
+    #[test]
+    fn warp_error_0x20_of_an_older_chip_is_an_error_of_its_own() {
+        const GM107: u32 = 0x1170_00a2;
+        const GP107: u32 = 0x1370_00a1;
+        for (boot0, regs) in [
+            (GM107, nack_regs(2, 0, 0x100, 0)),
+            (GM107, nack_regs(2, 0xe, 0, 0)),
+            (GP107, [(0x50_4508, 2), (0x50_4648, 0x20), (0x50_4650, 0x100), (0x50_464c, 0), (0x50_4730, 0)]),
+        ] {
+            assert_eq!(graphics_request(boot0, &regs, true), Some((13, 0x20)), "{boot0:x} {regs:x?}");
         }
     }
 
@@ -28820,6 +28870,7 @@ mod tests {
     #[test]
     fn an_mmu_nack_gives_way_to_the_other_error_of_a_batch() {
         let error = |warp_esr| PgraphExceptionSummary {
+            mmu_nack_chip: true,
             exception: 1 << 24,
             warp_esr,
             sm_global_esr_fatal: if warp_esr == 0 { 0x20 } else { 0 },
@@ -28839,6 +28890,14 @@ mod tests {
             batch.record(error(first), 13);
             batch.record(error(second), 13);
             assert_eq!(batch.len(), 1);
+            assert_eq!(batch.get(0).unwrap().warp_esr, kept, "{first:x} {second:x}");
+        }
+        // Without MMU_NACK the first warp error stays, as each other one.
+        for (first, second, kept) in [(0x20, 0xe, 0x20), (0x20, 0, 0x20), (0, 0x20, 0x20), (0xe, 0x20, 0xe)] {
+            let mut batch = FatalFaultBatch::new(1);
+            for warp_esr in [first, second] {
+                batch.record(PgraphExceptionSummary { mmu_nack_chip: false, ..error(warp_esr) }, 13);
+            }
             assert_eq!(batch.get(0).unwrap().warp_esr, kept, "{first:x} {second:x}");
         }
     }

@@ -15433,11 +15433,27 @@ static inline bool nv_rs_pgraph_rc_inflight_is_stale(void)
 }
 #endif
 
+/* Whether an SM of this GPU answers the cancel of an MMU fault with MMU_NACK (warp error 0x20): a GV100. On
+ * GP10x 0x20 is a warp error of its own. From the chip id of the probe; false for a GPU that is gone. Takes
+ * no lock: the queue of the recoveries asks under its spinlock, and the slots are static. */
+static bool nv_rs_gpu_has_mmu_nack(u32 gpu_id)
+{
+    u32 i;
+
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        const struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (READ_ONCE(node->live) && READ_ONCE(node->gpu_id) == gpu_id)
+            return ((READ_ONCE(node->boot0) >> 20) & 0x1f0u) == 0x140u;
+    }
+    return false;
+}
+
 /* For a queued MMU_NACK with no channel to stop: no context was read, or the channel or start of the GPU went.
  * It is the answer of the SM to the cancel of an MMU fault, which Xid 31 reports. */
 static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u32 warp_esr)
 {
-    if (xid_code != 13u || warp_esr != 0x20u)
+    if (xid_code != 13u || warp_esr != 0x20u || !nv_rs_gpu_has_mmu_nack(gpu_id))
         return;
     pr_info_ratelimited("NVRM: GPU %04x:%02x:%02x.0: inst=0x%llx warp_esr=0x%x: MMU_NACK, the answer to a cancelled MMU fault, stops no channel\n",
                         (gpu_id >> 16) & 0xffffu, (gpu_id >> 8) & 0xffu, gpu_id & 0xffu,
@@ -15627,6 +15643,8 @@ static bool nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot, u64 run
                                        u64 inst_ptr, u32 xid_code, u32 ex_mask, u32 detail,
                                        u32 warp_esr)
 {
+    bool nack;
+
     if (slot->runtime_gen != runtime_gen || slot->inst_ptr != inst_ptr || slot->xid_code != xid_code)
         return false;
     if (slot->xid_code == 31u)
@@ -15637,11 +15655,12 @@ static bool nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot, u64 run
         slot->warp_esr |= warp_esr;
         return true;
     }
+    nack = nv_rs_gpu_has_mmu_nack(slot->gpu_id);
     /* An MMU_NACK (0x20) gives its place to any other error. */
-    if (!slot->detail || (slot->xid_code == 13u && warp_esr != 0x20u && slot->warp_esr == 0x20u))
+    if (!slot->detail || (nack && slot->xid_code == 13u && warp_esr != 0x20u && slot->warp_esr == 0x20u))
         slot->detail = detail;
     /* MMU_NACK stays only if nothing else is there. 0 is an error without a warp ESR. */
-    if (slot->warp_esr == 0x20u || (!slot->warp_esr && warp_esr != 0x20u))
+    if ((nack && slot->warp_esr == 0x20u) || (!slot->warp_esr && !(nack && warp_esr == 0x20u)))
         slot->warp_esr = warp_esr;
     return true;
 }
@@ -15940,7 +15959,8 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                     (diag_req.gpu_id >> 16) & 0xffffu, (diag_req.gpu_id >> 8) & 0xffu,
                     diag_req.gpu_id & 0xffu, diag_req.xid_code, diag_req.warp_esr,
                     diag_req.ex_mask, diag_req.detail);
-            } else if (diag_req.xid_code == 13u && diag_req.warp_esr == 0x20u) {
+            } else if (diag_req.xid_code == 13u && diag_req.warp_esr == 0x20u &&
+                       nv_rs_gpu_has_mmu_nack(diag_req.gpu_id)) {
                 nv_rs_pgraph_rc_log_gone(diag_req.gpu_id, 13u, 0, diag_req.warp_esr);
             } else {
                 pr_err_ratelimited(
