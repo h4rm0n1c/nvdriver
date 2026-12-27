@@ -11789,6 +11789,13 @@ fn a_gv100_start_reads_the_graphics_partners_from_its_device_info_table() {
     // Copy engine 0 again in the row of copy engine 1.
     let twice = [(0x22718, table[3]), (0x2271c, table[4]), (0x22720, table[5])];
     assert_eq!(start_and_ask(&twice), refused);
+    // A second row for copy engine 0 or 1 on another runlist, with a PBDMA of its own. Then the same row
+    // for copy engine 2: the table is good.
+    let good = [(0, 1, 9), (0, 1, 10)];
+    for (data, expected) in [(0x0010_407d, refused), (0x0410_4085, refused), (0x0810_408d, good)] {
+        let row = [(0x22724, 0xb422_8c3e), (0x22728, 0x8000_004f), (0x2272c, data)];
+        assert_eq!(start_and_ask(&row), expected, "{data:#x}");
+    }
     // SAFETY: under the pool lock: the test engine, the table and the handle are this test's.
     unsafe {
         (*test_engine_pool()).clear_test_engine();

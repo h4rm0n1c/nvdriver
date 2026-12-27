@@ -17445,7 +17445,19 @@ fn gv100_names_the_graphics_partner_of_each_runqueue() {
             mapping.grce[1] = 0;
         }
     };
-    for lack in [not_loaded, no_table, no_map, ce1_stubbed] {
+    // Copy engine 1 shares the PCEs of copy engine 3, which has none.
+    let ce1_shares_nothing: fn(&mut GpuFacts) = |f| {
+        if let CeState::Loaded(mapping) = &mut f.ce {
+            mapping.pce2lce[1] = 0xf;
+        }
+    };
+    for lack in [
+        not_loaded,
+        no_table,
+        no_map,
+        ce1_stubbed,
+        ce1_shares_nothing,
+    ] {
         let facts = sub.facts();
         let kept = (facts.ce, facts.gv100_gr_partners);
         lack(facts);

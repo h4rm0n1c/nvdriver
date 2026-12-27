@@ -196,6 +196,7 @@ pub fn gr_copy_partners(table: &mut Topology, io: &mut impl RegisterIo) -> Optio
     let (runlist, lanes) = graphics.filter(|(_, lanes)| lanes.count == 2)?;
     let mut taken = [0u64; 8];
     let mut partners = [0u32; 2];
+    let mut seen = 0u64;
     for engine in table.engines() {
         let engine = engine.ok()?;
         if engine.descriptor >> 8 != 0x793ceb {
@@ -205,6 +206,12 @@ pub fn gr_copy_partners(table: &mut Topology, io: &mut impl RegisterIo) -> Optio
             }
             continue;
         }
+        // Two rows for one copy engine, on any runlist: which of them is right stays open.
+        let bit = 1u64.checked_shl(engine.rm_type)?;
+        if seen & bit != 0 {
+            return None;
+        }
+        seen |= bit;
         let own = engine.pbdmas.ids.get(..usize::from(engine.pbdmas.count))?;
         let free = take_free_pbdma(&mut taken, own);
         if engine.runlist != runlist {
@@ -219,7 +226,7 @@ pub fn gr_copy_partners(table: &mut Topology, io: &mut impl RegisterIo) -> Optio
             }
         }
     }
-    // One copy engine for both is a table with two rows for it.
+    // One copy engine for both runqueues is not the shape of a GV100 table either.
     (!partners.contains(&0) && partners[0] != partners[1]).then_some(partners)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

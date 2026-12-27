@@ -17174,9 +17174,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 reply[0x80] = topology.present;
                 status::OK
             }
-            // Only for the engines of a running GPU whose copy-engine map has both partners:
-            // stock leaves a copy engine without PCEs out of the list. Other engines: stock
-            // divergence SD-3535.
+            // Only for the engines of a running GPU whose copy-engine map has PCEs for both
+            // partners, by the check of `CMD_CE_2A02`: stock leaves a copy engine without PCEs out
+            // of the list. Other engines: stock divergence SD-3535.
             ctrl_ext3::CMD_GPU_0147
                 if gpu.is_gv100()
                     && gpu.gv100_gr_static_info_loaded
@@ -17184,7 +17184,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     && let Some(partners) = gpu.gv100_gr_partners
                     && let CeState::Loaded(mapping) = gpu.ce
                     && partners.iter().all(|&ce| {
-                        matches!(ce, 9 | 10) && mapping.stubbed() & (1 << (ce - 9)) == 0
+                        matches!(ce, 9 | 10) && mapping.pce_mask_for_lce(ce as usize - 9) != 0
                     }) =>
             {
                 ctrl_ext3::gv100_gr_partnerlist(partners, params)
