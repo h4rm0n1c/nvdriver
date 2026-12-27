@@ -116,7 +116,7 @@ extern u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_ou
                                                u64 *cancelled_va_out);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                         bool mmu_already_cancelled, u32 *ch_out, u32 *tsg_out,
-                                        u32 *diag_out, bool *retry_out);
+                                        u32 *diag_out, bool *stale_out, bool *retry_out);
 extern void nv_rs_rmapi_requeue_replayable_cancelled(u32 gpu_id, u64 inst_ptr, u64 page_va);
 extern bool nv_rs_rmapi_has_ready_cancelled(void);
 
@@ -389,7 +389,7 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
         {
             u32 chid = 0, tsg_id = 0, diag[3] = {0, 0, 0}, notified = 0;
             bool legacy;
-            bool retry = false;
+            bool stale = false, retry = false;
 
             mutex_lock(&nv_rs_uvm_fault_legacy_mutex);
             /* a pass for the cancels alone delivers them: every ring left is stock's, which it leaves alone */
@@ -408,7 +408,8 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
                  * surfacing this identity, so channel recovery must not issue another global
                  * all-VA MMU cancel or clear unrelated pending HUB faults. */
                 notified = nv_rs_rmapi_rc_recover_fault(cancelled_gpu_id, cancelled_inst_ptr,
-                                                        31, true, &chid, &tsg_id, diag, &retry);
+                                                        31, true, &chid, &tsg_id, diag,
+                                                        &stale, &retry);
                 if (retry) {
                     nv_rs_rmapi_requeue_replayable_cancelled(cancelled_gpu_id,
                                                              cancelled_inst_ptr,
@@ -426,7 +427,13 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
             }
             if (retry)
                 break;
-            if (cancelled_inst_ptr != 0) {
+            if (stale) {
+                pr_info_ratelimited("NVRM: GPU %04x:%02x:%02x.0: another fault of a channel that its Xid 31 stopped: FaultVA 0x%llx (inst=0x%llx)\n",
+                                    (cancelled_gpu_id >> 16) & 0xffffu, (cancelled_gpu_id >> 8) & 0xffu,
+                                    cancelled_gpu_id & 0xffu,
+                                    (unsigned long long)cancelled_va,
+                                    (unsigned long long)cancelled_inst_ptr);
+            } else if (cancelled_inst_ptr != 0) {
                 pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): 31, Channel %08x, TSG %u, FaultVA 0x%llx (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
                        (cancelled_gpu_id >> 16) & 0xffffu, (cancelled_gpu_id >> 8) & 0xffu,
                        cancelled_gpu_id & 0xffu,

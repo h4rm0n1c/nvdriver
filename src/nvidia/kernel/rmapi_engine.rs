@@ -29925,7 +29925,7 @@ mod tests {
                     nv_rs_test_gr_reset_arm(true, 0);
                     if xid == MMU {
                         crate::rmapi_node::nv_rs_rmapi_rc_recover_fault(
-                            GPU, inst, xid, true, &mut chid, none, none, &mut retry,
+                            GPU, inst, xid, true, &mut chid, none, none, &mut stale, &mut retry,
                         );
                     } else {
                         crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
@@ -30021,7 +30021,7 @@ mod tests {
                 unsafe {
                     if mmu_fault {
                         crate::rmapi_node::nv_rs_rmapi_rc_recover_fault(
-                            GPU, inst, 31, true, &mut chid, none, none, &mut retry,
+                            GPU, inst, 31, true, &mut chid, none, none, &mut stale, &mut retry,
                         );
                     } else {
                         crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
@@ -30146,11 +30146,25 @@ mod tests {
             }
             let (mut chid, mut retry) = (u32::MAX, true);
             let none = core::ptr::null_mut::<u32>();
+            let mut stale = true;
             // SAFETY: as in `nack`.
             unsafe {
-                crate::rmapi_node::nv_rs_rmapi_rc_recover_fault(GPU, inst, 31, true, &mut chid, none, none, &mut retry);
+                crate::rmapi_node::nv_rs_rmapi_rc_recover_fault(
+                    GPU, inst, 31, true, &mut chid, none, none, &mut stale, &mut retry,
+                );
             }
-            assert!(chid != u32::MAX && !retry, "{case}");
+            assert!(chid != u32::MAX && !stale && !retry, "{case}");
+            // The cancel of a second page of the same run: no second Xid 31, and one start is enough after it.
+            let disables = table().channel(1, 0x101).unwrap().disables;
+            chid = u32::MAX;
+            // SAFETY: as in `nack`.
+            unsafe {
+                crate::rmapi_node::nv_rs_rmapi_rc_recover_fault(
+                    GPU, inst, 31, true, &mut chid, none, none, &mut stale, &mut retry,
+                );
+            }
+            assert!(chid == u32::MAX && stale && !retry, "{case}: second page");
+            assert_eq!(table().channel(1, 0x101).unwrap().disables, disables, "{case}: second page");
             assert!(!table().channel(1, 0x101).unwrap().enabled, "{case}");
             assert_eq!(nack(), (true, false), "{case}");
             // The program starts the channel again while the request still waits.
@@ -30304,7 +30318,7 @@ mod tests {
             unsafe {
                 if confirmed {
                     crate::rmapi_node::nv_rs_rmapi_rc_recover_fault(
-                        GPU, inst, 31, true, &mut chid, none, none, &mut retry,
+                        GPU, inst, 31, true, &mut chid, none, none, &mut stale, &mut retry,
                     );
                     let table = &mut (*node.node).classes.channels;
                     let mut live = table.channels.iter_mut().flatten();

@@ -20,6 +20,7 @@ HARNESS = r"""
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 typedef uint32_t u32;
 typedef uint64_t u64;
 struct work_struct { int unused; };
@@ -38,27 +39,31 @@ static bool in_worker;
 #define queue_delayed_work(wq, work, delay) (queued = true)
 #define cancel_delayed_work_sync(work) (queued = false)
 #define pr_info(...) ((void)0)
-#define pr_err(...) ((void)0)
+static char xid[256], note[256];
+#define pr_err(...) snprintf(xid, sizeof(xid), __VA_ARGS__)
+#define pr_info_ratelimited(...) snprintf(note, sizeof(note), __VA_ARGS__)
 static bool nv_rs_rmapi_node_trylock(void) { return node_locked = true; }
 static void nv_rs_rmapi_node_unlock(void) { node_locked = false; }
 /* Cancelled faults of stock's rings, and whether their recovery asks to come again. */
 static u32 cancels, delivered;
-static bool busy;
+static bool busy, second;
 static u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *mapped, u32 *replays, u32 *gpu,
                                                u64 *inst, u64 *va)
 {
-    (void)mapped; (void)replays; (void)va;
+    (void)mapped; (void)replays;
     if (legacy && cancels) {
         cancels--;
         *gpu = 7;
         *inst = 0x1000;
+        *va = 0x7000;
     }
     return 0;
 }
 static u32 nv_rs_rmapi_rc_recover_fault(u32 gpu, u64 inst, u32 xid, bool cancelled, u32 *ch,
-                                        u32 *tsg, u32 *diag, bool *retry)
+                                        u32 *tsg, u32 *diag, bool *stale, bool *retry)
 {
     (void)gpu; (void)inst; (void)xid; (void)cancelled; (void)ch; (void)tsg; (void)diag;
+    *stale = second;
     *retry = busy;
     delivered += !busy;
     return 1;
@@ -103,6 +108,16 @@ int main(void)
     assert(delivered == 3 && queued && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_LEGACY);
     nv_rs_uvm_fault_poll_stop();
     assert(!queued);
+    /* A second page of a run that its Xid 31 ended: a line, but no second Xid. */
+    assert(strstr(xid, "31, Channel") && !note[0]);
+    xid[0] = 0;
+    second = true;
+    cancels = 1;
+    nv_rs_uvm_fault_poll_start();
+    nv_rs_uvm_fault_poll_cancels();
+    tick();
+    assert(delivered == 4 && !xid[0] && strstr(note, "FaultVA 0x7000 (inst=0x1000)"));
+    nv_rs_uvm_fault_poll_stop();
     return 0;
 }
 """

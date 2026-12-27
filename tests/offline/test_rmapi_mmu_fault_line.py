@@ -92,8 +92,9 @@ static bool locked, gone, second, waiting, busy;
 static void nv_rs_rmapi_lock_acquire(void) { locked = true; }
 static bool nv_rs_pgraph_rc_inflight_is_stale(void) { return false; }
 static u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code, bool cancelled,
-                                        u32 *ch, u32 *tsg, u32 *diag, bool *retry)
+                                        u32 *ch, u32 *tsg, u32 *diag, bool *stale, bool *retry)
 {
+    assert(!stale);
     return 0;
 }
 static u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,

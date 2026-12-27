@@ -3996,6 +3996,24 @@ fn a_second_mmu_fault_is_of_the_run_that_the_first_one_stopped() {
     assert_eq!(second(&world), [false; 2]);
 }
 
+/// A switch-on that returns an error can have started the channel. An MMU fault after it is the first one of a new
+/// run, and only an error with a lower number is of the old one.
+#[test]
+fn a_failed_start_ends_the_confirmed_stop_too() {
+    let (mut world, _) = notifier_world();
+    let before = channel::restarts();
+    recover_ch0(&mut world, 31);
+    world.engine.fail = Some(("enable", NvStatus(0x65)));
+    assert_ne!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let channels = &world.node.classes.channels;
+    let ch = channels.channel(world.client, CH0).unwrap();
+    let (gpu, inst) = (ch.gpu, ch.instance.address);
+    assert!(!ch.enabled && ch.restart > before);
+    assert!(!channels.stop_confirmed(gpu, inst) && !channels.stopped_by_mmu_fault(gpu, inst));
+    assert!(channels.restarted_since(gpu, inst, ch.restart - 1));
+    assert!(!channels.restarted_since(gpu, inst, ch.restart));
+}
+
 /// One channel of the group that is not confirmed to be off the hardware is enough: no channel of
 /// the group counts as stopped.
 #[test]

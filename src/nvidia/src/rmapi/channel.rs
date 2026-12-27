@@ -2234,11 +2234,14 @@ impl Channel {
     }
 
     /// Before the channel is switched on: after a confirmed stop this start gets its number. The channel can
-    /// run, and fail, before the call that switches it on returns.
+    /// run, and fail, before the call that switches it on returns, also if that call returns an error. So the
+    /// stop ends here: only the number tells an error of the old run from one of the new run.
     pub fn number_start(&mut self) {
         if self.stop_confirmed {
             self.restart = RESTARTS.fetch_add(1, Ordering::AcqRel) + 1;
         }
+        self.stop_confirmed = false;
+        self.stopped_by_mmu_fault = false;
     }
 }
 

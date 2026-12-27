@@ -231,7 +231,7 @@ extern int nv_rs_rmapi_close(void *node, u64 owner);
 extern u32 nv_rs_rmapi_drain_uvm_unpins(void);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                         bool mmu_already_cancelled, u32 *ch_out, u32 *tsg_out,
-                                        u32 *diag_out, bool *retry_out);
+                                        u32 *diag_out, bool *stale_out, bool *retry_out);
 extern u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
                                                u32 xid_code, u32 mmu_fault_info, u64 restarts,
                                                u32 *ch_out, u32 *tsg_out, u32 *diag_out,
@@ -15501,7 +15501,7 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
         }
     } else {
         notified = nv_rs_rmapi_rc_recover_fault(gpu_id, inst_ptr, xid_code, false,
-                                                &chid, &tsg_id, diag, &retry);
+                                                &chid, &tsg_id, diag, NULL, &retry);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
     if (retry) {

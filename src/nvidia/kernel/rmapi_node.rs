@@ -10807,15 +10807,17 @@ unsafe fn rc_recover_fault_inner(
                 }
             }
         }
-        // An MMU fault (Maxwell and Pascal) from before a confirmed stop, or (returns 1) a second one of a run that the
-        // first one stopped: the C side logs it.
+        // A second MMU fault of a run that the first one stopped (returns 1), or (Maxwell and Pascal) one from before a
+        // confirmed stop: the C side logs it.
         // SAFETY: the lock serializes the node, and the shared borrow ends with this block.
-        if deferred
+        if (deferred || mmu_already_cancelled)
             && xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT
         {
             let channels = &(*ptr).classes.channels;
             let second = channels.stopped_by_mmu_fault(gpu_id, inst_ptr);
-            if second || channels.error_of_ended_run(gpu_id, inst_ptr, restarts) {
+            if second
+                || (deferred && channels.error_of_ended_run(gpu_id, inst_ptr, restarts))
+            {
                 if !stale_out.is_null() {
                     ptr::write(stale_out, true);
                 }
@@ -11044,8 +11046,9 @@ unsafe fn rc_recover_fault_inner(
 }
 
 /// # Safety
-/// Caller holds `nv_rs_rmapi_lock`. `ch_out`, `tsg_out`, `diag_out`, and `retry_out` are
-/// optional writable pointers.
+/// Caller holds `nv_rs_rmapi_lock`. `ch_out`, `tsg_out`, `diag_out`, `stale_out`, and `retry_out` are
+/// optional writable pointers. `stale_out`: the Xid 31 of this channel stopped it already, so this fault
+/// of the same run gives no recovery and no Xid.
 #[unsafe(no_mangle)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -11057,12 +11060,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
+    stale_out: *mut bool,
     retry_out: *mut bool,
 ) -> u32 {
     /// What a debugger session reads for an Xid 31 of this path, which has no INFO word: the same
     /// for every fault. Laid out as `kgmmuGetFaultInfoFromFaultPckt_GV100` (open-gpu-kernel-modules)
     /// does: valid (31), HUB client (20), atomic access (19:16), replayable (7), no PDE (4:0).
     const NO_MMU_FAULT_INFO: u32 = 0x8012_0080;
+    if !stale_out.is_null() {
+        // SAFETY: caller passed an optional writable `bool` out-pointer.
+        unsafe { ptr::write(stale_out, false) };
+    }
     if !retry_out.is_null() {
         // SAFETY: caller passed an optional writable `bool` out-pointer.
         unsafe { ptr::write(retry_out, false) };
@@ -11095,7 +11103,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             ch_out,
             tsg_out,
             diag_out,
-            ptr::null_mut(),
+            stale_out,
             retry_out,
         )
     }
