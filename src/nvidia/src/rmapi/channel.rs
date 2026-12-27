@@ -5677,17 +5677,18 @@ impl<A: RmAlloc> Table<A> {
         live.any(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.restart > restarts)
     }
 
-    /// The live channel with this instance block does not run since a confirmed stop, or started again
-    /// after [`restarts`] gave `restarts`, and its group runs now: an error with that number is from
-    /// before the stop and must not stop the group.
+    /// An error of the live channel with this instance block, with the number that [`restarts`] gave, is from
+    /// before a confirmed stop and must not stop the group: a start of the channel has a later number, also one
+    /// that failed, or the channel does not run since the stop and its group runs now.
     pub fn error_of_ended_run(&self, gpu: u32, instance_address: u64, restarts: u64) -> bool {
         let mut live = self.channels.iter().flatten();
         live.find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
             .is_some_and(|ch| {
-                (ch.stop_confirmed || ch.restart > restarts)
-                    && self
-                        .members(ch.client, ch.group)
-                        .any(|member| member.enabled)
+                ch.restart > restarts
+                    || (ch.stop_confirmed
+                        && self
+                            .members(ch.client, ch.group)
+                            .any(|member| member.enabled))
             })
     }
 

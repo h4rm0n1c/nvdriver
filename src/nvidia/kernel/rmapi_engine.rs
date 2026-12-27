@@ -29072,6 +29072,20 @@ mod tests {
         }
     }
 
+    /// "Multiple warp errors" of an SM without a warp error does not belong to the MMU_NACK of the other SM:
+    /// the Xid 48 stays.
+    #[test]
+    fn multiple_warp_errors_of_the_other_sm_keep_the_ecc_error() {
+        for (other_warp, expected) in [(0x20, (13, 0x20)), (0, (48, 0))] {
+            let mut regs = nack_regs(2, other_warp, 0, 0xbadf_5040).to_vec();
+            regs.push((0x50_47b4, 4));
+            for thread in [true, false] {
+                let fault = graphics_request(0x1400_00a1, &regs, thread);
+                assert_eq!(fault, Some(expected), "{other_warp:x}, thread: {thread}");
+            }
+        }
+    }
+
     /// The word of TPC+0x64c is left out only if each word of the scan could be read and shows nothing
     /// else. With a word that fails, or is all ones or a PRI fault word, the V100 keeps its Xid 48.
     #[test]

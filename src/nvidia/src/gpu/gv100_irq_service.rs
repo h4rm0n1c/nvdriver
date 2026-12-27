@@ -786,6 +786,8 @@ fn clear_pgraph_exceptions_impl(
                         let sm1_global =
                             read_noting_snapshot_reg(io, base + 0x7b4, false, &mut unread)?;
                         out.sm_global_esr |= sm0_global | sm1_global | g_esr;
+                        let g_fatal = fatal_global_bits(nack, w0, sm0_global)
+                            | fatal_global_bits(nack, w1, sm1_global);
                         // A V100 has no TPC+0x64c and answers with a PRI fault word. If the TPC shows
                         // only the MMU_NACK of its SMs, that word is no ECC error: else the cancel of
                         // an MMU fault gets an Xid 48 after its Xid 31.
@@ -793,6 +795,7 @@ fn clear_pgraph_exceptions_impl(
                             && uncorr & SM_ECC_UNIT_ICACHE != 0
                             && (w0 | w1) == MMU_NACK
                             && (sm0_global | sm1_global) & !SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS == 0
+                            && g_fatal == 0
                             && tpc_ex & !(1 << 1) == 0
                             && crate::gpu::bar0_poll::is_pri_fault_word(icache_st)
                         {
@@ -809,8 +812,6 @@ fn clear_pgraph_exceptions_impl(
                             );
                             out.sm_ecc_uncorrected |= uncorr;
                         }
-                        let g_fatal = fatal_global_bits(nack, w0, sm0_global)
-                            | fatal_global_bits(nack, w1, sm1_global);
                         for (sm, warp, global) in [(0, w0, sm0_global), (1, w1, sm1_global)] {
                             if warp != 0 || global & SM_HWW_GLOBAL_ESR_FATAL_MASK != 0 {
                                 keep_sm_error(io, sm_owner, base, Some(sm));

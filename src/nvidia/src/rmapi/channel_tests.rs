@@ -3997,7 +3997,7 @@ fn a_second_mmu_fault_is_of_the_run_that_the_first_one_stopped() {
 }
 
 /// A switch-on that returns an error can have started the channel. An MMU fault after it is the first one of a new
-/// run, and only an error with a lower number is of the old one.
+/// run. An error with a lower number is of the old one and must not count as the fault of the new one.
 #[test]
 fn a_failed_start_ends_the_confirmed_stop_too() {
     let (mut world, _) = notifier_world();
@@ -4012,6 +4012,8 @@ fn a_failed_start_ends_the_confirmed_stop_too() {
     assert!(!channels.stop_confirmed(gpu, inst) && !channels.stopped_by_mmu_fault(gpu, inst));
     assert!(channels.restarted_since(gpu, inst, ch.restart - 1));
     assert!(!channels.restarted_since(gpu, inst, ch.restart));
+    assert!(channels.error_of_ended_run(gpu, inst, ch.restart - 1));
+    assert!(!channels.error_of_ended_run(gpu, inst, ch.restart));
 }
 
 /// One channel of the group that is not confirmed to be off the hardware is enough: no channel of
