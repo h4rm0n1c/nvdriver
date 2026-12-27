@@ -902,6 +902,15 @@ impl PowerCapGovernor {
             self.stepping_down &= max_ndiv > self.floor_ndiv;
         }
     }
+
+    /// The clock is `ndiv`, after a voltage that failed (stock divergence SD-2872). From here it goes up only in the usual
+    /// steps, each with a power reading.
+    pub fn go_on_from(&mut self, ndiv: u16) {
+        self.clamp_closed_loop_cap(ndiv);
+        self.late_raise = false;
+        // `follow_late_raise` would be more than a step, and a tick without a reading keeps the cap.
+        (self.lowered, self.measured) = (true, true);
+    }
 }
 
 /// Type-4 VBIOS thermal row that lowers the power limit (stock PMU `0x8452`, `0x84b4`).
@@ -2112,6 +2121,26 @@ mod tests {
             (caps[11], gov.tick(250_000, 172, Some(120_000))),
             (148, 154)
         );
+    }
+
+    /// After a failed voltage the clock goes on from the one that runs: up only in the usual steps, each with a reading
+    /// below the limit, also if a late raise was due, and also on a board that had no reading before.
+    #[test]
+    fn a_clock_after_a_failed_voltage_goes_up_only_in_steps_with_a_reading() {
+        for measured in [true, false] {
+            let mut gov = PowerCapGovernor::new(300_000, 74, 148);
+            if measured {
+                assert_eq!(gov.tick(300_000, 148, Some(295_000)), 148);
+            }
+            gov.follow_late_raise(148);
+            gov.go_on_from(120);
+            // A limit of 250 W alone would allow NDIV 147.
+            assert_eq!(gov.tick(250_000, 172, None), 120);
+            assert_eq!(gov.tick(300_000, 172, None), 120);
+            assert_eq!(gov.tick(300_000, 172, Some(100_000)), 126);
+            assert_eq!(gov.tick(300_000, 172, Some(295_000)), 126);
+            assert_eq!(gov.tick(300_000, 172, Some(320_000)), 121);
+        }
     }
 
     #[test]

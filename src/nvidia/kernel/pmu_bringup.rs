@@ -3188,6 +3188,12 @@ fn run_runtime_engines(
                                 let start_gpc = if runtime_result.is_ok() { req_gpc } else { 0 };
                                 let start_gpc =
                                     startup_gpc_within_power_cap(io, ina3221_loc.is_some(), start_gpc);
+                                // A request whose voltage failed at the start stays there, like one of a later tick.
+                                let rail_max = card_rail_max(io.registers, io.parts, volt_raised);
+                                if rail_max != u16::MAX {
+                                    field!(io, card_rail).raise_was_tried(false, rail_pwm_uv(io.registers));
+                                }
+                                let start_gpc = start_gpc.min(rail_max);
                                 let startup_volt_supports_req =
                                     rail_supports_ndiv(volt_raised, live_volt_uv, start_gpc, card_volt_uv(io.parts, start_gpc));
                                 let mut p0_boost_khz = None;
@@ -3261,7 +3267,7 @@ fn run_runtime_engines(
                                     if lock_changed {
                                         tick_aux.last_clock_lock_epoch = cur_lock_epoch;
                                     }
-                                    let CardTick { lock: gpc_lock, ndiv: raw_new_req_gpc, raise } =
+                                    let card_tick =
                                         card_rail_tick(
                                             regs.pci_token(),
                                             parts_ptr,
@@ -3270,6 +3276,19 @@ fn run_runtime_engines(
                                             (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv),
                                             volt_ceiling_uv(override_uv, runtime_vbios_volt_bounds(parts_ptr).1),
                                         );
+                                    let mut rail_max = card_rail_max(regs, parts_ptr, volt_raised);
+                                    // Without the voltage control the rail stays for every request.
+                                    let CardTick { lock: gpc_lock, ndiv: raw_new_req_gpc, raise, in_steps_to } =
+                                        card_tick.at_most(if p0_state.pmu_volt_loaded { u16::MAX } else { rail_max });
+                                    if in_steps_to.min(rail_max) != u16::MAX {
+                                        let mut runs = tick_aux.applied_gpc_ndiv;
+                                        if tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active
+                                            && let Some(st) = &p0_state.restore
+                                        {
+                                            runs = runs.min(st.cur_gpc_ndiv);
+                                        }
+                                        tick_aux.power_cap_gov.go_on_from(runs.min(rail_max));
+                                    }
                                     let is_1hz_tick = tick_aux.tick_pace.start();
                                     if raise
                                         && (is_1hz_tick || lock_changed)
@@ -3294,7 +3313,9 @@ fn run_runtime_engines(
                                     } else {
                                         reported_pl_mw
                                     };
-                                    if is_1hz_tick || lock_changed {
+                                    // A clock above that, also an idle one, goes down at once.
+                                    let above_rail = p0_state.restore.as_ref().is_some_and(|st| st.cur_gpc_ndiv > rail_max);
+                                    if is_1hz_tick || lock_changed || above_rail {
                                     // Live sysfs & voltage-cap P0 retuning: only run while the
                                     // idle governor is Active so a LowPower idle GPU (555 MHz /
                                     // NDIV 74) is never woken or ramped by a derated PWM cap or
@@ -3402,6 +3423,7 @@ fn run_runtime_engines(
                                         let pl_capping = effective_pl_mw != 0
                                             && tick_aux.applied_gpc_ndiv < tick_aux.last_target_gpc;
                                         if pl_capping
+                                            && !above_rail
                                             && new_req_gpc == tick_aux.last_req_gpc
                                             && !p0_state.boost_dirty
                                         {
@@ -3459,7 +3481,7 @@ fn run_runtime_engines(
                                             tick_aux.applied_gpc_ndiv,
                                             boost_active,
                                             p0_state.boost_dirty,
-                                            |ndiv| {
+                                            |mut ndiv| {
                                                 if !regs.reserve_gv100_recovery_slot() {
                                                     return None;
                                                 }
@@ -3503,9 +3525,10 @@ fn run_runtime_engines(
                                                         ok,
                                                         transport_has_failed(parts_ptr),
                                                     );
+                                                    rail_max = card_rail_max(regs, parts_ptr, volt_raised);
                                                     if let Some(margin_uv) = margin_uv {
                                                         match wake_pwm_fallback_cap(regs, boot_volt_cap, margin_uv) {
-                                                            Some(hw_cap) if ndiv <= hw_cap => {
+                                                            Some(hw_cap) if ndiv <= hw_cap || rail_max != u16::MAX => {
                                                                 // Keeps P8 fabric clocks, here and
                                                                 // in later writes, until the PMU
                                                                 // confirms the voltage.
@@ -3520,6 +3543,10 @@ fn run_runtime_engines(
                                                             }
                                                         }
                                                     }
+                                                }
+                                                if rail_max != u16::MAX {
+                                                    ndiv = ndiv.min(rail_max).min(tick_aux.applied_gpc_ndiv);
+                                                    tick_aux.power_cap_gov.go_on_from(ndiv);
                                                 }
                                                 let was_p0_touched = p0_state.touched;
                                                 p0_state.touched = true;
@@ -4257,6 +4284,10 @@ fn run_runtime_engines(
                                                                     target_ndiv.min(rail_cap)
                                                                 }
                                                             };
+                                                            rail_max = card_rail_max(regs, parts_ptr, volt_raised);
+                                                            // The rail that is there is enough for that.
+                                                            idle_volt_up_ok |= rail_max != u16::MAX && eff_idle_ndiv != 0;
+                                                            let eff_idle_ndiv = eff_idle_ndiv.min(rail_max).min(in_steps_to);
                                                             if !idle_volt_up_ok {
                                                                 idle_failed = true;
                                                                 false
@@ -4499,6 +4530,7 @@ fn run_runtime_engines(
                                                                 }
                                                             }
                                                         }
+                                                        wake_ndiv = wake_ndiv.min(card_rail_max(regs, parts_ptr, volt_raised)).min(in_steps_to);
                                                         if !wake_volt_ok {
                                                             tick_aux.wake_pending = true;
                                                             idle_failed = true;
@@ -4977,17 +5009,21 @@ fn run_runtime_engines(
                                                         volt_up_ok = false;
                                                     }
                                                 }
-                                                rail_holds = !volt_up_ok;
+                                                rail_max = card_rail_max(regs, parts_ptr, volt_raised);
+                                                rail_holds = !volt_up_ok || eff_pl_gpc > rail_max;
                                                 if rail_holds && card_volt_uv(parts_ptr, eff_pl_gpc) != 0 {
                                                     tick_aux.power_cap_gov.rail_holds_the_clock();
                                                 }
-                                                let boost_target = if volt_up_ok { eff_pl_gpc } else { prev_gpc };
+                                                let boost_target = (if volt_up_ok { eff_pl_gpc } else { prev_gpc }).min(rail_max);
+                                                if rail_max != u16::MAX {
+                                                    tick_aux.power_cap_gov.go_on_from(boost_target);
+                                                }
                                                 if (!volt_up_ok || eff_pl_gpc < pl_gpc)
                                                     && hw_power_mw.is_some()
                                                 {
                                                     tick_aux.power_cap_gov.clamp_closed_loop_cap(boost_target);
                                                 }
-                                                if !volt_up_ok && !p0_state.boost_dirty && !transport_has_failed(parts_ptr) {
+                                                if !volt_up_ok && boost_target == prev_gpc && !p0_state.boost_dirty && !transport_has_failed(parts_ptr) {
                                                     // The clock that runs stays: no write in every tick of a silent PMU.
                                                     tick_aux.applied_gpc_ndiv = prev_gpc;
                                                 } else {
@@ -5136,8 +5172,10 @@ fn run_runtime_engines(
                                         // runtime worker.
                                         unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) };
                                     }
-                                    // After every limit and step of this tick.
-                                    if clock_active
+                                    // After every limit and step of this tick, and only if this tick looked at the
+                                    // request: one that came or ended since the last look is not reported.
+                                    if (is_1hz_tick || lock_changed)
+                                        && clock_active
                                         && raw_new_req_gpc != 0
                                         && !p0_state.boost_dirty
                                         && let Some(st) = &p0_state.restore
@@ -5464,6 +5502,8 @@ fn runtime_startup_volt(
             .or_else(|| st.baseline.and_then(|b| nv_rs_core::gpu::gv100_p0_boost::vid_pwm_to_rail_uv(b.vid_pwm0, b.vid_pwm1)));
         let outcome = runtime_pmu_volt_init_and_scale(io, startup_volt_uv, saved_target_uv);
         st.pmu_volt_loaded = outcome.loaded;
+        let reached = outcome.verified_uv.is_some_and(|uv| uv >= startup_volt_uv);
+        field!(io, card_rail).voltage_failed(!(outcome.loaded && reached));
         if outcome.volt_ambig_or_changed {
             let target_uv = saved_target_uv.unwrap_or(outcome.orig_uv);
             let next_cur_uv = st.pending_pmu_volt.map_or(outcome.rollback_uv, |prev| {
@@ -6053,6 +6093,27 @@ fn card_rail_tick(
     let pacing = unsafe { &(*(*parts_ptr).persist.as_ptr()).volt_pacing };
     tick.raise &= pacing.due(crate::clock::LinuxClock.monotonic_ns());
     tick
+}
+
+/// The highest clock that a request may run on the rail that the PWM shows now, after a voltage that failed (stock divergence
+/// SD-2872), else `u16::MAX`. A rail that can't be read allows 555 MHz. `raised`: this start uses the voltage control.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn card_rail_max(regs: &mut LockedGpuRegisters, parts_ptr: *mut Parts<'_>, raised: bool) -> u16 {
+    let lost = raised && !pmu_volt_cached_uv_eligible(parts_ptr);
+    if !with_card_rail(parts_ptr, |card| card.voltage_failed(lost)) {
+        return u16::MAX;
+    }
+    let rail_uv = rail_pwm_uv(regs);
+    with_card_rail(parts_ptr, |card| card.max_on_rail(rail_uv))
+}
+
+/// The rail that the PWM shows, 0 if it can't be read.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn rail_pwm_uv(regs: &mut LockedGpuRegisters) -> u32 {
+    let (pwm0, pwm1) = read_vid0_pwm_pair(regs);
+    nv_rs_core::gpu::gv100_p0_boost::vid_pwm_to_rail_uv(pwm0, pwm1).unwrap_or(0)
 }
 
 /// Logs a clock that was asked for and does not run, with `used`, the clock that runs, and the reason. `control` is
@@ -9270,6 +9331,11 @@ fn runtime_pmu_volt_step_dir(
     let (result, upper_debt_uv, answered) =
         runtime_pmu_volt_ask(io, gpu_id, cur_uv, target_uv, raise_only);
     field!(io, volt_pacing).record(crate::clock::LinuxClock.monotonic_ns(), answered);
+    let reached = result.is_some_and(|uv| uv >= target_uv);
+    // A raise that ran out of time goes on in the next try: no failure if the PMU answered.
+    if raise_only && (reached || !answered || !io.budget_spent()) {
+        field!(io, card_rail).raise_was_tried(reached, rail_pwm_uv(io.registers));
+    }
     (result, upper_debt_uv)
 }
 

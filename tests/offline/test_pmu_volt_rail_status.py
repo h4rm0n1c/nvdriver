@@ -111,6 +111,8 @@ FUNCTIONS = [
     "runtime_vbios_volt_bounds",
     "compute_startup_gpc_and_volt",
     "wake_pwm_fallback_cap",
+    "card_rail_max",
+    "rail_pwm_uv",
     "retry_pending_idle_volt_drop",
     "runtime_apply_p8_clock",
     "runtime_apply_idle_boost",
@@ -172,6 +174,7 @@ def extract_production(bringup_path: Path) -> str:
         if name in ("pmu_read_vid_pwm", "runtime_pmu_volt_sample_verified_status"):
             # The host fixture owns its registers. The kernel PmuIo borrows them.
             body = body.replace("read_vid0_pwm_pair(io.registers)", "read_vid0_pwm_pair(&mut io.registers)")
+        body = body.replace("rail_pwm_uv(io.registers)", "rail_pwm_uv(&mut io.registers)")
         body = body.replace(
             "field!(io, transport).has_failed()",
             "io.state.transport.borrow().has_failed()",
@@ -382,7 +385,7 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             source,
         )
         self.assertIn("unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) }; }", source)
-        self.assertLess(source.index("let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);"), source.index("if is_1hz_tick || lock_changed {"))
+        self.assertLess(source.index("let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);"), source.index("if is_1hz_tick || lock_changed || above_rail {"))
         self.assertEqual((source.count("work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));"), source.count("pmu_pmgr::reset_hw_idle_counters")), (2, 0))
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(

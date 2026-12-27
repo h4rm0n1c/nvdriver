@@ -71,9 +71,16 @@ class CardRailWiring(unittest.TestCase):
             "start, clock and need": "let (ndiv, card_uv) = field!(io, card_rail).startup(parameter, base, today, bounds);",
             "start, rail that was reached": "rail_supports_ndiv(volt_raised, live_volt_uv, start_gpc, "
                                             "card_volt_uv(io.parts, start_gpc));",
-            "tick": "let CardTick { lock: gpc_lock, ndiv: raw_new_req_gpc, raise } = card_rail_tick( regs.pci_token(), "
+            "tick": "let card_tick = card_rail_tick( regs.pci_token(), "
                     "parts_ptr, gpc_range, vbios_vf, (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv), "
                     "volt_ceiling_uv(override_uv, runtime_vbios_volt_bounds(parts_ptr).1), );",
+            "tick, limit without the voltage control": "let CardTick { lock: gpc_lock, ndiv: raw_new_req_gpc, raise, "
+                "in_steps_to } = card_tick.at_most(if p0_state.pmu_volt_loaded { u16::MAX } else { rail_max });",
+            "start, limit after a failure": "let rail_max = card_rail_max(io.registers, io.parts, volt_raised); "
+                "if rail_max != u16::MAX { field!(io, card_rail).raise_was_tried(false, rail_pwm_uv(io.registers)); } let start_gpc = start_gpc.min(rail_max);",
+            "wake, limit after a failure": "wake_ndiv = wake_ndiv.min(card_rail_max(regs, parts_ptr, "
+                "volt_raised)).min(in_steps_to);",
+            "idle, limit after a failure": "let eff_idle_ndiv = eff_idle_ndiv.min(rail_max).min(in_steps_to);",
             "tick, one read": "card.update(parameter, base, range, max_uv, applied)",
             "same clock": "if raise && (is_1hz_tick || lock_changed) && volt_raised && p0_state.pmu_volt_loaded { // "
                           "The retune of this tick raises the rail, also for the same clock. In a tick // without one the "
@@ -82,7 +89,7 @@ class CardRailWiring(unittest.TestCase):
             "retune": "card.retune_sets_rail( ndiv, (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv), ) }) "
                       "{ let ok = runtime_pmu_volt_ensure_for_ndiv(",
             "idle rail drop that is tried again": "ndiv <= permitted_ndiv && card_volt_uv(parts_ptr, ndiv) <= idle_v",
-            "power limit, up without an answer": "if !volt_up_ok && !p0_state.boost_dirty && "
+            "power limit, up without an answer": "if !volt_up_ok && boost_target == prev_gpc && !p0_state.boost_dirty && "
                                                  "!transport_has_failed(parts_ptr) { // The clock that runs stays",
             "retune, PMU that takes no voltage": "if p0_state.pmu_volt_loaded { 0 } else { card_volt_uv(parts_ptr, "
                                                  "immediate_req_gpc) },",
@@ -99,7 +106,7 @@ class CardRailWiring(unittest.TestCase):
             "power limit, up": "eff_pl_gpc, card_volt_uv(parts_ptr, eff_pl_gpc), )",
             "power limit, down": "card_rail_uv_for_ndiv( parts_ptr, (vbios_vmin, vbios_vmax), override_uv, "
                                  "p0_state.pending_pmu_volt.as_ref(), eff_pl_gpc, )",
-            "power limit, time that the rail holds the clock": "rail_holds = !volt_up_ok; if rail_holds && "
+            "power limit, time that the rail holds the clock": "rail_holds = !volt_up_ok || eff_pl_gpc > rail_max; if rail_holds && "
                 "card_volt_uv(parts_ptr, eff_pl_gpc) != 0 { tick_aux.power_cap_gov.rail_holds_the_clock(); }",
             "late drop": "card.may_drop_to(drop_v, live_gpc, base_volt_floor) }); if !may_drop ||",
             "curve of the card, with the fuse of the PMU": "let request = field!(io, card_rail); let known = field!(io, "
@@ -112,7 +119,7 @@ class CardRailWiring(unittest.TestCase):
             "limit of a fixed voltage within that of the board, else that": "fn volt_ceiling_uv(override_uv: u32, "
                 "vbios_vmax: u32) -> u32 { if override_uv != 0 { "
                 "pmu_volt::clamp_safe_volt_uv(override_uv).min(vbios_vmax) } else { vbios_vmax } }",
-            "report, only of a clock that runs, after every step": "if clock_active && raw_new_req_gpc != 0 && "
+            "report, only of a clock that runs, after every step": "if (is_1hz_tick || lock_changed) && clock_active && raw_new_req_gpc != 0 && "
                 "!p0_state.boost_dirty && let Some(st) = &p0_state.restore { let vmax = "
                 "volt_ceiling_uv(override_uv, runtime_vbios_volt_bounds(parts_ptr).1); let control = (p0_state.pmu_volt_loaded, volt_raised); "
                 "// Also a cap that waits at idle, which is no clock reason (SD-186). let limits = "

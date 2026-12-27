@@ -3534,8 +3534,9 @@ Existing entries keep their original numbers.
   A clock above 1290 MHz keeps this rail when its request has ended, for as long as it runs. The automatic clock
   (1290 MHz at most) keeps its voltage. So does a fixed `v100_p0_volt_uv`. While the PMU does not confirm a voltage
   (`v100_pmu_volt=0`, a failed load, a halt), the driver can't set this rail; clocks are then limited by the boot
-  rail as before, also for a request. Only the GPC clock is looked at. XBAR, SYS and NVD follow it at 95, 93 and 90 %
-  as in stock (SD-200), and by the VBIOS they then need no higher rail than the GPC.
+  rail as before. After a failure a request is also limited by the curve, see "A voltage that failed". Only the GPC
+  clock is looked at. XBAR, SYS and NVD follow it at 95, 93 and 90 % as in stock (SD-200), and by the VBIOS they then
+  need no higher rail than the GPC.
   On a board that does not lock the PWM of the rail, the driver's own write sets the voltage of the fixed line, not that
   of the curve (SD-200). No such V100 is known.
 - **A request after a start that needed no voltage:** the driver uses the voltage control of the PMU only if the clock
@@ -3561,15 +3562,27 @@ Existing entries keep their original numbers.
   offline, on stock's PMU firmware and without the clock groups: same replies, and the same rail, limits and equations
   after both. With the clock groups in between they have not run.
 - **A voltage command without an answer:** the rail is then not known. A raise never lowers it and a drop never raises
-  it (SD-47), so it can stay higher than the clock needs until the PMU answers again and the clock goes down. A
-  clock above 1290 MHz goes down to 1290 MHz or less in one of the next 1 Hz ticks. For
-  a clock that somebody asked for, the driver asks the PMU again after 1, 2, 4, 8, 16 and then every 32 seconds, and
-  sets the rail when it answers. Until then a clock up to 1290 MHz can run with a rail below the curve. If the first
-  raise of the start is the one that failed, there are 8 tries in about 95 seconds of work, for each clock that needs a
-  higher rail (`CardRequest::needs_start_raise`, SD-47). After them the rail stays as it is until the next load.
-- **A voltage command that the PMU refuses:** a clock above 1290 MHz waits at 1290 MHz. A clock up to 1290 MHz runs at
-  the rail that is there, which can be below the curve. It is not lowered: at the defaults the automatic clock runs
-  1290 MHz at the boot rail too, as on master. There is no log line for it, because the clock is the one that was asked for.
+  it (SD-47), so it can stay higher than the clock needs until the PMU answers again and the clock goes down.
+- **A voltage that failed:** the voltage control or the voltage of the start failed, a raise failed, or the PMU has
+  halted or still holds a voltage command (`CardRequest::failed`). A clock that somebody asked for then runs at most
+  what the curve and the margin allow on the rail that the PWM shows; if the PWM can't be read, 555 MHz. The request
+  keeps that limit, also if the PMU would take its voltage later: the driver asks for no voltage above the rail on
+  which the raise failed (`CardRequest::held_uv`). Only another request ends that: another value of `v100_p0_gpc_ndiv`
+  or its map, another range of `nvidia-smi -lgc`, `-rgc`, or a reload of the module. It gets one try of its own voltage,
+  and until that rail is there the limit of the present rail holds. The same range or value again is no new request.
+- **The power limit after such a failure** goes on from the clock that really runs (`PowerCapGovernor::go_on_from`),
+  until a new request has its voltage: the clock goes up only in its usual steps of at most 45 MHz, each with a power
+  reading more than 10 W below the limit. The same holds for the automatic clock after the request ended. A wake from
+  idle goes back to the clock from before the idle time. A start that failed while nobody asks for a clock is as on
+  master: 1290 MHz at most at the boot rail, and more tries (SD-47). Without a failure nothing changes. On a card whose
+  curve is not known a failed request also goes up only in these steps; the rest is as on master.
+- **The clock can be higher than without this rule**, in a simulation by up to 735 MHz: a limited clock uses less power,
+  so the power limit lowers it later, and a PMU that is not asked again and again goes on giving the power. The clock of
+  a request is never above the curve on the present rail. With power readings it is not above the power limit for longer
+  than on a card without a failure. After a wake the request from before the idle time can run for up to a second, as on
+  a card without a failure.
+- **One failed reply is enough:** the request then keeps its lower clock, where the driver without this rule came back to
+  the requested one by itself.
 - **The power capping time** (SD-136) does not count while the power allows a higher clock and the rail for a requested
   one is not there.
 - **The fuse:** only the value that the PMU gives counts. The CPU can't read the register: on two Quadro GV100 and one
@@ -3608,8 +3621,8 @@ Existing entries keep their original numbers.
   `v100_p0_volt_uv` below what a start parameter needs, the line `GV100 P0 GPC NDIV request capped` can name 1290 MHz,
   and the clock then goes up to what that voltage allows. The parameter files
   give back what was written; `nvidia-smi --query-gpu=clocks.gr` and hwmon `gpc_clock_mhz` show the clock that is set.
-- **Code:** `src/nvidia/src/gpu/gv100_card_rail.rs`, `src/nvidia/kernel/pmu_bringup.rs` (`card_rail_tick`), comments
-  `stock divergence SD-2872`.
+- **Code:** `src/nvidia/src/gpu/gv100_card_rail.rs`, `src/nvidia/kernel/pmu_bringup.rs` (`card_rail_tick`,
+  `card_rail_max`), comments `stock divergence SD-2872`.
 - **Status:** open. With an earlier version of this code (59c200fe5), a rail from the curve ran in short tests on four
   cards: at 1290 MHz on all four, at 1380 MHz on two. No card has run it merged with a later `master`. Long stability,
   and 1485 MHz or more, are not shown.

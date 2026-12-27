@@ -130,9 +130,9 @@ impl CardRail {
     }
 }
 
-/// Governor ticks (5 Hz) in a row that one reason holds before it is reported with the clock that runs then. The
-/// highest clock of the card is reported when it is reached.
-const REPORT_WAIT: u8 = 25;
+/// Looks of the governor (one each second) in a row that one reason holds before it is reported with the clock that runs
+/// then. The highest clock of the card is reported when it is reached.
+const REPORT_WAIT: u8 = 5;
 
 /// Whether the rail can follow a clock that somebody asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,7 +182,13 @@ pub struct CardRequest {
     asked_khz: (u32, u32),
     /// The reasons that were reported for `asked_khz`, one bit each.
     reported: u8,
-    /// The reason of the last tick, and for how many ticks it holds, up to [`REPORT_WAIT`].
+    /// The PMU did not give the last voltage that the driver needed. Until a raise works.
+    failed: bool,
+    /// The rail on which the voltage of this request failed, else `u32::MAX`. The request stays at what the curve allows on
+    /// it, and no higher voltage is asked for. Only another request ends it. After the end of a request that was limited it
+    /// is `MAX_SAFE_VOLT_UV`: the clock goes up in steps.
+    held_uv: u32,
+    /// The reason of the last look, and for how many looks it holds, up to [`REPORT_WAIT`].
     pending: Option<LoweredReason>,
     waited: u8,
 }
@@ -196,6 +202,25 @@ pub struct CardTick {
     /// The rail is not known, or below what the card needs for the clock that runs, for example because somebody
     /// asks for that clock only now.
     pub raise: bool,
+    /// The clock that is asked for, after a voltage that failed for this request or the one before it: the clock goes up
+    /// to `ndiv`, and never above this one, only from the one that runs, in the steps of the power governor. Else
+    /// `u16::MAX`.
+    pub in_steps_to: u16,
+}
+
+impl CardTick {
+    /// This tick with a clock of at most `max_ndiv`.
+    pub fn at_most(mut self, max_ndiv: u16) -> Self {
+        if max_ndiv < MAX_SAFE_GPC_NDIV {
+            self.lock.min_ndiv = self.lock.min_ndiv.min(max_ndiv);
+            self.lock.max_ndiv = match self.lock.max_ndiv {
+                0 => max_ndiv,
+                max => max.min(max_ndiv),
+            };
+            self.ndiv = self.lock.clamp_active_ndiv(self.ndiv);
+        }
+        self
+    }
 }
 
 /// A clock that somebody asked for and that does not run.
@@ -215,6 +240,8 @@ impl CardRequest {
         highest: MAX_SAFE_GPC_NDIV,
         asked_khz: (0, 0),
         reported: 0,
+        failed: false,
+        held_uv: u32::MAX,
         pending: None,
         waited: 0,
     };
@@ -269,7 +296,8 @@ impl CardRequest {
         max_uv: u32,
         applied: (u16, Option<u32>),
     ) -> CardTick {
-        let mut lock = range.to_ndiv_lock();
+        let mut in_steps = self.is_limited();
+        let lock = range.to_ndiv_lock();
         let by_parameter = parameter != u32::from(AUTO_VBIOS_GPC_NDIV) && base != 0;
         let wanted = if by_parameter || lock.min_ndiv > MIN_SAFE_GPC_NDIV {
             // A wake takes the minimum of `range` also when the parameter is 0.
@@ -289,8 +317,14 @@ impl CardRequest {
             (min.or(max).unwrap_or(0), max.or(min).unwrap_or(0))
         };
         if self.asked_khz != asked_khz {
-            (self.reported, self.pending) = (0, None);
+            (self.reported, self.pending, self.held_uv) = (0, None, u32::MAX);
+            if in_steps && self.wanted == 0 {
+                self.held_uv = MAX_SAFE_VOLT_UV;
+            }
+            // Until its own voltage came the rail that is there limits this request.
+            self.failed |= in_steps;
         }
+        in_steps |= self.is_limited();
         self.asked_khz = asked_khz;
         self.highest = match &self.card {
             _ if self.wanted == 0 => MAX_SAFE_GPC_NDIV,
@@ -302,19 +336,64 @@ impl CardRequest {
                 max_ndiv_for_volt_ceiling(MAX_SAFE_GPC_NDIV, max_uv).unwrap_or(MIN_SAFE_GPC_NDIV)
             }
         };
-        if self.card.is_some() && self.highest < MAX_SAFE_GPC_NDIV {
-            lock.min_ndiv = lock.min_ndiv.min(self.highest);
-            lock.max_ndiv = match lock.max_ndiv {
-                0 => self.highest,
-                max => max.min(self.highest),
-            };
-        }
         let ndiv = lock.clamp_active_ndiv(base);
+        let mut highest = self.card.map_or(u16::MAX, |_| self.highest);
+        if self.had_its_try() {
+            highest = highest.min(self.max_on_rail(self.held_uv));
+        }
+        if in_steps && ndiv != 0 {
+            // The governor looks at a new parameter only once a second.
+            highest = highest.min(ndiv);
+        }
         CardTick {
             lock,
             ndiv,
-            raise: ndiv != 0 && self.volt_uv(applied.0) > applied.1.unwrap_or(0),
+            raise: ndiv != 0
+                && !self.had_its_try()
+                && self.volt_uv(applied.0) > applied.1.unwrap_or(0),
+            in_steps_to: if in_steps && ndiv != 0 {
+                ndiv
+            } else {
+                u16::MAX
+            },
         }
+        .at_most(highest)
+    }
+
+    /// Whether a voltage failed for the request that is there.
+    fn is_limited(&self) -> bool {
+        self.held_uv != u32::MAX || self.failed && self.wanted != 0
+    }
+
+    /// Whether the voltage of the request that is there has failed. It is not asked for again.
+    fn had_its_try(&self) -> bool {
+        self.held_uv != u32::MAX && self.wanted != 0
+    }
+
+    /// The PMU was asked for a higher rail, and gave it or not. If not, `rail_uv` is the rail that is there. The request
+    /// then stays at what the curve allows on it.
+    pub fn raise_was_tried(&mut self, reached: bool, rail_uv: u32) {
+        self.failed = !reached;
+        if !reached && self.wanted != 0 && self.card.is_some() {
+            self.held_uv = self.held_uv.min(rail_uv.max(MIN_SAFE_VOLT_UV));
+        }
+    }
+
+    /// The highest NDIV that the request may run on `rail_uv`. No limit without a request or without the curve of this card.
+    pub fn max_on_rail(&self, rail_uv: u32) -> u16 {
+        match &self.card {
+            Some(card) if self.wanted != 0 => (MIN_SAFE_GPC_NDIV..=self.wanted)
+                .rev()
+                .find(|&ndiv| card.volt_uv(ndiv) <= rail_uv)
+                .unwrap_or(MIN_SAFE_GPC_NDIV),
+            _ => u16::MAX,
+        }
+    }
+
+    /// Whether the last voltage failed. `lost`: the PMU has halted or still holds a command.
+    pub fn voltage_failed(&mut self, lost: bool) -> bool {
+        self.failed |= lost;
+        self.failed
     }
 
     /// The request that does not run, once for each reason. `running` is the clock that runs. `limited`: the power
@@ -382,7 +461,7 @@ impl CardRequest {
     /// every card runs at the boot rail, `live_uv` the rail as it is known now. The card can need more already for a
     /// lower clock that somebody asked for.
     pub fn needs_start_raise(&self, ndiv: u16, boot_ndiv: u16, live_uv: Option<u32>) -> bool {
-        ndiv > boot_ndiv || self.volt_uv(ndiv) > live_uv.unwrap_or(0)
+        !self.had_its_try() && (ndiv > boot_ndiv || self.volt_uv(ndiv) > live_uv.unwrap_or(0))
     }
 
     /// What the request gives without the limit of the card, if `target` is the clock that replaces it, else
@@ -409,9 +488,13 @@ impl CardRequest {
     }
 
     /// `rail_uv`, the rail that every card gets for `ndiv`, raised to the need of this card. `None` if that is above
-    /// `max_uv`: leave the rail.
+    /// `max_uv`: leave the rail. So it is for a voltage above the one on which the one try of the request failed.
     pub fn raise_to_need(&self, ndiv: u16, rail_uv: u32, max_uv: u32) -> Option<u32> {
-        match self.volt_uv(ndiv) {
+        let need = self.volt_uv(ndiv);
+        if self.had_its_try() && rail_uv.max(need) > self.held_uv {
+            return None;
+        }
+        match need {
             0 => Some(rail_uv),
             need => Some(rail_uv.max(need)).filter(|&uv| uv <= max_uv),
         }
@@ -444,7 +527,7 @@ impl CardRequest {
         let tick = self.update(parameter, base, unlocked, limits_uv.1, (0, None));
         let ndiv = tick.lock.clamp_active_ndiv(today.0);
         match self.volt_uv(ndiv) {
-            0 => today,
+            0 => (ndiv.min(today.0), today.1),
             card => (
                 ndiv,
                 card.max(today.1)
