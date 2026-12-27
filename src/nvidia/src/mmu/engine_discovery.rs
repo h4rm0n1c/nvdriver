@@ -186,8 +186,11 @@ pub fn gr_copy_partners(table: &mut Topology, io: &mut impl RegisterIo) -> Optio
     let mut graphics = None;
     for engine in table.engines() {
         let engine = engine.ok()?;
-        if engine.descriptor == GRAPHICS_DESCRIPTOR {
-            graphics = Some((engine.runlist, engine.pbdmas));
+        // A second row for GR0 would leave open which of them has GR0's PBDMAs.
+        if engine.descriptor == GRAPHICS_DESCRIPTOR
+            && graphics.replace((engine.runlist, engine.pbdmas)).is_some()
+        {
+            return None;
         }
     }
     let (runlist, lanes) = graphics.filter(|(_, lanes)| lanes.count == 2)?;
@@ -876,15 +879,15 @@ mod tests {
             }
         );
     }
-    /// Each read of the table in turn gives an error word, with a low byte that is a valid count.
+    /// Each read of the table in turn fails, or gives an error word with a low byte that is a valid count.
     #[test]
-    fn no_read_of_the_partner_table_can_be_an_error_word() {
-        struct Bad(usize, Option<usize>);
+    fn no_read_of_the_partner_table_can_fail_or_be_an_error_word() {
+        struct Bad(usize, Option<(usize, Result<u32, NvStatus>)>);
         impl RegisterIo for Bad {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
                 self.0 += 1;
-                if self.1 == Some(self.0) {
-                    return Ok(0xbadf_000e);
+                if let Some((_, answer)) = self.1.filter(|&(bad, _)| bad == self.0) {
+                    return answer;
                 }
                 // GR, CE0 and CE1 of a GV100 in stock's offline run; PBDMA 0 and 1 serve runlist 0.
                 const TABLE: [u32; 9] = [
@@ -905,8 +908,10 @@ mod tests {
         let mut good = Bad(0, None);
         assert_eq!(gr_copy_partners(&mut table, &mut good), Some([9, 10]));
         for bad in 1..=good.0 {
-            let partners = gr_copy_partners(&mut table, &mut Bad(0, Some(bad)));
-            assert_eq!(partners, None, "read {bad} of {}", good.0);
+            for answer in [Ok(0xbadf_000e), Err(NvStatus(0x51))] {
+                let partners = gr_copy_partners(&mut table, &mut Bad(0, Some((bad, answer))));
+                assert_eq!(partners, None, "read {bad} of {}: {answer:?}", good.0);
+            }
         }
     }
     struct Io {

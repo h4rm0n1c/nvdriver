@@ -1082,11 +1082,10 @@ int nv_rs_runtime_request_gr_reset(void *pci)
 }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
-/* Armed: a port without PCIe link registers. Every word reads 0, which the callers take as "not known". */
+/* Armed: a port without PCIe link registers. Every word reads 0, which the callers take as "not known".
+ * A test that runs the end of a GPU start arms it too: that start asks for the port, the BAR and the DMA bits. */
 static bool test_link_caps_armed = false;
 void nv_rs_test_link_caps_arm(bool armed) { test_link_caps_armed = armed; }
-/* The same switch, for a test that runs the end of a GPU start. */
-void nv_rs_test_gpu_start_arm(bool armed) { test_link_caps_armed = armed; }
 void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status, u32 *root_ctrl_status, u32 *irq)
 {
     (void)pci;

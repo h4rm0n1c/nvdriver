@@ -11723,11 +11723,11 @@ fn a_stopped_runtime_leaves_no_pes_masks_in_the_facts() {
 fn a_gv100_start_reads_the_graphics_partners_from_its_device_info_table() {
     use nv_rs_core::rmapi::{escape, gpu::CeState, providers::kernel_ce::CeMapping};
     unsafe extern "C" {
-        fn nv_rs_test_gpu_start_arm(on: bool);
+        fn nv_rs_test_link_caps_arm(on: bool);
     }
     let _lock = lock_test_engine_pool();
     // SAFETY: a test switch of the C fixture.
-    unsafe { nv_rs_test_gpu_start_arm(true) };
+    unsafe { nv_rs_test_link_caps_arm(true) };
     // SAFETY: a fixture handle and MMIO table, used under the pool lock; no hardware.
     let pci = unsafe { fixture_pci_create() };
     let node = test_rmapi_node();
@@ -11787,11 +11787,14 @@ fn a_gv100_start_reads_the_graphics_partners_from_its_device_info_table() {
     // An encoder on GR's runlist, with a PBDMA that no copy engine has.
     let encoder = [(0x22724, 0x9803_aa3e), (0x22728, 0x8000_003b), (0x2272c, 0x0810_408d)];
     assert_eq!(start_and_ask(&encoder), refused);
+    // A second row for GR, equal to the first.
+    let second = [(0x22724, table[0]), (0x22728, table[1]), (0x2272c, table[2])];
+    assert_eq!(start_and_ask(&second), refused);
     // SAFETY: under the pool lock: the test engine, the table and the handle are this test's.
     unsafe {
         (*test_engine_pool()).clear_test_engine();
         fixture_mmio_disable();
-        nv_rs_test_gpu_start_arm(false);
+        nv_rs_test_link_caps_arm(false);
         let _ = fixture_pci_close(pci);
     }
 }
