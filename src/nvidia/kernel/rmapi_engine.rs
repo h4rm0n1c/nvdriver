@@ -28850,6 +28850,39 @@ mod tests {
         }
     }
 
+    /// A GPC of a V100 can have fewer TPCs than the seven of the scan, and each register of an absent
+    /// one answers 0xbadf1300 (#1740). The TPCs that GPC+0x2c90 names are read, as by stock
+    /// (`_nv032471rm`), so an MMU_NACK there gets no Xid 48 from the absent one. A word that is a PRI
+    /// fault word, all ones or names no TPC leaves the seven, and so the Xid 48 of before.
+    #[test]
+    fn an_absent_tpc_next_to_an_mmu_nack_is_not_read() {
+        const OFFSETS: [u64; 11] = [0x508, 0x358, 0x36c, 0x614, 0x624, 0x638, 0x64c, 0x730, 0x734, 0x7b0, 0x7b4];
+        for gpc in [0, 1] {
+            let base = 0x50_0000 + gpc * 0x8000;
+            for (word, xid) in [(0x1_0000, 13), (0, 48), (0xbad0_0100, 48), (u32::MAX, 48)] {
+                let mut regs = vec![(0x40_0118, 1 << gpc), (base + 0x2c90, word)];
+                regs.extend(nack_regs(2, 0, 0, 0xbadf_5040).map(|(reg, value)| (reg + gpc * 0x8000, value)));
+                regs.extend(OFFSETS.map(|offset| (base + 0x7000 + offset, 0xbadf_1300)));
+                for thread in [true, false] {
+                    let fault = graphics_request(0x1400_00a1, &regs, thread);
+                    assert_eq!(fault.map(|f| f.0), Some(xid), "GPC {gpc}, {word:x}, thread: {thread}");
+                    if xid == 13 {
+                        assert_eq!(fault.map(|f| f.1), Some(0x20), "GPC {gpc}, thread: {thread}");
+                    }
+                }
+            }
+        }
+        // Each PRI fault word has the bits of TPC 4 and TPC 6. In a GPC with seven TPCs it must not
+        // be taken for a list: TPC 0 would go unread.
+        let mut regs = nack_regs(2, 0, 0, 0xbadf_5040).to_vec();
+        regs.push((0x50_2c90, 0xbad0_0100));
+        assert_eq!(graphics_request(0x1400_00a1, &regs, true), Some((13, 0x20)));
+        // Another chip does not read the word: one that names TPC 1 only hides nothing there.
+        let mut regs = nack_regs(2, 0, 0, 0).to_vec();
+        regs.push((0x50_2c90, 0x2_0000));
+        assert_eq!(graphics_request(0x1170_00a2, &regs, true), Some((13, 0x20)));
+    }
+
     /// 0x20 is MMU_NACK only on a GV100. A GM107 or GP107 asks with it as with each other warp error,
     /// also next to another error.
     #[test]

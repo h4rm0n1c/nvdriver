@@ -665,7 +665,19 @@ fn clear_pgraph_exceptions_impl(
             while rem != 0 {
                 let gpc = rem.trailing_zeros();
                 rem &= !(1u32 << gpc);
-                for tpc in 0..7u32 {
+                // A GPC of a GV100 can have fewer than the seven TPCs of this loop, and each register of
+                // an absent one answers 0xbadf1300. Like stock (`_nv032471rm`), read only the TPCs that
+                // bits 16 and up of GPC+0x2c90 name. A word that is unread or names none leaves seven.
+                let word = if nack {
+                    read_optional_snapshot_reg(io, 0x0050_2c90 + gpc * 0x8000)
+                } else {
+                    0
+                };
+                let named = match (word >> 16) & 0x7f {
+                    tpcs if tpcs != 0 && !crate::gpu::bar0_poll::is_pri_fault_word(word) => tpcs,
+                    _ => 0x7f,
+                };
+                for tpc in (0..7u32).filter(|tpc| named & (1 << tpc) != 0) {
                     let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
                     // Once any fatal fault (non-GPC HWW, SM ECC DBE, warp ESR, or fatal
                     // SM global ESR) has already been captured, scanning later TPCs is
