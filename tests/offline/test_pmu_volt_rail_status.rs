@@ -3675,8 +3675,9 @@ fn closed_loop(speed: u32, fault: Fault, looks: u32, from: usize) -> u64 {
                     assert!(ndiv <= before || mw <= limit_mw, "up above the limit, {name}");
                     assert!(ndiv <= before + 6, "more than a step, {name}");
                 }
-                // A PMU that does not answer gives no power either.
-                let reads = read && !matches!(fault, Fault::Halted | Fault::Silent(_));
+                // A PMU that has halted gives no power. One that does not answer a voltage command gives none either, but the
+                // clock has to go down then.
+                let reads = read && fault != Fault::Halted;
                 over_ms = if reads && power_mw(ndiv, load_mw) > limit_mw { over_ms + ns / 1_000_000 } else { 0 };
                 longest = longest.max(over_ms);
                 before = ndiv;
@@ -5080,6 +5081,7 @@ fn runtime_after_start(
         tick_pace: Default::default(),
         busy_watch: Default::default(),
         wake_pending: false,
+        volt_silent: false,
         wake_fallback_cap: u16::MAX,
         pending_idle_volt_ndiv: 0,
         last_target_gpc: applied,
@@ -5664,6 +5666,57 @@ fn a_tick_without_a_power_reading_takes_the_clock_to_the_floor() {
         }
         assert!(io.registers.gpc_writes.iter().all(|(ndiv, _)| *ndiv <= 74), "{:?}", io.registers.gpc_writes);
     });
+}
+
+/// A PMU that does not answer a voltage command of a request gives no power either: the second tick without a reading
+/// takes the clock to the floor. A reply that comes before that tick costs no clock.
+#[test]
+fn an_unanswered_voltage_command_of_a_request_takes_the_clock_to_the_floor() {
+    // The status read of the rail, and the command that sets it.
+    const STATUS: [u8; 4] = [0x0e, 0, 0x12, 1];
+    for (status, late) in [(false, true), (false, false), (true, true), (true, false)] {
+        runtime_case(693_750, |io| {
+            io.fuse_row = (57, 1949, false);
+            let mut run = started_as_in_the_driver(io, gv100_p0_boost::AUTO_VBIOS_GPC_NDIV);
+            io.copy_out_power = vec![(0, 100_000)];
+            seconds(io, &mut run, 5);
+            assert_eq!(io.registers.gpc_ndiv(), 172);
+            if status {
+                let sent = io.posts.iter().filter(|post| post.command == STATUS).count();
+                io.cmd_mode = Some((STATUS, sent + 1, Mode::Silent));
+            } else {
+                io.set_fault = Some((775_000, SetFault::Silent));
+            }
+            ask(|asked| asked.gpc_ndiv = 190);
+            let unanswered = |io: &PmuIo<'_, '_>| {
+                let transport = io.state.transport.borrow();
+                transport.has_unretired_voltage_set() || transport.is_fixed_surface_held(FixedSurface::VoltRailStatus)
+            };
+            for _ in 0..10 {
+                if !unanswered(io) { tick_once(io, &mut run); }
+            }
+            // What the curve allows on the rail that is there.
+            let clock = io.registers.gpc_ndiv();
+            assert!(unanswered(io) && clock > 74, "{status} {late}: {clock}");
+            if late {
+                let seq = io.posts.last().unwrap().seq;
+                (io.set_fault, io.cmd_mode) = (None, None);
+                io.enqueue_reply(seq);
+            }
+            io.registers.gpc_writes.clear();
+            tick_once(io, &mut run);
+            tick_once(io, &mut run);
+            if late {
+                seconds(io, &mut run, 10);
+                // Never the floor: the curve limits the clock until the voltage comes.
+                assert!(io.registers.gpc_writes.iter().all(|&(ndiv, _)| ndiv > 74), "{status}: {:?}", io.registers.gpc_writes);
+                assert_eq!(io.registers.gpc_ndiv(), 190, "{status}");
+            } else {
+                assert_eq!(io.registers.gpc_ndiv(), 74, "{status}");
+            }
+            ask(|asked| *asked = DEFAULTS);
+        });
+    }
 }
 
 /// Fills the message queue with limit messages, as the PMU does while it holds a power limit.

@@ -4804,7 +4804,21 @@ fn run_runtime_engines(
                                     }
                                     // Also while idle: the next wake starts at this cap, and a
                                     // retry can block this thread for seconds (SD-186).
-                                    let unwatched_cap = inputs_unwatched
+                                    // A PMU that has not answered a voltage command gives no power either:
+                                    // the floor, if the command can be one of a requested clock (SD-2872).
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    let volt_silent = hw_power_mw.is_none()
+                                        && effective_pl_mw != 0
+                                        && with_parts_transport(parts_ptr, |t| {
+                                            t.has_unretired_voltage_mutation_or_rail_set()
+                                                || t.is_fixed_surface_held(pmu_fbq::FixedSurface::VoltRailStatus)
+                                        })
+                                        && with_card_rail(parts_ptr, |card| card.max_on_rail(0)) != u16::MAX;
+                                    #[cfg(nv_rs_edu_guest)]
+                                    let volt_silent = false;
+                                    // Not at once: a reply that comes before the next tick costs nothing.
+                                    let silent_before = core::mem::replace(&mut tick_aux.volt_silent, volt_silent);
+                                    let unwatched_cap = (inputs_unwatched || volt_silent && silent_before)
                                         .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc));
                                     let read_err = if power_not_asked { read_failed } else { hw_power_mw.is_none() };
                                     let gov = &mut tick_aux.power_cap_gov;
@@ -5326,6 +5340,8 @@ struct TickAux {
     tick_pace: nv_rs_core::gpu::thermal_power::TickPace,
     busy_watch: pmu_pmgr::BusyWatch,
     wake_pending: bool,
+    /// The last tick had no power reading, and a voltage command was unanswered (SD-2872).
+    volt_silent: bool,
     wake_fallback_cap: u16,
     pending_idle_volt_ndiv: u16,
     last_target_gpc: u16,
@@ -5421,6 +5437,7 @@ fn runtime_init_tick_aux(
         tick_pace: nv_rs_core::gpu::thermal_power::TickPace::default(),
         busy_watch: pmu_pmgr::BusyWatch::default(),
         wake_pending: false,
+        volt_silent: false,
         wake_fallback_cap: u16::MAX,
         pending_idle_volt_ndiv: 0,
         last_target_gpc: applied_gpc_ndiv,

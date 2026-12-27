@@ -367,7 +367,7 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         step = source.split(restore)[1].split("gv100_p0_boost::thermal_tick_gv100_p0", 1)
         self.assertEqual((len(step), step[0].count("max_gpc_ndiv")), (2, 0))
         self.assertIn(
-            "let unwatched_cap = inputs_unwatched .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc)); "
+            "let unwatched_cap = (inputs_unwatched || volt_silent && silent_before) .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc)); "
             "let read_err = if power_not_asked { read_failed } else { hw_power_mw.is_none() }; "
             "let gov = &mut tick_aux.power_cap_gov; let power_cap = if !power_capping { "
             "if effective_pl_mw != 0 && unwatched_cap.is_none() && read_err { "
