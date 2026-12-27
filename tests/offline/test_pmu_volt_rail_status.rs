@@ -1672,10 +1672,10 @@ fn all_three_callers_block_restaging_and_volt_set_while_held() {
     assert_eq!(logs.last().unwrap().1, 0);
     assert_eq!(logs.last().unwrap().2, 0xee00 | pmu_fbq::STATE_IN_USE.0);
 
-    // 2) Live caller (`runtime_pmu_volt_ask`): zero status writes, zero SET, answered=false.
+    // 2) Live caller (`runtime_pmu_volt_ask`): zero status writes, zero SET, answered=None: nothing was asked.
     clock::NS.set(5_000_000_000);
     let (observed_uv, _, answered) = runtime_pmu_volt_ask(&mut io, 0, Some(800_000), 850_000, true);
-    assert!(!answered);
+    assert_eq!(answered, None);
     assert_eq!(observed_uv, Some(800_000));
     assert_eq!(io.status_bytes_written(), 0);
     assert!(io.set_rpcs.is_empty());
@@ -1692,7 +1692,7 @@ fn all_three_callers_block_restaging_and_volt_set_while_held() {
     io.enqueue_reply(1);
     let (stepped_uv, _, stepped_answered) =
         runtime_pmu_volt_ask(&mut io, 0, Some(800_000), 825_000, true);
-    assert!(stepped_answered);
+    assert_eq!(stepped_answered, Some(true));
     assert_eq!(stepped_uv, Some(825_000));
     assert!(!io.held());
     assert_eq!(io.set_rpcs, vec![825_000]);
@@ -3050,6 +3050,164 @@ fn a_voltage_that_failed_twice_holds_the_request_until_another_one() {
     }
 }
 
+/// The answer to the status read or to the SET of a wake comes late, from one to sixty ticks after the wake. The try that
+/// finds the status surface still held sends nothing and is no second failure, so the request is back at 1290 MHz.
+#[test]
+fn a_late_reply_at_a_wake_comes_back_to_the_request() {
+    let status_read = [0x0e, 0, 0x12, 1];
+    for (status, late) in [false, true].into_iter().flat_map(|status| [1, 3, 6, 12, 25, 60].map(|late| (status, late))) {
+        runtime_case(718_750, |io| {
+            io.fuse_row = (57, 1949, false);
+            let mut run = started_as_in_the_driver(io, 172);
+            io.copy_out_power = vec![(0, 100_000)];
+            seconds(io, &mut run, 5);
+            ask(|asked| asked.gpu_pct = 0);
+            seconds(io, &mut run, 5);
+            let sent = io.posts.iter().filter(|p| p.command == status_read).count();
+            if status {
+                io.cmd_mode = Some((status_read, sent + 1, Mode::Silent));
+            } else {
+                io.set_fault = Some((io.registers.rail_uv() + 25_000, SetFault::Silent));
+            }
+            ask(|asked| (asked.gpu_pct, asked.activity) = (100, asked.activity + 1));
+            for _ in 0..20 {
+                if with_card_rail(io.state, |card| card.voltage_failed(false)) { break; }
+                tick_once(io, &mut run);
+            }
+            assert!(with_card_rail(io.state, |card| card.voltage_failed(false)), "{status} {late}: no failure");
+            let last = io.posts.iter().rev().find(|p| if status { p.command == status_read } else { p.command[..2] == [0x0e, 2] });
+            let seq = last.unwrap().seq;
+            (io.set_fault, io.cmd_mode) = (None, None);
+            for tick in 0..400 {
+                if tick == late { io.enqueue_reply(seq); }
+                tick_once(io, &mut run);
+                let (ndiv, rail_uv) = (io.registers.gpc_ndiv(), io.registers.rail_uv());
+                assert!(carries(io.state, ndiv, rail_uv), "{status} {late} {tick}: {ndiv} {rail_uv}");
+            }
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (172, 825_000), "{status} {late}");
+        });
+    }
+}
+
+/// A try that sends nothing, because an old answer is missing, holds the limit and is no second failure. A try that sends
+/// its command and gets no answer is one, also if the answer to the command before it was taken in the same try.
+#[test]
+fn only_a_command_that_went_out_is_a_second_failure() {
+    let status_read = [0x0e, 0, 0x12, 1];
+    for status in [false, true] {
+        runtime_case(718_750, |io| {
+            io.fuse_row = (57, 1949, false);
+            let mut run = started_as_in_the_driver(io, 172);
+            io.copy_out_power = vec![(0, 100_000)];
+            seconds(io, &mut run, 5);
+            let lose = |io: &mut PmuIo<'_, '_>| {
+                let sent = io.posts.iter().filter(|p| p.command == status_read).count();
+                if status {
+                    io.cmd_mode = Some((status_read, sent + 1, Mode::Silent));
+                } else {
+                    io.set_fault = Some((850_000, SetFault::Silent));
+                }
+            };
+            let raise = |io: &mut PmuIo<'_, '_>| {
+                // The next command to the PMU is due.
+                io.state.volt_pacing.borrow_mut().record(0, true);
+                let posts = io.posts.len();
+                runtime_pmu_volt_step_dir(io, Some(825_000), 875_000, true);
+                io.posts.len() - posts
+            };
+            // `None` once the request is held on its rail: no higher voltage is asked for.
+            let higher = |io: &PmuIo<'_, '_>| with_card_rail(io.state, |card| card.raise_to_need(172, 850_000, 1_050_000));
+            lose(io);
+            assert!(raise(io) > 0, "{status}: first");
+            assert!(higher(io).is_some(), "{status}: held after one");
+            let old = io.posts.last().unwrap().seq;
+            for _ in 0..3 {
+                assert_eq!(raise(io), 0, "{status}: a command went out while the old answer is missing");
+                assert!(higher(io).is_some(), "{status}");
+            }
+            io.enqueue_reply(old);
+            lose(io);
+            assert!(raise(io) > 0, "{status}: second");
+            assert_eq!(higher(io), None, "{status}: not held after two");
+        });
+    }
+}
+
+/// Every SET is answered only after its try has given up. The driver sends two and no more.
+#[test]
+fn a_pmu_that_answers_every_set_late_gets_two_sets() {
+    runtime_case(718_750, |io| {
+        io.fuse_row = (57, 1949, false);
+        let mut run = started_as_in_the_driver(io, 172);
+        io.copy_out_power = vec![(0, 100_000)];
+        seconds(io, &mut run, 5);
+        ask(|asked| asked.gpu_pct = 0);
+        seconds(io, &mut run, 5);
+        let before = io.set_rpcs.len();
+        let mut sets = before;
+        ask(|asked| (asked.gpu_pct, asked.activity) = (100, asked.activity + 1));
+        for tick in 0..600 {
+            io.set_fault = Some((io.registers.rail_uv() + 25_000, SetFault::Silent));
+            tick_once(io, &mut run);
+            if io.set_rpcs.len() > sets {
+                sets = io.set_rpcs.len();
+                let seq = io.posts.iter().rev().find(|p| p.command[..2] == [0x0e, 2]).unwrap().seq;
+                io.set_synced_uv(*io.set_rpcs.last().unwrap());
+                io.enqueue_reply(seq);
+            }
+            let (ndiv, rail_uv) = (io.registers.gpc_ndiv(), io.registers.rail_uv());
+            assert!(carries(io.state, ndiv, rail_uv), "{tick}: {ndiv} {rail_uv}");
+        }
+        assert_eq!(sets - before, 2);
+    });
+}
+
+/// The load of the voltage control fails. The PMU gets no voltage command after that, also not for another request: the
+/// rail stays until a resume or a reload.
+#[test]
+fn a_failed_load_of_the_voltage_control_is_not_tried_again() {
+    runtime_case(718_750, |io| {
+        io.fuse_row = (57, 1949, false);
+        io.fw_on_func = Some((pmu_volt::FUNC_VOLT_LOAD, 1));
+        let mut run = started_as_in_the_driver(io, 172);
+        io.fw_on_func = None;
+        io.copy_out_power = vec![(0, 100_000)];
+        let commands = |io: &PmuIo<'_, '_>| io.posts.iter().filter(|p| p.command[0] == 0x0e).count();
+        let at_start = commands(io);
+        seconds(io, &mut run, 60);
+        ask(|asked| asked.gpc_ndiv = 160);
+        seconds(io, &mut run, 60);
+        assert_eq!((commands(io), io.registers.rail_uv()), (at_start, 718_750));
+        assert!(carries(io.state, io.registers.gpc_ndiv(), 718_750));
+    });
+}
+
+/// The voltage of the start gets no answer for some seconds. After 3 s another request gets its rail. After 200 s the
+/// tries of the start are used up, and another request gets no raise.
+#[test]
+fn the_tries_of_a_start_without_an_answer_run_out() {
+    for (quiet, raised) in [(3, true), (200, false)] {
+        runtime_case(718_750, |io| {
+            io.fuse_row = (57, 1949, false);
+            io.set_fault = Some((743_750, SetFault::Silent));
+            let mut run = started_as_in_the_driver(io, 172);
+            io.copy_out_power = vec![(0, 100_000)];
+            let seq = io.posts.iter().rev().find(|p| p.command[..2] == [0x0e, 2]).unwrap().seq;
+            seconds(io, &mut run, quiet);
+            io.set_fault = None;
+            io.enqueue_reply(seq);
+            seconds(io, &mut run, 120);
+            ask(|asked| asked.gpc_ndiv = 170);
+            seconds(io, &mut run, 120);
+            let (ndiv, rail_uv) = (io.registers.gpc_ndiv(), io.registers.rail_uv());
+            assert_eq!(ndiv == 170, raised, "{quiet}: {ndiv} {rail_uv}");
+            assert_eq!(rail_uv > 718_750, raised, "{quiet}: {rail_uv}");
+            assert_eq!(run.p0_state.start_volt_tries == 0, !raised, "{quiet}");
+            assert!(carries(io.state, ndiv, rail_uv), "{quiet}: {ndiv} {rail_uv}");
+        });
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum OnceAtTheWake {
     /// No reply in time. It comes some seconds later.
@@ -3694,7 +3852,7 @@ fn pacing_and_halt_margins_preserved_across_pre_and_post_retirement_errors() {
     io2.mode = Mode::Ack;
     clock::NS.set(2 * S);
     let (_, _, answered2) = runtime_pmu_volt_ask(&mut io2, 0, Some(800_000), 850_000, true);
-    assert!(answered2);
+    assert_eq!(answered2, Some(true));
     assert!(!io2.held());
 
     reset_logs();
@@ -6219,7 +6377,7 @@ fn runtime_ask_checks_pwm_bracket_and_refuses_straddles() {
         for raise_only in [true, false] {
             assert_eq!(
                 runtime_pmu_volt_ask(io, 0, None, 750_000, raise_only),
-                (None, Some(753_125), true)
+                (None, Some(753_125), Some(true))
             );
         }
         assert_eq!((io.posts.len(), io.voltage_gets), (4, 2));
@@ -6238,7 +6396,7 @@ fn runtime_ask_checks_pwm_bracket_and_refuses_straddles() {
             io.pwm_pending_on_get = pending_on_get;
             assert_eq!(
                 runtime_pmu_volt_ask(io, 0, Some(750_000), 775_000, true),
-                (None, Some(uv), true)
+                (None, Some(uv), Some(true))
             );
             assert!(io.set_rpcs.is_empty());
             assert_eq!((io.posts.len(), io.voltage_gets), (2, 1));
@@ -6277,15 +6435,15 @@ fn runtime_steps_report_the_rail_and_the_highest_voltage_sent() {
 fn a_runtime_step_counts_only_as_far_as_it_is_measured() {
     // (from, to, SET refused, voltage and PWM period after it, result); 1,300,000 uV is no valid reading.
     for (from, to, refused, lands, result) in [
-        (750_000, 800_000, true, (781_250, 160), (Some(781_250), Some(781_250), true)),
-        (750_000, 800_000, true, (1_300_000, 160), (None, Some(775_000), false)),
-        (750_000, 800_000, true, (775_000, 320), (None, Some(775_000), false)),
-        (750_000, 800_000, true, (787_500, 320), (None, Some(787_500), false)),
-        (800_000, 780_000, true, (779_000, 160), (None, Some(781_250), true)),
-        (750_000, 775_000, false, (775_000, 320), (None, Some(775_000), true)),
-        (750_000, 775_000, false, (787_500, 320), (None, Some(787_500), true)),
-        (750_000, 775_000, false, (781_250, 160), (Some(781_250), Some(781_250), true)),
-        (800_000, 810_000, false, (808_000, 160), (None, Some(812_500), true)),
+        (750_000, 800_000, true, (781_250, 160), (Some(781_250), Some(781_250), Some(true))),
+        (750_000, 800_000, true, (1_300_000, 160), (None, Some(775_000), Some(false))),
+        (750_000, 800_000, true, (775_000, 320), (None, Some(775_000), Some(false))),
+        (750_000, 800_000, true, (787_500, 320), (None, Some(787_500), Some(false))),
+        (800_000, 780_000, true, (779_000, 160), (None, Some(781_250), Some(true))),
+        (750_000, 775_000, false, (775_000, 320), (None, Some(775_000), Some(true))),
+        (750_000, 775_000, false, (787_500, 320), (None, Some(787_500), Some(true))),
+        (750_000, 775_000, false, (781_250, 160), (Some(781_250), Some(781_250), Some(true))),
+        (800_000, 810_000, false, (808_000, 160), (None, Some(812_500), Some(true))),
     ] {
         runtime_case(from, |io| {
             io.fw_on_func = refused.then_some((pmu_volt::FUNC_VOLT_SET_VOLTAGE, 1));
@@ -6491,21 +6649,21 @@ fn runtime_voltage_is_unknown_after_an_unanswered_set_or_a_halt() {
     // The SET may still take effect later, so no reading follows it.
     runtime_case(750_000, |io| {
         io.set_fault = Some((775_000, SetFault::Silent));
-        assert_eq!(ask(io), (None, Some(775_000), false));
+        assert_eq!(ask(io), (None, Some(775_000), Some(false)));
         assert_eq!((io.set_rpcs.as_slice(), io.voltage_gets), ([775_000].as_slice(), 1));
         // Nor does an older value count, before the next request is due or once the late answer is there.
         io.state.volt_pacing.borrow_mut().record(0, false);
         assert_without_bar2_or_posts(io, step, (None, None), 0);
         io.enqueue_reply(io.posts[2].seq);
         io.mode = Mode::Silent;
-        assert_eq!(ask(io), (None, None, false));
+        assert_eq!(ask(io), (None, None, Some(false)));
         assert!(!io.state.transport.borrow().has_unretired_voltage_set());
     });
     // The PMU halts during the status request.
     runtime_case(750_000, |io| {
         io.mode = Mode::Fw(0x41);
         io.registers.cpuctl.set(0x10);
-        assert_eq!(ask(io), (None, None, false));
+        assert_eq!(ask(io), (None, None, Some(false)));
         // The failure stays recorded, also when CPUCTL no longer shows the halt.
         io.registers.cpuctl.set(0);
         io.state.volt_pacing.borrow_mut().record(0, false);
@@ -6667,7 +6825,7 @@ fn runtime_ask_requires_clean_initial_final_and_reconciled_gets() {
             }
             assert_eq!(
                 runtime_pmu_volt_ask(io, 0, None, 775_000, true),
-                (None, (get == 2).then_some(775_000), false)
+                (None, (get == 2).then_some(775_000), Some(false))
             );
             assert_eq!(io.voltage_gets, get);
             assert_eq!(io.posts.len(), if get == 1 { 2 } else { 4 });

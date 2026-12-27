@@ -9092,12 +9092,9 @@ fn pmu_volt_failed_sample_ask(
     io: &mut PmuIo<'_, '_>,
     get_st: u32,
     upper_debt_uv: Option<u32>,
-) -> (Option<u32>, Option<u32>, bool) {
-    (
-        None,
-        upper_debt_uv,
-        get_st == 0 && pmu_volt_transport_clean(io),
-    )
+) -> (Option<u32>, Option<u32>, Option<bool>) {
+    let answered = get_st == 0 && pmu_volt_transport_clean(io);
+    (None, upper_debt_uv, Some(answered))
 }
 
 /// Returns `true` iff the corroborated interval `(lower_uv, upper_uv)` strictly straddles
@@ -9330,13 +9327,19 @@ fn runtime_pmu_volt_step_dir(
     }
     let (result, upper_debt_uv, answered) =
         runtime_pmu_volt_ask(io, gpu_id, cur_uv, target_uv, raise_only);
-    field!(io, volt_pacing).record(crate::clock::LinuxClock.monotonic_ns(), answered);
+    field!(io, volt_pacing)
+        .record(crate::clock::LinuxClock.monotonic_ns(), answered == Some(true));
     let reached = result.is_some_and(|uv| uv >= target_uv);
-    // A raise that ran out of time goes on in the next try: no failure if the PMU answered.
-    // Nor is one that waits for the answer to an old command: `card_rail_max` holds the clock until then.
-    let waits = has_debt && !pmu_volt_transport_clean(io);
-    if raise_only && (reached || !waits && (!answered || !io.budget_spent())) {
-        field!(io, card_rail).raise_was_tried(reached, rail_pwm_uv(io.registers));
+    if raise_only {
+        match answered {
+            // Nothing was asked: the limit holds, and this is no second failure.
+            None => _ = field!(io, card_rail).voltage_failed(true),
+            // A raise that ran out of time goes on in the next try: no failure if the PMU answered.
+            Some(answered) if reached || !answered || !io.budget_spent() => {
+                field!(io, card_rail).raise_was_tried(reached, rail_pwm_uv(io.registers));
+            }
+            Some(_) => {}
+        }
     }
     (result, upper_debt_uv)
 }
@@ -9356,7 +9359,8 @@ fn runtime_pmu_volt_step_live(
 
 /// The requests of [`runtime_pmu_volt_step_dir`]: `(confirmed_uv, per_op_upper_debt_uv,
 /// answered)` in one caller-requested direction (`raise_only = true` minimum floor vs
-/// `raise_only = false` explicit drop).
+/// `raise_only = false` explicit drop). `answered` is `None` if nothing was asked because the answer
+/// to an old command is still missing.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_ask(
@@ -9365,11 +9369,12 @@ fn runtime_pmu_volt_ask(
     cur_uv: Option<u32>,
     target_uv: u32,
     raise_only: bool,
-) -> (Option<u32>, Option<u32>, bool) {
+) -> (Option<u32>, Option<u32>, Option<bool>) {
     let clamped = pmu_volt::clamp_safe_volt_uv(target_uv);
     let (_, had_debt) = pmu_volt_transport_flags(io);
-    if pmu_acquire_voltage_authority(io, gpu_id) != 0 {
-        return (None, None, false);
+    let authority = pmu_acquire_voltage_authority(io, gpu_id);
+    if authority != 0 {
+        return (None, None, (authority != pmu_fbq::STATE_IN_USE.0).then_some(false));
     }
     // Keep `GET_STATUS` ahead of fresh `GET` when caller supplied `cur_uv` (preserving
     // `VoltRailStatus` hold/pacing ordering), while discarding any pre-service cache once
@@ -9383,14 +9388,13 @@ fn runtime_pmu_volt_ask(
             transport.is_fixed_surface_held(pmu_fbq::FixedSurface::VoltRailStatus)
         };
         let known = usable.then_some(cached_cur).flatten();
-        return (
-            known,
-            None,
-            usable
-                && !status_held
-                && status != pmu_fbq::TIMEOUT.0
-                && status != pmu_fbq::STATE_IN_USE.0,
-        );
+        // Not sent: the answer to an older status read is still missing.
+        let unsent = status_held && status == pmu_fbq::STATE_IN_USE.0;
+        let answered = usable
+            && !status_held
+            && status != pmu_fbq::TIMEOUT.0
+            && status != pmu_fbq::STATE_IN_USE.0;
+        return (known, None, (!unsent).then_some(answered));
     };
     // stock divergence SD-47: always corroborate the starting rail with a fresh
     // post-service bracketed GET + settled BAR0 `VID0_PWM` sample so stale caller
@@ -9405,7 +9409,7 @@ fn runtime_pmu_volt_ask(
         // stock divergence SD-47: refuse unsupported opposite-direction SET
         // before posting when `lower_uv < clamped < upper_uv`; preserve upper bound
         // debt and answered pacing verdict.
-        return (None, Some(start_rail.upper_uv()), true);
+        return (None, Some(start_rail.upper_uv()), Some(true));
     }
     let start_period = start_rail.period();
     let mut cur_uv = if raise_only {
@@ -9445,17 +9449,17 @@ fn runtime_pmu_volt_ask(
                 // stock divergence SD-47: provider/transport `Err(...)` preserves first
                 // failure and published upper debt without reconciling as a completed
                 // firmware status or resetting `VoltAskPacing`.
-                return (None, upper_debt_uv, false);
+                return (None, upper_debt_uv, Some(false));
             }
             Ok(fw_st) => {
                 if !pmu_volt_transport_clean(io) || !published || !clean_reply {
-                    return (None, upper_debt_uv, false);
+                    return (None, upper_debt_uv, Some(false));
                 }
                 let highest_uv = upper_debt_uv.get_or_insert(encoded_uv);
                 let (rec_get_st, rec_res) =
                     runtime_pmu_volt_sample_verified_status(io, gpu_id, Some(start_period), highest_uv);
                 if !pmu_volt_transport_clean(io) {
-                    return (None, upper_debt_uv, false);
+                    return (None, upper_debt_uv, Some(false));
                 }
                 let reconciled = rec_res.ok();
                 if let Some(r) = reconciled {
@@ -9463,11 +9467,8 @@ fn runtime_pmu_volt_ask(
                 }
                 let reported =
                     reconciled.and_then(|r| pmu_volt_report_verified_rail(r, clamped, raise_only));
-                return (
-                    reported,
-                    upper_debt_uv,
-                    rec_get_st == 0 && reconciled.is_some() && fw_st != pmu_fbq::TIMEOUT,
-                );
+                let answered = rec_get_st == 0 && reconciled.is_some() && fw_st != pmu_fbq::TIMEOUT;
+                return (reported, upper_debt_uv, Some(answered));
             }
         }
         cur_uv = encoded_uv;
@@ -9476,7 +9477,7 @@ fn runtime_pmu_volt_ask(
         steps += 1;
     }
     if !pmu_volt_transport_clean(io) {
-        return (None, upper_debt_uv, false);
+        return (None, upper_debt_uv, Some(false));
     }
     let final_rail = if steps > 0 {
         let highest_uv = upper_debt_uv.get_or_insert(cur_uv);
@@ -9490,11 +9491,11 @@ fn runtime_pmu_volt_ask(
         start_rail
     };
     if !pmu_volt_transport_clean(io) {
-        return (None, upper_debt_uv, false);
+        return (None, upper_debt_uv, Some(false));
     }
     pmu_volt_record_upper_uv(&mut upper_debt_uv, final_rail.upper_uv());
     let reported = pmu_volt_report_verified_rail(final_rail, clamped, raise_only);
-    (reported, upper_debt_uv, true)
+    (reported, upper_debt_uv, Some(true))
 }
 
 #[cfg(not(nv_rs_edu_guest))]

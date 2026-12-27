@@ -3571,12 +3571,16 @@ Existing entries keep their original numbers.
   It asks with the next step up of the clock, at a wake, or with the next try of a start that missed its raise. A raise
   that gives the whole voltage of the request ends the first failure. After the second failure the request keeps the
   limit, also if the PMU would take its voltage later: the driver asks for no voltage above the rail on which that raise
-  failed (`CardRequest::held_uv`). A raise that only waits for the answer to an old command does not count. A failure at
-  the start counts once. The two failures need not come one after the other in time: a lower voltage that works between
-  them does not end the first one.
+  failed (`CardRequest::held_uv`). A try that sends nothing, because the answer to an old voltage command or status read
+  is still missing, does not count. A command that went out and got no answer counts. A failure at the start counts
+  once. The two failures need not come one after the other in time: a lower voltage that works between them does not end
+  the first one.
 - **What ends it:** another value of `v100_p0_gpc_ndiv` or its map, another range of `nvidia-smi -lgc`, `-rgc`, a
   resume from suspend, or a reload of the module. A new request has two tries of its own, and until its rail is there
   the limit of the present rail holds. The same range or value again is no new request.
+- **When the PMU is not asked again**, also not for a new request: the voltage control did not load, the PMU has halted,
+  or the voltage of the start got no answer until the 8 tries of the start were used up (about two minutes). The rail
+  then stays until a resume from suspend or a reload of the module, and a new request runs within the curve on it.
 - **The power limit after a failure** goes on from the clock that really runs (`PowerCapGovernor::go_on_from`), until a
   raise works: the clock goes up only in its usual steps of at most 45 MHz, each with a power reading more than 10 W
   below the limit. The same holds for the automatic clock after the request ended.
