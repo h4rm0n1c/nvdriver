@@ -5280,6 +5280,34 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_system_execute_v2`).
 - **Status:** open.
 
+### SD-205: GM107 takes GPCCLK in `0x20809014`
+
+- **Stock:** 580.178.04 `_nv057525rm` on GM107, executed offline, takes the domains `0x10`, `0x40`, `0x1000`,
+  `0x4000`, `0x8000`, `0x10000` and `0x80000`, each alone. It refuses `0x1` with `INVALID_ARGUMENT`. The graphics clock
+  is GPC2CLK, `0x1000`.
+- **nvdriver:** takes the same seven and also `0x1`. The reply is stock's: each result is the clock asked, because the
+  GM107 HAL changes nothing.
+- **Why:** our `0x20809064` names the graphics clock GPCCLK, `0x1`, and NVML asks with the name it was given.
+- **Stock's likely reason:** GPCCLK is not a clock domain that stock's GM107 clock manager has.
+- **Suspect it when:** a caller expects `0x1` to be refused.
+- **Code:** `src/nvidia/src/rmapi/maxwell_limits.rs` (`clock_of_domain`).
+- **Status:** open.
+
+### SD-205b: GM107 reports two of stock's perf limits in `0x2080a079`
+
+- **Stock:** 580.178.04 `_nv058435rm` gives the state of each limit from its arbiter: limits set by software, by the
+  power and voltage policies and by the P-state in force.
+- **nvdriver:** reports the rated TDP limit (`0x2a`, virtual P-state 2) and the applications clocks (`0x3d`, the rated
+  clock of the VBIOS, as GPCCLK). Every other limit that stock has reads as not set, and an id that stock does not have
+  reads as unknown. A board whose VBIOS names no rated TDP P-state answers `INVALID_STATE` as before.
+- **Why:** nvdriver has no limit arbiter. It does not raise a GM107 above the rated clock, and it has no other limit to
+  report.
+- **Stock's likely reason:** not a shortcut of stock's.
+- **Suspect it when:** NVML shows no reason for a limit that holds the clocks, or "Applications Clocks Setting" while the
+  clocks are above the applications clocks.
+- **Code:** `src/nvidia/src/rmapi/maxwell_limits.rs` (`limits_status`).
+- **Status:** open.
+
 ## GP10x Boost 3.0 power-cap governor
 
 ### SD-3973: Standalone EMA-damped 40 Hz power-cap governor and 20 ms PMGR sampling

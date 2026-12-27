@@ -17401,6 +17401,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_GET_PERF_DECREASE_INFO_A014 => {
                 crate::rmapi::nvml_ctrl::perf_get_perf_decrease_info_a014(params)
             }
+            // GM107: without these two NVML prints no "Clocks Event Reasons" (`maxwell_limits`).
+            ctrl_ext4::CMD_CLK_9014 if matches!(gpu.arch(), [0x110, 7, _]) => {
+                crate::rmapi::maxwell_limits::clock_of_domain(params)
+            }
+            ctrl_ext4::CMD_PERF_A079 if crate::rmapi::maxwell_limits::rated_khz(gpu).is_some() => {
+                let rated = crate::rmapi::maxwell_limits::rated_khz(gpu).unwrap_or_default();
+                crate::rmapi::maxwell_limits::limits_status(rated, params)
+            }
             // GP100 (recorded board): NVIDIA's answer (`gp100_clock_domains::PSTATES_A060_WORDS`).
             CMD_PERF_GET_PSTATES20_BOOST if is_gp100_recorded_board(gpu) => {
                 if crate::gpu::gp100_clock_domains::pstates_a060(params) {

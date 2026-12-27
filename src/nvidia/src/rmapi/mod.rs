@@ -44,6 +44,7 @@ mod hdmi_frl;
 pub mod kepler470_abi;
 mod kepler470_tables;
 pub mod l2_layout;
+mod maxwell_limits;
 pub mod maxwell_therm;
 pub mod mem_mapper;
 pub mod memory;

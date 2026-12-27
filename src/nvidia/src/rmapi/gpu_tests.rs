@@ -21928,6 +21928,38 @@ fn gm107_throttle_reason_words_come_from_the_board() {
     }
 }
 
+/// NVML's two clock controls answer on GM107 only, and `0x2080a079` only with a VBIOS that names
+/// the rated TDP P-state. Elsewhere the replies are those of before.
+#[test]
+fn clocks_event_reason_controls_are_those_of_gm107() {
+    use crate::rmapi::ctrl_ext4::{CMD_CLK_9014, CMD_PERF_A079};
+    let ask = |boot0: u32, points: u32| {
+        let mut gpu = Gp100Subdevice::with_chip(boot0, 0x1380_10de);
+        gpu.facts().vbios_perf_points = Some(points);
+        gpu.facts().vbios_clocks = Some(crate::rmapi::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 1_019_500,
+            boost_gpc_khz: 1_084_500,
+            cuda_max_gpc_khz: 0,
+            p0_gpc_max_khz: 0,
+            p0_mclk_khz: 2_700_000,
+        });
+        let mut domain = std::vec![0u8; 648];
+        (domain[4], domain[12]) = (1, 1);
+        let mut limit = std::vec![0u8; 83972];
+        (limit[0], limit[4]) = (1, 0x3d);
+        (
+            gpu.control(CMD_CLK_9014, &mut domain),
+            gpu.control(CMD_PERF_A079, &mut limit),
+        )
+    };
+    let [ok, argument, state] = [status::OK, status::INVALID_ARGUMENT, status::INVALID_STATE];
+    assert_eq!(ask(0x1170_00a2, 0x0f), (ok.0, ok.0));
+    assert_eq!(ask(0x1170_00a2, 0x0b), (ok.0, state.0), "no rated row");
+    for boot0 in [0x1180_00a2, 0x1240_00a1, 0x1340_00a1, 0x1400_00a1] {
+        assert_eq!(ask(boot0, 0x0f), (argument.0, state.0), "{boot0:#x}");
+    }
+}
+
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
 /// Tesla products, which is what makes unmodified `libnvidia-ml` report the board's Product
 /// Brand instead of branding every GPU as Tesla.
