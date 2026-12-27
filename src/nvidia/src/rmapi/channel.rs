@@ -3857,7 +3857,7 @@ impl<A: RmAlloc> Table<A> {
         let mut native_dirs: DynVec<(u32, PageDir)> = DynVec::new();
         for share in shares.iter().flatten() {
             if share.client != physical.client
-                || share.group != group.handle
+                || self.group_key(share.client, share.group) != group.handle
                 || share.veid == physical.veid
             {
                 continue;
