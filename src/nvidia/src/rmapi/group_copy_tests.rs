@@ -465,7 +465,7 @@ fn the_ids_of_a_legacy_group_come_back() {
 }
 
 /// The program frees a legacy share and takes its id for a share of its own. Stock: the share is made, in the space of
-/// the group whatever space it names, and each copy after the free is refused (0x57). So no id has two shares.
+/// the group whatever space it names, and a copy of this handle is refused (0x57). So no handle makes a legacy share with the id of that share.
 #[test]
 fn a_legacy_group_without_one_of_its_shares_is_not_copied() {
     for (freed, own_share) in [(0, true), (0, false), (1, false)] {

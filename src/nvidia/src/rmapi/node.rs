@@ -1812,7 +1812,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::NOT_SUPPORTED;
         }
         // Stock copies the two legacy shares too, and one that the client freed is not there. So no copy
-        // makes its own share with an id that another share of the group has.
+        // makes its own shares with an id that a share of the client took.
         if source.legacy_shares.is_some_and(|own| own.contains(&0)) {
             return status::OBJECT_NOT_FOUND;
         }
