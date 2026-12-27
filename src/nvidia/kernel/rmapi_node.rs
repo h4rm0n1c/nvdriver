@@ -10807,6 +10807,17 @@ unsafe fn rc_recover_fault_inner(
                 }
             }
         }
+        // An MMU fault (Maxwell and Pascal) from before a confirmed stop: the C side logs it.
+        // SAFETY: the lock serializes the node, and the shared borrow ends with this statement.
+        if deferred
+            && xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT
+            && (&(*ptr).classes.channels).error_of_ended_run(gpu_id, inst_ptr, restarts)
+        {
+            if !stale_out.is_null() {
+                ptr::write(stale_out, true);
+            }
+            return 0;
+        }
         // The interrupt could only guess the group of a context-switch timeout. Under this one hold
         // of the RMAPI lock neither the instance nor the hardware group id changes its owner
         // between the check and the teardown. SAFETY: the lock serializes the node and the engine
@@ -11149,8 +11160,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_abandon_pgraph_fault(gpu_id: u32, runtim
 }
 
 /// `fault_word` is the INFO word of the fault for an Xid 31 and the warp ESR of the SM for an Xid 13;
-/// the other Xids do not use it. `restarts`: [`nv_rs_core::rmapi::channel::restarts`] before the
-/// interrupt looked for the error. `stale_out` and `retry_out` both set: an MMU_NACK that waits for the
+/// the other Xids do not use it. `restarts`: [`nv_rs_core::rmapi::channel::restarts`] after the
+/// interrupt read the error. `stale_out` and `retry_out` both set: an MMU_NACK that waits for the
 /// recovery of a cancelled MMU fault, to be asked again. `retry_out` alone: the IRQ handle did not
 /// quiesce.
 ///

@@ -109,6 +109,8 @@ pub(super) struct RecordingEngine {
     pub irq: Option<u32>,
     /// The peer ids the next P2P link gets on its two GPUs; `None` refuses it.
     pub peer_ids: Option<(u8, u8)>,
+    /// The channels whose waiting MMU faults were ended.
+    pub ended_faults: Vec<u64>,
     /// The P2P link: (local GPU, remote GPU, peer id) of each side.
     pub p2p_link: Option<[(u32, u32, u8); 2]>,
 }
@@ -156,6 +158,7 @@ impl Default for RecordingEngine {
             bar0: BTreeMap::new(),
             irq: None,
             peer_ids: None,
+            ended_faults: Vec::new(),
             p2p_link: None,
         }
     }
@@ -177,6 +180,9 @@ impl RecordingEngine {
 }
 
 impl Engine for RecordingEngine {
+    fn end_mmu_faults(&mut self, _: u32, instance: u64) {
+        self.ended_faults.push(instance);
+    }
     fn present(&self, _: u32) -> bool {
         self.present
     }
@@ -3900,6 +3906,44 @@ fn a_confirmed_stop_does_not_outlive_the_next_start() {
     // UVM's stop, which marks the channel before the eviction that can fail.
     assert!(world.node.classes.channels.mark_stopped(world.client, CH0));
     assert!(!stopped(&world));
+}
+
+/// The start of a group after a confirmed stop ends the MMU faults of its channels first. Any other
+/// start leaves them.
+#[test]
+fn a_new_start_ends_the_mmu_faults_of_the_group() {
+    let (mut world, _) = notifier_world();
+    let channels = &world.node.classes.channels;
+    let mut insts = [CH0, CH1].map(|h| channels.channel(world.client, h).unwrap().instance.address);
+    assert!(world.engine.ended_faults.is_empty());
+    recover_ch0(&mut world, 13);
+    assert!(world.engine.ended_faults.is_empty());
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.ended_faults.sort_unstable();
+    insts.sort_unstable();
+    assert_eq!(world.engine.ended_faults, insts);
+}
+
+/// Also an error of a channel that stays off must not stop the ones of its group that run again.
+#[test]
+fn an_error_is_old_only_while_its_group_runs_again() {
+    let (mut world, _) = notifier_world();
+    let channels = &world.node.classes.channels;
+    let [ch, other] = [CH0, CH1].map(|h| channels.channel(world.client, h).unwrap());
+    let old = |world: &World, restarts| {
+        let channels = &world.node.classes.channels;
+        [ch, other].map(|ch| channels.error_of_ended_run(ch.gpu, ch.instance.address, restarts))
+    };
+    let before = channel::restarts();
+    assert_eq!(old(&world, before), [false; 2]);
+    recover_ch0(&mut world, 13);
+    assert_eq!(old(&world, before), [false; 2], "nothing runs");
+    let mut channels = world.node.classes.channels.channels.iter_mut().flatten();
+    let second = channels.find(|ch| ch.handle == CH1).unwrap();
+    second.set_enabled(true);
+    let restart = second.restart;
+    assert_eq!(old(&world, restart - 1), [true; 2]);
+    assert_eq!(old(&world, restart), [true, false]);
 }
 
 /// One channel of the group that is not confirmed to be off the hardware is enough: no channel of

@@ -178,8 +178,6 @@ pub enum PgraphClearStatus {
 pub(crate) struct FatalFaultBatch {
     faults: [core::mem::MaybeUninit<FatalPgraphFault>; MAX_FATAL_FAULTS_PER_SERVICE],
     reservation_epoch: u64,
-    /// [`nv_rs_core::rmapi::channel::restarts`] before the first register was read.
-    restarts: u64,
     gpu_id: u32,
     count: u8,
     reserved: u8,
@@ -193,7 +191,6 @@ impl FatalFaultBatch {
         Self {
             faults: [const { core::mem::MaybeUninit::uninit() }; MAX_FATAL_FAULTS_PER_SERVICE],
             reservation_epoch: 0,
-            restarts: nv_rs_core::rmapi::channel::restarts(),
             gpu_id,
             count: 0,
             reserved: 0,
@@ -360,7 +357,8 @@ impl FatalFaultSink for FatalFaultBatch {
 
 /// Submits every fatal PGRAPH fault captured in `batch` to the deferred RC worker,
 /// consuming epoch-scoped queue-owned reservations and releasing any unused ones.
-/// Callers must invoke this ONLY after dropping any `&mut LiveEngine` borrow.
+/// Callers must invoke this ONLY after dropping any `&mut LiveEngine` borrow, and before the interrupt
+/// thread or the recovery that filled `batch` ends ([`nv_rs_core::rmapi::channel::restarts`]).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn schedule_pgraph_rc_batch(
     gpu_id: u32,
@@ -371,6 +369,7 @@ pub(crate) unsafe fn schedule_pgraph_rc_batch(
         batch.release_unused_reservations();
         return;
     }
+    let restarts = nv_rs_core::rmapi::channel::restarts();
     for idx in 0..batch.len() {
         if let Some(fault) = batch.get(idx) {
             let res_epoch =
@@ -390,7 +389,7 @@ pub(crate) unsafe fn schedule_pgraph_rc_batch(
                     fault.ex_mask,
                     fault.detail,
                     fault.warp_esr,
-                    batch.restarts,
+                    restarts,
                     res_epoch,
                 );
             }
@@ -2363,6 +2362,24 @@ impl LiveEngine {
             self.fault_ring_phys = 0;
             self.fault_ring_entries = 0;
             unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys, entries) };
+        }
+    }
+
+    /// Runs `with` on the packets of the fault ring that are not read yet, if there is a ring.
+    fn with_unread_faults(&mut self, with: impl FnOnce(&mut ReplayableFaultRing, &mut [[u32; 8]])) {
+        if self.fault_ring.enabled && !self.fault_ring_cpu.is_null() && self.fault_ring_entries > 0
+        {
+            // SAFETY: `fault_ring_cpu` is a live coherent allocation of `fault_ring_entries`
+            // 32-byte hardware fault packets owned by this engine until
+            // `disable_replayable_fault_buffer`. The callers run under `nv_rs_rmapi_node_lock`,
+            // serialized with `service_replayable_faults`.
+            let entries = unsafe {
+                core::slice::from_raw_parts_mut(
+                    self.fault_ring_cpu.cast::<[u32; 8]>(),
+                    self.fault_ring_entries as usize,
+                )
+            };
+            with(&mut self.fault_ring, entries);
         }
     }
 
@@ -9792,7 +9809,7 @@ impl LiveEngine {
                         va_hi,
                         va_lo,
                         info,
-                        0,
+                        nv_rs_core::rmapi::channel::restarts(),
                         epoch,
                     );
                 }
@@ -9919,8 +9936,6 @@ impl LiveEngine {
                 if !has_capacity {
                     ack_mask &= !0x0020_0000;
                 } else {
-                    #[cfg(not(nv_rs_edu_guest))]
-                    let restarts = nv_rs_core::rmapi::channel::restarts();
                     let mut summary = PgraphExceptionSummary::default();
                     let clear_res = clear_pgraph_exceptions_into(self, false, &mut summary);
                     #[cfg(not(nv_rs_edu_guest))]
@@ -9935,7 +9950,7 @@ impl LiveEngine {
                                 summary.exception,
                                 summary.gpc_detail,
                                 summary.requested_warp_esr(),
-                                restarts,
+                                nv_rs_core::rmapi::channel::restarts(),
                                 res_epoch,
                             );
                         }
@@ -10821,21 +10836,9 @@ impl Engine for LiveEngine {
         // instance block before it can be recycled to a successor channel; each entry keeps
         // its `page_va` with `inst_ptr = 0` so the fault is still reported as unattributable.
         self.fault_ring.invalidate_cancelled_inst(instance.address);
-        if self.fault_ring.enabled && !self.fault_ring_cpu.is_null() && self.fault_ring_entries > 0
-        {
-            // SAFETY: `fault_ring_cpu` is a live coherent allocation of `fault_ring_entries`
-            // 32-byte hardware fault packets owned by this engine until
-            // `disable_replayable_fault_buffer`, and `instance_free` runs under
-            // `nv_rs_rmapi_node_lock` serialized with `service_replayable_faults`.
-            let entries = unsafe {
-                core::slice::from_raw_parts_mut(
-                    self.fault_ring_cpu.cast::<[u32; 8]>(),
-                    self.fault_ring_entries as usize,
-                )
-            };
-            self.fault_ring
-                .invalidate_unread_ring_inst(entries, instance.address);
-        }
+        self.with_unread_faults(|ring, entries| {
+            ring.invalidate_unread_ring_inst(entries, instance.address);
+        });
         if self.arch_mode.is_pascal() || self.arch_mode.is_maxwell() {
             self.drop_pascal_mmu_faults_of(instance.address);
         }
@@ -11359,6 +11362,22 @@ impl Engine for LiveEngine {
 
     fn start_sm_errors(&mut self, _gpu: u32, instance: u64) -> u64 {
         self.live_irq_ctx().map_or(0, |irq| irq.sm_errors.start(instance))
+    }
+
+    fn end_mmu_faults(&mut self, _gpu: u32, instance: u64) {
+        self.fault_ring.invalidate_cancelled_inst(instance);
+        // The packets in a ring that stock has are stock's.
+        if !uvm_owns_fault_intr(self.gpu_id) {
+            self.with_unread_faults(|ring, entries| ring.end_unread_ring_inst(entries, instance));
+        }
+        // Queued now, a fault gets a number from before the start.
+        if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell())
+            && !self.pci.is_null()
+            && self.queue_pascal_mmu_faults() != 0
+        {
+            // The queue is full.
+            self.drop_pascal_mmu_faults_of(instance);
+        }
     }
 
     fn take_sm_errors(
@@ -14111,6 +14130,12 @@ impl Engine for LiveEnginePool {
 
     fn start_sm_errors(&mut self, gpu: u32, instance: u64) -> u64 {
         self.by_gpu_mut(gpu).map_or(0, |e| e.start_sm_errors(gpu, instance))
+    }
+
+    fn end_mmu_faults(&mut self, gpu: u32, instance: u64) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.end_mmu_faults(gpu, instance);
+        }
     }
 
     fn take_sm_errors(
@@ -30190,13 +30215,15 @@ mod tests {
     }
 
     /// An MMU_NACK stops the channel if no recovery of an MMU fault does: the GPU does not confirm the
-    /// cancel, so that no Xid 31 comes, or the error came after the channel was started again. One from before
-    /// the start is dropped.
+    /// cancel, so that no Xid 31 comes, or the error came after the channel was started again, also if the pass of
+    /// the interrupt that finds it began before that start. One from before the start is dropped.
     #[test]
     fn an_mmu_nack_stops_a_channel_that_no_mmu_fault_stops() {
         const GPU: u32 = 0x0b00;
         let _lock = crate::rmapi_node::lock_test_engine_pool();
-        for (confirmed, old) in [(false, false), (true, false), (true, true)] {
+        for (confirmed, begun_before, old) in
+            [(false, true, false), (true, false, false), (true, true, false), (true, true, true)]
+        {
             let mock = MockPraminGuard::install();
             mock.with(|m| m.fecs_golden_ok = true);
             let node = crate::rmapi_node::test_rmapi_node();
@@ -30231,13 +30258,17 @@ mod tests {
             });
             assert_eq!(delivered, confirmed);
             let (mut chid, mut stale, mut retry) = (u32::MAX, false, true);
-            // The pass of the interrupt that finds the error begins here.
-            let pass = || {
-                let mut batch = FatalFaultBatch::new(GPU);
+            // The pass of the interrupt begins, reads the registers of the error, and queues it.
+            let mut batch = FatalFaultBatch::new(GPU);
+            let queue = |batch: &mut FatalFaultBatch| {
                 batch.record(PgraphExceptionSummary { warp_esr: 0x20, ..PgraphExceptionSummary::default() }, 13);
-                batch
+                // SAFETY: the queue of the test takes the values by copy.
+                unsafe { schedule_pgraph_rc_batch(GPU, runtime_gen, batch) };
             };
-            let mut batch = pass();
+            // The recovery waits for that pass to end, so the error is in the queue before.
+            if old {
+                queue(&mut batch);
+            }
             let none = core::ptr::null_mut::<u32>();
             // SAFETY: host test fixture, then the entries of the workers with writable out pointers;
             // the borrows above are not used until they return.
@@ -30251,17 +30282,19 @@ mod tests {
                     let channel = live.find(|ch| ch.handle == 0x101).unwrap();
                     assert!(!channel.enabled && channel.stop_confirmed);
                     channel.set_enabled(true);
-                    if !old {
-                        batch = pass();
-                    }
                 }
-                schedule_pgraph_rc_batch(GPU, runtime_gen, &mut batch);
+                if !begun_before {
+                    batch = FatalFaultBatch::new(GPU);
+                }
+                if !old {
+                    queue(&mut batch);
+                }
                 SCHEDULED_RC.take();
                 let restarts = SCHEDULED_RESTARTS.get();
                 crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
                     GPU, runtime_gen, inst, 13, 0x20, restarts, &mut chid, none, none, &mut stale, &mut retry,
                 );
-                assert_eq!((stale, retry), (old, false), "confirmed {confirmed}, old {old}");
+                assert_eq!((stale, retry), (old, false), "confirmed {confirmed}, begun before {begun_before}, old {old}");
                 assert_eq!((*node.node).classes.channels.channel(1, 0x101).unwrap().enabled, old);
                 let pool = &mut *crate::rmapi_node::test_engine_pool();
                 let engine = pool.by_gpu_mut(GPU).unwrap();
@@ -30271,6 +30304,102 @@ mod tests {
                 pool.clear_test_engine();
             }
         }
+    }
+
+    /// Another error stops the channel while an MMU fault of it waits: with its cancel done, in the ring, or (on
+    /// Maxwell and Pascal) in the queue. The program starts the channel again before that fault is recovered. The
+    /// fault is reported and does not stop the new run. A fault of the new run stops it.
+    #[test]
+    fn an_mmu_fault_from_before_a_new_start_does_not_stop_the_channel() {
+        const GPU: u32 = 0x0b00;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let mock = MockPraminGuard::install();
+        mock.with(|m| m.fecs_golden_ok = true);
+        let node = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: the test holds the pool lock and owns the node. Each borrow ends with its statement.
+        let pool = || unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+        // SAFETY: as above.
+        let table = || unsafe { &mut (*node.node).classes.channels };
+        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+        let plan = test_gv100_bar2_plan();
+        assert_eq!(
+            pool().activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table()),
+            Ok(())
+        );
+        rc_channel(pool(), table(), GPU, 0x100);
+        rc_channel(pool(), table(), GPU, 0x200);
+        let inst_of = |channel: u32| table().channel(1, channel).unwrap().instance.address;
+        let (inst, other) = (inst_of(0x101), inst_of(0x201));
+        let runtime_gen = pool().by_gpu(GPU).unwrap().runtime_gen;
+        let on = |channel: u32| table().channel(1, channel).unwrap().enabled;
+        let mut ring = [[0u32; 8]; 8];
+        ring[0] = fatal_replayable_fault_packet(inst, 0x9000);
+        // This one can be served: it is a page that is not mapped yet.
+        ring[1] = fatal_replayable_fault_packet(inst, 0xa000);
+        ring[1][7] &= !0x1f;
+        install_replayable_fault_ring(pool().by_gpu_mut(GPU).unwrap(), GPU, mock.pci(), &mut ring);
+        assert!(pool().requeue_replayable_cancelled(GPU, other, 0x6000));
+        assert!(pool().requeue_replayable_cancelled(GPU, inst, 0x7000));
+        mock.with(|m| {
+            m.plain_regs.insert(0x2640, 0);
+            m.plain_regs.insert(0x10_0e44, 2);
+        });
+        // The worker of the errors that the interrupt found: whether it stopped the channel.
+        let recover = |xid: u32, word: u32, restarts: u64| {
+            let (mut chid, mut stale, mut retry) = (u32::MAX, false, false);
+            let none = core::ptr::null_mut::<u32>();
+            // SAFETY: host test fixture; the entry gets writable out pointers.
+            unsafe {
+                crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                    GPU, runtime_gen, inst, xid, word, restarts, &mut chid, none, none, &mut stale, &mut retry,
+                );
+            }
+            assert_eq!((stale, retry), (chid == u32::MAX, false));
+            !stale
+        };
+        let old = nv_rs_core::rmapi::channel::restarts();
+        assert!(recover(13, 0xe, old) && !on(0x101));
+        assert_eq!(table().schedule(pool(), &RcResolver, 1, 0x100, &[1, 0, 0]), status::OK);
+        assert!(on(0x101));
+
+        assert!(!recover(31, 0x640, old), "queued before the start");
+        let mut seen = Vec::new();
+        while let Some((summary, _)) = pool().service_all_replayable_faults(&mut RejectAllFaults) {
+            let Some(fault) = summary.first_cancelled else { break };
+            seen.push((fault.inst_ptr, fault.page_va));
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, [(0, 0x7000), (0, 0x9000), (other, 0x6000)]);
+        let engine = pool().by_gpu_mut(GPU).unwrap();
+        assert_eq!(engine.fault_ring.total_cancels, 0, "a cancel would hit the faults of other channels");
+        assert!(on(0x101));
+
+        ring[2] = fatal_replayable_fault_packet(inst, 0xb000);
+        mock.with(|m| m.plain_regs.insert(0x10_0e44, 3));
+        let (summary, _) = pool().service_all_replayable_faults(&mut RejectAllFaults).unwrap();
+        let fault = summary.first_cancelled.unwrap();
+        assert_eq!((fault.inst_ptr, fault.page_va), (inst, 0xb000));
+        let new = nv_rs_core::rmapi::channel::restarts();
+        assert!(new > old && on(0x101) && recover(31, 0x640, new) && !on(0x101));
+
+        // Maxwell and Pascal: the number goes with the fault. One that is still in its register is queued before the
+        // start, or dropped if the queue is full.
+        for full in [false, true] {
+            let mut pascal = pascal_engine_with_mmu_fault(&mock, &[]);
+            RC_RING_FULL.set(full);
+            SCHEDULED_RESTARTS.set(0);
+            pascal.end_mmu_faults(pascal.gpu_id, 0x1234_5000);
+            RC_RING_FULL.set(false);
+            let queued: Vec<_> = SCHEDULED_RC.take().iter().map(|fault| (fault.0, fault.1)).collect();
+            assert_eq!(queued, if full { vec![] } else { vec![(0x1234_5000, 31)] });
+            assert_eq!(SCHEDULED_RESTARTS.get(), if full { 0 } else { new });
+            assert_eq!(mock_writes_to(0x259c).last(), Some(&(1 << 3)));
+        }
+        let engine = pool().by_gpu_mut(GPU).unwrap();
+        engine.fault_ring = ReplayableFaultRing::new();
+        engine.fault_ring_cpu = core::ptr::null_mut();
+        engine.fault_ring_entries = 0;
+        pool().clear_test_engine();
     }
 
     /// A waiting MMU_NACK is asked again and again. It stops waiting when the GPU, its runtime, the

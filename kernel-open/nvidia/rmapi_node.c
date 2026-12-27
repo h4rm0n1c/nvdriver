@@ -15449,11 +15449,17 @@ static bool nv_rs_gpu_has_mmu_nack(u32 gpu_id)
     return false;
 }
 
+/* An error that holds nothing but MMU_NACK, which only the SM of a GV100 has. */
+static bool nv_rs_is_mmu_nack(u32 gpu_id, u32 xid_code, u32 warp_esr)
+{
+    return xid_code == 13u && warp_esr == 0x20u && nv_rs_gpu_has_mmu_nack(gpu_id);
+}
+
 /* For a queued MMU_NACK with no channel to stop: no context was read, or the channel or start of the GPU went.
  * It is the answer of the SM to the cancel of an MMU fault, which Xid 31 reports. */
 static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u32 warp_esr)
 {
-    if (xid_code != 13u || warp_esr != 0x20u || !nv_rs_gpu_has_mmu_nack(gpu_id))
+    if (!nv_rs_is_mmu_nack(gpu_id, xid_code, warp_esr))
         return;
     pr_info_ratelimited("NVRM: GPU %04x:%02x:%02x.0: inst=0x%llx warp_esr=0x%x: MMU_NACK, the answer to a cancelled MMU fault, stops no channel\n",
                         (gpu_id >> 16) & 0xffffu, (gpu_id >> 8) & 0xffu, gpu_id & 0xffu,
@@ -15471,7 +15477,7 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
     bool stale = false;
     bool retry = false;
     char bdf[32];
-    char mmu_fault[160]; /* TEXT_BYTES of pascal_mmu_fault.rs */
+    char mmu_fault[160] = ""; /* TEXT_BYTES of pascal_mmu_fault.rs */
 
     if (retry_out)
         *retry_out = false;
@@ -15507,6 +15513,9 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
     }
     if (stale) {
         nv_rs_pgraph_rc_log_gone(gpu_id, xid_code, inst_ptr, warp_esr);
+        if (mmu_fault[0])
+            pr_err("NVRM: Xid (PCI:%s): %u, %s (info=0x%x inst=0x%llx) stops no channel: its channel is gone or started again since\n",
+                   bdf, xid_code, mmu_fault, warp_esr, (unsigned long long)inst_ptr);
         return 0;
     }
     if (deferred) {
@@ -15594,7 +15603,7 @@ struct nv_rs_pgraph_rc_req {
     u32 ex_mask;
     u32 detail;
     u32 warp_esr;
-    u64 restarts; /* channel::restarts() before the interrupt looked for the error */
+    u64 restarts; /* channel::restarts() after the interrupt read the error */
     u8 retries;
 };
 
@@ -15963,8 +15972,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                     (diag_req.gpu_id >> 16) & 0xffffu, (diag_req.gpu_id >> 8) & 0xffu,
                     diag_req.gpu_id & 0xffu, diag_req.xid_code, diag_req.warp_esr,
                     diag_req.ex_mask, diag_req.detail);
-            } else if (diag_req.xid_code == 13u && diag_req.warp_esr == 0x20u &&
-                       nv_rs_gpu_has_mmu_nack(diag_req.gpu_id)) {
+            } else if (nv_rs_is_mmu_nack(diag_req.gpu_id, diag_req.xid_code, diag_req.warp_esr)) {
                 nv_rs_pgraph_rc_log_gone(diag_req.gpu_id, 13u, 0, diag_req.warp_esr);
             } else {
                 pr_err_ratelimited(

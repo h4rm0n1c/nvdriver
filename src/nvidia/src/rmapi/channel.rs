@@ -655,6 +655,11 @@ pub trait Engine {
         0
     }
 
+    /// The group of the channel that has this instance block starts again after a confirmed stop of the
+    /// channel. Each MMU fault of it that still waits for its recovery is from before the stop: it is
+    /// reported, and stops no channel.
+    fn end_mmu_faults(&mut self, _gpu: u32, _instance: u64) {}
+
     /// Hands out the errors that the interrupt found on the shader processors (SM) for the channel
     /// that has this instance block since `start_sm_errors` returned `since`, and forgets them.
     /// `each` returns false when it cannot keep the error; the engine logs the first such loss.
@@ -2208,9 +2213,10 @@ pub struct Channel {
 
 static RESTARTS: AtomicU64 = AtomicU64::new(0);
 
-/// Counts the starts of channels after a confirmed stop, of all GPUs. An interrupt reads it before it
-/// looks for errors, without the RMAPI lock: such an error is older than a channel with a higher
-/// [`Channel::restart`].
+/// Counts the starts of channels after a confirmed stop, of all GPUs. An interrupt reads it without the
+/// RMAPI lock, after it has read the registers of an error and before it queues the error. A recovery
+/// waits for that interrupt to end before it stops a channel, so an error from before the stop always
+/// has a lower number than the [`Channel::restart`] after it, and an error of the new run never has.
 pub fn restarts() -> u64 {
     RESTARTS.load(Ordering::Acquire)
 }
@@ -4858,6 +4864,10 @@ impl<A: RmAlloc> Table<A> {
             // does not set it again.
             channel.flag_3b0 = false;
         }
+        // Also for a member that does not start here: its MMU fault would stop the ones that do.
+        for channel in self.members(client, handle).filter(|ch| ch.stop_confirmed) {
+            engine.end_mmu_faults(channel.gpu, channel.instance.address);
+        }
         // Internal control 0xa06c0201 (`_nv039891rm` -> `_nv028266rm` -> `_nv028267rm`):
         // per channel in list order bind, enable and runlist membership; one flush for
         // the whole group. On a retry after `schedule_pending`, already-staged members keep
@@ -5650,6 +5660,20 @@ impl<A: RmAlloc> Table<A> {
     pub fn restarted_since(&self, gpu: u32, instance_address: u64, restarts: u64) -> bool {
         let mut live = self.channels.iter().flatten();
         live.any(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.restart > restarts)
+    }
+
+    /// The live channel with this instance block does not run since a confirmed stop, or started again
+    /// after [`restarts`] gave `restarts`, and its group runs now: an error with that number is from
+    /// before the stop and must not stop the group.
+    pub fn error_of_ended_run(&self, gpu: u32, instance_address: u64, restarts: u64) -> bool {
+        let mut live = self.channels.iter().flatten();
+        live.find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
+            .is_some_and(|ch| {
+                (ch.stop_confirmed || ch.restart > restarts)
+                    && self
+                        .members(ch.client, ch.group)
+                        .any(|member| member.enabled)
+            })
     }
 
     /// Moves the errors that the interrupt found on the SMs from the engine into the group of the

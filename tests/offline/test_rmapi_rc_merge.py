@@ -340,6 +340,7 @@ class RcMergeTests(unittest.TestCase):
 
         code = [struct("nv_rs_pgraph_rc_req"), struct("nv_rs_pgraph_rc_gpu_queue")]
         functions = [
+            "static bool nv_rs_is_mmu_nack(",
             "static bool nv_rs_pgraph_rc_merge_slot(",
             "static void nv_rs_pgraph_rc_fill_req(",
             "static void nv_rs_pgraph_rc_clear_gpu_locked(",

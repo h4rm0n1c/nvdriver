@@ -828,6 +828,30 @@ impl ReplayableFaultRing {
         }
     }
 
+    /// Before the channel of `inst_ptr` starts again after a confirmed stop. Its unread packets are from
+    /// before, and the GPU has no fault of it left to replay or cancel. Queues each fatal one without its
+    /// channel, so that it is reported as unattributable, then scrubs them all.
+    pub fn end_unread_ring_inst(&mut self, ring: &mut [[u32; 8]], inst_ptr: u64) {
+        if inst_ptr == 0 || !self.enabled {
+            return;
+        }
+        let limit = (self.max_entries as usize).min(ring.len());
+        for slot in &ring[..limit] {
+            if !FaultPacket::is_valid_raw(slot) {
+                continue;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            let instance = (u64::from(slot[1]) << 32) | u64::from(slot[0] & !0xfff);
+            if instance == inst_ptr && is_fatal_fault_type((slot[7] & 0x1f) as u8) {
+                let mut fault = CoalescedFault::empty();
+                fault.page_va = (u64::from(slot[3]) << 32) | u64::from(slot[2] & !0xfff);
+                // A full queue already has 16 faults to report.
+                let _ = self.requeue_ready_cancelled(fault);
+            }
+        }
+        self.invalidate_unread_ring_inst(ring, inst_ptr);
+    }
+
     fn pop_ready_cancelled(&mut self) -> Option<CoalescedFault> {
         if self.cancelled_ready_len == 0 || self.cancelled_len == 0 {
             return None;
