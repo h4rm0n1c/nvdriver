@@ -10324,7 +10324,7 @@ pub(crate) fn recover_running_groups(gpu_id: u32, xid: u32) -> Option<(u32, u32)
                 return false;
             }
             crate::rmapi_engine::nv_rs_rmapi_schedule_pgraph_rc_fault(
-                gpu_id, rt_gen, inst, xid, 0, 0, 0, slot,
+                gpu_id, rt_gen, inst, xid, 0, 0, 0, 0, slot,
             );
         }
         taken += 1;
@@ -10753,6 +10753,7 @@ unsafe fn rc_recover_fault_inner(
     inst_ptr: u64,
     xid_code: u32,
     fault_word: u32,
+    restarts: u64,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -10775,7 +10776,7 @@ unsafe fn rc_recover_fault_inner(
         // The cancel of an MMU fault makes the SM raise MMU_NACK, and the interrupt can queue that before
         // the recovery of the fault masks it. Such a request holds no other error
         // (`requested_warp_esr`). It is dropped with a log line that is no Xid if the channel is gone
-        // or a recovery already confirmed its stop. While the recovery of the MMU fault is still to come it
+        // or a recovery already confirmed its stop, also if the channel started again since. While the recovery of the MMU fault is still to come it
         // waits in the queue: another GPU's fault can go first, with the lock released between the two.
         // Else it stops the channel.
         // SAFETY: the lock serializes the node and the engine pool; both borrows are shared and end
@@ -10790,7 +10791,8 @@ unsafe fn rc_recover_fault_inner(
                 && engine.arch_mode == crate::rmapi_engine::EngineArchMode::VoltaGv100
             {
                 let drop = !table.has_live_instance(gpu_id, inst_ptr)
-                    || table.stop_confirmed(gpu_id, inst_ptr);
+                    || table.stop_confirmed(gpu_id, inst_ptr)
+                    || table.restarted_since(gpu_id, inst_ptr, restarts);
                 let wait = !drop
                     && engine.runtime_gen == expected_runtime_gen
                     && engine.has_cancelled_fault(&member);
@@ -11073,6 +11075,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             inst_ptr,
             xid_code,
             NO_MMU_FAULT_INFO,
+            0,
             ch_out,
             tsg_out,
             diag_out,
@@ -11145,7 +11148,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_abandon_pgraph_fault(gpu_id: u32, runtim
 }
 
 /// `fault_word` is the INFO word of the fault for an Xid 31 and the warp ESR of the SM for an Xid 13;
-/// the other Xids do not use it. `stale_out` and `retry_out` both set: an MMU_NACK that waits for the
+/// the other Xids do not use it. `restarts`: [`nv_rs_core::rmapi::channel::restarts`] before the
+/// interrupt looked for the error. `stale_out` and `retry_out` both set: an MMU_NACK that waits for the
 /// recovery of a cancelled MMU fault, to be asked again. `retry_out` alone: the IRQ handle did not
 /// quiesce.
 ///
@@ -11161,6 +11165,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
     inst_ptr: u64,
     xid_code: u32,
     fault_word: u32,
+    restarts: u64,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -11175,6 +11180,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             inst_ptr,
             xid_code,
             fault_word,
+            restarts,
             ch_out,
             tsg_out,
             diag_out,
@@ -11194,6 +11200,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             inst_ptr,
             xid_code,
             fault_word,
+            restarts,
             ch_out,
             tsg_out,
             diag_out,

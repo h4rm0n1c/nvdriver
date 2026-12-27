@@ -81,6 +81,14 @@ impl PgraphExceptionSummary {
     fn requested_warp_esr(&self) -> u32 { 0 }
 }
 
+mod nv_rs_core {
+    pub mod rmapi {
+        pub mod channel {
+            pub fn restarts() -> u64 { 0 }
+        }
+    }
+}
+
 unsafe fn nv_rs_rmapi_pgraph_rc_reserve_slot(_: u32, _: bool) -> u64 { 1 }
 unsafe fn nv_rs_rmapi_pgraph_rc_release_slots(_: u32, _: u64, _: u32) {}
 
@@ -92,6 +100,7 @@ unsafe fn nv_rs_rmapi_schedule_pgraph_rc_fault(
     _: u32,
     _: u32,
     _: u32,
+    _: u64,
     _: u64,
 ) {}
 

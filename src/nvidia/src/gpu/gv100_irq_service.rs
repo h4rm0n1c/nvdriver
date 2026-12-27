@@ -476,19 +476,14 @@ fn read_noting_snapshot_reg(
     strict_capture: bool,
     unread: &mut bool,
 ) -> Result<u32, PgraphClearPhaseError> {
-    let value = match io.read32(reg) {
-        Ok(value) if value != u32::MAX => value,
-        result => {
-            if strict_capture {
-                result.map_err(PgraphClearPhaseError::CaptureFailed)?;
-                return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)));
-            }
-            *unread = true;
-            return Ok(0);
-        }
+    let value = if strict_capture {
+        read_required_snapshot_reg(io, reg, true)?
+    } else {
+        io.read32(reg).unwrap_or(u32::MAX)
     };
+    // All ones is one of these words.
     *unread |= crate::gpu::bar0_poll::is_pri_fault_word(value);
-    Ok(value)
+    Ok(if value == u32::MAX { 0 } else { value })
 }
 
 /// Reads an optional fault-classification/diagnostic register. I/O errors and bus-error
@@ -795,6 +790,7 @@ fn clear_pgraph_exceptions_impl(
                         // only the MMU_NACK of its SMs, that word is no ECC error: else the cancel of
                         // an MMU fault gets an Xid 48 after its Xid 31.
                         if nack
+                            && uncorr & SM_ECC_UNIT_ICACHE != 0
                             && (w0 | w1) == MMU_NACK
                             && (sm0_global | sm1_global) & !SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS == 0
                             && tpc_ex & !(1 << 1) == 0

@@ -90,10 +90,10 @@ static u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code, 
     return 0;
 }
 static u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
-                                               u32 xid_code, u32 mmu_fault_info, u32 *ch,
-                                               u32 *tsg, u32 *diag, bool *stale, bool *retry)
+                                               u32 xid_code, u32 mmu_fault_info, u64 restarts,
+                                               u32 *ch, u32 *tsg, u32 *diag, bool *stale, bool *retry)
 {
-    assert(locked && gpu_id == 0xa00 && runtime_gen == 7 && inst_ptr == 0x12345000);
+    assert(locked && gpu_id == 0xa00 && runtime_gen == 7 && inst_ptr == 0x12345000 && restarts == 5);
     printf("recover xid=%u info=0x%x\n", xid_code, mmu_fault_info);
     if (busy) {
         *retry = true;
@@ -126,27 +126,27 @@ int main(void)
 
     for (int i = 0; i < 2; i++) {
         assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull,
-                                              xids[i], 0x10100, &retry, NULL) == 1);
+                                              xids[i], 0x10100, 5, &retry, NULL) == 1);
         assert(!retry && !locked);
     }
     gone = true;
-    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0x20, &retry, NULL) == 0);
-    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0xe, &retry, NULL) == 0);
-    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 48, 0x20, &retry, NULL) == 0);
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0x20, 5, &retry, NULL) == 0);
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0xe, 5, &retry, NULL) == 0);
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 48, 0x20, 5, &retry, NULL) == 0);
     /* On a GP104 0x20 is a warp error of its own, and a gone request of it logs nothing, as each other one.
      * The same for a GPU that is gone. */
     nv_rs_rmapi_gpu_nodes[1].boot0 = 0x134000a1;
-    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0x20, &retry, NULL) == 0);
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0x20, 5, &retry, NULL) == 0);
     nv_rs_rmapi_gpu_nodes[1] = (struct nv_rs_rmapi_gpu_node){false, 0xa00, 0x140000a1};
-    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0x20, &retry, NULL) == 0);
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0x20, 5, &retry, NULL) == 0);
     /* A wait logs nothing and is told apart from a busy IRQ handle. */
     bool waits = false;
     waiting = true;
-    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0x20, &retry, &waits) == 0);
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0x20, 5, &retry, &waits) == 0);
     assert(retry && waits);
     /* A busy interrupt handle is no wait: its three tries count. */
     busy = true;
-    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0xe, &retry, &waits) == 0);
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0xe, 5, &retry, &waits) == 0);
     assert(retry && !waits);
     return 0;
 }

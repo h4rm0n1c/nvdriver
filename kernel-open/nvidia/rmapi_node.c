@@ -233,9 +233,9 @@ extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                         bool mmu_already_cancelled, u32 *ch_out, u32 *tsg_out,
                                         u32 *diag_out, bool *retry_out);
 extern u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
-                                               u32 xid_code, u32 mmu_fault_info, u32 *ch_out,
-                                               u32 *tsg_out, u32 *diag_out, bool *stale_out,
-                                               bool *retry_out);
+                                               u32 xid_code, u32 mmu_fault_info, u64 restarts,
+                                               u32 *ch_out, u32 *tsg_out, u32 *diag_out,
+                                               bool *stale_out, bool *retry_out);
 extern void nv_rs_rmapi_rc_abandon_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
                                                 u32 xid_code);
 extern void nv_rs_rmapi_mmu_fault_text(u32 gpu_id, u64 va, u32 info, char *out, size_t len);
@@ -15461,7 +15461,7 @@ static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u32
 }
 
 static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime_gen, u64 inst_ptr,
-                                          u64 fault_info, u32 xid_code, u32 warp_esr,
+                                          u64 fault_info, u32 xid_code, u32 warp_esr, u64 restarts,
                                           bool *retry_out, bool *wait_out)
 {
     u32 chid = 0;
@@ -15487,8 +15487,8 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
             stale = true;
         } else {
             notified = nv_rs_rmapi_rc_recover_pgraph_fault(gpu_id, runtime_gen, inst_ptr, xid_code,
-                                                           warp_esr, &chid, &tsg_id, diag, &stale,
-                                                           &retry);
+                                                           warp_esr, restarts, &chid, &tsg_id, diag,
+                                                           &stale, &retry);
             if (xid_code == 31u)
                 nv_rs_rmapi_mmu_fault_text(gpu_id, fault_info, warp_esr, mmu_fault,
                                            sizeof(mmu_fault));
@@ -15542,7 +15542,7 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
 
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code)
 {
-    return nv_rs_rmapi_handle_rc_fault_ex(gpu_id, false, 0, inst_ptr, fault_va, xid_code, 0, NULL, NULL);
+    return nv_rs_rmapi_handle_rc_fault_ex(gpu_id, false, 0, inst_ptr, fault_va, xid_code, 0, 0, NULL, NULL);
 }
 
 void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d)
@@ -15594,6 +15594,7 @@ struct nv_rs_pgraph_rc_req {
     u32 ex_mask;
     u32 detail;
     u32 warp_esr;
+    u64 restarts; /* channel::restarts() before the interrupt looked for the error */
     u8 retries;
 };
 
@@ -15641,12 +15642,14 @@ static DECLARE_WORK(nv_rs_pgraph_rc_work, nv_rs_pgraph_rc_work_fn);
  * the first record is kept whole rather than combining address words of different faults. */
 static bool nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot, u64 runtime_gen,
                                        u64 inst_ptr, u32 xid_code, u32 ex_mask, u32 detail,
-                                       u32 warp_esr)
+                                       u32 warp_esr, u64 restarts)
 {
     bool nack;
 
     if (slot->runtime_gen != runtime_gen || slot->inst_ptr != inst_ptr || slot->xid_code != xid_code)
         return false;
+    /* The later error counts: the channel can have started again between the two. */
+    slot->restarts = max(slot->restarts, restarts);
     if (slot->xid_code == 31u)
         return true;
     slot->ex_mask |= ex_mask;
@@ -15668,7 +15671,7 @@ static bool nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot, u64 run
 static void nv_rs_pgraph_rc_fill_req(struct nv_rs_pgraph_rc_req *dst,
                                      u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
                                      u32 xid_code, u32 ex_mask, u32 detail, u32 warp_esr,
-                                     u8 retries)
+                                     u64 restarts, u8 retries)
 {
     dst->gpu_id = gpu_id;
     dst->runtime_gen = runtime_gen;
@@ -15677,6 +15680,7 @@ static void nv_rs_pgraph_rc_fill_req(struct nv_rs_pgraph_rc_req *dst,
     dst->ex_mask = ex_mask;
     dst->detail = detail;
     dst->warp_esr = warp_esr;
+    dst->restarts = restarts;
     dst->retries = retries;
 }
 
@@ -15845,7 +15849,7 @@ static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req,
         u32 idx = (q->head + i) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
         struct nv_rs_pgraph_rc_req *slot = &q->ring[idx];
         if (nv_rs_pgraph_rc_merge_slot(slot, req->runtime_gen, req->inst_ptr, req->xid_code,
-                                       req->ex_mask, req->detail, req->warp_esr)) {
+                                       req->ex_mask, req->detail, req->warp_esr, req->restarts)) {
             if (req->retries > slot->retries)
                 slot->retries = req->retries;
             queued = true;
@@ -15989,7 +15993,8 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
             bool abandoned = false;
             nv_rs_rmapi_handle_rc_fault_ex(req.gpu_id, true, req.runtime_gen, req.inst_ptr,
                                            ((u64)req.ex_mask << 32) | (u64)req.detail,
-                                           req.xid_code, req.warp_esr, &retry_needed, &waits);
+                                           req.xid_code, req.warp_esr, req.restarts, &retry_needed,
+                                           &waits);
             if (retry_needed) {
                 /* A wait for the recovery of a cancelled MMU fault is no try of the IRQ quiesce: it ends
                  * with that recovery, another confirmed stop, the GPU, the channel or the fault ring. */
@@ -16088,7 +16093,7 @@ void nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(u32 gpu_id, u64 inst_ptr)
 
 void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
                                           u32 xid_code, u32 ex_mask, u32 detail, u32 warp_esr,
-                                          u64 reservation_epoch)
+                                          u64 restarts, u64 reservation_epoch)
 {
     unsigned long flags;
     struct nv_rs_pgraph_rc_gpu_queue *q;
@@ -16128,9 +16133,9 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
          * slot so they never consume actionable recovery capacity or overwrite another GPU. */
         if (inst_ptr == 0) {
             if (!q->diag_valid || !nv_rs_pgraph_rc_merge_slot(&q->diag_req, runtime_gen, 0, xid_code,
-                                                              ex_mask, detail, warp_esr)) {
+                                                              ex_mask, detail, warp_esr, restarts)) {
                 nv_rs_pgraph_rc_fill_req(&q->diag_req, gpu_id, runtime_gen, 0, xid_code,
-                                         ex_mask, detail, warp_esr, 0);
+                                         ex_mask, detail, warp_esr, restarts, 0);
                 q->diag_valid = true;
             }
             queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
@@ -16140,7 +16145,7 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
         for (i = 0; i < q->count; i++) {
             u32 idx = (q->head + i) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
             if (nv_rs_pgraph_rc_merge_slot(&q->ring[idx], runtime_gen, inst_ptr, xid_code, ex_mask,
-                                           detail, warp_esr)) {
+                                           detail, warp_esr, restarts)) {
                 queued = true;
                 break;
             }
@@ -16148,14 +16153,14 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
         if (!queued && (q->count + q->reserved) < NV_RS_PGRAPH_RC_GPU_RING_CAP) {
             u32 tail = (q->head + q->count) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
             nv_rs_pgraph_rc_fill_req(&q->ring[tail], gpu_id, runtime_gen,
-                                     inst_ptr, xid_code, ex_mask, detail, warp_esr, 0);
+                                     inst_ptr, xid_code, ex_mask, detail, warp_esr, restarts, 0);
             q->count++;
             queued = true;
         }
         if (!queued) {
             q->dropped_count++;
             nv_rs_pgraph_rc_fill_req(&q->dropped_sample, gpu_id, runtime_gen,
-                                     inst_ptr, xid_code, ex_mask, detail, warp_esr, 0);
+                                     inst_ptr, xid_code, ex_mask, detail, warp_esr, restarts, 0);
         }
         queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
     }

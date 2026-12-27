@@ -28,6 +28,7 @@ HARNESS = r"""
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#define max(a, b) ((a) > (b) ? (a) : (b))
 /* REQ */
 /* Whether the GPU of each slot has MMU_NACK. */
 static bool gv100 = true;
@@ -42,7 +43,7 @@ static int check(const char *what, struct nv_rs_pgraph_rc_req s, u32 ex, u32 det
 }
 static bool merge(struct nv_rs_pgraph_rc_req *slot, u32 xid, u32 ex, u32 det, u32 esr)
 {
-    return nv_rs_pgraph_rc_merge_slot(slot, slot->runtime_gen, slot->inst_ptr, xid, ex, det, esr);
+    return nv_rs_pgraph_rc_merge_slot(slot, slot->runtime_gen, slot->inst_ptr, xid, ex, det, esr, 0);
 }
 int main(void)
 {
@@ -80,8 +81,8 @@ int main(void)
     static const u32 xids[] = { 8, 13, 31, 32, 48 };
     for (u32 i = 0; i < 5; i++) {
         struct nv_rs_pgraph_rc_req one = { .runtime_gen = 1, .inst_ptr = 1, .xid_code = xids[i] };
-        bad |= nv_rs_pgraph_rc_merge_slot(&one, 2, 1, xids[i], 1, 1, 1);
-        bad |= nv_rs_pgraph_rc_merge_slot(&one, 1, 2, xids[i], 1, 1, 1);
+        bad |= nv_rs_pgraph_rc_merge_slot(&one, 2, 1, xids[i], 1, 1, 1, 0);
+        bad |= nv_rs_pgraph_rc_merge_slot(&one, 1, 2, xids[i], 1, 1, 1, 0);
         for (u32 j = 0; j < 5; j++)
             if (i != j)
                 bad |= merge(&one, xids[j], 1, 1, 1);
@@ -99,6 +100,7 @@ RETRY_HARNESS = r"""
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#define max(a, b) ((a) > (b) ? (a) : (b))
 #define NV_RS_PGRAPH_RC_GPU_RING_CAP 64u
 #define NV_RS_RMAPI_MAX_GPUS 2
 #define spin_lock_irqsave(lock, flags) ((void)(flags = 0))
@@ -150,6 +152,7 @@ WAIT_HARNESS = r"""
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#define max(a, b) ((a) > (b) ? (a) : (b))
 struct work_struct { int unused; };
 #define NV_RS_PGRAPH_RC_GPU_RING_CAP 64u
 #define NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES 3u
@@ -197,8 +200,8 @@ static void nv_rs_rmapi_rc_abandon_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64
 static bool recovery_to_come, quiesce_busy;
 static u32 sleeps, asked, others, other_gpu, asked_after_end;
 static void nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime_gen, u64 inst_ptr,
-                                           u64 fault_info, u32 xid_code, u32 warp_esr, bool *retry,
-                                           bool *waits)
+                                           u64 fault_info, u32 xid_code, u32 warp_esr, u64 restarts,
+                                           bool *retry, bool *waits)
 {
     (void)deferred; (void)runtime_gen; (void)fault_info; (void)xid_code; (void)warp_esr;
     *retry = *waits = false;
@@ -209,6 +212,8 @@ static void nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtim
         other_gpu += gpu_id == 8;
         return;
     }
+    /* The newest of its two errors, also after each wait. */
+    assert(restarts == 4);
     asked++;
     if (recovery_to_come)
         *retry = *waits = true;
@@ -220,10 +225,11 @@ static void nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtim
 static void msleep(u32 ms);
 /* FUNCTIONS */
 static enum { RECOVERED, GPU_GONE, CHANNEL_FREED, UNLOAD, BUSY } end;
-static void add(u32 gpu, u64 inst, u32 esr)
+static void add_after(u32 gpu, u64 inst, u32 esr, u64 restarts)
 {
-    nv_rs_rmapi_schedule_pgraph_rc_fault(gpu, 1, inst, 13, 1, 0, esr, 0);
+    nv_rs_rmapi_schedule_pgraph_rc_fault(gpu, 1, inst, 13, 1, 0, esr, restarts, 0);
 }
+static void add(u32 gpu, u64 inst, u32 esr) { add_after(gpu, inst, esr, 0); }
 static void msleep(u32 ms)
 {
     assert(ms == 5 && ++sleeps < 1000);
@@ -257,7 +263,8 @@ int main(void)
         quiesce_busy = false;
         aborted = abandons = sleeps = asked = others = other_gpu = asked_after_end = 0;
         nacks_without_context = xids_without_context = 0;
-        add(7, WAITER, 0x20);
+        add_after(7, WAITER, 0x20, 4);
+        add_after(7, WAITER, 0x20, 3);
         add(7, 0, 0x20);
         /* On a GP10x the same request is an error: the Xid that it has without this change. */
         add(8, 0, 0x20);

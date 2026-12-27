@@ -35,7 +35,7 @@ use crate::rmapi::memory::{self, Backing, OsMemory, OsToken};
 use crate::rmapi::slab::{DefaultAlloc, DynVec, RmAlloc, Slab};
 use crate::rmapi::status;
 use crate::rmapi::vaspace::VaSpace;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 
 pub const CLASS_GROUP: u32 = 0xa06c;
@@ -2128,6 +2128,8 @@ pub struct Channel {
     /// the channel did not start again since. `enabled` alone does not say that: a recovery clears
     /// it first.
     pub stop_confirmed: bool,
+    /// Number of the last start after a confirmed stop, of [`restarts`]. 0: no such start.
+    pub restart: u64,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
     /// `0xc36f010a` (`SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX`; default `NOTIFY_WORK_SUBMIT_TOKEN` = 1).
     pub token_notif_index: u32,
@@ -2204,14 +2206,23 @@ pub struct Channel {
     pub fault_rc_queued: Option<u32>,
 }
 
+static RESTARTS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts the starts of channels after a confirmed stop, of all GPUs. An interrupt reads it before it
+/// looks for errors, without the RMAPI lock: such an error is older than a channel with a higher
+/// [`Channel::restart`].
+pub fn restarts() -> u64 {
+    RESTARTS.load(Ordering::Acquire)
+}
+
 impl Channel {
     /// Records that the channel was switched on or off. Either way no enable is owed any more.
     /// A confirmed stop of the time before a start says nothing about the channel after it.
-    fn set_enabled(&mut self, enabled: bool) {
+    pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         self.enable_owed = false;
-        if enabled {
-            self.stop_confirmed = false;
+        if enabled && core::mem::take(&mut self.stop_confirmed) {
+            self.restart = RESTARTS.fetch_add(1, Ordering::AcqRel) + 1;
         }
     }
 }
@@ -3656,6 +3667,7 @@ impl<A: RmAlloc> Table<A> {
             notifier,
             pending_xid: None,
             stop_confirmed: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             userd_memory,
             internal_userd: userd_memory == 0,
@@ -5633,6 +5645,13 @@ impl<A: RmAlloc> Table<A> {
         live.any(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.stop_confirmed)
     }
 
+    /// The live channel with this instance block started again after a confirmed stop, and after
+    /// [`restarts`] gave `restarts`.
+    pub fn restarted_since(&self, gpu: u32, instance_address: u64, restarts: u64) -> bool {
+        let mut live = self.channels.iter().flatten();
+        live.any(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.restart > restarts)
+    }
+
     /// Moves the errors that the interrupt found on the SMs from the engine into the group of the
     /// live channel with this instance block. The recovery does this again after it has cleared the
     /// engine, because that can find more errors.
@@ -7322,6 +7341,7 @@ mod unit_tests {
                 notifier: None,
                 pending_xid: None,
                 stop_confirmed: false,
+                restart: 0,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: false,
@@ -7662,6 +7682,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             stop_confirmed: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -7914,6 +7935,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             stop_confirmed: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -8156,6 +8178,7 @@ mod unit_tests {
                 notifier: None,
                 pending_xid: None,
                 stop_confirmed: false,
+                restart: 0,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: true,
@@ -8410,6 +8433,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             stop_confirmed: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8495,6 +8519,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             stop_confirmed: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8853,6 +8878,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             stop_confirmed: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8903,6 +8929,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             stop_confirmed: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -9033,6 +9060,7 @@ mod unit_tests {
                     notifier: None,
                     pending_xid: None,
                     stop_confirmed: false,
+                    restart: 0,
                     token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                     disables: 0,
                     bound: true,
