@@ -3516,9 +3516,11 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
             .map(|index| node.gpu_attach_register(0, index))
             .collect();
         for (index, &register) in read.iter().enumerate() {
-            // Only GV100 has the Titan fuse and the NVENC words.
-            if index >= ATTACH_REGISTERS.len() - 3 && boot != 0x1400_00a1 {
-                assert_eq!(register, None);
+            // Only GV100 has the Titan fuse (`44`), and Maxwell (`GM107`) has no `0x22408` NVENC strap (`46`).
+            let absent = (index == ATTACH_REGISTERS.len() - 3 && boot != 0x1400_00a1)
+                || (index == ATTACH_REGISTERS.len() - 1 && boot == 0x1170_00a2);
+            if absent {
+                assert_eq!(register, None, "{boot:#x} index {index}");
                 continue;
             }
             let expected = if index == ATTACH_TEMPERATURE {
@@ -39780,6 +39782,95 @@ fn tesla_clock_tables_need_every_read() {
     }
 }
 
+#[test]
+fn tesla_p4_clock_steps_match_stock() {
+    use crate::le::idx::{put_u16, put_u32, u16 as le_u16, u32 as le_u32};
+    use crate::rmapi::ctrl_ext7::CMD_SUBDEV_901A;
+    const PROG_OFF: usize = 0xc00;
+    let mut rom = P4_ROM.prom();
+    rom[0x10e] = 0x10; // Widen BIT 'C' v2 token from 12 to 16 bytes for +0x0c clk_prog ptr.
+    put_u32(&mut rom, 0x20c, PROG_OFF as u32);
+    // Clock Programming Table 1.0 header + 13 Tesla P4 entries (stride 5 for test fixture).
+    rom[PROG_OFF..PROG_OFF + 8].copy_from_slice(&[0x10, 8, 5, 13, 0, 0, 0, 0]);
+    let entries: [(u8, u16); 13] = [
+        (0x11, 405), // 0: HOSTCLK
+        (0x01, 405), // 1..=4: MCLK
+        (0x01, 810),
+        (0x81, 2505),
+        (0x81, 3003),
+        (0xa0, 3822), // 5: GPC2CLK (NAFLL)
+        (0x12, 810),  // 6: HUB2CLK
+        (0x02, 1),    // 7..=10: PCIEGENCLK (trailing duplicate 3 deduped)
+        (0x02, 2),
+        (0x02, 3),
+        (0x02, 3),
+        (0x22, 3695), // 11: XBAR2CLK (NAFLL)
+        (0x22, 3417), // 12: SYS2CLK (NAFLL)
+    ];
+    for (idx, (flags, max_mhz)) in entries.into_iter().enumerate() {
+        let at = PROG_OFF + 8 + idx * 5;
+        rom[at] = flags;
+        put_u16(&mut rom, at + 1, max_mhz);
+        rom[at + 3] = 0xff;
+    }
+
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    assert!(p4
+        .facts()
+        .tesla_clocks()
+        .is_some_and(|c| c.clock_steps_read));
+
+    let mut ask = |idx: u8, len: usize| {
+        let mut buf = std::vec![0xa5u8; len];
+        if !buf.is_empty() {
+            buf[0] = idx;
+        }
+        let sent = buf.clone();
+        let st = p4.control(CMD_SUBDEV_901A, &mut buf);
+        if st != 0 {
+            assert_eq!(buf, sent, "idx {idx} mutated on error {st:#x}");
+        }
+        (st, buf)
+    };
+    for (idx, count, first, last) in [
+        (0u8, 150u16, 50u32, 3822u32),
+        (1, 145, 50, 3695),
+        (3, 134, 50, 3417),
+    ] {
+        let (st, buf) = ask(idx, 2052);
+        assert_eq!(st, 0, "idx {idx}");
+        assert_eq!(le_u16(&buf, 2), count, "idx {idx}");
+        assert_eq!(le_u32(&buf, 4), first, "idx {idx}");
+        assert_eq!(le_u32(&buf, 4 + usize::from(count - 1) * 4), last);
+    }
+    for (idx, want) in [
+        (2u8, &[405u32, 810, 2505, 3003][..]),
+        (4, &[810]),
+        (7, &[405]),
+        (8, &[1, 2, 3]),
+    ] {
+        let (st, buf) = ask(idx, 2052);
+        assert_eq!(st, 0, "idx {idx}");
+        assert_eq!(usize::from(le_u16(&buf, 2)), want.len(), "idx {idx}");
+        let got: Vec<u32> = (0..want.len()).map(|i| le_u32(&buf, 4 + i * 4)).collect();
+        assert_eq!(got, want, "idx {idx}");
+    }
+    for (idx, want) in [(5u8, 0x56u32), (6, 0x56), (9, 0x1f), (10, 0x1f)] {
+        assert_eq!(ask(idx, 2052).0, want, "idx {idx}");
+    }
+    assert_eq!(ask(0, 2051).0, status::INVALID_ARGUMENT.0);
+    // Missing or faulting Clock Programming Table pointer keeps `read` true and `clock_steps_read` false.
+    let no_prog = tesla_tables(&P4_ROM.prom());
+    assert!(no_prog.read && !no_prog.clock_steps_read);
+    let mut reader = tesla_try_reader(&rom);
+    let mut faulted = super::nvml_ctrl::VbiosTeslaClocks::EMPTY;
+    super::nvml_ctrl::read_prom_vbios_tesla_clocks(
+        |addr| (addr != 0x30_020c).then(|| reader(addr)).flatten(),
+        &mut faulted,
+    );
+    assert!(faulted.read && !faulted.clock_steps_read);
+}
+
 fn tesla_tables_need_every_read_of(rom: &[u8]) {
     let mut reads = 0usize;
     let mut count = tesla_try_reader(rom);
@@ -40239,15 +40330,15 @@ fn vgx_caps_give_the_branding_fuse() {
     }
 }
 
-/// `NV0080_CTRL_CMD_MSENC_GET_CAPS_V2` (12 bytes) of a GV100. Expected bytes: stock 580.178.04
-/// run offline (`_nv037435rm` on a VBIOS with these BIT 'B' flags, `_nv046437rm`, then the control)
-/// with these values of 0x21610 and 0x22408.
+/// `NV0080_CTRL_CMD_MSENC_GET_CAPS_V2` (12 bytes) on Maxwell, Pascal and GV100. Expected bytes:
+/// stock 580.178.04 (`_nv037435rm` BIT 'B' flags, `_nv029002rm`..`_nv029006rm` fuse `0xff000026`,
+/// `_nv031119rm`/`_nv031120rm`/`_nv031121rm` `0x22408` strap bits, `_nv046437rm`, `_nv022247rm`).
 #[test]
 fn nvenc_caps_v2_of_gv100_come_from_the_fuse_the_strap_and_the_vbios() {
     use super::node::{ATTACH_NVENC, ATTACH_REGISTERS};
 
-    let ask = |fuse: u32, strap: u32, flags: Option<u32>| {
-        let (mut node, call, owner, device, _) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
+    let ask_chip = |boot0: u32, pci_id: u32, fuse: u32, strap: u32, flags: Option<u32>| {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot0, pci_id);
         let mut values = [0u32; ATTACH_REGISTERS.len()];
         values[ATTACH_NVENC] = fuse;
         values[ATTACH_NVENC + 1] = strap;
@@ -40279,35 +40370,66 @@ fn nvenc_caps_v2_of_gv100_come_from_the_fuse_the_strap_and_the_vbios() {
         assert_eq!(params[5..], [0xee; 7]);
         (rc, <[u8; 5]>::try_from(&params[..5]).unwrap())
     };
+    let ask = |fuse, strap, flags| ask_chip(0x1400_00a1, 0x1db5_10de, fuse, strap, flags);
 
-    for (fuse, strap, flags, expected) in [
-        (0, 0, 0, [0, 0, 0, 0, 0]),
-        (1, 0, 0, [0, 1, 0, 0, 0]),
-        (0, 0x2000_0000, 0, [0, 0, 0, 1, 0]),
-        (0, 0x8000_0000, 0, [0, 0, 1, 0, 0]),
-        (0, 0x5000_0000, 0, [0, 0, 0, 0, 0]),
-        (1, 0xf000_0000, 0, [0, 1, 1, 1, 0]),
-        (0, 0, 0x0112, [0, 0, 0, 1, 0]),
-        (0, 0, 0x0118, [0, 0, 1, 0, 0]),
-        (0, 0, 0x4110, [0, 0, 0, 0, 1]),
-        // Flags count only with bits 8..10 and bits 4..7 both non-zero.
-        (0, 0, 0x0012, [0, 0, 0, 0, 0]),
-        (0, 0, 0x0102, [0, 0, 0, 0, 0]),
-    ] {
-        let answer = ask(fuse, strap, Some(flags));
-        assert_eq!(
-            answer,
-            (status::OK.0, expected),
-            "{fuse} {strap:#x} {flags:#x}"
-        );
+    for (boot0, pci_id) in [(0x1400_00a1, 0x1db5_10de), (0x1340_00a1, 0x1bb3_10de)] {
+        for (fuse, strap, flags, expected) in [
+            (0, 0, 0, [0, 0, 0, 0, 0]),
+            (1, 0, 0, [0, 1, 0, 0, 0]),
+            (0, 0x2000_0000, 0, [0, 0, 0, 1, 0]),
+            (0, 0x8000_0000, 0, [0, 0, 1, 0, 0]),
+            (0, 0x5000_0000, 0, [0, 0, 0, 0, 0]),
+            (1, 0xf000_0000, 0, [0, 1, 1, 1, 0]),
+            (0, 0, 0x0112, [0, 0, 0, 1, 0]),
+            (0, 0, 0x0118, [0, 0, 1, 0, 0]),
+            (0, 0, 0x4110, [0, 0, 0, 0, 1]),
+            // Flags count only with bits 8..10 and bits 4..7 both non-zero.
+            (0, 0, 0x0012, [0, 0, 0, 0, 0]),
+            (0, 0, 0x0102, [0, 0, 0, 0, 0]),
+        ] {
+            let answer = ask_chip(boot0, pci_id, fuse, strap, Some(flags));
+            assert_eq!(
+                answer,
+                (status::OK.0, expected),
+                "{boot0:#x} {fuse} {strap:#x} {flags:#x}"
+            );
+        }
     }
-    // Refused, with nothing written, while an input is not read.
+    // Maxwell (`_nv031119rm`) ignores `0x22408` bits 29/31 (even a PRI fault on the strap slot)
+    // while still decoding `0x21610` bit 0 and VBIOS BIT 'B' flags.
+    assert_eq!(
+        ask_chip(0x1240_00a1, 0x13f2_10de, 1, 0xf000_0000, Some(0x4112)),
+        (status::OK.0, [0, 1, 0, 1, 1])
+    );
+    assert_eq!(
+        ask_chip(0x1240_00a1, 0x13f2_10de, 0, 0xbadf_5040, Some(0x0118)),
+        (status::OK.0, [0, 0, 1, 0, 0])
+    );
+    // Chips without an MSENC engine (`GM108`, `GP108`) return NOT_SUPPORTED.
     let refused = (status::NOT_SUPPORTED.0, [0xee; 5]);
+    assert_eq!(
+        ask_chip(0x1180_00a1, 0x1341_10de, 1, 0, Some(0x4112)),
+        refused
+    );
+    assert_eq!(
+        ask_chip(0x1380_00a1, 0x1d01_10de, 1, 0xf000_0000, Some(0x4112)),
+        refused
+    );
+    // Architectures outside Maxwell/Pascal/GV100 return NOT_SUPPORTED without modifying params.
+    assert_eq!(
+        ask_chip(0x1620_00a1, 0x1e84_10de, 1, 0xf000_0000, Some(0x4112)),
+        refused
+    );
+    // Refused, with nothing written, while an input is not read.
     assert_eq!(ask(0, 0, None), refused);
     assert_eq!(ask(0, 0, Some(u32::MAX)), refused);
     assert_eq!(ask(0, 0, Some(0xbadf_1300)), refused);
     assert_eq!(ask(0xbadf_5040, 0, Some(0)), refused);
     assert_eq!(ask(0, 0xbadf_5040, Some(0)), refused);
+    assert_eq!(
+        ask_chip(0x1340_00a1, 0x1bb3_10de, 0, 0xbadf_5040, Some(0)),
+        refused
+    );
 }
 
 /// `GET_COMPUTE_POLICY_CONFIG` lists the policies of the caller's release: TIMESLICE for R580 (580.178.04
