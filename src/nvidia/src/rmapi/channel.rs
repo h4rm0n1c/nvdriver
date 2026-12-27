@@ -2133,6 +2133,8 @@ pub struct Channel {
     /// the channel did not start again since. `enabled` alone does not say that: a recovery clears
     /// it first.
     pub stop_confirmed: bool,
+    /// That stop came with the Xid 31 of this channel. Another one is of the same run.
+    pub stopped_by_mmu_fault: bool,
     /// Number of the last start after a confirmed stop, of [`restarts`]. 0: no such start.
     pub restart: u64,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
@@ -2228,6 +2230,7 @@ impl Channel {
         self.enabled = enabled;
         self.enable_owed = false;
         self.stop_confirmed &= !enabled;
+        self.stopped_by_mmu_fault &= !enabled;
     }
 
     /// Before the channel is switched on: after a confirmed stop this start gets its number. The channel can
@@ -3679,6 +3682,7 @@ impl<A: RmAlloc> Table<A> {
             notifier,
             pending_xid: None,
             stop_confirmed: false,
+            stopped_by_mmu_fault: false,
             restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             userd_memory,
@@ -5671,16 +5675,16 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// The live channel with this instance block does not run since a confirmed stop, or started again
-    /// after [`restarts`] gave `restarts`, and its group runs now: an error with that number is from
-    /// before the stop and must not stop the group.
+    /// after [`restarts`] gave `restarts`, and its group runs now: an MMU fault with that number is from
+    /// before the stop and must not stop the group. Nor does a second one get another Xid 31 after the
+    /// stop that the first one gave.
     pub fn error_of_ended_run(&self, gpu: u32, instance_address: u64, restarts: u64) -> bool {
         let mut live = self.channels.iter().flatten();
         live.find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
             .is_some_and(|ch| {
-                (ch.stop_confirmed || ch.restart > restarts)
-                    && self
-                        .members(ch.client, ch.group)
-                        .any(|member| member.enabled)
+                let ended = ch.stop_confirmed || ch.restart > restarts;
+                let mut group = self.members(ch.client, ch.group);
+                ch.stopped_by_mmu_fault || ended && group.any(|member| member.enabled)
             })
     }
 
@@ -5881,6 +5885,9 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             }
             ch.stop_confirmed |= stop_confirmed;
+            ch.stopped_by_mmu_fault |= stop_confirmed
+                && ch.id == fault_chid
+                && xid_code == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
             let Some(notifier) = ch.notifier else {
                 continue;
             };
@@ -7373,6 +7380,7 @@ mod unit_tests {
                 notifier: None,
                 pending_xid: None,
                 stop_confirmed: false,
+                stopped_by_mmu_fault: false,
                 restart: 0,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
@@ -7714,6 +7722,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             stop_confirmed: false,
+            stopped_by_mmu_fault: false,
             restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
@@ -7967,6 +7976,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             stop_confirmed: false,
+            stopped_by_mmu_fault: false,
             restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
@@ -8210,6 +8220,7 @@ mod unit_tests {
                 notifier: None,
                 pending_xid: None,
                 stop_confirmed: false,
+                stopped_by_mmu_fault: false,
                 restart: 0,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
@@ -8465,6 +8476,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             stop_confirmed: false,
+            stopped_by_mmu_fault: false,
             restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
@@ -8551,6 +8563,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             stop_confirmed: false,
+            stopped_by_mmu_fault: false,
             restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
@@ -8910,6 +8923,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             stop_confirmed: false,
+            stopped_by_mmu_fault: false,
             restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
@@ -8961,6 +8975,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             stop_confirmed: false,
+            stopped_by_mmu_fault: false,
             restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
@@ -9092,6 +9107,7 @@ mod unit_tests {
                     notifier: None,
                     pending_xid: None,
                     stop_confirmed: false,
+                    stopped_by_mmu_fault: false,
                     restart: 0,
                     token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                     disables: 0,

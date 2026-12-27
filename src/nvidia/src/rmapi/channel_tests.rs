@@ -3971,6 +3971,34 @@ fn an_error_is_old_only_while_its_group_runs_again() {
     assert_eq!(old(&world, restart), [true, false]);
 }
 
+/// The number of the starts counts for all channels, so two MMU faults of one run can have different numbers. The
+/// second one gets no second Xid 31, also if nothing of the group runs. After another error the first one does, and
+/// the fault of another channel of the group does.
+#[test]
+fn a_run_gets_one_xid_31_also_if_another_channel_started_between() {
+    let (mut world, _) = notifier_world();
+    let channels = &world.node.classes.channels;
+    let [ch, other] = [CH0, CH1].map(|h| channels.channel(world.client, h).unwrap());
+    let old = |world: &World| {
+        let channels = &world.node.classes.channels;
+        // As if another channel started just now.
+        let now = channel::restarts() + 1;
+        [ch, other].map(|ch| channels.error_of_ended_run(ch.gpu, ch.instance.address, now))
+    };
+    recover_ch0(&mut world, 13);
+    assert_eq!(old(&world), [false; 2], "no Xid 31 yet");
+    recover_ch0(&mut world, 31);
+    assert_eq!(old(&world), [true, false]);
+    // The next run is another one, whatever stops it.
+    let (mut world, _) = notifier_world();
+    recover_ch0(&mut world, 31);
+    assert_eq!(old(&world), [true, false]);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(old(&world), [false; 2]);
+    recover_ch0(&mut world, 13);
+    assert_eq!(old(&world), [false; 2]);
+}
+
 /// One channel of the group that is not confirmed to be off the hardware is enough: no channel of
 /// the group counts as stopped.
 #[test]

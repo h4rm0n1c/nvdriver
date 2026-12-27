@@ -11381,7 +11381,7 @@ impl Engine for LiveEngine {
     fn end_mmu_faults(&mut self, _gpu: u32, instance: u64) {
         self.fault_ring.invalidate_cancelled_inst(instance);
         let mut dropped = 0;
-        // The packets in a ring that stock has are stock's.
+        // Stock serves such a packet: stock divergence SD-3462. The packets in a ring that stock has are stock's.
         if !uvm_owns_fault_intr(self.gpu_id) {
             let pci = self.pci;
             self.with_unread_faults(|ring, entries| {
@@ -30375,7 +30375,7 @@ mod tests {
             m.plain_regs.insert(0x10_0e44, 2);
         });
         // The worker of the errors that the interrupt found: whether it stopped the channel.
-        let recover = |xid: u32, word: u32, restarts: u64| {
+        let recover_of = |inst: u64, xid: u32, word: u32, restarts: u64| {
             let (mut chid, mut stale, mut retry) = (u32::MAX, false, false);
             let none = core::ptr::null_mut::<u32>();
             // SAFETY: host test fixture; the entry gets writable out pointers.
@@ -30387,6 +30387,7 @@ mod tests {
             assert_eq!((stale, retry), (chid == u32::MAX, false));
             !stale
         };
+        let recover = |xid, word, restarts| recover_of(inst, xid, word, restarts);
         let old = nv_rs_core::rmapi::channel::restarts();
         assert!(recover(13, 0xe, old) && !on(0x101));
         NOTES.take();
@@ -30413,6 +30414,11 @@ mod tests {
         assert_eq!((fault.inst_ptr, fault.page_va), (inst, 0xb000));
         let new = nv_rs_core::rmapi::channel::restarts();
         assert!(new > old && on(0x101) && recover(31, 0x640, new) && !on(0x101));
+        // Another channel starts between two faults of that run: the second one gets no second Xid 31.
+        assert!(recover_of(other, 13, 0xe, new));
+        assert_eq!(table().schedule(pool(), &RcResolver, 1, 0x200, &[1, 0, 0]), status::OK);
+        let later = nv_rs_core::rmapi::channel::restarts();
+        assert!(later > new && on(0x201) && !on(0x101) && !recover(31, 0x640, later));
 
         // Maxwell and Pascal: the number goes with the fault. One that is still in its register is queued before the
         // start, or dropped if the queue is full.
@@ -30425,7 +30431,7 @@ mod tests {
             RC_RING_FULL.set(false);
             let queued: Vec<_> = SCHEDULED_RC.take().iter().map(|fault| (fault.0, fault.1)).collect();
             assert_eq!(queued, if full { vec![] } else { vec![(0x1234_5000, 31)] });
-            assert_eq!(SCHEDULED_RESTARTS.get(), if full { 0 } else { new });
+            assert_eq!(SCHEDULED_RESTARTS.get(), if full { 0 } else { later });
             assert_eq!(mock_writes_to(0x259c), vec![1 << 3; passes + 1]);
             let lost = [0, 0xdead_0000, 0x80].map(|word| (NOTE_MMU_FAULT_UNQUEUED, word));
             assert_eq!(NOTES.take(), lost[..if full { 3 } else { 0 }]);
