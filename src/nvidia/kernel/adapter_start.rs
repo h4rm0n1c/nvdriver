@@ -4790,6 +4790,14 @@ mod pm_verify_tests {
         fixture_gp100_cold_post_set, fixture_mmio_halt_on_write,
         run_legacy_acr_hs_falcon,
     };
+    unsafe extern "C" {
+        fn fixture_runtime_kthread_set(runtime: bool);
+        fn fixture_suspend_dma_revoke(revoked: bool);
+        fn fixture_gm107_boost_config(enabled: bool, subsystem_id: u32);
+        fn fixture_gm107_reads_until_revoke(reads: u32);
+        fn fixture_gm107_access_count() -> u32;
+        fn fixture_gm107_log_count() -> u32;
+    }
     use crate::gpu::{self, DevinitProgress, ProbeInfo};
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     use core::{ffi::c_void, mem::MaybeUninit};
@@ -4890,6 +4898,154 @@ mod pm_verify_tests {
                 let _ = &self.mmio;
             }
         }
+    }
+
+    /// Seed the qualified EVGA GTX 750 Ti entry state and a stable fuse UUID.
+    fn seed_gm107_boost(gpu: &GpuFixture) {
+        // SAFETY: this test exclusively owns the fixture MMIO map and runtime settings.
+        unsafe {
+            fixture_mmio_set(0x020340, 0x60);
+            fixture_mmio_set(0x020344, 0x3a);
+            fixture_mmio_set(0x137000, 0x10000);
+            fixture_mmio_set(0x137004, 0x21208);
+            fixture_mmio_set(0x13700c, 0x02000000);
+            fixture_mmio_set(0x137010, 0x1910);
+            fixture_mmio_set(0x137014, 0xe6001e00);
+            fixture_mmio_set(0x13701c, 0x41001f12);
+            fixture_mmio_set(0x1328a0, 0x01010012);
+            fixture_mmio_set(0x137120, 3);
+            fixture_mmio_set(0x137140, 0x87100606);
+            fixture_mmio_set(0x137160, 3);
+            fixture_mmio_set(0x1371d0, 0x81200202);
+            fixture_mmio_set(0x137100, 0);
+            fixture_mmio_set(0x137040, 0x10000);
+            fixture_mmio_set(0x137044, 0x14a1d);
+            fixture_mmio_set(0x137128, 3);
+            fixture_mmio_set(0x137148, 0x81200202);
+            fixture_mmio_set(0x137168, 0x20000003);
+            fixture_mmio_set(0x1371d8, 0x81200202);
+            fixture_mmio_set(0x1370e0, 0x10000);
+            fixture_mmio_set(0x1370e4, 0x14a01);
+            fixture_mmio_set(0x13713c, 3);
+            fixture_mmio_set(0x13715c, 0x81200202);
+            fixture_mmio_set(0x13717c, 0x20000003);
+            fixture_mmio_set(0x13726c, 0x81200202);
+            fixture_mmio_set(0x0200f8, 0x20002d00);
+            for i in 0u32..7 {
+                fixture_mmio_set(0x2125c + u64::from(i) * 4, 0x12340000 + i);
+            }
+            assert_eq!(gpu::nv_rs_gpu_set_probe_identity(gpu.raw, 0, 3, 4, 0, 0), 0);
+            fixture_gm107_boost_config(true, 0x3751_3842);
+            fixture_runtime_kthread_set(true);
+            fixture_suspend_dma_revoke(false);
+            fixture_gm107_reads_until_revoke(0);
+        }
+    }
+
+    /// AER's bounded stop can expire while the worker still owns the active session. Once PCI
+    /// access is closed, the real restore gives up without MMIO, publishes a pending module-pinned
+    /// record, and a later diagnostic first-open on a replacement probe runs the read-only check.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gm107_aer_late_worker_and_rebind_fail_closed_without_restore_access() {
+        use nv_rs_core::gpu::{gm107_p0_attach::State, legacy_hal::chip::profile_for_chip};
+        unsafe extern "C" {
+            fn fixture_register_accesses() -> u32;
+            fn fixture_mmio_fail_read(offset: u64);
+        }
+
+        // A closed PCI lease before the boost starts cannot reserve a restore record or
+        // touch the clock registers.
+        let closed = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1170_0000, 0x1380);
+        seed_gm107_boost(&closed);
+        unsafe { fixture_pci_remove(closed.pci) };
+        let closed_lease = closed.lease();
+        let before_closed_writes = closed.writes();
+        let closed_attachment =
+            super::gm107_boost_start(&closed_lease, profile_for_chip(ChipId::Gm107));
+        assert_eq!(closed_attachment.state(), State::Refused);
+        assert_eq!(closed.writes(), before_closed_writes);
+        assert_eq!(unsafe { fixture_module_pins() }, 0);
+        drop(closed_lease);
+        drop(closed);
+
+        let first = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1170_0000, 0x1380);
+        seed_gm107_boost(&first);
+        let lease = first.lease();
+        let mut attachment = super::gm107_boost_start(&lease, profile_for_chip(ChipId::Gm107));
+        assert_eq!(attachment.state(), State::Boosted, "{:?}", attachment.cause());
+        assert_eq!(unsafe { fixture_module_pins() }, 1, "runtime record owns one module pin");
+
+        // This is the state after AER's 10-second bounded worker stop expired and the PCI
+        // callback closed access. The worker retires later and reaches the production stop.
+        unsafe { fixture_pci_remove(first.pci) };
+        let mmio_before = unsafe { fixture_register_accesses() };
+        let guarded_before = unsafe { fixture_gm107_access_count() };
+        assert_eq!(super::gm107_boost_stop(&lease, &mut attachment), Some(-5));
+        assert_eq!(attachment.state(), State::Lost);
+        assert_eq!(unsafe { fixture_register_accesses() }, mmio_before);
+        assert_eq!(unsafe { fixture_gm107_access_count() }, guarded_before);
+        drop(lease);
+        assert_eq!(unsafe { fixture_module_pins() }, 1, "pending record keeps its module pin");
+        drop(first);
+        assert_eq!(unsafe { fixture_module_pins() }, 1, "unbind preserves the module-lifetime record");
+
+        // Rebind the same identity. A diagnostic open is the first bring-up. Fail one entry
+        // register read: the real precheck must refuse before an engine write or boost.
+        let second = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1170_0000, 0x1380);
+        seed_gm107_boost(&second);
+        unsafe {
+            fixture_mmio_fail_read(0x137004);
+            fixture_runtime_kthread_set(false);
+        }
+        let before_writes = second.writes();
+        let before_access = unsafe { fixture_gm107_access_count() };
+        let second_lease = second.lease();
+        let result = super::boot_maxwell_pascal_pre_gsp_inner(
+            &second_lease,
+            profile_for_chip(ChipId::Gm107),
+            1,
+            false,
+        );
+        assert_eq!(result, Err(-5));
+        assert_eq!(second.writes() - before_writes, 0, "check is read-only and precedes engines");
+        assert!(unsafe { fixture_gm107_access_count() } > before_access);
+        assert_eq!(unsafe { fixture_gm107_log_count() }, 1, "diagnostic check logs once and never starts a boost");
+        assert_eq!(unsafe { fixture_module_pins() }, 2, "lease and failed check retain the record pin");
+        second_lease.finish_gm107_recovery(false);
+        drop(second_lease);
+        drop(second);
+        assert_eq!(unsafe { fixture_module_pins() }, 0);
+
+        // Separate same-device session: revoke access after a restore has started. The guarded
+        // accessor rejects the next operation, the restore fails, and the record remains pending.
+        let third = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1170_0000, 0x1380);
+        seed_gm107_boost(&third);
+        let third_lease = third.lease();
+        let mut third_attachment =
+            super::gm107_boost_start(&third_lease, profile_for_chip(ChipId::Gm107));
+        assert_eq!(third_attachment.state(), State::Boosted);
+        unsafe { fixture_gm107_reads_until_revoke(1) };
+        let before_access = unsafe { fixture_gm107_access_count() };
+        let before_mmio = unsafe { fixture_register_accesses() };
+        assert_eq!(super::gm107_boost_stop(&third_lease, &mut third_attachment), Some(-5));
+        assert!(third_attachment.state().is_failure());
+        assert!(unsafe { fixture_gm107_access_count() } > before_access);
+        assert_eq!(
+            unsafe { fixture_register_accesses() },
+            before_mmio + 1,
+            "the first restore read revokes access; later reads never reach MMIO"
+        );
+        assert_eq!(unsafe { fixture_module_pins() }, 1);
+        third_lease.finish_gm107_recovery(false);
+        drop(third_lease);
+        drop(third);
+        unsafe {
+            fixture_suspend_dma_revoke(false);
+            fixture_gm107_boost_config(false, 0);
+            fixture_runtime_kthread_set(false);
+        }
+        assert_eq!(unsafe { fixture_module_pins() }, 0);
     }
 
     /// A Maxwell start that finds an earlier session's engines unconfirmed must end before it
