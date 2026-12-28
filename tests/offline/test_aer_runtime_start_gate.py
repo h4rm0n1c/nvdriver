@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def extract_function(rel_path: str, ret_type: str, name: str) -> str:
     source = (ROOT / rel_path).read_text()
-    pattern = rf"(?m)^{re.escape(ret_type)} {re.escape(name)}\([^;\n]*\)\n\{{[\s\S]*?\n\}}"
+    pattern = rf"(?m)^(?:static )?{re.escape(ret_type)} {re.escape(name)}\([\s\S]*?\)\n\{{[\s\S]*?\n\}}"
     match = re.search(pattern, source)
     if not match:
         raise AssertionError(f"could not find `{ret_type} {name}` in {rel_path}")
@@ -297,6 +297,192 @@ class AerRuntimeStartGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "aer_runtime_start_gate.c"
             binary = Path(tmp) / "aer_runtime_start_gate"
+            src.write_text(src_text)
+            subprocess.run(
+                [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(binary)],
+                check=True,
+            )
+            subprocess.run([str(binary)], check=True, timeout=5)
+
+LIFECYCLE_FIXTURE = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int atomic_t;
+typedef int pci_channel_state_t;
+typedef int pci_ers_result_t;
+#define pci_channel_io_perm_failure 2
+#define PCI_ERS_RESULT_DISCONNECT 1
+#define PCI_ERS_RESULT_NEED_RESET 2
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_load_acquire(p) (*(p))
+#define smp_store_release(p, v) (*(p) = (v))
+#define atomic_read(p) (*(p))
+#define completion_done(c) ((c)->done)
+#define msecs_to_jiffies(x) (x)
+#define dev_err(dev, fmt, ...) ((void)0)
+#define dev_warn(dev, fmt, ...) ((void)0)
+#define dev_info(dev, fmt, ...) ((void)0)
+struct mutex { bool locked; };
+struct device { int dummy; };
+struct pci_dev { struct device dev; };
+struct nv_rs_pci { struct pci_dev *pdev; struct mutex access; bool removed; u32 *bar0; u64 length; };
+struct completion { bool done; };
+struct task_struct { int dummy; };
+struct nv_rs_gpu_owner {
+    struct nv_rs_pci *pci; void *gpu; struct mutex runtime_lock;
+    struct completion runtime_stopped; atomic_t runtime_starting;
+    struct task_struct *runtime_task; bool runtime_started;
+    bool runtime_stopping; bool aer_recovering; bool open_removing; int key;
+};
+static struct nv_rs_gpu_owner *aer_owner;
+static bool diagnostic_lock_available = true;
+static bool stop_result = true;
+static int first_open_calls, stop_calls, master_clear_calls, diag_skip_calls;
+static bool first_open_saw_runtime_lock, first_open_worker_lock_would_block;
+static bool set_aer_on_runtime_trylock;
+static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *, bool);
+static struct nv_rs_gpu_owner *pci_get_drvdata(struct pci_dev *pdev) { (void)pdev; return aer_owner; }
+static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = true; }
+static bool mutex_trylock(struct mutex *m)
+{
+    if (m->locked) return false;
+    m->locked = true;
+    if (set_aer_on_runtime_trylock && aer_owner && m == &aer_owner->runtime_lock) {
+        set_aer_on_runtime_trylock = false;
+        aer_owner->aer_recovering = true;
+    }
+    return true;
+}
+static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = false; }
+static bool pci_dev_is_disconnected(struct pci_dev *pdev) { (void)pdev; return false; }
+static struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) { return o ? o->pci : NULL; }
+static void nv_rs_pci_put(struct nv_rs_pci *p) { (void)p; }
+static bool nv_rs_gpu_owner_trylock_diagnostic_open(struct nv_rs_gpu_owner *o)
+{ (void)o; if (!diagnostic_lock_available) return false; diagnostic_lock_available = false; return true; }
+static void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *o) { (void)o; diagnostic_lock_available = true; }
+static void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p) { (void)p; }
+static u32 nv_rs_pdev_gpu_id(struct pci_dev *p) { (void)p; return 0; }
+static void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 id) { (void)id; diag_skip_calls++; }
+static bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned int ms)
+{ (void)ms; stop_calls++; return stop_result && !o->runtime_lock.locked; }
+static void pci_clear_master(struct pci_dev *p) { (void)p; master_clear_calls++; }
+static void nv_rs_open_trace(const char *s) { (void)s; }
+static bool nv_rs_gpu_pm_is_suspended(void *p) { (void)p; return false; }
+static bool nv_rs_gpu_pm_has_resume_failed(void *p) { (void)p; return false; }
+static int nv_rs_gpu_first_open(const int *key)
+{
+    (void)key; first_open_calls++;
+    first_open_saw_runtime_lock = aer_owner->runtime_lock.locked;
+    first_open_worker_lock_would_block = !mutex_trylock(&aer_owner->runtime_lock);
+    if (!first_open_worker_lock_would_block) mutex_unlock(&aer_owner->runtime_lock);
+    return 0;
+}
+static void writel(u32 value, u32 *dst) { *dst = value; }
+static u32 readl(u32 *src) { return *src; }
+"""
+
+LIFECYCLE_CHECKS = r"""
+int main(void)
+{
+    struct pci_dev pdev = { 0 };
+    u32 reg = 0;
+    struct nv_rs_pci pci = { .pdev = &pdev, .bar0 = &reg, .length = sizeof(reg) };
+    struct nv_rs_gpu_owner owner = { .pci = &pci, .gpu = &pci };
+    int rc;
+    aer_owner = &owner;
+
+    /* Worker acquired runtime_lock first: diagnostic first-open is refused. */
+    owner.runtime_lock.locked = true;
+    rc = open_gpu_locked(&owner);
+    assert(rc == -EBUSY && first_open_calls == 0);
+    owner.runtime_lock.locked = false;
+    /* Diagnostic first-open owns the lock throughout its lifecycle work. */
+    rc = open_gpu_locked(&owner);
+    assert(rc == 0 && first_open_calls == 1);
+    assert(first_open_saw_runtime_lock && first_open_worker_lock_would_block);
+    assert(!owner.runtime_lock.locked);
+    /* AER racing after the quick check is caught under runtime_lock. */
+    owner.aer_recovering = false;
+    set_aer_on_runtime_trylock = true;
+    rc = open_gpu_locked(&owner);
+    assert(rc == -EBUSY && first_open_calls == 1 && !owner.runtime_lock.locked);
+    owner.aer_recovering = false;
+    /* A ready worker session still opens without another first-open. */
+    owner.runtime_started = true;
+    rc = open_gpu_locked(&owner);
+    assert(rc == 0 && first_open_calls == 1 && !owner.runtime_lock.locked);
+    owner.runtime_started = false;
+
+    /* Confirmed stop keeps the existing AER recovery behavior. */
+    stop_result = true; diagnostic_lock_available = true;
+    rc = nv_rs_aer_error_detected(&pdev, 0);
+    assert(rc == PCI_ERS_RESULT_NEED_RESET && !pci.removed && owner.aer_recovering);
+    nv_rs_aer_resume(&pdev);
+    assert(!owner.aer_recovering && !pci.removed);
+
+    /* Timeout closes access before returning, and late retirement cannot reopen it. */
+    stop_result = false; diagnostic_lock_available = true;
+    rc = nv_rs_aer_error_detected(&pdev, 0);
+    assert(rc == PCI_ERS_RESULT_DISCONNECT && pci.removed && owner.aer_recovering);
+    assert(nv_rs_pci_write32(&pci, 0, 0x12345678) == -ENODEV);
+    stop_result = true;
+    nv_rs_aer_resume(&pdev);
+    assert(owner.aer_recovering && pci.removed);
+    assert(nv_rs_pci_write32(&pci, 0, 0x87654321) == -ENODEV);
+
+    /* A diagnostic open that ends in time (runtime_lock free) keeps recovery possible. */
+    pci.removed = false; owner.aer_recovering = false;
+    stop_result = true; diagnostic_lock_available = false;
+    rc = nv_rs_aer_error_detected(&pdev, 0);
+    assert(rc == PCI_ERS_RESULT_NEED_RESET && !pci.removed && diag_skip_calls == 1);
+
+    /* One that still holds runtime_lock at the deadline is an unconfirmed stop. */
+    owner.aer_recovering = false; owner.runtime_lock.locked = true;
+    rc = nv_rs_aer_error_detected(&pdev, 0);
+    assert(rc == PCI_ERS_RESULT_DISCONNECT && pci.removed && diag_skip_calls == 2);
+    owner.runtime_lock.locked = false;
+
+    /* Permanent link failure closes access before the early disconnect return. */
+    pci.removed = false; owner.aer_recovering = false;
+    stop_result = false; diagnostic_lock_available = true;
+    rc = nv_rs_aer_error_detected(&pdev, pci_channel_io_perm_failure);
+    assert(rc == PCI_ERS_RESULT_DISCONNECT && pci.removed);
+    return 0;
+}
+"""
+
+
+class GpuLifecycleAndAerTests(unittest.TestCase):
+    def test_slot_reset_refuses_a_closed_lease_before_reenabling_device(self) -> None:
+        body = extract_function("kernel-open/nvidia/pci_driver.c", "pci_ers_result_t", "nv_rs_aer_slot_reset")
+        self.assertLess(body.index("nv_rs_aer_access_closed(owner)"), body.index("pci_enable_device_mem(pdev)"))
+
+    def test_open_lifecycle_and_aer_fail_closed(self) -> None:
+        src_text = "\n".join((
+            LIFECYCLE_FIXTURE,
+            extract_function("kernel-open/nvidia/gpu_owner.c", "bool", "nv_rs_runtime_stop_pending"),
+            extract_function("kernel-open/nvidia/gpu_owner.c", "int", "nv_rs_open_admission"),
+            extract_function("kernel-open/nvidia/gpu_owner.c", "int", "open_gpu_locked"),
+            extract_function("kernel-open/nvidia/pci_adapter.c", "bool", "nv_rs_pci_is_removed"),
+            extract_function("kernel-open/nvidia/pci_adapter.c", "void", "nv_rs_pci_close_access"),
+            extract_function("kernel-open/nvidia/pci_adapter.c", "static int", "nv_rs_pci_access"),
+            extract_function("kernel-open/nvidia/pci_adapter.c", "int", "nv_rs_pci_write32"),
+            extract_function("kernel-open/nvidia/pci_driver.c", "static bool", "nv_rs_aer_access_closed"),
+            extract_function("kernel-open/nvidia/pci_driver.c", "static void", "nv_rs_aer_close_access"),
+            extract_function("kernel-open/nvidia/pci_driver.c", "pci_ers_result_t", "nv_rs_aer_error_detected"),
+            extract_function("kernel-open/nvidia/pci_driver.c", "void", "nv_rs_aer_resume"),
+            extract_function("kernel-open/nvidia/gpu_owner.c", "void", "nv_rs_gpu_owner_set_aer_recovering"),
+            LIFECYCLE_CHECKS,
+        ))
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "gpu_lifecycle_aer.c"
+            binary = Path(tmp) / "gpu_lifecycle_aer"
             src.write_text(src_text)
             subprocess.run(
                 [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(binary)],

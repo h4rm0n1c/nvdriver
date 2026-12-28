@@ -1607,6 +1607,28 @@ static void nv_rs_shutdown(struct pci_dev *pdev)
     udelay(1);
 }
 
+static bool nv_rs_aer_access_closed(struct nv_rs_gpu_owner *owner)
+{
+    struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+    bool closed = true;
+
+    if (lease) {
+        closed = nv_rs_pci_is_removed(lease);
+        nv_rs_pci_put(lease);
+    }
+    return closed;
+}
+
+static void nv_rs_aer_close_access(struct nv_rs_gpu_owner *owner)
+{
+    struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+
+    if (lease) {
+        nv_rs_pci_close_access(lease);
+        nv_rs_pci_put(lease);
+    }
+}
+
 static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
                                                  pci_channel_state_t state)
 {
@@ -1628,7 +1650,10 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
             nv_rs_pci_put(lease);
             nv_rs_gpu_pm_mark_suspend_teardown_skipped(nv_rs_pdev_gpu_id(pdev));
         }
+        /* Takes runtime_lock, so this also waits for a diagnostic open in progress. */
         worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
+        if (!worker_stopped)
+            nv_rs_aer_close_access(owner);
     }
     pci_clear_master(pdev);
     if (state == pci_channel_io_perm_failure)
@@ -1638,7 +1663,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
      * still issue MMIO or re-enable Bus Master. */
     if (!worker_stopped) {
         dev_err(&pdev->dev,
-                "nvidia_rs: runtime worker did not retire during AER; disconnecting device\n");
+                "nvidia_rs: runtime worker or diagnostic open did not retire during AER; disconnecting device\n");
         return PCI_ERS_RESULT_DISCONNECT;
     }
     return PCI_ERS_RESULT_NEED_RESET;
@@ -1657,8 +1682,14 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     u32 quarantine_state;
 
+    /* A timed-out stop closes the lease for the rest of this binding. */
+    if (!owner || nv_rs_aer_access_closed(owner)) {
+        pci_clear_master(pdev);
+        dev_err(&pdev->dev, "nvidia_rs: PCI access stayed closed after AER stop; disconnecting device\n");
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
-    if (!owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
+    if (!nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
         pci_clear_master(pdev);
         dev_err(&pdev->dev, "nvidia_rs: diagnostic open did not retire during AER slot_reset; disconnecting device\n");
         return PCI_ERS_RESULT_DISCONNECT;
@@ -1785,7 +1816,15 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
     if (owner) {
         /* Reclaim any runtime worker whose stop timed out during error_detected
          * and retired while the PCIe slot was being reset. */
-        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
+        bool worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
+
+        if (!worker_stopped)
+            nv_rs_aer_close_access(owner);
+        if (!worker_stopped || nv_rs_aer_access_closed(owner)) {
+            dev_warn(&pdev->dev,
+                     "nvidia_rs: AER stop was not confirmed or PCI access stayed closed; leaving recovery closed\n");
+            return;
+        }
         nv_rs_gpu_owner_set_aer_recovering(owner, false);
     }
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
