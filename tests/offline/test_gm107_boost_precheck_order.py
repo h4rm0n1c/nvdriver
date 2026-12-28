@@ -36,7 +36,7 @@ class Gm107BoostResolveOrderTests(unittest.TestCase):
 
     def test_kept_state_is_resolved_before_any_engine_stage(self):
         body = self.bringup
-        lock = body.index("lease.lock_register_io()")
+        lock = body.index("let mut guard = unsafe { lease.lock_register_io() }?;")
         resolve = body.index("gm107_boost_precheck(lease, &mut guard)?;")
         self.assertEqual(body.count("gm107_boost_precheck("), 1)
         self.assertLess(lock, resolve)
