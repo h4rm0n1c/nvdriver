@@ -3975,10 +3975,15 @@ impl GpuFacts {
         }
     }
 
+    /// Whether this is a GM107 (`0x110:7`).
+    pub fn is_gm107(&self) -> bool {
+        matches!(self.arch(), [0x110, 7, _])
+    }
+
     /// The voltage part of the GPC PLL for [`crate::gpu::maxwell_clock::live_core_clocks_khz`].
     pub fn gpc_voltage_part(&self) -> crate::gpu::maxwell_clock::GpcVoltagePart {
         use crate::gpu::maxwell_clock::GpcVoltagePart;
-        if !matches!(self.arch(), [0x110, 7, _]) || self.vbios_gm107_gpc_volt == Some(false) {
+        if !self.is_gm107() || self.vbios_gm107_gpc_volt == Some(false) {
             GpcVoltagePart::Off
         } else if self.vbios_gm107_gpc_volt == Some(true) {
             self.vbios_volt_pwm

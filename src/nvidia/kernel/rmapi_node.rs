@@ -7144,7 +7144,7 @@ unsafe fn read_vbios_facts(
                 *slot = decode_vbios_thermal_policy_for(facts.is_gv100(), true, try_rd);
             }
             facts.vbios_volt_pwm = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
-            if matches!(facts.arch(), [0x110, 7, _]) {
+            if facts.is_gm107() {
                 facts.vbios_gm107_gpc_volt =
                     nv_rs_core::rmapi::nvml_ctrl::try_read_prom_gm107_gpc_volt_flag(true, try_rd);
             }
@@ -7243,7 +7243,7 @@ unsafe fn read_vbios_facts(
                     facts.vbios_volt_pwm = acpi_volt.or_else(|| {
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd)
                     });
-                    if matches!(facts.arch(), [0x110, 7, _]) {
+                    if facts.is_gm107() {
                         acpi_cache.clear_failed_page();
                         let acpi_gpc_volt =
                             nv_rs_core::rmapi::nvml_ctrl::try_read_prom_gm107_gpc_volt_flag(
@@ -7409,7 +7409,7 @@ unsafe fn read_vbios_facts(
                 }
                 facts.vbios_volt_pwm =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
-                if matches!(facts.arch(), [0x110, 7, _]) {
+                if facts.is_gm107() {
                     facts.vbios_gm107_gpc_volt =
                         nv_rs_core::rmapi::nvml_ctrl::try_read_prom_gm107_gpc_volt_flag(true, try_rd);
                 }

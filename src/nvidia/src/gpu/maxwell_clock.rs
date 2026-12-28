@@ -298,29 +298,29 @@ fn read_ldiv_khz(
 /// The part of the GPC PLL's multiplier that follows the voltage, in 1/8192 (`_nv020663rm`): the
 /// DFS coefficient times the voltage in detector steps (`_nv020454rm`, `_nv020518rm`) times 128.
 /// Stock adds it in noise-aware mode, which a VBIOS flag turns on; there SDM is on too.
-/// `None` without a settled voltage or a calibration.
+/// `None` without a settled voltage or a calibration. In 64 bits, because a small slope in the fuse
+/// gives more steps than 32 bits hold after the multiplication.
 fn gm107_dfs_term(
     rd: &mut impl FnMut(u32) -> Option<u32>,
     dvfs1: u32,
     volt: VbiosVoltPwmV50,
-) -> Option<i32> {
-    let coefficient = (rd(GPCPLL_DVFS0)? & 0x7f) as i32;
+) -> Option<i64> {
+    let coefficient = i64::from(rd(GPCPLL_DVFS0)? & 0x7f);
     // `_nv019849rm`: slope and offset of the detector, in uV.
     let fuse = rd(GPCPLL_CAL_FUSE)?;
-    let slope = ((fuse >> 14) & 0x3ff) as i32 + ((fuse >> 24) & 0x3f) as i32 * 1000;
+    let slope = i64::from(((fuse >> 14) & 0x3ff) + ((fuse >> 24) & 0x3f) * 1000);
     if slope == 0 {
         return None;
     }
-    let mut offset = ((fuse >> 4) & 0x3ff) as i32 * 1000
-        + (fuse & 0xf) as i32 * 100
-        + slope * ((dvfs1 >> 8) & 0x7f) as i32;
+    let mut offset = i64::from(((fuse >> 4) & 0x3ff) * 1000 + (fuse & 0xf) * 100)
+        + slope * i64::from((dvfs1 >> 8) & 0x7f);
     if fuse >> 30 == 1 {
         offset += 11_000; // the default of the registry value `RmNapllCalVoltOffset`
     }
     let uv = volt
         .live_volt_uv(|at| rd(at as u32).unwrap_or(u32::MAX))
         .filter(|&uv| uv != 0)?;
-    let above = uv as i32 - offset;
+    let above = i64::from(uv) - offset;
     let steps = (above + if above < 0 { -(slope / 2) } else { slope / 2 }) / slope;
     Some(coefficient * steps * 128)
 }
@@ -383,11 +383,11 @@ fn read_2x_pll_khz(
         if !(-4096..=4096).contains(&sdm_din) {
             return None;
         }
-        let num = n * FRACTION_SCALE + sdm_din + FRACTION_SCALE / 2 + dfs;
+        let num = i64::from(n * FRACTION_SCALE + sdm_din + FRACTION_SCALE / 2) + dfs;
         if num <= 0 {
             return None;
         }
-        u64::from(ref_khz).checked_mul(num as u64)? / (m * FRACTION_SCALE as u64)
+        u64::from(ref_khz).checked_mul(num.unsigned_abs())? / (m * FRACTION_SCALE as u64)
     } else {
         u64::from(ref_khz).checked_mul(n as u64)? / m
     };
@@ -456,7 +456,7 @@ mod tests {
             base_uv: 600_000,
             offset_scale_uv: 600_000,
         };
-        let clock = |coeff, cfg2, dvfs0, duty, voltage_state: GpcVoltagePart| {
+        let clock_with_fuse = |fuse, coeff, cfg2, dvfs0, duty, voltage_state: GpcVoltagePart| {
             let regs = [
                 (CRYSTAL_STRAP, 0x8040_009a),
                 (SEL_VCO, 5),
@@ -469,11 +469,14 @@ mod tests {
                 (0x13_700c, cfg2),
                 (0x13_7010, dvfs0),
                 (0x13_7014, 0xe600_1e00),
-                (0x02_12ac, 0x89bc_a991),
+                (0x02_12ac, fuse),
                 (0x02_0340, 0x60),
                 (0x02_0344, duty),
             ];
             super::live_core_clocks_khz(|reg| lookup(&regs, reg), voltage_state).gpc_khz
+        };
+        let clock = |coeff, cfg2, dvfs0, duty, voltage_state| {
+            clock_with_fuse(0x89bc_a991, coeff, cfg2, dvfs0, duty, voltage_state)
         };
         for (coeff, cfg2, dvfs0, duty, nvml_mhz) in [
             (0x1_2208, 0x0200_f3f3, 0x0720, 0x3c, 888),
@@ -510,6 +513,48 @@ mod tests {
             clock(0x1_2908, 0x0200_f4f4, 0x1e0b, 0x60, GpcVoltagePart::Unknown),
             None
         );
+        // Other fuses and a low voltage, with the steps that stock's `_nv019849rm` and
+        // `_nv020454rm` give for them offline: 25, 24 (fuse mode 1), -26 and -28.
+        for (fuse, duty, khz) in [
+            (0x89bc_a991, 0x60, 1_149_741),
+            (0x49bc_a991, 0x60, 1_145_390),
+            (0x89bc_a991, 0x10, 927_861),
+            (0x49bc_a991, 0x10, 919_160),
+        ] {
+            assert_eq!(
+                clock_with_fuse(
+                    fuse,
+                    0x1_2908,
+                    0x0200_f4f4,
+                    0x1e0b,
+                    duty,
+                    GpcVoltagePart::On(volt)
+                ),
+                Some(khz),
+                "{fuse:#x} {duty:#x}"
+            );
+        }
+        // No slope in the fuse: no sample. With a slope of 1 (1,199,970 steps) or 9 (133,303 steps)
+        // the voltage part is past the signed 32-bit range; with the last fuse only the sum is.
+        for (fuse, dvfs0, duty) in [
+            (0x8000_2991, 0x1e0b, 0x60),
+            (0x0000_4000, 0x1e20, 0x60),
+            (0x0002_4000, 0x1e7f, 0x60),
+            (0x0002_4047, 0x1e7f, 0x5f),
+        ] {
+            assert_eq!(
+                clock_with_fuse(
+                    fuse,
+                    0x1_2908,
+                    0x0200_f4f4,
+                    dvfs0,
+                    duty,
+                    GpcVoltagePart::On(volt)
+                ),
+                None,
+                "{fuse:#x}"
+            );
+        }
     }
 
     /// Physical MSI GeForce GTX 980 Ti (GM200, 10de:17c8 / 1462:3232, VBIOS 84.00.36.00.07)
