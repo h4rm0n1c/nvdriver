@@ -8,6 +8,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use nv_rs_core::hardware::{self, BootRegisters};
+// SAFETY: these declarations mirror the C prototypes; PCI tokens passed by callers are owned by a live KernelGpu lease.
 unsafe extern "C" {
     fn nv_rs_pci_retain_devinit_dma(pci: *mut c_void);
     fn nv_rs_pci_drain_removed_dma(pci: *mut c_void) -> i32;
@@ -890,6 +891,7 @@ impl GpuLease {
     /// same fuse UUID is recorded for another `PMC_BOOT_0`/BDF, or all 32 slots are occupied;
     /// the caller then leaves the board as found.
     pub(crate) fn reserve_gm107_recovery_slot(&self) -> bool {
+        // SAFETY: the live lease keeps the KernelGpu allocated; the caller holds the register-operation lock, and the record table has Gv100RetentionGuard.
         unsafe {
             let gpu = self.raw.as_ptr();
             if (*gpu).gm107_slot_owned.get() {
@@ -918,6 +920,7 @@ impl GpuLease {
     /// The GM107 admission of this bring-up. With an empty ledger no fuse is read; otherwise
     /// the fuse UUID is read only while the device is neither removed nor suspend-revoked.
     pub(crate) fn gm107_recovery_admission(&self) -> Gm107RecoveryAdmission {
+        // SAFETY: the live lease keeps the KernelGpu allocated; the caller holds the register-operation lock, and the record table has Gv100RetentionGuard.
         unsafe {
             let gpu = self.raw.as_ptr();
             let admission = gm107_recovery_admission(
@@ -933,6 +936,7 @@ impl GpuLease {
         }
     }
     pub(crate) fn finish_gm107_recovery(&self, pending: bool) {
+        // SAFETY: the live lease keeps the KernelGpu allocated. Only the GPU's one bring-up or runtime session uses these Cells (the owner admits one at a time), so no lock is needed after the restore has released its own; the record table has Gv100RetentionGuard.
         unsafe {
             let gpu = self.raw.as_ptr();
             if finish_gm107_recovery_with_hooks(
@@ -1622,6 +1626,7 @@ impl LockedGpuRegisters {
     /// Retries claiming any waiting durable GV100 recovery record for this die if the
     /// probe-time fuse read failed transiently, without allocating a brand-new slot.
     pub(crate) fn try_claim_retained_gv100_recovery(&mut self) {
+        // SAFETY: this LockedGpuRegisters owns the GpuLease and same-GPU operation lock, keeping the allocation live and serializing its Cell fields; table helpers take Gv100RetentionGuard.
         unsafe {
             let gpu = self.registers.gpu.raw.as_ptr();
             if (*gpu).gv100_slot_owned.get()
@@ -1664,6 +1669,7 @@ impl LockedGpuRegisters {
     /// Returns `false` if this card's silicon UUID cannot be verified or all 32 recovery
     /// slots are occupied by other GPUs; callers must leave the GPU untuned on `false`.
     pub(crate) fn reserve_gv100_recovery_slot(&mut self) -> bool {
+        // SAFETY: this LockedGpuRegisters owns the GpuLease and same-GPU operation lock, keeping the allocation live and serializing its Cell fields; table helpers take Gv100RetentionGuard.
         unsafe {
             let gpu = self.registers.gpu.raw.as_ptr();
             if (*gpu).boot.boot0 != nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100 {
@@ -1708,6 +1714,7 @@ impl LockedGpuRegisters {
     /// Leaves the slot and module pin intact if any P0 or PMU VOLT recovery remains pending.
     #[inline(never)]
     pub(crate) fn release_clean_gv100_recovery_slot(&mut self) {
+        // SAFETY: this LockedGpuRegisters owns the GpuLease and same-GPU operation lock, keeping the allocation live and serializing its Cell fields; handoff takes Gv100RetentionGuard for the table.
         unsafe {
             let gpu = self.registers.gpu.raw.as_ptr();
             if !(*gpu).gv100_slot_owned.get()
@@ -1727,6 +1734,7 @@ impl LockedGpuRegisters {
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
     pub(crate) fn retire_gv100_recovery_after_verified_reset(&mut self) {
+        // SAFETY: this LockedGpuRegisters owns the GpuLease and same-GPU operation lock, keeping the allocation live and serializing its Cell fields; table helpers take Gv100RetentionGuard.
         unsafe {
             let gpu = self.registers.gpu.raw.as_ptr();
             if (*gpu).boot.boot0 != nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100 {
@@ -2802,6 +2810,7 @@ const EMPTY_RETAINED_GM107: RetainedGm107Slot = RetainedGm107Slot {
 };
 
 struct RetainedGm107Table(UnsafeCell<[RetainedGm107Slot; 32]>);
+// SAFETY: every access to the table contents is made while holding Gv100RetentionGuard.
 unsafe impl Sync for RetainedGm107Table {}
 
 /// Module-lifetime unresolved GM107 P0 restoration ledger. Its identity is provisional:
@@ -2845,6 +2854,7 @@ fn reserve_gm107_recovery_with_hooks(
     }
     let (reserved, need_put) = {
         let _guard = Gv100RetentionGuard::lock();
+        // SAFETY: the held Gv100RetentionGuard serializes all access to this retained-recovery table.
         let slots = unsafe { &mut *RETAINED_GM107_RECOVERY.0.get() };
         let mut outcome = None;
         for slot in slots.iter() {
@@ -2887,6 +2897,7 @@ fn reserve_gm107_recovery_with_hooks(
 
 fn has_any_gm107_record() -> bool {
     let _guard = Gv100RetentionGuard::lock();
+    // SAFETY: the held Gv100RetentionGuard serializes all access to this retained-recovery table.
     let slots = unsafe { &*RETAINED_GM107_RECOVERY.0.get() };
     slots.iter().any(|slot| slot.occupied)
 }
@@ -2904,6 +2915,7 @@ fn gm107_recovery_admission(
     }
     let uuid = read_uuid().filter(|uuid| *uuid != [0; 16]);
     let _guard = Gv100RetentionGuard::lock();
+    // SAFETY: the held Gv100RetentionGuard serializes all access to this retained-recovery table.
     let slots = unsafe { &mut *RETAINED_GM107_RECOVERY.0.get() };
     let Some(uuid) = uuid else {
         // Unknown identity: any pending record may be this device's. A record that a live
@@ -2943,6 +2955,7 @@ fn finish_gm107_recovery_with_hooks(owner_gen: u64, pending: bool, module_put: f
     }
     let need_put = {
         let _guard = Gv100RetentionGuard::lock();
+        // SAFETY: the held Gv100RetentionGuard serializes all access to this retained-recovery table.
         let slots = unsafe { &mut *RETAINED_GM107_RECOVERY.0.get() };
         let mut outcome = (false, false);
         for slot in slots.iter_mut() {
@@ -3038,6 +3051,7 @@ fn is_slot_owned_by<T: RetainedRecord>(table: &UnsafeCell<[T; 32]>, owner_gen: u
         return false;
     }
     let _guard = Gv100RetentionGuard::lock();
+    // SAFETY: the held Gv100RetentionGuard serializes all access to this retained-recovery table.
     let slots = unsafe { &*table.get() };
     slots.iter().any(|slot| slot.held_by(owner_gen))
 }
@@ -3048,6 +3062,7 @@ fn is_slot_owned_by<T: RetainedRecord>(table: &UnsafeCell<[T; 32]>, owner_gen: u
 unsafe fn read_or_cached_silicon_uuid<const REFUSE_REVOKED: bool>(
     gpu: *mut KernelGpu,
 ) -> Option<[u8; 16]> {
+    // SAFETY: callers pass an unpublished live KernelGpu or one held by its operation guard; it owns the PCI token, and GM107 reads use the suspend-revoked-aware C helper.
     unsafe {
         if let Some(u) = (*gpu).silicon_uuid.get() {
             return Some(u);
@@ -5578,6 +5593,7 @@ mod pm_tests {
         }
         fn count(pending: bool) -> usize {
             let _guard = Gv100RetentionGuard::lock();
+            // SAFETY: the held Gv100RetentionGuard serializes all access to this retained-recovery table.
             let slots = unsafe { &*RETAINED_GM107_RECOVERY.0.get() };
             slots
                 .iter()
@@ -5588,6 +5604,7 @@ mod pm_tests {
             PINS.store(0, Ordering::Release);
             GET_REFUSES.store(false, Ordering::Release);
             let _guard = Gv100RetentionGuard::lock();
+            // SAFETY: the held guard serializes this reset, and TEST_LOCK ensures no GM107 ledger test is active.
             for slot in unsafe { &mut *RETAINED_GM107_RECOVERY.0.get() } {
                 *slot = EMPTY_RETAINED_GM107;
             }

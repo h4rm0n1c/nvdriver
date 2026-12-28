@@ -25,6 +25,7 @@ use crate::pci::{PmuStartup, PmuStartupOwner};
 use nv_rs_core::gpu::{pmu_sequence, pmu_wait, timeout};
 use nv_rs_core::mmu::{bar2_setup, placement, pramin};
 
+// SAFETY: these signatures mirror the C adapter prototypes; callers pass PCI tokens only while their owning GpuLease keeps the device live.
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_trylock() -> bool;
@@ -3541,9 +3542,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         let vram_bytes = vram_bytes.ok_or(-5)?;
-        unsafe extern "C" {
-            fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
-        }
         // SAFETY: `lease` keeps `pci` live. ApiGuard holds the RM API lock for activation,
         // initial telemetry and retirement. Parked ticks use the non-blocking node lock.
         unsafe {
@@ -3943,6 +3941,7 @@ fn gm107_boost_report(
     cause: Option<nv_rs_core::gpu::gm107_p0_boost::ClockError>,
 ) {
     let [kind, offset, value] = nv_rs_core::gpu::gm107_p0_attach::cause_words(cause);
+    // SAFETY: `pci` comes from the live GpuLease for this boost operation, which keeps the PCI device allocated for the logger.
     unsafe { nv_rs_gm107_p0_boost_log(pci, state as u32, kind, offset, value) };
 }
 
@@ -3963,6 +3962,7 @@ struct Gm107ClockIo<'a> {
 impl nv_rs_core::gpu::registers::RegisterIo for Gm107ClockIo<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
         let mut value = 0u32;
+        // SAFETY: `_locked` owns the operation guard and lease that keep `self.pci` live; the C helper checks removal and suspend revocation under the PCI access lock.
         match unsafe {
             nv_rs_pci_read32_unless_suspend_revoked(self.pci, u64::from(offset), &mut value)
         } {
@@ -3971,6 +3971,7 @@ impl nv_rs_core::gpu::registers::RegisterIo for Gm107ClockIo<'_> {
         }
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        // SAFETY: `_locked` owns the operation guard and lease that keep `self.pci` live; the C helper checks removal and suspend revocation under the PCI access lock.
         match unsafe {
             nv_rs_pci_write32_unless_suspend_revoked(self.pci, u64::from(offset), value)
         } {
@@ -3989,16 +3990,26 @@ fn gm107_boost_restore(
     attachment: &mut nv_rs_core::gpu::gm107_p0_attach::Attachment,
 ) {
     let pci = lease.pci_token();
+    // SAFETY: `lease` keeps `pci` allocated while these PCI state queries run.
     let lost = unsafe {
         nv_rs_pci_is_removed(pci) || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci)
     };
-    match (!lost).then(|| unsafe { lease.lock_register_io() }) {
+    let register_lock = if lost {
+        None
+    } else {
+        // SAFETY: the live lease owns the GPU allocation; this acquires its register-operation lock.
+        Some(unsafe { lease.lock_register_io() })
+    };
+    match register_lock {
         Some(Ok(mut guard)) => attachment.stop(
             &mut Gm107ClockIo {
                 pci,
                 _locked: &mut guard,
             },
-            |us| unsafe { nv_rs_os_busy_us(us) },
+            |us| {
+                // SAFETY: this helper takes a scalar duration and calls the kernel busy wait.
+                unsafe { nv_rs_os_busy_us(us) }
+            },
         ),
         _ => attachment.no_access(),
     };
@@ -4059,6 +4070,7 @@ fn gm107_boost_precheck(
         gm107_boost_report(pci, State::Unverified, None);
         return Err(-5);
     }
+    // SAFETY: the live lease keeps `pci` allocated while these PCI state queries run.
     let lost = unsafe {
         nv_rs_pci_is_removed(pci) || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci)
     };
@@ -4069,7 +4081,7 @@ fn gm107_boost_precheck(
                 _locked: guard,
             },
             device,
-            // The identity comes from the PCI device behind the register backend.
+            // SAFETY: the live lease keeps the PCI object behind this token allocated.
             unsafe { nv_rs_pci_subsystem_id(pci) },
         ),
         None => (State::Unverified, None),
@@ -4107,6 +4119,7 @@ fn gm107_boost_start(
     use nv_rs_core::gpu::gm107_p0_attach::State;
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     let pci = lease.pci_token();
+    // SAFETY: both C helpers take no pointers and return scalar module/thread state.
     let enabled = unsafe { nv_rs_gm107_p0_boost() && nv_rs_is_runtime_kthread() };
     let mut attachment = nv_rs_core::gpu::gm107_p0_attach::Attachment::new(enabled);
     if !attachment.wants_start() {
@@ -4120,6 +4133,7 @@ fn gm107_boost_start(
             return attachment;
         }
     };
+    // SAFETY: the live lease owns the GPU allocation; this acquires its register-operation lock.
     let mut guard = match unsafe { lease.lock_register_io() } {
         Ok(guard) => guard,
         Err(_) => {
@@ -4137,7 +4151,7 @@ fn gm107_boost_start(
         gm107_boost_report(pci, attachment.state(), attachment.cause());
         return attachment;
     }
-    // The identity comes from the PCI device behind the register backend.
+    // SAFETY: the live lease keeps the PCI object behind this token allocated.
     let subsystem = unsafe { nv_rs_pci_subsystem_id(pci) };
     attachment.start(
         &mut Gm107ClockIo {
@@ -4146,7 +4160,10 @@ fn gm107_boost_start(
         },
         device,
         subsystem,
-        |us| unsafe { nv_rs_os_busy_us(us) },
+        |us| {
+            // SAFETY: this helper takes a scalar duration and calls the kernel busy wait.
+            unsafe { nv_rs_os_busy_us(us) }
+        },
     );
     if !attachment.ends_unconfirmed() && attachment.state() != State::Boosted {
         lease.finish_gm107_recovery(false);
@@ -4790,7 +4807,9 @@ mod pm_verify_tests {
         fixture_gp100_cold_post_set, fixture_mmio_halt_on_write,
         run_legacy_acr_hs_falcon,
     };
+    // SAFETY: fixture declarations match the C test ABI; calls document fixture ownership below.
     unsafe extern "C" {
+        fn fixture_register_accesses() -> u32;
         fn fixture_runtime_kthread_set(runtime: bool);
         fn fixture_suspend_dma_revoke(revoked: bool);
         fn fixture_gm107_boost_config(enabled: bool, subsystem_id: u32);
@@ -4949,8 +4968,8 @@ mod pm_verify_tests {
     #[test]
     fn gm107_aer_late_worker_and_rebind_fail_closed_without_restore_access() {
         use nv_rs_core::gpu::{gm107_p0_attach::State, legacy_hal::chip::profile_for_chip};
+        // SAFETY: fixture declarations match the C test ABI; calls document fixture ownership below.
         unsafe extern "C" {
-            fn fixture_register_accesses() -> u32;
             fn fixture_mmio_fail_read(offset: u64);
         }
 
@@ -4958,6 +4977,7 @@ mod pm_verify_tests {
         // touch the clock registers.
         let closed = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1170_0000, 0x1380);
         seed_gm107_boost(&closed);
+        // SAFETY: the live GpuFixture owns this PCI token until its explicit remove call completes.
         unsafe { fixture_pci_remove(closed.pci) };
         let closed_lease = closed.lease();
         let before_closed_writes = closed.writes();
@@ -4965,6 +4985,7 @@ mod pm_verify_tests {
             super::gm107_boost_start(&closed_lease, profile_for_chip(ChipId::Gm107));
         assert_eq!(closed_attachment.state(), State::Refused);
         assert_eq!(closed.writes(), before_closed_writes);
+        // SAFETY: this C fixture accessor returns only its scalar module-pin counter and takes no pointers.
         assert_eq!(unsafe { fixture_module_pins() }, 0);
         drop(closed_lease);
         drop(closed);
@@ -4974,31 +4995,41 @@ mod pm_verify_tests {
         let lease = first.lease();
         let mut attachment = super::gm107_boost_start(&lease, profile_for_chip(ChipId::Gm107));
         assert_eq!(attachment.state(), State::Boosted, "{:?}", attachment.cause());
+        // SAFETY: this C fixture accessor returns only its scalar module-pin counter and takes no pointers.
         assert_eq!(unsafe { fixture_module_pins() }, 1, "runtime record owns one module pin");
 
         // This is the state after AER's 10-second bounded worker stop expired and the PCI
         // callback closed access. The worker retires later and reaches the production stop.
+        // SAFETY: the live GpuFixture owns this PCI token until its explicit remove call completes.
         unsafe { fixture_pci_remove(first.pci) };
+        // SAFETY: this C fixture accessor returns only its scalar access counter and takes no pointers.
         let mmio_before = unsafe { fixture_register_accesses() };
+        // SAFETY: this C fixture accessor returns only its scalar guarded-access counter and takes no pointers.
         let guarded_before = unsafe { fixture_gm107_access_count() };
         assert_eq!(super::gm107_boost_stop(&lease, &mut attachment), Some(-5));
         assert_eq!(attachment.state(), State::Lost);
+        // SAFETY: this C fixture accessor returns only its scalar access counter and takes no pointers.
         assert_eq!(unsafe { fixture_register_accesses() }, mmio_before);
+        // SAFETY: this C fixture accessor returns only its scalar guarded-access counter and takes no pointers.
         assert_eq!(unsafe { fixture_gm107_access_count() }, guarded_before);
         drop(lease);
+        // SAFETY: this C fixture accessor returns only its scalar module-pin counter and takes no pointers.
         assert_eq!(unsafe { fixture_module_pins() }, 1, "pending record keeps its module pin");
         drop(first);
+        // SAFETY: this C fixture accessor returns only its scalar module-pin counter and takes no pointers.
         assert_eq!(unsafe { fixture_module_pins() }, 1, "unbind preserves the module-lifetime record");
 
         // Rebind the same identity. A diagnostic open is the first bring-up. Fail one entry
         // register read: the real precheck must refuse before an engine write or boost.
         let second = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1170_0000, 0x1380);
         seed_gm107_boost(&second);
+        // SAFETY: the fixture helper uses only test-owned state whose GpuFixture remains live here.
         unsafe {
             fixture_mmio_fail_read(0x137004);
             fixture_runtime_kthread_set(false);
         }
         let before_writes = second.writes();
+        // SAFETY: this C fixture accessor returns only its scalar guarded-access counter and takes no pointers.
         let before_access = unsafe { fixture_gm107_access_count() };
         let second_lease = second.lease();
         let result = super::boot_maxwell_pascal_pre_gsp_inner(
@@ -5009,12 +5040,16 @@ mod pm_verify_tests {
         );
         assert_eq!(result, Err(-5));
         assert_eq!(second.writes() - before_writes, 0, "check is read-only and precedes engines");
+        // SAFETY: this C fixture accessor returns only its scalar guarded-access counter and takes no pointers.
         assert!(unsafe { fixture_gm107_access_count() } > before_access);
+        // SAFETY: this C fixture accessor returns only its scalar log counter and takes no pointers.
         assert_eq!(unsafe { fixture_gm107_log_count() }, 1, "diagnostic check logs once and never starts a boost");
+        // SAFETY: this C fixture accessor returns only its scalar module-pin counter and takes no pointers.
         assert_eq!(unsafe { fixture_module_pins() }, 2, "lease and failed check retain the record pin");
         second_lease.finish_gm107_recovery(false);
         drop(second_lease);
         drop(second);
+        // SAFETY: this C fixture accessor returns only its scalar module-pin counter and takes no pointers.
         assert_eq!(unsafe { fixture_module_pins() }, 0);
 
         // Separate same-device session: revoke access after a restore has started. The guarded
@@ -5025,26 +5060,34 @@ mod pm_verify_tests {
         let mut third_attachment =
             super::gm107_boost_start(&third_lease, profile_for_chip(ChipId::Gm107));
         assert_eq!(third_attachment.state(), State::Boosted);
+        // SAFETY: this C fixture setter updates the test-only revocation counter and takes no pointers.
         unsafe { fixture_gm107_reads_until_revoke(1) };
+        // SAFETY: this C fixture accessor returns only its scalar guarded-access counter and takes no pointers.
         let before_access = unsafe { fixture_gm107_access_count() };
+        // SAFETY: this C fixture accessor returns only its scalar access counter and takes no pointers.
         let before_mmio = unsafe { fixture_register_accesses() };
         assert_eq!(super::gm107_boost_stop(&third_lease, &mut third_attachment), Some(-5));
         assert!(third_attachment.state().is_failure());
+        // SAFETY: this C fixture accessor returns only its scalar guarded-access counter and takes no pointers.
         assert!(unsafe { fixture_gm107_access_count() } > before_access);
         assert_eq!(
+            // SAFETY: this C fixture accessor returns only its scalar access counter and takes no pointers.
             unsafe { fixture_register_accesses() },
             before_mmio + 1,
             "the first restore read revokes access; later reads never reach MMIO"
         );
+        // SAFETY: this C fixture accessor returns only its scalar module-pin counter and takes no pointers.
         assert_eq!(unsafe { fixture_module_pins() }, 1);
         third_lease.finish_gm107_recovery(false);
         drop(third_lease);
         drop(third);
+        // SAFETY: the fixture helper uses only test-owned state whose GpuFixture remains live here.
         unsafe {
             fixture_suspend_dma_revoke(false);
             fixture_gm107_boost_config(false, 0);
             fixture_runtime_kthread_set(false);
         }
+        // SAFETY: this C fixture accessor returns only its scalar module-pin counter and takes no pointers.
         assert_eq!(unsafe { fixture_module_pins() }, 0);
     }
 
@@ -5405,7 +5448,6 @@ mod pm_verify_tests {
     ) -> impl FnMut(bool) -> (Option<u32>, u32, u32, bool, Vec<(u32, u32)>) {
         unsafe extern "C" {
             fn fixture_mmio_halt_on_write(offset: u64, mask: u32);
-            fn fixture_register_accesses() -> u32;
         }
         let (mask, lines) = INA3221_PORT;
         // SAFETY: the fixture exclusively owns this test register map.
