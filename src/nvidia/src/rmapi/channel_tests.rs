@@ -11034,6 +11034,12 @@ fn grmgr_fs_info_reports_logical_topology_for_supported_queries() {
     expect(&reply, 4, 0, 12, 0x7e);
     expect(&reply, 5, 0, 8, 1);
 
+    // Good answers before and after a refused query stay as they are.
+    let reply = run(&mut world, &[query(1, 0), query(2, 5), query(3, 1)]);
+    expect(&reply, 0, 0, 8, 5);
+    expect(&reply, 1, 0x1f, 12, 0xfeed_beef);
+    expect(&reply, 2, 0, 12, 0x6f);
+
     let reply = run(&mut world, &[query(2, 5), query(3, 5), query(2, 6)]);
     expect(&reply, 0, 0x1f, 12, 0xfeed_beef);
     expect(&reply, 1, 0x1f, 12, 0xfeed_beef);
