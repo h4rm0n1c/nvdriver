@@ -97,8 +97,11 @@ fn an_id_stock_does_not_have_reads_as_unknown() {
         for (i, &id) in chunk.iter().enumerate() {
             if entry(&params, i)[0] == u32::MAX {
                 // Stock, executed offline, writes only the type and leaves the old data.
-                let old = u32::from_ne_bytes([0xa5; 4]);
-                assert_eq!(entry(&params, i)[1..], [old, old, old, old, 0xa5]);
+                let at = 4 + i * 0x148;
+                let mut want = [0xa5; 0x148];
+                put(&mut want, 0, id);
+                put(&mut want, 4, u32::MAX);
+                assert_eq!(params[at..at + 0x148], want);
                 unknown.push(id);
             }
         }
