@@ -16347,7 +16347,7 @@ mod tests {
                         if cmd == pmgr {
                             wr(&mut params, 4, mask);
                             let rails = p12::parse_pwr_monitor_rail_channels(&info);
-                            ga10x::get(gpu).unwrap().record_hwmon_pwr_rails(rails);
+                            ga10x::get(gpu).unwrap().record_hwmon_pwr_rails(mask, rails);
                         }
                         crate::rmapi_node::TEST_HWMON_SAMPLE.with(|last| last.borrow_mut().take());
                         let mode = ga10x::TEST_HWMON_PINS_MODE.replace(1);
@@ -30751,6 +30751,7 @@ mod tests {
             boot0: 0x1400_00a1,
             pci_class: 0x30000,
             reserved_minors: 0,
+            ports: Default::default(),
         };
         // SAFETY: `node` is a live node and `gpu` a live local of the call.
         assert!(unsafe { crate::rmapi_node::nv_rs_rmapi_gpu_add(&mut *node, &gpu) } >= 0);
