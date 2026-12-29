@@ -195,7 +195,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
 
     /// Reads expansion-image headers and metadata without walking payloads for checksums. Stock
     /// `_nv060125rm` checksums eligible images; Maxwell's InfoROM locator deliberately skips those
-    /// slow payload reads and examines the ISBN records directly (SD-NEW).
+    /// slow payload reads and examines the ISBN records directly (SD-4959).
     pub fn descriptors_into_headers<const N: usize>(
         &mut self,
         result: &mut Descriptors<N>,

@@ -403,7 +403,7 @@ pub(super) enum RiLocate {
     /// no `'R' 'I'` InfoROM partition. Pascal additionally requires every descriptor to have an
     /// accepted image signature, in-extent metadata bound to full 8-bit checksums and stable
     /// partition-tag reads. Maxwell validates nonzero, aligned, non-overlapping in-bounds extents
-    /// but deliberately skips the image payload checksums that stock's `_nv060125rm` reads (SD-NEW).
+    /// but deliberately skips the image payload checksums that stock's `_nv060125rm` reads (SD-4959).
     ConfirmedAbsent,
     /// Unsupported architecture, lost/faulted GPU identity, unreadable/unmapped PROM, invalid
     /// secondary image signature, bad/skipped Pascal checksum or discovery-vs-checksum metadata mismatch, out-of-extent
@@ -421,7 +421,7 @@ pub(super) enum RiLocate {
 /// discovered image (refusing checksum-skipped images such as `code_type == 3` or NPDE bit 2),
 /// and stable non-`RI` / non-all-ones `0x70` partition tags across two full locate passes. Maxwell
 /// skips eligible image payload checksums in both modes; the located JFFS header and 128-byte blocks
-/// are still validated by the mount and object reader (SD-NEW).
+/// are still validated by the mount and object reader (SD-4959).
 ///
 /// # Safety
 /// Caller holds `nv_rs_rm_api_lock` (serializing `RI_INFOROM_DESCRIPTORS`) and passes a live PCI

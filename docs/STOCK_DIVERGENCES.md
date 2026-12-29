@@ -4448,7 +4448,7 @@ Existing entries keep their original numbers.
   `src/nvidia/src/rmapi/gpu.rs` (`CMD_ECC_GET_REPAIR_STATUS`).
 - **Status:** open.
 
-### SD-NEW: Maxwell's `RI` locator skips the image checksums that stock reads
+### SD-4959: Maxwell's `RI` locator skips the image checksums that stock reads
 - **Stock:** `_nv060125rm` builds the VBIOS image list and checksums each image except code type 3 and images with
   NPDE flag bit 2 set. `_nv037083rm` walks that list, skips a `BV` record, and takes the first `RI` record.
 - **nvdriver:** Maxwell walks the image headers and ISBN records without reading image payloads for checksums. It
