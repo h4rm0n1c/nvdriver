@@ -75,7 +75,8 @@ fn limit_exists(id: u32) -> bool {
 
 /// `0x2080a079` on GM107 (`_nv058435rm`): the state of each limit asked. Two are reported, both
 /// from the rated TDP clock of the VBIOS: the rated TDP limit and the applications clocks. Every
-/// other limit that stock has reads as not set.
+/// other limit that stock has reads as not set. That includes `0x36` and `0x43`, which stock also sets
+/// on an idle board and which change nothing that `nvidia-smi` prints.
 ///
 /// Stock divergence SD-205b.
 #[inline(never)]
