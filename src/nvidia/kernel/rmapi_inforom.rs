@@ -23,6 +23,10 @@ unsafe extern "C" {
 #[cfg(not(nv_rs_edu_guest))]
 static mut RI_INFOROM_DESCRIPTORS: nv_rs_core::gpu::rom_descriptors::Descriptors<8> =
     nv_rs_core::gpu::rom_descriptors::Descriptors::EMPTY;
+/// The second walk of a Maxwell image chain without an `RI` record, under the same lock.
+#[cfg(not(nv_rs_edu_guest))]
+static mut RI_INFOROM_DESCRIPTORS_AGAIN: nv_rs_core::gpu::rom_descriptors::Descriptors<8> =
+    nv_rs_core::gpu::rom_descriptors::Descriptors::EMPTY;
 /// Private mount staging serialized by the RM API lock; never exposed through `GpuFacts`.
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM_READ_SCRATCH: nv_rs_core::gpu::gp100_inforom::Gp100InfoRom =
@@ -402,8 +406,9 @@ pub(super) enum RiLocate {
     /// The GPU passed `admits_mount` before and after the walk and two `locate` passes confirmed
     /// no `'R' 'I'` InfoROM partition. Pascal additionally requires every descriptor to have an
     /// accepted image signature, in-extent metadata bound to full 8-bit checksums and stable
-    /// partition-tag reads. Maxwell validates nonzero, aligned, non-overlapping in-bounds extents
-    /// but deliberately skips the image payload checksums that stock's `_nv060125rm` reads (SD-4959).
+    /// partition-tag reads. Maxwell validates nonzero, aligned, non-overlapping in-bounds extents,
+    /// in-extent metadata and a second walk of the chain, but deliberately skips the image payload
+    /// checksums that stock's `_nv060125rm` reads (SD-4959).
     ConfirmedAbsent,
     /// Unsupported architecture, lost/faulted GPU identity, unreadable/unmapped PROM, invalid
     /// secondary image signature, bad/skipped Pascal checksum or discovery-vs-checksum metadata mismatch, out-of-extent
@@ -480,7 +485,7 @@ pub(super) unsafe fn locate_ri_inforom(
     let mut audit = nv_rs_core::gpu::rom_prom::DescriptorAudit::default();
     let maxwell = architecture == 0x110 || architecture == 0x120;
     let descriptor_result = if maxwell {
-        reader.descriptors_into_headers(descriptors)
+        reader.descriptors_into_headers(descriptors, &mut audit)
     } else {
         reader.descriptors_into_with_audit(descriptors, Some(&mut audit))
     };
@@ -515,22 +520,36 @@ pub(super) unsafe fn locate_ri_inforom(
         Ok(None) if maxwell => {
             let mut valid_chain = true;
             let mut prev_end = 0u32;
-            for d in descriptors.entries() {
+            for (i, d) in descriptors.entries().iter().enumerate() {
                 let Some(end) = d.relative_offset.checked_add(d.bytes) else {
                     valid_chain = false;
                     break;
                 };
                 if d.bytes == 0 || !d.bytes.is_multiple_of(512) || d.relative_offset < prev_end
                     || end as usize > selection.max_bytes()
+                    || !audit.metadata_in_extent(i)
                 {
                     valid_chain = false;
                     break;
                 }
                 prev_end = end;
             }
-            if valid_chain && matches!(nv_rs_core::gpu::inforom_locate::locate(
-                descriptors.entries(), &mut |offset, width| reader.read(offset, width),
-            ), Ok(None)) {
+            // Walk the chain again: one wrong read of a `last` flag must not hide the image with the record.
+            // SAFETY: under the RM API lock, like the first table; no other reference to it exists.
+            let again = unsafe { &mut *ptr::addr_of_mut!(RI_INFOROM_DESCRIPTORS_AGAIN) };
+            let mut audit_again = nv_rs_core::gpu::rom_prom::DescriptorAudit::default();
+            if valid_chain
+                && reader.descriptors_into_headers(again, &mut audit_again).is_ok()
+                && again.is_zero_based()
+                && again.entries() == descriptors.entries()
+                && audit_again == audit
+                && matches!(
+                    nv_rs_core::gpu::inforom_locate::locate(again.entries(), &mut |offset, width| {
+                        reader.read(offset, width)
+                    }),
+                    Ok(None)
+                )
+            {
                 for d in descriptors.entries().iter().filter(|d| d.code_type == 0x70) {
                     let Some(end) = d.relative_offset.checked_add(d.bytes) else {
                         return RiLocate::Refused;

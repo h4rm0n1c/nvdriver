@@ -261,6 +261,8 @@ unsafe extern "C" {
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn fixture_prom_max_read() -> usize;
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn fixture_prom_glitch_once(offset: usize, bits: u32);
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn fixture_ri_inforom_set(enabled: bool);
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn fixture_pci_bdf_set(bus: u8, device: u8, function: u8);
@@ -4861,8 +4863,7 @@ fn refresh_ecc_modes(facts: &mut nv_rs_core::rmapi::gpu::GpuFacts, disabled: boo
     let inforom = facts.flash_inforom();
     let skip = disabled
         || facts.props.is_virtual
-        || (inforom.is_none() && !facts.is_gv100())
-        || matches!(facts.arch()[0], 0x110 | 0x120);
+        || (inforom.is_none() && !facts.is_gv100());
     facts.ecc_modes = (!skip).then(|| nv_rs_core::rmapi::nvml_ctrl::read_ecc_modes(inforom, rd));
 }
 
@@ -5534,7 +5535,8 @@ fn flash_inforom_is_published_only_for_a_file_system_that_was_read() {
     assert!(!owns_slot(v100));
 }
 
-/// `0x20800133` follows the activation's InfoROM. A Pascal board without a mounted one and a virtual GPU store none.
+/// `0x20800133` follows the activation's InfoROM. A Maxwell or Pascal board without a mounted
+/// one and a virtual GPU store none.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn an_activation_stores_the_ecc_modes_of_its_inforom() {
@@ -5554,6 +5556,7 @@ fn an_activation_stores_the_ecc_modes_of_its_inforom() {
         (0x6e, 0x1db5, 0x1400_00a1, false, true, [None; 6]),
         (0x6b, 0x15f8, 0x1300_00a1, false, false, [None, refused, refused, refused, on, refused]),
         (0x6c, 0x1b38, 0x1320_00a1, false, false, [None, refused, refused, refused, on, refused]),
+        (0x6f, 0x13ba, 0x1170_00a2, false, false, [None, refused, refused, refused, on, refused]),
         (0x6d, 0x1b38, 0x1320_00a1, true, false, [None; 6]),
     ] {
         let gpu_id = add_test_gpu(test.node, bus, device, boot0);
@@ -10287,6 +10290,27 @@ fn maxwell_ri_inforom_activation_uses_the_vbios_walk_and_located_area() {
         assert!(
             fixture_prom_max_read() + 4 > broken_rom.len(),
             "the legacy PROM scan did not read past the chain"
+        );
+
+        // The PCI header of the only image lies behind the end of that image.
+        let mut outside_rom = build_chain(false, false);
+        outside_rom[0x18..0x1a].copy_from_slice(&0x900u16.to_le_bytes());
+        outside_rom.copy_within(0x40..0x58, 0x900);
+        outside_rom[0x915] = 0x80;
+        fixture_prom_set(outside_rom.as_ptr(), outside_rom.len());
+        assert_eq!(
+            inforom::locate_ri_inforom(0x110, 7, boot0, pci, false),
+            inforom::RiLocate::Refused,
+            "metadata outside its image proves nothing"
+        );
+
+        // One wrong read of the `last` flag of the first image hides the image with the record.
+        fixture_prom_set(ri_rom.as_ptr(), ri_rom.len());
+        fixture_prom_glitch_once(0x54, 0x8000);
+        assert_eq!(
+            inforom::locate_ri_inforom(0x110, 7, boot0, pci, false),
+            inforom::RiLocate::Refused,
+            "a chain that the second walk does not confirm proves nothing"
         );
 
         fixture_prom_set(ptr::null(), 0);

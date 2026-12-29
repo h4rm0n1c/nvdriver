@@ -4452,12 +4452,14 @@ Existing entries keep their original numbers.
 - **Stock:** `_nv060125rm` builds the VBIOS image list and checksums each image except code type 3 and images with
   NPDE flag bit 2 set. `_nv037083rm` walks that list, skips a `BV` record, and takes the first `RI` record.
 - **nvdriver:** Maxwell walks the image headers and ISBN records without reading image payloads for checksums. It
-  validates the descriptor extents and repeats a no-match walk before confirming absence. The located JFFS area
-  header and each current 128-byte block are checked instead. Pascal retains its full-image checksum and stability
-  checks. A later image with no `55 AA` prefix is still accepted when its PCIR/NPDS signature is valid; the walk
-  validates that signature rather than requiring the prefix on every image. An image whose checksum stock rejects
-  is still used here.
+  validates the extents of the images and their metadata, and walks the whole chain again before confirming absence.
+  The located JFFS area header and each current 128-byte block are checked instead. Pascal retains its full-image
+  checksum and stability checks. A later image with no `55 AA` prefix is still accepted when its PCIR/NPDS signature
+  is valid; the walk validates that signature rather than requiring the prefix on every image. An image whose checksum
+  stock rejects is still used here.
 - **Why:** Maxwell avoids slow whole-image checksum reads; JFFS validation still checks its area header and blocks.
+- **Stock's likely reason:** guess: one function builds the image list for every reader of the VBIOS, and the checksum
+  protects all of them from a damaged flash.
 - **Suspect it when:** nvdriver mounts a Maxwell VBIOS whose image checksum stock rejects, or a malformed chain is
   treated as confirmed absence.
 - **Code:** `src/nvidia/src/gpu/rom_prom.rs` (`descriptors_into_headers`),

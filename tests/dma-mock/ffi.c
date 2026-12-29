@@ -89,7 +89,11 @@ static const uint8_t *fixture_prom_bytes;
 static size_t fixture_prom_size;
 static unsigned fixture_prom_read_count;
 static size_t fixture_prom_max_read_offset;
-void fixture_prom_set(const uint8_t *bytes,size_t size){fixture_prom_bytes=bytes;fixture_prom_size=size;fixture_prom_read_count=0;fixture_prom_max_read_offset=0;}
+static size_t fixture_prom_glitch_offset;
+static u32 fixture_prom_glitch_bits;
+void fixture_prom_set(const uint8_t *bytes,size_t size){fixture_prom_bytes=bytes;fixture_prom_size=size;fixture_prom_read_count=0;fixture_prom_max_read_offset=0;fixture_prom_glitch_bits=0;}
+/* The next read of the word at `offset` returns it with `bits` inverted, once. */
+void fixture_prom_glitch_once(size_t offset,u32 bits){fixture_prom_glitch_offset=offset;fixture_prom_glitch_bits=bits;}
 unsigned fixture_prom_reads(void){return fixture_prom_read_count;}
 size_t fixture_prom_max_read(void){return fixture_prom_max_read_offset;}
 static u64 fixture_mmio_fail_read_offset;
@@ -330,7 +334,9 @@ int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
   }
   if(fixture_prom_bytes&&offset>=0x300000&&offset-0x300000+4<=fixture_prom_size){
    size_t at=(size_t)(offset-0x300000);*value=(u32)fixture_prom_bytes[at]|(u32)fixture_prom_bytes[at+1]<<8|
-    (u32)fixture_prom_bytes[at+2]<<16|(u32)fixture_prom_bytes[at+3]<<24;return 0;
+    (u32)fixture_prom_bytes[at+2]<<16|(u32)fixture_prom_bytes[at+3]<<24;
+   if(fixture_prom_glitch_bits&&at==fixture_prom_glitch_offset){*value^=fixture_prom_glitch_bits;fixture_prom_glitch_bits=0;}
+   return 0;
   }
   *value=0;return 0;
  }
