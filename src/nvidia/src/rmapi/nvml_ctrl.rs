@@ -3316,6 +3316,8 @@ impl VbiosThermalPolicy {
 #[derive(Clone, Copy)]
 pub enum VbiosTableRef<T: 'static> {
     Static(&'static T),
+    /// Fail-closed sentinel when a per-GPU VBIOS table could not be decoded or published.
+    Unavailable,
     Live {
         gpu_id: u32,
         generation: u64,
@@ -3324,11 +3326,18 @@ pub enum VbiosTableRef<T: 'static> {
 }
 
 impl<T: 'static> VbiosTableRef<T> {
-    /// Invokes `f` with the table referenced by this handle (`None` if a live slot was retired).
+    /// Returns `true` unless this handle is the explicit fail-closed [`Self::Unavailable`] sentinel.
+    #[inline]
+    pub const fn is_available(&self) -> bool {
+        !matches!(self, Self::Unavailable)
+    }
+
+    /// Invokes `f` with the table referenced by this handle (`None` if unavailable or retired).
     #[inline]
     pub fn with_table<R>(&self, f: impl FnOnce(Option<&T>) -> R) -> R {
         match *self {
             Self::Static(table) => f(Some(table)),
+            Self::Unavailable => f(None),
             Self::Live {
                 gpu_id,
                 generation,
@@ -3351,6 +3360,7 @@ impl<T: PartialEq + 'static> PartialEq for VbiosTableRef<T> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Static(a), Self::Static(b)) => a == b,
+            (Self::Unavailable, Self::Unavailable) => true,
             (
                 Self::Live {
                     gpu_id: a,
@@ -3863,13 +3873,22 @@ pub fn thermal_policy_info_for_gpu(
     // stands for it (stock divergence SD-218). On GV100, `no_thermal_pwr_policy` records byte 0x20.
     let non_gv100_has_pwr = gpu.vbios_pwr_limits.is_some() && !gpu.vbios_pwr_limits_not_tgp;
     match gpu.vbios_thermal_policy {
-        Some(handle) => handle.with_table(|tp| {
-            let has_pwr = if gpu.is_gv100() {
-                tp.is_some_and(|t| !t.no_thermal_pwr_policy)
-            } else {
-                non_gv100_has_pwr
-            };
-            thermal_policy_info_with_vbios(tp, has_pwr, params)
+        Some(handle) => handle.with_table(|tp| match tp {
+            Some(t) => {
+                let has_pwr = if gpu.is_gv100() {
+                    !t.no_thermal_pwr_policy
+                } else {
+                    non_gv100_has_pwr
+                };
+                thermal_policy_info_with_vbios(Some(t), has_pwr, params)
+            }
+            None => {
+                if params.len() < 1784 {
+                    status::INVALID_PARAM_STRUCT
+                } else {
+                    status::INVALID_STATE
+                }
+            }
         }),
         None => thermal_policy_info_with_vbios(None, false, params),
     }
@@ -3981,7 +4000,25 @@ pub fn thermal_policy_control_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     match gpu.vbios_thermal_policy {
-        Some(handle) => handle.with_table(|tp| thermal_policy_control_with_vbios(tp, params)),
+        Some(handle) => handle.with_table(|tp| match tp {
+            Some(t) => thermal_policy_control_with_vbios(Some(t), params),
+            None => {
+                if params.len() < 1440 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                // Stock 580.178.04 `_nv059229rm` checks `(req_mask & policyMask)` -> `0x1f`
+                // (`INVALID_ARGUMENT`) before checking `thermPolicies` (`0x71b8 == NULL`) -> `0x40`
+                // (`INVALID_STATE`).
+                let req4 = get(params, 0x04);
+                let req8 = get(params, 0x08);
+                let req_mask = if req4 != 0 { req4 } else { req8 };
+                if req_mask != 0 {
+                    status::INVALID_ARGUMENT
+                } else {
+                    status::INVALID_STATE
+                }
+            }
+        }),
         None => thermal_policy_control_with_vbios(None, params),
     }
 }
@@ -4729,6 +4766,65 @@ pub fn thermal_channel_info_for_gpu(
     })
 }
 
+/// 0x2080853c `_nv058637rm` -> `_nv059424rm` -> `_nv017919rm`
+/// (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_CONTROL`, 424 bytes) driven by the decoded VBIOS Thermal
+/// Channel Table.
+///
+/// `_nv017919rm` writes `super.type = 0x01` (`params[0]`) before importing the E255 `objMask`
+/// (`params[4..36]`, with word 7 masked by `0x7fff_ffff` in `_nv018047rm`) and verifying it is a
+/// subset of the group mask (`_nv018067rm` -> `NV_ERR_INVALID_DATA` `0x25` on any out-of-group
+/// bit). For each selected channel `ch`, `_nv016170rm` indexes `0x28 + ch * 12` and dispatches
+/// `_nv058875rm` -> `_nv058876rm` -> `_nv018077rm` (`type = 0x01`, `DEVICE`) and `_nv016164rm`
+/// (`bIsTempSimEnabled = 0` at `+1`); unselected entries and padding bytes stay untouched.
+#[inline(never)]
+pub fn thermal_channel_control_with_table(
+    vbios_channel: Option<&VbiosThermalChannel>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 424 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(vc) = vbios_channel else {
+        return status::INVALID_STATE;
+    };
+    params[0] = 0x01;
+    let w0 = crate::le::idx::u32(params, 4);
+    let mut upper_set = (crate::le::idx::u32(params, 32) & 0x7fff_ffff) != 0;
+    let mut off = 8usize;
+    while off < 32 {
+        if crate::le::idx::u32(params, off) != 0 {
+            upper_set = true;
+        }
+        off += 4;
+    }
+    if upper_set || (w0 & !vc.channel_mask) != 0 {
+        return status::INVALID_DATA;
+    }
+    for ch in 0..MAX_VBIOS_THERMAL_CHANNELS {
+        if (w0 & (1u32 << ch)) != 0 {
+            let base = 0x28 + ch * 12;
+            params[base] = 0x01;
+            params[base + 1] = 0x00;
+        }
+    }
+    status::OK
+}
+
+/// 0x2080853c for an attached GPU backed by `GpuFacts::vbios_thermal_channel`.
+///
+/// A retired `VbiosTableRef::Live` handle (`with_table` yields `None`) fails closed with
+/// `INVALID_STATE` (`0x40`) untouched rather than synthesising an empty channel group.
+#[inline(never)]
+pub fn thermal_channel_control_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    match gpu.vbios_thermal_channel {
+        Some(handle) => handle.with_table(|vc| thermal_channel_control_with_table(vc, params)),
+        None => thermal_channel_control_with_table(None, params),
+    }
+}
+
 /// 0x2080853a on GP100 (Tesla P100): the GPU_AVG and GPU_MAX channels of the GV100 answer
 /// without its memory channel. Stock 580.178.04 shows "Memory Current Temp" N/A on a Tesla
 /// P100, whose VBIOS thermal channel table names no memory channel (header byte 7 = 0xff)
@@ -4818,6 +4914,135 @@ pub fn thermal_event_stats(events: Option<u32>, params: &mut [u8]) -> NvStatus {
     zero_slice(params);
     put(params, 0, events.unwrap_or(0x00cc_3404));
     status::OK
+}
+
+const THERM_CLK_TIMING_0: u64 = 0x2_0128;
+const THERM_CLK_SLOWDOWN_0_BASE: u64 = 0x2_0160;
+const THERM_CLK_SLOWDOWN_2_BASE: u64 = 0x2_0180;
+const THERM_EVENT_BASE: u64 = 0x2_0700;
+const THERM_EVENT_TRIGGER: u64 = 0x2_0780;
+
+/// Maps `NV2080_CTRL_CLK_DOMAIN_*` to `NV_THERM_CLK_*` index (`_nv059066rm` + `_nv059450rm`).
+fn therm_slowdown_clk_index(clocks_1x: bool, clk_domain: u32) -> Option<u32> {
+    match (clocks_1x, clk_domain) {
+        (false, 0 | 0x1000) | (true, 0 | 0x0001) => Some(0),
+        (false, 0x8000) | (true, 0x0004) => Some(1),
+        (_, 0x2000) => Some(3),
+        _ => None,
+    }
+}
+
+/// Architectures routed to the legacy non-GSP `0x20808545` slowdown handler (`GM10x..GV100`).
+#[inline]
+pub const fn therm_slowdown_factor_supported_arch(arch: u32) -> bool {
+    matches!(arch, 0x110 | 0x120 | 0x130 | 0x140)
+}
+
+/// Reads active `NV_THERM` slowdown factor (`_nv059066rm`, `_nv059330rm`/`_nv059331rm`).
+/// Returns `Err(None)` on any PRI fault so callers consistently fall back to idle factor `0`.
+fn read_therm_slowdown_factor(
+    arch: u32,
+    clk_idx: u32,
+    rd32: &mut dyn FnMut(u64) -> Option<u32>,
+) -> Result<u32, Option<NvStatus>> {
+    let mut rd = |off: u64| {
+        rd32(off)
+            .filter(|&w| !crate::gpu::bar0_poll::is_pri_fault_word(w))
+            .ok_or(None)
+    };
+    let cfg = rd(THERM_CLK_TIMING_0)?;
+    let idx = u64::from(clk_idx);
+    let mut factor = if (cfg & 0x4) == 0 {
+        rd(THERM_CLK_SLOWDOWN_2_BASE + 4 * idx)? & 0x3f
+    } else {
+        0
+    };
+    if (cfg & 0x1) == 0 {
+        let mut active = rd(THERM_EVENT_TRIGGER)? & rd(EVENT_USE)?;
+        if arch == 0x110 {
+            active &= !0x200; // GM10x pPmu+0x99f (_nv052499rm)
+        }
+        if active != 0 {
+            let sd0 = rd(THERM_CLK_SLOWDOWN_0_BASE + 4 * idx)?;
+            if (sd0 & 0x80) != 0 {
+                factor = factor.max(sd0 & 0x3f);
+            } else {
+                // pTherm+0x384 valid event mask & shift (_nv058844rm.._nv058847rm).
+                let (valid_mask, shift) = match arch {
+                    0x110 => (0x00f0_03ffu32, 8u32),
+                    0x120 => (0x03f0_03ffu32, 8u32),
+                    0x130 => (0x03f0_7fffu32, 24u32),
+                    0x140 => (0x13f0_7fffu32, 24u32),
+                    _ => return Err(Some(status::NOT_SUPPORTED)),
+                };
+                for evt in 0..32u32 {
+                    if (active >> evt) & 1 == 0 {
+                        continue;
+                    }
+                    if (valid_mask >> evt) & 1 == 0 {
+                        return Err(Some(status::INVALID_INDEX));
+                    }
+                    let w = rd(THERM_EVENT_BASE + 4 * u64::from(evt))?;
+                    factor = factor.max((w >> shift) & 0x3f);
+                }
+            }
+        }
+    }
+    Ok(factor)
+}
+
+/// 0x20808545 `_nv058651rm` -> `_nv059066rm` -> `_nv059450rm` / `_nv059081rm`
+/// (`NV2080_CTRL_CMD_THERMAL_GET_SLOWDOWN_FACTOR`, 12 bytes) for Maxwell, Pascal, and GV100.
+///
+/// Reads `NV_THERM` slowdown registers via `rd32` when available (falling back to idle factor `0`,
+/// `0x100 / 0x100`, when `rd32` is absent or any register read returns a PRI fault); unmapped
+/// domains return `1 / 1`.
+#[inline(never)]
+pub fn therm_slowdown_factor_with_regs(
+    arch: u32,
+    rd32: Option<&mut dyn FnMut(u64) -> Option<u32>>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !therm_slowdown_factor_supported_arch(arch) {
+        return status::NOT_SUPPORTED;
+    }
+    let Some(clk_idx) = therm_slowdown_clk_index(arch == 0x140, get(params, 0)) else {
+        put(params, 4, 1);
+        put(params, 8, 1);
+        return status::OK;
+    };
+    let factor = match rd32 {
+        Some(rd32) => match read_therm_slowdown_factor(arch, clk_idx, rd32) {
+            Ok(f) => f,
+            Err(None) => 0,
+            Err(Some(rc)) => return rc,
+        },
+        None => 0,
+    };
+    let divisor = factor + 2;
+    put(params, 4, (0x200 + (divisor >> 1)) / divisor);
+    put(params, 8, 1 << 8);
+    status::OK
+}
+
+/// 0x20808545 (`NV2080_CTRL_CMD_THERMAL_GET_SLOWDOWN_FACTOR`) dispatch wrapper for `GpuFacts`.
+/// Issues live `NV_THERM` BAR0 reads on physical GPUs; virtual/simulated GPUs skip BAR0 and report
+/// idle factor `0` (`0x100 / 0x100`).
+#[inline(never)]
+pub fn therm_slowdown_factor_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    mut read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
+    params: &mut [u8],
+) -> NvStatus {
+    if gpu.is_physical() {
+        let mut rd32 = |off: u64| u32::try_from(off).ok().and_then(|reg| read_bar0(reg).ok());
+        therm_slowdown_factor_with_regs(gpu.arch()[0], Some(&mut rd32), params)
+    } else {
+        therm_slowdown_factor_with_regs(gpu.arch()[0], None, params)
+    }
 }
 
 /// 0x20802087 `_nv058428rm` -> `_nv014883rm` (`NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE`,
@@ -5076,6 +5301,77 @@ pub fn perf_clocks_throttle_reasons_counters(
     status::OK
 }
 
+/// Wire size of `0x2080a61c` (`_nv058595rm`, `NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_INFO_GET`):
+/// 4-byte `policyIdx` header (`u8` at `+0`, 3 padding bytes) + 228-byte (`0xe4`) policy entry.
+pub const LEN_PMGR_PWR_POLICY_IDX_INFO_GET: usize = 4 + PWR_POLICY_ENTRY_STRIDE;
+const PWR_POLICY_ENTRY_BASE: usize = 0x58;
+const PWR_POLICY_ENTRY_STRIDE: usize = 0xe4;
+const PWR_POLICY_IDX_MAX: u8 = 0x12;
+
+/// Non-zero words of the GV100-SXM2-32GB `0x2080a618` reply (`Min=150W, Default=300W, Max=300W`),
+/// shared by [`pmgr_pwr_policy_info`] and [`pmgr_pwr_policy_idx_info_for_limits`].
+const GV100_PWR_POLICY_INFO_WORDS: [(usize, u32); 59] = [
+    (0x0000, 0x130),
+    (0x0004, 0x8013),
+    (0x0008, 0x8001),
+    (0x0010, 0x12),
+    (0x0028, 0x00ff_ff04),
+    (0x002c, 0x14),
+    (0x0030, 0x0014_0014),
+    (0x0034, 0x32),
+    (0x0038, 0x1),
+    (0x0044, 0xffff_04ff),
+    (0x0048, 0xffff_ff0f),
+    (0x004c, 0xffff_ffff),
+    (0x0050, 0xffff_ffff),
+    (0x0054, 0x00ff_ffff),
+    (0x0058, 0x30),
+    (0x005c, 0x10b),
+    (0x0060, 0x11170),
+    (0x0064, 0x4c_4f28),
+    (0x0068, 0x4c_4f28),
+    (0x006c, 0xffff_ffff),
+    (0x0070, 0xffff_ffff),
+    (0x0074, 0xffff_ffff),
+    (0x0088, 0x00ff_0000),
+    (0x008c, 0x0001_0001),
+    (0x0090, 0xffff),
+    (0x0130, 0x1),
+    (0x013c, 0x30),
+    (0x0140, 0x703),
+    (0x0144, 0x1),
+    (0x0148, 0xf_4628),
+    (0x014c, 0xf_4628),
+    (0x0150, 0xffff_ffff),
+    (0x0154, 0xffff_ffff),
+    (0x0158, 0xffff_ffff),
+    (0x0164, 0x1_0000),
+    (0x0214, 0x1),
+    (0x03e8, 0x30),
+    (0x03ec, 0x3),
+    (0x03f0, 0x249f0), // 150,000 mW (Min Power Limit)
+    (0x03f4, 0x493e0), // 300,000 mW (Default Power Limit)
+    (0x03f8, 0x493e0), // 300,000 mW (Max Power Limit)
+    (0x03fc, 0xffff_ffff),
+    (0x0400, 0xffff_ffff),
+    (0x0404, 0xffff_ffff),
+    (0x04c0, 0x1),
+    (0x0db4, 0x30),
+    (0x0db8, 0x10b),
+    (0x0dbc, 0x1),
+    (0x0dc0, 0x4c_4f28),
+    (0x0dc4, 0x4c_4f28),
+    (0x0dc8, 0xffff_ffff),
+    (0x0dcc, 0xffff_ffff),
+    (0x0dd0, 0xffff_ffff),
+    (0x0de4, 0x00ff_0001),
+    (0x0de8, 0x0001_0001),
+    (0x0dec, 0xffff),
+    (0x0e8c, 0x1),
+    (0x1cd8, 0x3),
+    (0x217c, 0x7fff_ffff),
+];
+
 /// 0x2080a618 `_nv058593rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO`, 8620 bytes):
 /// GV100-SXM2-32GB power policy info (Min=150W, Default=300W, Max=300W).
 #[inline(never)]
@@ -5084,68 +5380,7 @@ pub fn pmgr_pwr_policy_info(params: &mut [u8]) -> NvStatus {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
-    const WORDS: [(usize, u32); 59] = [
-        (0x0000, 0x130),
-        (0x0004, 0x8013),
-        (0x0008, 0x8001),
-        (0x0010, 0x12),
-        (0x0028, 0x00ff_ff04),
-        (0x002c, 0x14),
-        (0x0030, 0x0014_0014),
-        (0x0034, 0x32),
-        (0x0038, 0x1),
-        (0x0044, 0xffff_04ff),
-        (0x0048, 0xffff_ff0f),
-        (0x004c, 0xffff_ffff),
-        (0x0050, 0xffff_ffff),
-        (0x0054, 0x00ff_ffff),
-        (0x0058, 0x30),
-        (0x005c, 0x10b),
-        (0x0060, 0x11170),
-        (0x0064, 0x4c_4f28),
-        (0x0068, 0x4c_4f28),
-        (0x006c, 0xffff_ffff),
-        (0x0070, 0xffff_ffff),
-        (0x0074, 0xffff_ffff),
-        (0x0088, 0x00ff_0000),
-        (0x008c, 0x0001_0001),
-        (0x0090, 0xffff),
-        (0x0130, 0x1),
-        (0x013c, 0x30),
-        (0x0140, 0x703),
-        (0x0144, 0x1),
-        (0x0148, 0xf_4628),
-        (0x014c, 0xf_4628),
-        (0x0150, 0xffff_ffff),
-        (0x0154, 0xffff_ffff),
-        (0x0158, 0xffff_ffff),
-        (0x0164, 0x1_0000),
-        (0x0214, 0x1),
-        (0x03e8, 0x30),
-        (0x03ec, 0x3),
-        (0x03f0, 0x249f0), // 150,000 mW (Min Power Limit)
-        (0x03f4, 0x493e0), // 300,000 mW (Default Power Limit)
-        (0x03f8, 0x493e0), // 300,000 mW (Max Power Limit)
-        (0x03fc, 0xffff_ffff),
-        (0x0400, 0xffff_ffff),
-        (0x0404, 0xffff_ffff),
-        (0x04c0, 0x1),
-        (0x0db4, 0x30),
-        (0x0db8, 0x10b),
-        (0x0dbc, 0x1),
-        (0x0dc0, 0x4c_4f28),
-        (0x0dc4, 0x4c_4f28),
-        (0x0dc8, 0xffff_ffff),
-        (0x0dcc, 0xffff_ffff),
-        (0x0dd0, 0xffff_ffff),
-        (0x0de4, 0x00ff_0001),
-        (0x0de8, 0x0001_0001),
-        (0x0dec, 0xffff),
-        (0x0e8c, 0x1),
-        (0x1cd8, 0x3),
-        (0x217c, 0x7fff_ffff),
-    ];
-    apply_words(params, &WORDS);
+    apply_words(params, &GV100_PWR_POLICY_INFO_WORDS);
     put(params, 0x1ce0, 0x1000_0000);
     put(params, 0x1d00, 0x100);
     put(params, 0x1d04, 0x1000_0000);
@@ -5414,18 +5649,7 @@ pub fn pmgr_pwr_monitor_info_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     match gpu.vbios_pwr_topology {
-        Some(VbiosTableRef::Static(t)) => pmgr_pwr_monitor_info_with_topology(Some(t), params),
-        Some(VbiosTableRef::Live {
-            gpu_id,
-            generation,
-            with_table,
-        }) => {
-            let mut out = status::INVALID_PARAM_STRUCT;
-            with_table(gpu_id, generation, &mut |t| {
-                out = pmgr_pwr_monitor_info_with_topology(t, params);
-            });
-            out
-        }
+        Some(tref) => tref.with_table(|t| pmgr_pwr_monitor_info_with_topology(t, params)),
         None => pmgr_pwr_monitor_info(params),
     }
 }
@@ -5683,43 +5907,55 @@ const GP100_PCIE_PWR_POLICIES: [(usize, u32, [u32; 3]); 9] = [
 ];
 const GP100_PCIE_BOARD_POLICY: usize = 2;
 
+/// Non-limit words of the Tesla P100 PCIe 16 GB `0x2080a618` reply, shared by
+/// [`gp100_pcie_pwr_policy_info`] and [`gp100_pcie_pwr_policy_idx_info`].
+const GP100_PCIE_PWR_POLICY_WORDS: [(usize, &[u32]); 29] = [
+    (0x0000, &[0x130, 0xc49f, 0xc001]),
+    (0x0010, &[0x49e]),
+    (0x0028, &[0xff_ff02, 0x14, 0x14_0014, 0x32, 0x1000]),
+    (0x0044, &[0xffff_02ff, 0xffff_0e0f, 0xffff_ffff]),
+    (0x0050, &[0xffff_ffff, 0xff_ffff]),
+    (0x0088, &[0xff_0001, 0x1_0001, 0x102]),
+    (0x0164, &[0x1_0000]),
+    (0x0240, &[0x0c00_072b, 0x1080]),
+    (0x0250, &[0x1_0000, 0xff, 0xff00_0002]),
+    (0x0264, &[0x10ff, 0x2]),
+    (0x0274, &[0xff, 0x0102_0002]),
+    (0x0284, &[0x100, 0xffff_0000, 0xffff, 0x1000_0000, 0x1000]),
+    (0x02d0, &[0xffff_ffff, 0x1000_0000, 0x1000]),
+    (0x02f4, &[0x1]),
+    (0x06c0, &[0xff00_00ff]),
+    (0x096c, &[0xff00_00ff]),
+    (0x0cf8, &[0x1]),
+    (0x0d00, &[0xff_0001, 0x1_0001, 0x102]),
+    (0x0de4, &[0xff_0001, 0x1_0001, 0x102]),
+    (0x1cd8, &[0x63]),
+    (0x1ce0, &[0x1000_0000]),
+    (0x1d00, &[0x100, 0x1000_0000]),
+    (0x1d90, &[0x700, 0x1000_0000]),
+    (0x1db4, &[0xa00, 0x1000_0000]),
+    (0x215c, &[0xff]),
+    (0x2164, &[0xff]),
+    (0x216c, &[0xff]),
+    (0x2174, &[0xff]),
+    (0x217c, &[0x7fff_ffff, 0x1, 0x0101_0000]),
+];
+
+fn write_gp100_pwr_policy_entry(dst: &mut [u8], at: usize, kind: u32, mw: &[u32; 3]) {
+    put(dst, at, 0x30);
+    put(dst, at + 0x04, kind);
+    for (i, &value) in mw.iter().enumerate() {
+        put(dst, at + 0x08 + 4 * i, value);
+        put(dst, at + 0x14 + 4 * i, u32::MAX);
+    }
+    put(dst, at + 0xd8, 1);
+}
+
 /// `0x2080a618` on a Tesla P100 PCIe 16 GB: stock's policy table with the board limits of this GPU. A table to read:
 /// nothing here acts on a policy.
 /// stock divergence SD-268: `0x2080a612` does not have the power channels that go with this table.
 #[inline(never)]
 pub fn gp100_pcie_pwr_policy_info(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
-    // The words outside the limits. The low byte of 0x28 is the index of the board policy.
-    const WORDS: [(usize, &[u32]); 29] = [
-        (0x0000, &[0x130, 0xc49f, 0xc001]),
-        (0x0010, &[0x49e]),
-        (0x0028, &[0xff_ff02, 0x14, 0x14_0014, 0x32, 0x1000]),
-        (0x0044, &[0xffff_02ff, 0xffff_0e0f, 0xffff_ffff]),
-        (0x0050, &[0xffff_ffff, 0xff_ffff]),
-        (0x0088, &[0xff_0001, 0x1_0001, 0x102]),
-        (0x0164, &[0x1_0000]),
-        (0x0240, &[0x0c00_072b, 0x1080]),
-        (0x0250, &[0x1_0000, 0xff, 0xff00_0002]),
-        (0x0264, &[0x10ff, 0x2]),
-        (0x0274, &[0xff, 0x0102_0002]),
-        (0x0284, &[0x100, 0xffff_0000, 0xffff, 0x1000_0000, 0x1000]),
-        (0x02d0, &[0xffff_ffff, 0x1000_0000, 0x1000]),
-        (0x02f4, &[0x1]),
-        (0x06c0, &[0xff00_00ff]),
-        (0x096c, &[0xff00_00ff]),
-        (0x0cf8, &[0x1]),
-        (0x0d00, &[0xff_0001, 0x1_0001, 0x102]),
-        (0x0de4, &[0xff_0001, 0x1_0001, 0x102]),
-        (0x1cd8, &[0x63]),
-        (0x1ce0, &[0x1000_0000]),
-        (0x1d00, &[0x100, 0x1000_0000]),
-        (0x1d90, &[0x700, 0x1000_0000]),
-        (0x1db4, &[0xa00, 0x1000_0000]),
-        (0x215c, &[0xff]),
-        (0x2164, &[0xff]),
-        (0x216c, &[0xff]),
-        (0x2174, &[0xff]),
-        (0x217c, &[0x7fff_ffff, 0x1, 0x0101_0000]),
-    ];
     if params.len() < 8620 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -5727,23 +5963,198 @@ pub fn gp100_pcie_pwr_policy_info(limits: PwrLimits, params: &mut [u8]) -> NvSta
     let board = [limits.min_mw, limits.default_mw, limits.max_mw];
     // By reference: a copy of the tables would be a call of `memcpy`.
     for (index, kind, rated) in &GP100_PCIE_PWR_POLICIES {
-        let at = 0x58 + index * 0xe4;
-        put(params, at, 0x30);
-        put(params, at + 0x04, *kind);
+        let at = PWR_POLICY_ENTRY_BASE + index * PWR_POLICY_ENTRY_STRIDE;
         let mw = if *index == GP100_PCIE_BOARD_POLICY {
             &board
         } else {
             rated
         };
-        for (i, &value) in mw.iter().enumerate() {
-            put(params, at + 0x08 + 4 * i, value);
-            put(params, at + 0x14 + 4 * i, u32::MAX);
-        }
-        put(params, at + 0xd8, 1);
+        write_gp100_pwr_policy_entry(params, at, *kind, mw);
     }
-    for &(at, words) in &WORDS {
+    for &(at, words) in &GP100_PCIE_PWR_POLICY_WORDS {
         for (i, &word) in words.iter().enumerate() {
             put(params, at + 4 * i, word);
+        }
+    }
+    status::OK
+}
+
+fn pwr_policy_idx_dst<'a>(
+    params: &'a mut [u8],
+    map: &[(u8, usize)],
+) -> Result<(usize, usize, usize, &'a mut [u8; PWR_POLICY_ENTRY_STRIDE]), NvStatus> {
+    if params.len() < LEN_PMGR_PWR_POLICY_IDX_INFO_GET {
+        return Err(status::INVALID_PARAM_STRUCT);
+    }
+    let idx = params[0];
+    if idx > PWR_POLICY_IDX_MAX {
+        return Err(status::NOT_SUPPORTED);
+    }
+    let slot = match map.iter().find(|&&(k, _)| k == idx) {
+        Some(&(_, v)) => v,
+        None => return Err(status::NOT_SUPPORTED),
+    };
+    let start = PWR_POLICY_ENTRY_BASE + slot * PWR_POLICY_ENTRY_STRIDE;
+    let dst = match params[4..].first_chunk_mut::<PWR_POLICY_ENTRY_STRIDE>() {
+        Some(dst) => dst,
+        None => return Err(status::INVALID_PARAM_STRUCT),
+    };
+    Ok((slot, start, start + PWR_POLICY_ENTRY_STRIDE, dst))
+}
+
+/// Returns whether stock 580.178.04 `_nv053652rm` (`PWR_POLICY`) plus its policy subclass
+/// `getInfo` (`0x00` `_nv015785rm` + `_nv053583rm`/`_nv053580rm`, `0x03` `_nv015783rm`,
+/// `0x0b` `_nv015791rm` -> `_nv053646rm` + `_nv053584rm`) writes byte `off` of the 228-byte
+/// `NV2080_CTRL_PMGR_PWR_POLICY_INFO` struct; alignment padding and unused union tail bytes
+/// return `false` and stay untouched as in stock.
+fn pwr_policy_idx_byte_written(version: u8, policy_type: u8, static_flag: u8, off: usize) -> bool {
+    if off == 0
+        || (0x04..=0x06).contains(&off)
+        || (0x08..=0x25).contains(&off)
+        || (version > 0x2f && ((0xd8..=0xda).contains(&off) || (0xdc..=0xe1).contains(&off)))
+    {
+        return true;
+    }
+    match policy_type {
+        // TOTAL_GPU (`_nv015785rm` + `_nv053583rm` at +0x64 + `_nv053580rm` at +0xac)
+        0x00 => {
+            (0x2c..=0x63).contains(&off)
+                || (0x65..=0x6d).contains(&off)
+                || (0x70..=0x84).contains(&off)
+                || (static_flag == 0 && (0x85..=0x87).contains(&off))
+                || (0x88..=0xab).contains(&off)
+                || (0xad..=0xae).contains(&off)
+                || (0xb0..=0xd4).contains(&off)
+        }
+        // PROP_LIMIT (`_nv015783rm`): 3 u8 fields at +0x28..+0x2a
+        0x03 => (0x28..=0x2a).contains(&off),
+        // WORKLOAD_SINGLE_1X (`_nv015791rm` -> `_nv053646rm` + `_nv053584rm` at +0x35)
+        0x0b => {
+            off == 0x28
+                || (0x2c..=0x32).contains(&off)
+                || off == 0x34
+                || (0x36..=0x3c).contains(&off)
+        }
+        _ => false,
+    }
+}
+
+/// Zeroes only the stock-written field bytes of `dst` for `(version, policy_type, static_flag)`,
+/// leaving C-struct padding and unused union tail bytes untouched.
+pub(crate) fn zero_pwr_policy_idx_written(
+    dst: &mut [u8; PWR_POLICY_ENTRY_STRIDE],
+    version: u8,
+    policy_type: u8,
+    static_flag: u8,
+) {
+    let mut zero_ranges = |ranges: &[(usize, usize)]| {
+        for &(off, len) in ranges {
+            crate::le::idx::zero(&mut dst[off..off + len]);
+        }
+    };
+    zero_ranges(&[(0x00, 1), (0x04, 3), (0x08, 0x1e)]);
+    if version > 0x2f {
+        zero_ranges(&[(0xd8, 3), (0xdc, 6)]);
+    }
+    match policy_type {
+        0x00 => {
+            zero_ranges(&[(0x2c, 0x38), (0x65, 9), (0xad, 2), (0xb0, 0x25)]);
+            if static_flag == 0 {
+                zero_ranges(&[(0x70, 0x3c)]);
+            } else {
+                zero_ranges(&[(0x70, 0x15), (0x88, 0x24)]);
+            }
+        }
+        0x03 => zero_ranges(&[(0x28, 3)]),
+        0x0b => zero_ranges(&[(0x28, 1), (0x2c, 7), (0x34, 1), (0x36, 7)]),
+        _ => {}
+    }
+}
+
+pub(crate) fn put_pwr_policy_idx_word(
+    dst: &mut [u8; PWR_POLICY_ENTRY_STRIDE],
+    off: usize,
+    word: u32,
+    version: u8,
+    policy_type: u8,
+    static_flag: u8,
+) {
+    for i in 0..4usize {
+        if off + i < PWR_POLICY_ENTRY_STRIDE
+            && pwr_policy_idx_byte_written(version, policy_type, static_flag, off + i)
+        {
+            dst[off + i] = (word >> (i * 8)) as u8;
+        }
+    }
+}
+
+/// `0x2080a61c` `_nv058595rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_INFO_GET`, 232 bytes):
+/// resolves `policyIdx = params[0]` (`0..=0x12`, `_nv015619rm`) against the semantic
+/// `policyIdxs[0..19]` table exposed by [`pmgr_pwr_policy_info_for_limits`] (`+0x44..+0x57`) and
+/// writes only the stock-populated fields of the 228-byte `NV2080_CTRL_PMGR_PWR_POLICY_INFO`
+/// (`_nv053652rm`) into `params[4..232]`, preserving `params[0..4]`, C-struct padding/union tail
+/// bytes, and the entire buffer on error.
+#[inline(never)]
+pub fn pmgr_pwr_policy_idx_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
+    let (slot, start, end, dst) = match pwr_policy_idx_dst(params, &[(1, 4), (4, 15)]) {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    let policy_type = if slot == 4 { 0x03 } else { 0x0b };
+    zero_pwr_policy_idx_written(dst, 0x30, policy_type, 0);
+    for &(off, word) in &GV100_PWR_POLICY_INFO_WORDS {
+        if off >= start && off + 4 <= end {
+            put_pwr_policy_idx_word(dst, off - start, word, 0x30, policy_type, 0);
+        }
+    }
+    if slot == 4 {
+        put(dst, 0x08, limits.min_mw);
+        put(dst, 0x0c, limits.default_mw);
+        put(dst, 0x10, limits.max_mw);
+    }
+    status::OK
+}
+
+/// `0x2080a61c` on a Tesla P100 PCIe 16 GB (`GP100`, `10de:15f8`): resolves semantic indices
+/// `1` (slot 2, board TGP), `4` (slot 15), and `5` (slot 14) matching
+/// [`gp100_pcie_pwr_policy_info`].
+#[inline(never)]
+pub fn gp100_pcie_pwr_policy_idx_info(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
+    let (slot, start, end, dst) =
+        match pwr_policy_idx_dst(params, &[(1, GP100_PCIE_BOARD_POLICY), (4, 15), (5, 14)]) {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+    let policy_type = if slot == GP100_PCIE_BOARD_POLICY {
+        0x00
+    } else {
+        0x0b
+    };
+    zero_pwr_policy_idx_written(dst, 0x30, policy_type, 0);
+    let board = [limits.min_mw, limits.default_mw, limits.max_mw];
+    for (index, kind, rated) in &GP100_PCIE_PWR_POLICIES {
+        if *index == slot {
+            let mw = if *index == GP100_PCIE_BOARD_POLICY {
+                &board
+            } else {
+                rated
+            };
+            put_pwr_policy_idx_word(dst, 0, 0x30, 0x30, policy_type, 0);
+            put_pwr_policy_idx_word(dst, 0x04, *kind, 0x30, policy_type, 0);
+            for (i, &value) in mw.iter().enumerate() {
+                put(dst, 0x08 + 4 * i, value);
+                put(dst, 0x14 + 4 * i, u32::MAX);
+            }
+            put_pwr_policy_idx_word(dst, 0xd8, 1, 0x30, policy_type, 0);
+            break;
+        }
+    }
+    for &(at, words) in &GP100_PCIE_PWR_POLICY_WORDS {
+        for (i, &word) in words.iter().enumerate() {
+            let off = at + 4 * i;
+            if off >= start && off + 4 <= end {
+                put_pwr_policy_idx_word(dst, off - start, word, 0x30, policy_type, 0);
+            }
         }
     }
     status::OK
@@ -5796,6 +6207,7 @@ pub fn pmgr_pwr_policy_without_limit(cmd: u32, params: &mut [u8]) -> NvStatus {
     let size = match cmd {
         c::CMD_PMGR_PWR_POLICY_GET_INFO => 8620,
         c::CMD_PMGR_PWR_POLICY_GET_CONTROL => 4432,
+        c::CMD_PMGR_PWR_POLICY_IDX_INFO_GET => LEN_PMGR_PWR_POLICY_IDX_INFO_GET,
         c::CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => 8,
         _ => 12,
     };
@@ -6704,6 +7116,51 @@ pub fn clk_domains_info_tesla(
             u32::from(mhz) << 16 | 0xff00,
         );
     }
+    status::OK
+}
+
+/// Domain types for `0x2080901b` (`CLK_DOMAIN_30_MASTER = 5`, `CLK_DOMAIN_30_SLAVE = 6`,
+/// `CLK_DOMAIN_3X_FIXED = 3`), matching `TESLA_CLK_DOMAINS_WORDS`.
+const TESLA_CLK_DOMAIN_TYPES: [u8; 9] = [5, 6, 5, 6, 6, 3, 3, 5, 6];
+
+/// `0x2080901b` (`NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_CONTROL`, 1980 B) on Tesla P4/P40:
+/// stock `_nv057529rm` -> `_nv012623rm` -> `_nv020300rm` -> `_nv017919rm` (writes `params[0] =
+/// 0xff`, validates input `objMask` at `params[4..8]` against `0x1ff` returning `INVALID_DATA` on
+/// out-of-range bits, loops requested slots via `_nv012622rm` `(slot + 1) * 0x3c`) ->
+/// `_nv020252rm` (`entry[0..2] = [type, type]`) and `_nv020249rm` (for programmable types 5/6,
+/// copies 40 zero delta bytes into `entry[0x08..0x30]`; fixed type 3 leaves `entry[0x08..0x30]`
+/// untouched). `_nv020300rm` then writes header flags (`0x08..0x0e = [0, 0, 1, 1, 0, 0]`,
+/// `0x38 = 0`, from `_nv019963rm`) and 40 zero global delta bytes at `0x10..0x38`.
+#[inline(never)]
+pub fn clk_domains_control_tesla(params: &mut [u8]) -> NvStatus {
+    if params.len() != 1980 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    params[0] = 0xff;
+    let req_mask = get(params, 4);
+    let active_mask = (1u32 << TESLA_CLK_DOMAIN_TYPES.len()) - 1;
+    if req_mask & !active_mask != 0 {
+        return status::INVALID_DATA;
+    }
+    for (slot, &kind) in TESLA_CLK_DOMAIN_TYPES.iter().enumerate() {
+        if (req_mask & (1u32 << slot)) == 0 {
+            continue;
+        }
+        let at = (slot + 1) * 0x3c;
+        params[at] = kind;
+        params[at + 1] = kind;
+        if kind != 3 {
+            zero_slice(&mut params[at + 0x08..at + 0x30]);
+        }
+    }
+    params[0x08] = 0;
+    params[0x09] = 0;
+    params[0x0a] = 1;
+    params[0x0b] = 1;
+    params[0x0c] = 0;
+    params[0x0d] = 0;
+    zero_slice(&mut params[0x10..0x38]);
+    params[0x38] = 0;
     status::OK
 }
 
@@ -16556,6 +17013,75 @@ mod tests {
     }
 
     #[test]
+    fn thermal_policy_info_and_control_fail_closed_on_unavailable_or_retired_handle() {
+        fn retired_live(_: u32, _: u64, cb: &mut dyn FnMut(Option<&VbiosThermalPolicy>)) {
+            cb(None);
+        }
+        let mut gpu = crate::rmapi::gpu::GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+        // `None` retains the legacy GV100 baseline for callers without a published handle.
+        let mut info = [0xa5u8; 1784];
+        assert_eq!(thermal_policy_info_for_gpu(&gpu, &mut info), status::OK);
+        assert_eq!(get(&info, 0x04), 0x3);
+        let mut ctrl = [0x5au8; 1440];
+        assert_eq!(thermal_policy_control_for_gpu(&gpu, &mut ctrl), status::OK);
+        assert_eq!(get(&ctrl, 0x04), 0x3);
+
+        let handles = [
+            VbiosTableRef::Unavailable,
+            VbiosTableRef::Live {
+                gpu_id: 1,
+                generation: 99,
+                with_table: retired_live,
+            },
+        ];
+        for handle in handles {
+            gpu.vbios_thermal_policy = Some(handle);
+            let mut short_info = [0x77u8; 1783];
+            assert_eq!(
+                thermal_policy_info_for_gpu(&gpu, &mut short_info),
+                status::INVALID_PARAM_STRUCT
+            );
+            assert!(short_info.iter().all(|&b| b == 0x77));
+
+            let mut info_buf = [0x33u8; 1784];
+            assert_eq!(
+                thermal_policy_info_for_gpu(&gpu, &mut info_buf),
+                status::INVALID_STATE
+            );
+            assert!(info_buf.iter().all(|&b| b == 0x33));
+
+            let mut short_ctrl = [0x66u8; 1439];
+            assert_eq!(
+                thermal_policy_control_for_gpu(&gpu, &mut short_ctrl),
+                status::INVALID_PARAM_STRUCT
+            );
+            assert!(short_ctrl.iter().all(|&b| b == 0x66));
+
+            let mut ctrl_zero = [0x44u8; 1440];
+            put(&mut ctrl_zero, 0x04, 0);
+            put(&mut ctrl_zero, 0x08, 0);
+            let snap_zero = ctrl_zero;
+            assert_eq!(
+                thermal_policy_control_for_gpu(&gpu, &mut ctrl_zero),
+                status::INVALID_STATE
+            );
+            assert_eq!(ctrl_zero, snap_zero);
+
+            for (r4, r8) in [(1u32, 0u32), (0u32, 2u32)] {
+                let mut ctrl_req = [0x22u8; 1440];
+                put(&mut ctrl_req, 0x04, r4);
+                put(&mut ctrl_req, 0x08, r8);
+                let snap_req = ctrl_req;
+                assert_eq!(
+                    thermal_policy_control_for_gpu(&gpu, &mut ctrl_req),
+                    status::INVALID_ARGUMENT
+                );
+                assert_eq!(ctrl_req, snap_req);
+            }
+        }
+    }
+
+    #[test]
     fn read_prom_vbios_thermal_channel_matches_p4_and_rejects_bad_tables() {
         let mut hdr = [0u8; 0x400];
         // Expansion ROM: image 0 ends at 0xf200, code_type 0x03 UEFI image size 0x10800 -> delta 0x10800.
@@ -17350,5 +17876,36 @@ mod tests {
             pwr_limits_for_board([0x140, 0, 0xa1], (0x1db5 << 16) | 0x10de),
             GV100_PWR_LIMITS
         );
+    }
+
+    #[test]
+    fn pmgr_pwr_monitor_info_for_gpu_handles_unavailable_and_live_refs() {
+        fn retired_provider(_: u32, _: u64, cb: &mut dyn FnMut(Option<&VbiosPowerTopology>)) {
+            cb(None);
+        }
+        let mut expected = std::vec![0u8; 11680];
+        assert_eq!(pmgr_pwr_monitor_info(&mut expected), status::OK);
+
+        let mut facts = crate::rmapi::gpu::GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+        for tref in [
+            None,
+            Some(VbiosTableRef::Unavailable),
+            Some(VbiosTableRef::Live {
+                gpu_id: 0,
+                generation: 1,
+                with_table: retired_provider,
+            }),
+        ] {
+            facts.vbios_pwr_topology = tref;
+            let mut out = std::vec![0x5au8; 11680];
+            assert_eq!(pmgr_pwr_monitor_info_for_gpu(&facts, &mut out), status::OK);
+            assert_eq!(out, expected);
+            let mut short = std::vec![0x5au8; 11679];
+            assert_eq!(
+                pmgr_pwr_monitor_info_for_gpu(&facts, &mut short),
+                status::INVALID_PARAM_STRUCT
+            );
+            assert!(short.iter().all(|&b| b == 0x5a));
+        }
     }
 }
