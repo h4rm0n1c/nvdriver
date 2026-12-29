@@ -2144,11 +2144,11 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     assert_eq!(ctrl(&mut node, CMD_RC_GET_WATCHDOG_INFO, &mut wd), 0);
     assert_eq!(word(&wd, 0), 0);
 
-    // 2. CMD_FB_GET_GPU_CACHE_INFO (0x20801315): L2 enabled (1), bypass disabled (0).
+    // 2. CMD_FB_GET_GPU_CACHE_INFO (0x20801315): enabled, write-through, no bypass, as stock on GM107 and GV100.
     let mut cache = std::vec![0xffu8; 16];
     assert_eq!(ctrl(&mut node, CMD_FB_GET_GPU_CACHE_INFO, &mut cache), 0);
     assert_eq!(word(&cache, 0), 0);
-    assert_eq!(word(&cache, 4), 1);
+    assert_eq!(word(&cache, 4), 0);
     assert_eq!(word(&cache, 8), 0);
     assert_eq!(word(&cache, 12), 0);
 
