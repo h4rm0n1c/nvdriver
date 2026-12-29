@@ -5288,7 +5288,7 @@ Existing entries keep their original numbers.
 - **nvdriver:** takes the same seven and also `0x1`. The reply is stock's: each result is the clock asked, because the
   GM107 HAL changes nothing.
 - **Why:** our `0x20809064` names the graphics clock GPCCLK, `0x1`, and NVML asks with the name it was given.
-- **Stock's likely reason:** GPCCLK is not a clock domain that stock's GM107 clock manager has.
+- **Stock's likely reason:** guess: GPCCLK is not a clock domain that stock's GM107 clock manager has.
 - **Suspect it when:** a caller expects `0x1` to be refused.
 - **Code:** `src/nvidia/src/rmapi/maxwell_limits.rs` (`clock_of_domain`).
 - **Status:** open.

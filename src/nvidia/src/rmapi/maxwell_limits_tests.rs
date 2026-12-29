@@ -58,9 +58,9 @@ fn a_bad_count_or_domain_refuses_the_whole_request() {
     assert_eq!(clock_of_domain(&mut [0; 647]), status::INVALID_PARAM_STRUCT);
 }
 
-/// The reply to a `0x2080a079` request for `ids`.
+/// The reply to a `0x2080a079` request for `ids`, in a buffer with old data.
 fn limits(ids: &[u32]) -> std::vec::Vec<u8> {
-    let mut params = std::vec![0; 83972];
+    let mut params = std::vec![0xa5; 83972];
     put(&mut params, 0, ids.len() as u32);
     for (i, &id) in ids.iter().enumerate() {
         put(&mut params, 4 + i * 0x148, id);
@@ -96,7 +96,9 @@ fn an_id_stock_does_not_have_reads_as_unknown() {
         let params = limits(chunk);
         for (i, &id) in chunk.iter().enumerate() {
             if entry(&params, i)[0] == u32::MAX {
-                assert_eq!(entry(&params, i)[1..], [0; 5]);
+                // Stock, executed offline, writes only the type and leaves the old data.
+                let old = u32::from_ne_bytes([0xa5; 4]);
+                assert_eq!(entry(&params, i)[1..], [old, old, old, old, 0xa5]);
                 unknown.push(id);
             }
         }
