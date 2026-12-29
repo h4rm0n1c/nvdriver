@@ -52,6 +52,7 @@ pub mod nvml_ctrl;
 pub mod page_set;
 pub mod pid_info;
 pub mod power_log;
+pub mod prom_copy;
 pub mod providers;
 pub mod r620_translate;
 pub mod rusd;
