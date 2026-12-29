@@ -11796,6 +11796,8 @@ fn a_gv100_start_reads_the_graphics_partners_from_its_device_info_table() {
         let row = [(0x22724, 0xb422_8c3e), (0x22728, 0x8000_004f), (0x2272c, data)];
         assert_eq!(start_and_ask(&row), expected, "{data:#x}");
     }
+    // The start took a fan slot. The fan test needs all but one of them.
+    live_fan::clear_live_fan_slot(None, gpu);
     // SAFETY: under the pool lock: the test engine, the table and the handle are this test's.
     unsafe {
         (*test_engine_pool()).clear_test_engine();
