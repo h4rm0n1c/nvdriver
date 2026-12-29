@@ -35,7 +35,7 @@ pub(crate) fn rated_khz(gpu: &GpuFacts) -> Option<u32> {
 /// The GM107 HAL (`_nv020083rm`) changes nothing, so each result is the clock asked. A count
 /// outside 1 to 32 or a domain that stock does not take refuses the whole request.
 ///
-/// Stock divergence SD-205: GPCCLK is taken too.
+/// Stock divergence SD-4868: GPCCLK is taken too.
 #[inline(never)]
 pub(crate) fn clock_of_domain(params: &mut [u8]) -> NvStatus {
     if params.len() < 8 + 32 * DOMAIN_ENTRY {
@@ -78,7 +78,7 @@ fn limit_exists(id: u32) -> bool {
 /// other limit that stock has reads as not set. That includes `0x36` and `0x43`, which stock also sets
 /// on an idle board and which change nothing that `nvidia-smi` prints.
 ///
-/// Stock divergence SD-205b.
+/// Stock divergence SD-4868b.
 #[inline(never)]
 pub(crate) fn limits_status(rated_khz: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 4 + 256 * LIMIT_ENTRY {

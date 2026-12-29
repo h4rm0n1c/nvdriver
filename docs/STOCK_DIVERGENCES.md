@@ -5280,7 +5280,7 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_system_execute_v2`).
 - **Status:** open.
 
-### SD-205: GM107 takes GPCCLK in `0x20809014`
+### SD-4868: GM107 takes GPCCLK in `0x20809014`
 
 - **Stock:** 580.178.04 `_nv057525rm` on GM107, executed offline, takes the domains `0x10`, `0x40`, `0x1000`,
   `0x4000`, `0x8000`, `0x10000` and `0x80000`, each alone. It refuses `0x1` with `INVALID_ARGUMENT`. The graphics clock
@@ -5293,7 +5293,7 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/rmapi/maxwell_limits.rs` (`clock_of_domain`).
 - **Status:** open.
 
-### SD-205b: GM107 reports two of stock's perf limits in `0x2080a079`
+### SD-4868b: GM107 reports two of stock's perf limits in `0x2080a079`
 
 - **Stock:** 580.178.04 `_nv058435rm` gives the state of each limit from its arbiter: limits set by software, by the
   power and voltage policies and by the P-state in force.
