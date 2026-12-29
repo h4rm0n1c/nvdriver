@@ -167,6 +167,13 @@ impl<R: RegisterIo> RegisterIo for DevinitIo<'_, R> {
     }
 }
 
+impl<R: RegisterIo> nv_rs_core::gpu::gr_level::FuseDiagnostics for DevinitIo<'_, R> {
+    // stock divergence SD-3368: DevinitIo has no Notes sink; omit stock's `_nv029045rm` JTAG assertion log.
+    fn jtag_asserted(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+}
+
 impl<R: RegisterIo> clock_gating::Services for DevinitIo<'_, R> {
     fn feature_state(&mut self, _feature: u32, _descriptor: u32) -> Result<u32, NvStatus> {
         Ok(0)
@@ -1137,6 +1144,37 @@ fn capture_gp104_prom(guard: &mut LockedGpuRegisters) -> Result<CapturedRom, i32
     Ok(rom)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Gp104FramebufferFacts {
+    pub(crate) ram_type: u32,
+    pub(crate) geometry: nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gp104_framebuffer_facts_with<
+    R: RegisterIo + nv_rs_core::gpu::gr_level::FuseDiagnostics,
+>(
+    rom: &[u8],
+    io: &mut R,
+) -> Result<Gp104FramebufferFacts, i32> {
+    let ram_type = nv_rs_core::gpu::rom_bit::gp104_ram_type(rom, io).map_err(|_| -5)?;
+    let geometry =
+        nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry::read(io, ram_type)
+            .map_err(|_| -5)?;
+    Ok(Gp104FramebufferFacts { ram_type, geometry })
+}
+
+/// Reads GP104 VBIOS RAM type and physical framebuffer geometry while the PMU is stopped.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp104_framebuffer_facts(
+    guard: &mut LockedGpuRegisters,
+) -> Result<Gp104FramebufferFacts, i32> {
+    let prom = capture_gp104_prom(guard)?;
+    let mut io = DevinitIo { guard };
+    gp104_framebuffer_facts_with(prom.as_slice(), &mut io)
+}
+
 /// The discrete GP104 first-open Devinit path verified on Tesla P4.
 #[inline(never)]
 fn gp104_cold_post(
@@ -1965,6 +2003,7 @@ pub(crate) fn gp104_runtime_vram(
     firmware: &Result<LoadedPack, crate::firmware_pack::Error>,
 ) -> Result<Option<u64>, i32> {
     const GTX_1070: u16 = 0x1b81;
+    const TESLA_P40: u16 = 0x1b38;
     // Quadro P400 (GP107GL): never POSTed by the system BIOS when it is not the boot display.
     const QUADRO_P400: u16 = 0x1cb3;
     if vbios_devinit::is_gtx_1080(device) {
@@ -2015,10 +2054,9 @@ pub(crate) fn gp104_runtime_vram(
     }
     let posted = match prechecked_posted.or_else(|| vbios_devinit::gp104_posted(guard)) {
         Some(posted) => posted,
-        // An unreadable completion marker is not evidence of a cold board: on a P400 that this
-        // driver has not touched yet, fall back to the plain geometry probe (the pre-cold-POST
-        // behaviour). Only a readable "not posted" marker starts the cold POST.
-        None if device == QUADRO_P400
+        // Preserve the plain geometry probe on untouched P400 and P40 boards when
+        // the completion marker is unreadable. Only a clear marker starts cold POST.
+        None if matches!(device, QUADRO_P400 | TESLA_P40)
             && matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle) =>
         {
             return Ok(None);
@@ -2124,6 +2162,53 @@ mod tests {
             flcn::Io::timeout_check(&mut io, &mut deadline, 0),
             Ok(flcn::TIMEOUT)
         );
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp104_framebuffer_facts_decodes_p4_and_fails_closed_on_pri_fault() {
+        let mut rom = [0u8; 32];
+        nv_rs_core::le::idx::copy(
+            &mut rom[0x10..0x1b],
+            &[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 0],
+        );
+        rom[0x1b] = rom[0x10..0x1b]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b))
+            .wrapping_neg();
+        let mut registers = Registers(BTreeMap::from([
+            (0x009a_0590, 0x0000_0004), // GDDR5 FBPA_FBIO_BROADCAST fallback
+            (0x0002_243c, 4),           // max_fbios
+            (0x0013_73a0, 8),           // JTAG_REGISTER
+            (0x0002_1c14, 0),           // disabled_fbios
+            (0x0002_1c00, 0),           // half_fbios
+            (0x0012_0074, 4),           // fbp_count
+            (0x0002_1d38, 0),           // disabled_fbps
+            (0x0002_2438, 4),           // max_fbps
+            (0x0012_006c, 8),           // LTC_COUNT
+            (0x0014_0480, 0x201c_0062), // 2 slices/LTC
+            (0x0014_058c, 0x0002_0080), // 128 KiB * 2 * 8 = 2 MiB L2
+        ]));
+        let mut io = DevinitIo {
+            guard: &mut registers,
+        };
+        assert_eq!(gp104_framebuffer_facts_with(&[], &mut io), Err(-5));
+        let facts = gp104_framebuffer_facts_with(&rom, &mut io).expect("Tesla P4 geometry");
+        assert_eq!(facts.ram_type, 8);
+        assert_eq!(facts.geometry.bus_width_bits, 256);
+        assert_eq!(facts.geometry.fbp_count, 4);
+        assert_eq!(facts.geometry.fbp_mask, 0xf);
+        assert_eq!(facts.geometry.l2_bytes, 2 * 1024 * 1024);
+        assert_eq!(facts.geometry.ltc_count, 8);
+        assert_eq!(facts.geometry.lts_count, 16);
+
+        // JTAG asserted (0x1373a0 bit 3 clear) invokes `DevinitIo::jtag_asserted` and still decodes (SD-3368).
+        io.guard.0.insert(0x0013_73a0, 0);
+        assert_eq!(gp104_framebuffer_facts_with(&rom, &mut io), Ok(facts));
+
+        // PRI fault on a geometry register fails closed with -5.
+        io.guard.0.insert(0x0012_006c, 0xbad0_1234);
+        assert_eq!(gp104_framebuffer_facts_with(&rom, &mut io), Err(-5));
     }
 }
 
