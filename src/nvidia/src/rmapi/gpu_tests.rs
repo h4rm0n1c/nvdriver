@@ -41791,6 +41791,22 @@ fn gv100_pstate_status_uses_the_requested_physical_slots() {
     }
     let mut clocks = VbiosTeslaClocks::EMPTY;
     read_prom_gv100_pstates(tesla_try_reader(&rom), &mut clocks);
+    assert!(clocks.read);
+    // Any one failed read leaves the clocks unread.
+    let read_with_failure = |fail: usize| {
+        let (mut read, mut reads) = (tesla_try_reader(&rom), 0);
+        let mut clocks = VbiosTeslaClocks::EMPTY;
+        let failing = |address| {
+            reads += 1;
+            (reads != fail).then(|| read(address)).flatten()
+        };
+        read_prom_gv100_pstates(failing, &mut clocks);
+        (clocks.read, reads)
+    };
+    let reads = read_with_failure(0).1;
+    for fail in 1..=reads {
+        assert!(!read_with_failure(fail).0, "read {fail} of {reads}");
+    }
     clocks.pstates[0][8] = [3; 3];
     let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
     let mut query = |clocks, cmd, params: &mut Vec<u8>| {
