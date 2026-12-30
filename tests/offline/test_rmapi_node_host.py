@@ -2776,6 +2776,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_rmapi_set_cpu_info(void *n, const void *i) { (void)n; (void)i; return 0; }
     int nv_rs_rmapi_set_host_bridge(void *n, u16 v, u16 d) { (void)n; (void)v; (void)d; return 0; }
     int nv_rs_rmapi_set_force_p2p(void *n, u32 m) { (void)n; (void)m; return 0; }
+    int nv_rs_rmapi_set_v100_cilp(void *n, u32 e) { (void)n; (void)e; return 0; }
+    u32 nv_rs_v100_cilp(void) { return 0; }
     bool nv_rs_rmapi_set_gsp_abi(u32 v) { (void)v; return true; }
     void nv_rs_rmapi_set_strict_version_check(bool s) { (void)s; }
     size_t nv_rs_rmapi_get_driver_version(char *v, size_t l) { return (size_t)snprintf(v, l, "580.178.04"); }
