@@ -1121,6 +1121,16 @@ void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *p)
 }
 #endif
 
+/* Close access after a timed-out AER stop without claiming DMA quiescence. */
+void nv_rs_pci_close_access(struct nv_rs_pci *p)
+{
+    if (!p)
+        return;
+    mutex_lock(&p->access);
+    WRITE_ONCE(p->removed, true);
+    mutex_unlock(&p->access);
+}
+
 static int nv_rs_pci_confirm_removed_dma_locked(struct nv_rs_pci *p)
 {
     int error;
