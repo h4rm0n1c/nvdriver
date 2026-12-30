@@ -1331,6 +1331,8 @@ mod tests {
         assert!(!info.ccb_present);
         assert_eq!(info.aux_port_for_output(0), Some(0));
         assert_eq!(info.pmgr_i2c_port_for_output(0), Some(0));
+        // No CCB table: no port is numbered, so no output gets a display ID.
+        assert_eq!(info.ddc_display_mask(), 0);
 
         let ccb_disabled: [u8; 4] = [0x00, 4, 0, 4];
         let img_dis_ccb = build_rom(Some((160, &ccb_disabled)), None);
@@ -1341,6 +1343,8 @@ mod tests {
         assert!(!info.ccb_present);
         assert_eq!(info.aux_port_for_output(0), Some(0));
         assert_eq!(info.pmgr_i2c_port_for_output(0), Some(0));
+        // Disabled CCB: no port is numbered, so no output gets a display ID.
+        assert_eq!(info.ddc_display_mask(), 0);
 
         // 3. GPIO table header guard: reject unsupported `(ver, gsz)` pairs (`0x41/4`, `0x40/5`,
         //    `0x40/6`, `0x42/6`) and accept valid `(0x40, 4)` and `(0x41, 5..=6)`.
