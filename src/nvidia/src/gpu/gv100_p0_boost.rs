@@ -338,6 +338,17 @@ pub enum RailCap {
     Unknown,
 }
 
+impl RailCap {
+    /// The highest NDIV this rail allows (`u16::MAX`: no cap), or `None` when it is unknown.
+    const fn ceiling(self) -> Option<u16> {
+        match self {
+            Self::Nominal => Some(u16::MAX),
+            Self::Derated(cap) => Some(cap),
+            Self::Unknown => None,
+        }
+    }
+}
+
 /// Classifies a live `(VID0_PWM_0, VID0_PWM_1)` reading into [`RailCap`].
 ///
 /// Below `718.75 mV` (e.g. Quadro GV100 per-die VBIOS bins `0x3b..0x3f` = `668.75..693.75 mV`),
@@ -772,14 +783,24 @@ impl SavedP0State {
     }
 }
 
+/// The requested NDIV (`SW_FREQ_REQ[12:4]`) of the NAFLL at `base`, or `None` on a bus/PRI error.
+fn request_ndiv<R: RegisterIo>(regs: &mut R, base: u32) -> Option<u16> {
+    let req = rd(regs, base + NAFLL_OFF_SW_FREQ_REQ);
+    (!is_bus_error(req)).then_some(((req >> 4) & 0x1ff) as u16)
+}
+
+/// Whether the four NAFLLs request `ndivs`, in [`NAFLLS`] order.
+fn requests_are<R: RegisterIo>(regs: &mut R, ndivs: [u16; 4]) -> bool {
+    NAFLLS
+        .into_iter()
+        .zip(ndivs)
+        .all(|(base, ndiv)| request_ndiv(regs, base) == Some(ndiv))
+}
+
 /// Reads the live GV100 GPC NAFLL requested NDIV (`SW_FREQ_REQ[12:4]`), returning `None`
 /// on a bus/PRI error.
 pub fn read_gv100_gpc_nafll_ndiv<R: RegisterIo>(regs: &mut R) -> Option<u16> {
-    let req = rd(regs, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ);
-    if is_bus_error(req) {
-        return None;
-    }
-    Some(((req >> 4) & 0x1ff) as u16)
+    request_ndiv(regs, NAFLL_GPC)
 }
 
 /// Captures the GPU's untouched pre-boost VBIOS hardware state (`VID0_PWM_0/1`,
@@ -1051,11 +1072,9 @@ fn p0_targets(target_gpc: u16, rail_cap: u16) -> [u16; 4] {
 fn live_rail_supports_ndiv<R: RegisterIo>(regs: &mut R, target_ndiv: u16) -> bool {
     let pwm0 = rd(regs, VID0_PWM_0);
     let pwm1 = rd(regs, VID0_PWM_1);
-    match classify_boot_rail_cap(pwm0, pwm1) {
-        RailCap::Nominal => true,
-        RailCap::Derated(cap) => target_ndiv <= cap,
-        RailCap::Unknown => false,
-    }
+    classify_boot_rail_cap(pwm0, pwm1)
+        .ceiling()
+        .is_some_and(|cap| target_ndiv <= cap)
 }
 
 #[inline]
@@ -1156,33 +1175,61 @@ fn ramp_step_ndiv(live: u16, target: u16) -> u16 {
     }
 }
 
+/// Moves the request of each NAFLL in `bases` towards `to(domain, live)`, one step per domain and round. A domain
+/// without a live value is read first. With `checked`, each write is read back and the first failure ends the ramp.
+/// Without it a failed domain is marked and the others go on, so that a teardown lowers all that it can.
+fn ramp<const N: usize, R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    bases: [u32; N],
+    live: &mut [Option<u16>; N],
+    failed: &mut [bool; N],
+    to: impl Fn(usize, u16) -> u16,
+    checked: bool,
+    delay_us: &mut D,
+) {
+    loop {
+        let mut any_moved = false;
+        for i in 0..N {
+            if failed[i] {
+                continue;
+            }
+            live[i] = live[i].or_else(|| request_ndiv(regs, bases[i]));
+            let Some(cur) = live[i] else {
+                failed[i] = true;
+                continue;
+            };
+            let target = to(i, cur);
+            if cur == target {
+                continue;
+            }
+            let next = ramp_step_ndiv(cur, target);
+            if write_nafll_ndiv(regs, bases[i], next, checked.then_some(cur)) {
+                live[i] = Some(next);
+                any_moved = true;
+            } else {
+                failed[i] = true;
+                if checked {
+                    return;
+                }
+            }
+        }
+        if !any_moved {
+            return;
+        }
+        delay_us(RAMP_DELAY_US);
+    }
+}
+
 fn ramp_naflls<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     from: [u16; 4],
     to: [u16; 4],
     delay_us: &mut D,
 ) -> bool {
-    let mut cur = from;
-    loop {
-        let mut any_moved = false;
-        let mut i = 0usize;
-        while i < 4 {
-            if cur[i] != to[i] {
-                let next = ramp_step_ndiv(cur[i], to[i]);
-                if !write_nafll_ndiv(regs, NAFLLS[i], next, Some(cur[i])) {
-                    return false;
-                }
-                cur[i] = next;
-                any_moved = true;
-            }
-            i += 1;
-        }
-        if !any_moved {
-            break;
-        }
-        delay_us(RAMP_DELAY_US);
-    }
-    true
+    let (mut live, mut failed) = (from.map(Some), [false; 4]);
+    let target = |i: usize, _| to[i];
+    ramp(regs, NAFLLS, &mut live, &mut failed, target, true, delay_us);
+    failed == [false; 4]
 }
 
 /// The requested NDIVs in [`NAFLLS`] order, or the base of the first NAFLL that is not locked or whose request is not
@@ -1225,22 +1272,25 @@ fn lower_fabric(
 
 fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
-    mut live: u16,
+    live: u16,
     target: u16,
     delay_us: &mut D,
 ) -> bool {
     if live == target {
         return ramp_ndiv(rd(regs, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ)) == Some(target);
     }
-    while live != target {
-        let next = ramp_step_ndiv(live, target);
-        if !write_nafll_ndiv(regs, NAFLL_GPC, next, Some(live)) {
-            return false;
-        }
-        live = next;
-        delay_us(RAMP_DELAY_US);
-    }
-    true
+    let (mut live, mut failed) = ([Some(live)], [false]);
+    let target = |_, _| target;
+    ramp(
+        regs,
+        [NAFLL_GPC],
+        &mut live,
+        &mut failed,
+        target,
+        true,
+        delay_us,
+    );
+    !failed[0]
 }
 
 /// Raises GV100 voltage and smoothly ramps XBAR/NVD/SYS/GPC NAFLLs to P0 boost.
@@ -1311,11 +1361,9 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
     // currently active NAFLLs (e.g. a live downclock retune), ramp those domains
     // DOWN first so a subsequent post-settle/rollback failure can never leave a
     // high clock running on a lowered voltage rail.
-    let pre_cap = match classify_boot_rail_cap(P0_VID_PERIOD, duty) {
-        RailCap::Nominal => u16::MAX,
-        RailCap::Derated(cap) => cap,
-        RailCap::Unknown => MIN_SAFE_GPC_NDIV,
-    };
+    let pre_cap = classify_boot_rail_cap(P0_VID_PERIOD, duty)
+        .ceiling()
+        .unwrap_or(MIN_SAFE_GPC_NDIV);
     let [pre_xbar, pre_nvd, pre_sys, pre_gpc] = p0_targets(target_gpc_ndiv, pre_cap);
     let safe_down_targets = [
         orig_ndiv[0].min(pre_xbar).min(fabric_cap),
@@ -1352,13 +1400,9 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
     // a bus error or carries an invalid duty/period (`RailCap::Unknown`).
     let live_pwm0 = rd(regs, VID0_PWM_0);
     let live_pwm1 = rd(regs, VID0_PWM_1);
-    let live_cap = match classify_boot_rail_cap(live_pwm0, live_pwm1) {
-        RailCap::Nominal => u16::MAX,
-        RailCap::Derated(cap) => cap,
-        RailCap::Unknown => {
-            let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
-            return P0BoostStatus::NafllNotReady(VID0_PWM_1);
-        }
+    let Some(live_cap) = classify_boot_rail_cap(live_pwm0, live_pwm1).ceiling() else {
+        let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
+        return P0BoostStatus::NafllNotReady(VID0_PWM_1);
     };
     let eff_gpc = target_gpc_ndiv.min(live_cap);
     let [eff_xbar, eff_nvd, eff_sys] = fabric_ndiv_for_gpc(eff_gpc, fabric_cap);
@@ -1428,13 +1472,8 @@ pub fn set_gv100_idle_clocks<R: RegisterIo, D: FnMut(u32)>(
     if !ramp_naflls(regs, cur_ndiv, targets, &mut delay_us) {
         return false;
     }
-    let mut verify = 0usize;
-    while verify < 4 {
-        let req = rd(regs, NAFLLS[verify] + NAFLL_OFF_SW_FREQ_REQ);
-        if is_bus_error(req) || ((req >> 4) & 0x1ff) as u16 != targets[verify] {
-            return false;
-        }
-        verify += 1;
+    if !requests_are(regs, targets) {
+        return false;
     }
     state.cur_gpc_ndiv = idle_gpc_ndiv;
     true
@@ -1707,78 +1746,33 @@ pub fn lower_gv100_p0_clocks_to_baseline<R: RegisterIo, D: FnMut(u32)>(
     if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
         return ([0u16; 4], [true; 4]);
     }
-    let mut cur = [0u16; 4];
-    let mut cur_known = [false; 4];
-    let mut i = 0usize;
-    while i < 4 {
-        let req = rd(regs, NAFLLS[i] + NAFLL_OFF_SW_FREQ_REQ);
-        if !is_bus_error(req) {
-            cur[i] = ((req >> 4) & 0x1ff) as u16;
-            cur_known[i] = true;
-        }
-        i += 1;
-    }
+    let mut live = NAFLLS.map(|base| request_ndiv(regs, base));
 
     // Lower any clocks above `saved.orig_ndiv` FIRST before changing voltage;
     // continue ramping readable domains even if one NAFLL domain hits a bus error so
     // partial clock/LDIV teardown still completes while keeping the voltage-drop guard intact.
     let mut failed = [false; 4];
-    loop {
-        let mut any_moved = false;
-        let mut idx = 0usize;
-        while idx < 4 {
-            if failed[idx] {
-                idx += 1;
-                continue;
-            }
-            if !cur_known[idx] {
-                let req = rd(regs, NAFLLS[idx] + NAFLL_OFF_SW_FREQ_REQ);
-                if is_bus_error(req) {
-                    failed[idx] = true;
-                    idx += 1;
-                    continue;
-                }
-                cur[idx] = ((req >> 4) & 0x1ff) as u16;
-                cur_known[idx] = true;
-            }
-            if cur[idx] > saved.orig_ndiv[idx] {
-                let next = cur[idx]
-                    .saturating_sub(RAMP_STEP_NDIV)
-                    .max(saved.orig_ndiv[idx]);
-                if !write_nafll_ndiv(regs, NAFLLS[idx], next, None) {
-                    failed[idx] = true;
-                } else {
-                    cur[idx] = next;
-                    any_moved = true;
-                }
-            }
-            idx += 1;
-        }
-        if !any_moved {
-            break;
-        }
-        delay_us(RAMP_DELAY_US);
-    }
+    let target = |i: usize, ndiv: u16| ndiv.min(saved.orig_ndiv[i]);
+    ramp(
+        regs,
+        NAFLLS,
+        &mut live,
+        &mut failed,
+        target,
+        false,
+        delay_us,
+    );
 
     // Confirm every non-failed domain actually reads back <= saved.orig_ndiv before Phase 2
     // lowers LDIVs or VID0_PWM so a silently dropped NAFLL down-ramp store cannot undervolt it.
-    let mut idx = 0usize;
-    while idx < 4 {
-        if !failed[idx] {
-            let req = rd(regs, NAFLLS[idx] + NAFLL_OFF_SW_FREQ_REQ);
-            if is_bus_error(req) {
-                failed[idx] = true;
-            } else {
-                let live = ((req >> 4) & 0x1ff) as u16;
-                cur[idx] = live;
-                if live > saved.orig_ndiv[idx] {
-                    failed[idx] = true;
-                }
-            }
+    for i in 0..4 {
+        if !failed[i] {
+            let read = request_ndiv(regs, NAFLLS[i]);
+            live[i] = read.or(live[i]);
+            failed[i] = read.is_none_or(|ndiv| ndiv > saved.orig_ndiv[i]);
         }
-        idx += 1;
     }
-    (cur, failed)
+    (live.map(|ndiv| ndiv.unwrap_or(0)), failed)
 }
 
 /// Lowest voltage accepted by the standard GV100 rollback's strict one-step check.
@@ -1844,6 +1838,11 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     restore_gv100_p0_with_rail(regs, saved, None, delay_us)
 }
 
+/// Writes a saved divider back and reads it.
+fn restore_ldiv<R: RegisterIo>(regs: &mut R, offset: u32, value: u32) -> bool {
+    !is_bus_error(value) && regs.write32(offset, value).is_ok() && ldiv_matches(regs, offset, value)
+}
+
 /// When PMU rollback owns the rail, verify its measured pair and restore clocks only.
 #[inline(never)]
 pub fn restore_gv100_p0_with_rail<R: RegisterIo, D: FnMut(u32)>(
@@ -1859,22 +1858,14 @@ pub fn restore_gv100_p0_with_rail<R: RegisterIo, D: FnMut(u32)>(
     {
         return P0RestoreOutcome::Incomplete;
     }
-    let (mut cur, mut failed) = lower_gv100_p0_clocks_to_baseline(regs, saved, &mut delay_us);
+    let (cur, mut failed) = lower_gv100_p0_clocks_to_baseline(regs, saved, &mut delay_us);
 
     // Phase 2: Restore LDIVs (only if SYS reached <= orig_ndiv[2], confirming via readback)
     // and VID0_PWM (only if every domain is confirmed <= orig_ndiv and readback verifies the
     // saved period and duty with the trigger bit clear).
-    let ldiv_restored = if !failed[2] {
-        let ok0 = !is_bus_error(saved.ldiv0)
-            && regs.write32(LDIV_0, saved.ldiv0).is_ok()
-            && ldiv_matches(regs, LDIV_0, saved.ldiv0);
-        let ok1 = !is_bus_error(saved.ldiv1)
-            && regs.write32(LDIV_1, saved.ldiv1).is_ok()
-            && ldiv_matches(regs, LDIV_1, saved.ldiv1);
-        ok0 && ok1
-    } else {
-        false
-    };
+    // `&`, not `&&`: the second divider is restored also when the first one fails.
+    let ldiv_restored = !failed[2]
+        && (restore_ldiv(regs, LDIV_0, saved.ldiv0) & restore_ldiv(regs, LDIV_1, saved.ldiv1));
     let (period, duty) = rail.map_or((saved.vid_pwm0, saved.vid_pwm1), |rail| {
         (rail.period(), rail.duty())
     });
@@ -1899,45 +1890,26 @@ pub fn restore_gv100_p0_with_rail<R: RegisterIo, D: FnMut(u32)>(
     // Phase 3: Only after both LDIVs and the settled PWM pair are confirmed,
     // ramp UP any domain sitting below `saved.orig_ndiv` so clocks never exceed the live rail.
     if vid_restored && ldiv_restored {
-        loop {
-            let mut any_moved = false;
-            let mut idx = 0usize;
-            while idx < 4 {
-                if !failed[idx] && cur[idx] < saved.orig_ndiv[idx] {
-                    let next = cur[idx]
-                        .saturating_add(RAMP_STEP_NDIV)
-                        .min(saved.orig_ndiv[idx]);
-                    if !write_nafll_ndiv(regs, NAFLLS[idx], next, None) {
-                        failed[idx] = true;
-                    } else {
-                        cur[idx] = next;
-                        any_moved = true;
-                    }
-                }
-                idx += 1;
-            }
-            if !any_moved {
-                break;
-            }
-            delay_us(RAMP_DELAY_US);
-        }
+        let mut live = cur.map(Some);
+        let target = |i: usize, ndiv: u16| ndiv.max(saved.orig_ndiv[i]);
+        ramp(
+            regs,
+            NAFLLS,
+            &mut live,
+            &mut failed,
+            target,
+            false,
+            &mut delay_us,
+        );
     }
 
     // Read back all four NAFLL domains before reporting `Restored` so a silently ignored
     // store in Phase 1 or Phase 3 cannot discard the baseline prematurely.
-    let mut naflls_confirmed = !failed[0] && !failed[1] && !failed[2] && !failed[3];
+    let mut naflls_confirmed = failed == [false; 4];
     if naflls_confirmed && rail.is_some() {
         naflls_confirmed = locked_ndivs(regs).is_ok_and(|live| live == saved.orig_ndiv);
     } else if naflls_confirmed {
-        let mut idx = 0usize;
-        while idx < 4 {
-            let req = rd(regs, NAFLLS[idx] + NAFLL_OFF_SW_FREQ_REQ);
-            if is_bus_error(req) || (((req >> 4) & 0x1ff) as u16) != saved.orig_ndiv[idx] {
-                naflls_confirmed = false;
-                break;
-            }
-            idx += 1;
-        }
+        naflls_confirmed = requests_are(regs, saved.orig_ndiv);
     }
 
     // stock divergence SD-43: re-confirm both derived LDIVs and settled saved
