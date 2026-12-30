@@ -9205,7 +9205,8 @@ fn max_clocks_gp10x(
     let (programs, curves) = clock_programs(image, &clock)?;
     // Header size and row sizes must be the known ones.
     if !matches!(pstates.form(), [10, 3, _, 6, 9])
-        || (domains.version, domains.form()) != (0x10, [7, 9, 9, 0, 0])
+        || domains.version != 0x10
+        || !crate::le::idx::eq(&domains.form(), &[7, 9, 9, 0, 0])
         || image.u8(domains.at + 4)? != 2
         || !matches!(programs.form(), [8, 5 | 13, _, 3, 4])
         || !matches!(curves, [2, 1 | 2])
@@ -9770,7 +9771,7 @@ fn gv100_pstates(
     let table = image
         .header(at, Shape::CountFirst, |v| (v == 0x50).then_some((10, 3)))?
         .whole()?;
-    if table.form() != [10, 3, 4, 6, 10] {
+    if !crate::le::idx::eq(&table.form(), &[10, 3, 4, 6, 10]) {
         return Err(VbiosError::Version);
     }
     for (index, (row, level)) in table.entries().skip(2).zip([0x0d, PSTATE_P0]).enumerate() {
@@ -9858,7 +9859,10 @@ fn tesla_clocks(
     }
     // Clock Domains: version, header and entry size, entry count, clocksHAL 2.
     let clocks = clock_domains(image, clock)?.table.whole()?;
-    if (clocks.version, clocks.form()) != (0x10, [7, 9, 9, 0, 0]) || image.u8(clocks.at + 4)? != 2 {
+    if clocks.version != 0x10
+        || !crate::le::idx::eq(&clocks.form(), &[7, 9, 9, 0, 0])
+        || image.u8(clocks.at + 4)? != 2
+    {
         return Err(VbiosError::Version);
     }
     // Per domain the usage: 1 master, 2 slave, 0 fixed.
@@ -9913,7 +9917,7 @@ fn tesla_pstates(
     let table = image
         .header(at, Shape::CountFirst, |v| (v == 0x50).then_some((10, 3)))?
         .whole()?;
-    if table.form() != [10, 3, 4, 6, 9] {
+    if !crate::le::idx::eq(&table.form(), &[10, 3, 4, 6, 9]) {
         return Err(VbiosError::Version);
     }
     for (slot, (row, level)) in table
@@ -9946,7 +9950,10 @@ fn tesla_vpstates(
 ) -> Result<(), VbiosError> {
     let (table, _) = vpstate_v20(image, true)?;
     let form = table.whole()?.form();
-    if table.version != 0x20 || form[0] < 12 || form[1..] != [1, 15, 4, 10] {
+    if table.version != 0x20
+        || form[0] < 12
+        || !crate::le::idx::eq(&form[1..], &[1, 15, 4, 10])
+    {
         return Err(VbiosError::Version);
     }
     for (selector, at) in out.vpstate_selectors.iter_mut().zip(table.at + VP_RATED..) {
