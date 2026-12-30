@@ -30641,7 +30641,7 @@ mod tests {
             }
         }
         for slot in node.classes.channels.groups.iter_mut().flatten() {
-            slot.compute_preempt_mode = nv_rs_core::gpu::cilp_preempt::ComputePreemptMode::Cilp;
+            slot.compute_preemption = ComputePreemptMode::Cilp;
         }
         let (_, _, _, _, first, size) =
             // SAFETY: the fixture holds the node and pool; no other reference is used in the call.
