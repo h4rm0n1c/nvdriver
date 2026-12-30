@@ -1052,3 +1052,83 @@ fn a_subcontext_has_the_native_directory_of_the_share_of_another_handle() {
         assert_ne!(word(0x200), word(0x2b0), "{own:x}");
     }
 }
+
+/// A running compute group with a copy that was made before the group was scheduled.
+fn running_group_with_a_copy() -> (World, u32) {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(world.join_in(TSG, CH0, 0, SHARE), 0);
+    assert_eq!(world.copy(TSG, COPY), 0);
+    let client = world.client;
+    let table = &mut world.node.classes.channels;
+    table.set_context_bound(client, CH0, true);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.take();
+    let id = world.node.classes.channels.group(client, TSG).unwrap().id;
+    (world, id)
+}
+
+fn set_cilp(world: &mut World, handle: u32) -> u32 {
+    let command = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    let params = preempt_params(1, handle, 0, 2);
+    world.control(SUBDEVICE, command, &params).0
+}
+
+#[test]
+fn a_preemption_mode_set_through_a_copy_stops_the_running_group() {
+    for handle in [TSG, COPY, CH0] {
+        let (mut world, id) = running_group_with_a_copy();
+        assert_eq!(set_cilp(&mut world, handle), 0);
+        let steps: Vec<_> = world.engine.take();
+        let steps: Vec<_> = steps
+            .iter()
+            .map(|line| line.split(' ').next().unwrap())
+            .filter(|step| ["disable", "preempt", "compute-preempt", "enable"].contains(step))
+            .collect();
+        assert_eq!(steps, ["disable", "preempt", "compute-preempt", "enable"]);
+        assert_eq!(world.engine.preempt_modes, [(id, 2)]);
+        let table = &world.node.classes.channels;
+        let owner = table.group(world.client, TSG).unwrap();
+        assert_eq!(owner.compute_preempt_mode, ComputePreemptMode::Cilp);
+    }
+}
+
+#[test]
+fn a_preemption_mode_is_not_written_when_a_member_stays_enabled() {
+    let (mut world, _) = running_group_with_a_copy();
+    world.engine.fail = Some(("disable", NvStatus(0x40)));
+    assert_eq!(set_cilp(&mut world, TSG), 0x40);
+    assert!(world.engine.preempt_modes.is_empty());
+    let log = world.engine.take();
+    assert!(
+        log.iter().any(|line| line.starts_with("enable ")),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn a_failed_write_of_the_preemption_mode_is_reported() {
+    let (timeout, no_image) = (status::TIMEOUT.0, status::NOT_SUPPORTED);
+    for (failure, running, idle) in [
+        (status::TIMEOUT, timeout, timeout),
+        (no_image, 0, 0),
+        // Before the first use of the engine only the stored mode counts.
+        (status::INVALID_STATE, status::INVALID_STATE.0, 0),
+    ] {
+        let (mut world, _) = running_group_with_a_copy();
+        world.engine.fail = Some(("compute-preempt", failure));
+        assert_eq!(set_cilp(&mut world, TSG), running, "{failure:?}");
+        let log = world.engine.take();
+        assert!(
+            log.iter().any(|line| line.starts_with("enable ")),
+            "{log:?}"
+        );
+
+        let mut world = World::new();
+        world.node.gpus.props.v100_cilp = true;
+        world.compute_group(TSG, SHARE);
+        world.engine.fail = Some(("compute-preempt", failure));
+        assert_eq!(set_cilp(&mut world, TSG), idle, "{failure:?}");
+    }
+}

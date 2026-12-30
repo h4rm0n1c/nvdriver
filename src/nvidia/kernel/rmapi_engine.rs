@@ -7618,7 +7618,7 @@ impl LiveEngine {
                     },
                 )
             }),
-            |engine| engine.preempt_group_checked(gpu, hw_tsg_id),
+            |engine, _| engine.preempt_group_checked(gpu, hw_tsg_id),
         );
         group_status(group_status(stopped, own), enabled)
     }

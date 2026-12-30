@@ -193,6 +193,7 @@ pub fn group_status(result: NvStatus, failure: NvStatus) -> NvStatus {
 /// Runs `op` with `channels`, all of one group, disabled, as stock's preempt does (OBJFIFO+0x650,
 /// then +0x658): the host would load a group with an enabled channel again, and the wait for it to
 /// leave could not end. Enables `staying` afterwards. Every channel is tried, also after a failure.
+/// `op` gets the status of the disables.
 ///
 /// Returns the status of the stop and that of the enables. The stop is the first failed disable,
 /// else `op`'s own status: after a failed disable the host can load the group again, so neither a
@@ -202,13 +203,13 @@ pub fn with_channels_disabled<E: Engine + ?Sized>(
     gpu: u32,
     channels: impl Iterator<Item = u32>,
     staying: impl Iterator<Item = (u32, Instance)>,
-    op: impl FnOnce(&mut E) -> NvStatus,
+    op: impl FnOnce(&mut E, NvStatus) -> NvStatus,
 ) -> (NvStatus, NvStatus) {
     let mut disabled = status::OK;
     for channel in channels {
         disabled = group_status(engine.disable(gpu, channel), disabled);
     }
-    let stopped = group_status(op(engine), disabled);
+    let stopped = group_status(op(engine, disabled), disabled);
     let mut enabled = status::OK;
     for (channel, instance) in staying {
         enabled = group_status(engine.enable(gpu, channel, instance), enabled);
@@ -5744,7 +5745,7 @@ impl<A: RmAlloc> Table<A> {
         if !wait {
             return engine.preempt_group(group.gpu, group.id, false, manual.then_some(timeout));
         }
-        self.preempt_waited_group(engine, client, handle, |engine| {
+        self.preempt_waited_group(engine, client, handle, |engine, _| {
             engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout))
         })
     }
@@ -5756,7 +5757,7 @@ impl<A: RmAlloc> Table<A> {
         engine: &mut E,
         client: u32,
         handle: u32,
-        op: impl FnOnce(&mut E) -> NvStatus,
+        op: impl FnOnce(&mut E, NvStatus) -> NvStatus,
     ) -> NvStatus {
         let (stopped, enabled) = self.with_group_disabled(engine, client, handle, op);
         group_status(stopped, enabled)
@@ -5780,10 +5781,11 @@ impl<A: RmAlloc> Table<A> {
             word(params, 8),
             word(params, 12),
         );
-        let Some(group) = self.group(client, object_handle).or_else(|| {
-            self.channel(client, object_handle)
-                .and_then(|channel| self.group(client, channel.group))
-        }) else {
+        // A second handle of a group has no state of its own.
+        let key = self
+            .channel(client, object_handle)
+            .map_or(object_handle, |channel| channel.group);
+        let Some(group) = self.group(client, self.group_key(client, key)) else {
             return status::OBJECT_NOT_FOUND;
         };
         if group.gpu != subdevice_gpu {
@@ -5824,16 +5826,33 @@ impl<A: RmAlloc> Table<A> {
         if group.in_use {
             // Keep the image write inside the same disable, waited preemption and re-enable
             // bracket as 0xa06c. The checked wait uses the current GV100 PTOP/runlist rules.
-            self.preempt_waited_group(engine, client, group.handle, |engine| {
+            self.preempt_waited_group(engine, client, group.handle, |engine, disabled| {
                 let stopped = engine.preempt_group(group.gpu, group.id, true, None);
-                if stopped == status::OK {
-                    let _ = engine.set_compute_preempt_mode(group.gpu, group.id, mode as u32);
+                // After a failed disable the host can load the group again during the write.
+                if stopped != status::OK || disabled != status::OK {
+                    return stopped;
                 }
-                stopped
+                Self::write_compute_mode(engine, &group, mode)
             })
         } else {
-            let _ = engine.set_compute_preempt_mode(group.gpu, group.id, mode as u32);
-            status::OK
+            match Self::write_compute_mode(engine, &group, mode) {
+                // An engine that is not active yet has no image either.
+                status::INVALID_STATE => status::OK,
+                written => written,
+            }
+        }
+    }
+
+    /// Writes the mode into the MAIN image of a group that is off. A group without an image gets the
+    /// stored mode when its image is made, so that is no failure.
+    fn write_compute_mode<E: Engine + ?Sized>(
+        engine: &mut E,
+        group: &Group,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        match engine.set_compute_preempt_mode(group.gpu, group.id, mode as u32) {
+            status::NOT_SUPPORTED => status::OK,
+            written => written,
         }
     }
 
@@ -5845,10 +5864,10 @@ impl<A: RmAlloc> Table<A> {
         engine: &mut E,
         client: u32,
         group: u32,
-        op: impl FnOnce(&mut E) -> NvStatus,
+        op: impl FnOnce(&mut E, NvStatus) -> NvStatus,
     ) -> (NvStatus, NvStatus) {
         let Some(gpu) = self.members(client, group).next().map(|member| member.gpu) else {
-            return (op(engine), status::OK);
+            return (op(engine, status::OK), status::OK);
         };
         let members = || self.members(client, group).take(MAX_GROUP_CHANNELS);
         let (stopped, enabled) = with_channels_disabled(
@@ -6652,7 +6671,7 @@ impl<A: RmAlloc> Table<A> {
             }
             return disabled;
         }
-        let (written, enabled) = self.with_group_disabled(engine, client, group, |engine| {
+        let (written, enabled) = self.with_group_disabled(engine, client, group, |engine, _| {
             let stopped = engine.preempt_group(gpu, group_id, true, None);
             if stopped == status::OK {
                 write(engine)
@@ -6873,7 +6892,7 @@ impl<A: RmAlloc> Table<A> {
             ch.set_enabled(false);
         }
         let (stopped, enabled) =
-            self.with_group_disabled(engine, target_client, group_handle, |engine| {
+            self.with_group_disabled(engine, target_client, group_handle, |engine, _| {
                 engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst)
             });
         let result = group_status(stopped, enabled);
@@ -6991,7 +7010,7 @@ impl<A: RmAlloc> Table<A> {
             gpu,
             members().map(|member| member.id),
             core::iter::empty(),
-            |engine| engine.preempt_group(gpu, group_id, true, None),
+            |engine, _| engine.preempt_group(gpu, group_id, true, None),
         );
         if stopped == status::OK {
             self.unbind_retired(engine, gpu, runlist, group_id);
@@ -9958,7 +9977,7 @@ mod unit_tests {
         params[16..20].copy_from_slice(&first.to_le_bytes());
         assert_eq!(table.evict_ctx(&mut eng, client, &params), status::OK);
         assert_eq!(
-            table.with_group_disabled(&mut eng, client, group, |_| status::OK),
+            table.with_group_disabled(&mut eng, client, group, |_, _| status::OK),
             (status::OK, status::OK)
         );
         assert_eq!(eng.enables, 2, "the sibling, once each");
@@ -10031,7 +10050,7 @@ mod unit_tests {
         for st in [status::OK, NvStatus(0x65)] {
             let (mut table, mut eng) = two();
             assert_eq!(
-                table.with_group_disabled(&mut eng, client, group, |_| st),
+                table.with_group_disabled(&mut eng, client, group, |_, _| st),
                 (status::INVALID_STATE, status::OK)
             );
             assert_eq!(eng.enables, 2, "both run again");
