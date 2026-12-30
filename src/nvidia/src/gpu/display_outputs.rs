@@ -303,9 +303,10 @@ impl BoardDisplayInfo {
     ///
     /// 1. Outputs without a CCB port (index 15), in DCB order. Without any, CRTs not counted, the
     ///    LVDS outputs come here.
-    /// 2. The other outputs port by port, in DCB order within a port, but not external DP outputs.
-    /// 3. External DP outputs, port by port. (Stock then serves the virtual outputs on a WFD
-    ///    connector, which changes nothing for the others.)
+    /// 2. The other outputs port by port, in DCB order within a port, but not external DP outputs. A
+    ///    virtual output with a port takes its bit here too: stock does not look at its connector.
+    /// 3. External DP outputs, port by port. (Stock then gives each virtual output on a WFD connector
+    ///    a new ID, which changes nothing for the others.)
     ///
     /// Virtual outputs, and outputs with location 1, take an ID but get no display (`_nv021797rm`).
     /// Stock can still drop a notebook panel at run time (`_nv060138rm`, with ACPI).
