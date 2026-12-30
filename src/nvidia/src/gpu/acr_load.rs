@@ -107,9 +107,6 @@ pub const STORE_GUARD: u64 = 0x200_0000;
 /// Statuses the original returns on the modelled paths.
 pub const NO_MEMORY: NvStatus = NvStatus(0x1a);
 pub const GENERIC: NvStatus = NvStatus(0xffff);
-/// _nv028457rm when the control word reports a fault after a data word.
-pub const DMEM_FAULT: NvStatus = NvStatus(0x3f);
-
 const IRQSCLR: u32 = 0x04;
 const IRQSTAT: u32 = 0x08;
 const MAILBOX1: u32 = 0x44;

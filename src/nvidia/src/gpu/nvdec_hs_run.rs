@@ -77,8 +77,6 @@ pub const TIMEOUT: NvStatus = NvStatus(0x65);
 pub const NO_ENGINE: NvStatus = NvStatus(0x40);
 /// Status _nv046026rm returns when the VPR is still enabled after the run.
 pub const VPR_STILL_ENABLED: NvStatus = NvStatus(0x40);
-/// Status of the DMEM writer for an empty or unaligned transfer.
-pub const DMEM_ARGUMENT: NvStatus = NvStatus(0x1f);
 /// Bit of the Load flags that makes _nv046026rm skip the VPR check.
 pub const LOAD_FLAG_SKIP_VPR_CHECK: u32 = 0x20;
 /// Length of the OBJMC engine list.
@@ -107,8 +105,6 @@ pub const BOOTVEC: u32 = 0x104;
 pub const DMACTL: u32 = 0x10c;
 pub const HWCFG1: u32 = 0x12c;
 pub const CPUCTL_ALIAS: u32 = 0x130;
-pub const DMEMC: u32 = 0x1c0;
-pub const DMEMD: u32 = 0x1c4;
 /// Register relative to `Falcon::base2` that _nv028445rm ors 0x80 into.
 pub const BASE2_24: u32 = 0x24;
 

@@ -67,7 +67,6 @@ pub const IRQMSET: u32 = 0x10;
 pub const IRQDEST: u32 = 0x1c;
 pub const OS: u32 = 0x80;
 pub const HWCFG: u32 = 0x108;
-pub const DMEM_BOUNDARY: u32 = 0x268;
 pub const READY_STATE: u32 = 0x294;
 pub const ENGINE_RESET: u32 = 0x3c0;
 /// Written by the FECS start: Graphics+1368 with index 0 and the FECS
