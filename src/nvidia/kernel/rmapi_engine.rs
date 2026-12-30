@@ -12481,7 +12481,7 @@ impl LiveEngine {
         const PFIFO_INTR: u32 = 0x2100;
         use mmu_v2_pascal::Bar1VramSpan as Span;
 
-        if !matches!(chip, ChipId::Gp100 | ChipId::Gp104) {
+        if !matches!(chip, ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp107) {
             return Ok(());
         }
         let pmc = self.read_pri_register(PMC_ENABLE).ok_or(-5)?;
@@ -14568,6 +14568,21 @@ impl Engine for LiveEngine {
         !self.arch_mode.is_legacy_8b_runlist()
     }
 
+    fn mmu_v1_chip(&self, _gpu: u32) -> Option<ChipId> {
+        match self.arch_mode {
+            EngineArchMode::Maxwell(chip) => Some(chip),
+            _ => None,
+        }
+    }
+
+    fn max_subcontexts(&self, _gpu: u32) -> u32 {
+        let chip = match self.arch_mode {
+            EngineArchMode::Maxwell(chip) | EngineArchMode::Pascal(chip) => Some(chip),
+            EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => None,
+        };
+        nv_rs_core::rmapi::channel::max_subcontexts_for_chip(chip)
+    }
+
     fn default_page_dir(&mut self, _gpu: u32) -> Option<u64> {
         self.ensure_rm_default_pdb()
     }
@@ -15048,7 +15063,7 @@ impl Engine for LiveEngine {
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)) {
+        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp107)) {
             return Ok(None);
         }
         let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
@@ -18701,6 +18716,17 @@ impl Engine for LiveEnginePool {
     fn services_replayable_faults(&mut self, gpu: u32) -> bool {
         self.by_gpu_mut(gpu)
             .is_none_or(|e| e.services_replayable_faults(gpu))
+    }
+
+    fn mmu_v1_chip(&self, gpu: u32) -> Option<ChipId> {
+        self.by_gpu(gpu).and_then(|e| e.mmu_v1_chip(gpu))
+    }
+
+    fn max_subcontexts(&self, gpu: u32) -> u32 {
+        self.by_gpu(gpu).map_or(
+            nv_rs_core::rmapi::channel::MAX_SUBCONTEXTS,
+            |e| e.max_subcontexts(gpu),
+        )
     }
 
     fn method_buffers_alloc(&mut self, gpu: u32, group: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
@@ -37908,6 +37934,54 @@ mod tests {
         assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
     }
 
+    /// `GP107` binds its USERD in BAR1 like `GP100` and `GP104`, so the gate of the BAR1 USERD
+    /// initialization must admit it: a chip the gate rejects returns from it without ever
+    /// reading `NV_PMC_ENABLE`, while an admitted one reports `-ENODEV` when PFIFO is off.
+    #[test]
+    fn pascal_userd_bar1_init_gate_admits_every_bar1_userd_chip() {
+        for (chip, admitted) in [
+            (ChipId::Gp100, true),
+            (ChipId::Gp104, true),
+            (ChipId::Gp107, true),
+            (ChipId::Gp106, false),
+            (ChipId::Gp108, false),
+        ] {
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            (eng.active, eng.gpu_id, eng.pci, eng.arch_mode) =
+                (true, 4, mock.pci(), EngineArchMode::Pascal(chip));
+            assert_eq!(
+                eng.init_pascal_userd_bar1(chip),
+                if admitted { Err(-95) } else { Ok(()) },
+                "{chip:?}"
+            );
+            assert!(!eng.has_pascal_userd_bar1(), "{chip:?}");
+            assert_eq!(eng.vram_cursor, eng.vram_cursor_init, "{chip:?}");
+        }
+    }
+
+    /// The same gate on the other side of the pool: only a chip whose USERD lives in BAR1 is
+    /// asked for a slot, so an admitted one reaches the binding lookup and reports that no
+    /// binding is live, while a rejected one answers that it needs no slot at all.
+    #[test]
+    fn pascal_userd_slot_gate_admits_every_bar1_userd_chip() {
+        for (chip, admitted) in [
+            (ChipId::Gp100, true),
+            (ChipId::Gp104, true),
+            (ChipId::Gp107, true),
+            (ChipId::Gp106, false),
+            (ChipId::Gp108, false),
+        ] {
+            let mut eng = LiveEngine::new();
+            (eng.active, eng.gpu_id, eng.arch_mode) = (true, 4, EngineArchMode::Pascal(chip));
+            assert_eq!(
+                eng.pascal_userd_slot(4, 0),
+                if admitted { Err(status::NOT_SUPPORTED) } else { Ok(None) },
+                "{chip:?}"
+            );
+        }
+    }
+
     /// Every object the channel constructors of the context-switch timeout test ask for.
     struct RcResolver;
     impl nv_rs_core::rmapi::channel::Resolver for RcResolver {
@@ -41807,5 +41881,25 @@ mod tests {
         assert_eq!(servicer.active_mask & PMC_BIT_HUB, 0);
         assert_ne!(servicer.stuck_mask & PMC_BIT_HUB, 0);
         assert_eq!(outcome.error_source_mask, PMC_BIT_HUB);
+    }
+
+    #[test]
+    fn engine_mmu_v1_chip_and_subcontext_limits_match_stock() {
+        let cases = [
+            (EngineArchMode::Maxwell(ChipId::Gm107), Some(ChipId::Gm107), 1),
+            (EngineArchMode::Maxwell(ChipId::Gm108), Some(ChipId::Gm108), 1),
+            (EngineArchMode::Maxwell(ChipId::Gm200), Some(ChipId::Gm200), 2),
+            (EngineArchMode::Maxwell(ChipId::Gm204), Some(ChipId::Gm204), 2),
+            (EngineArchMode::Maxwell(ChipId::Gm206), Some(ChipId::Gm206), 2),
+            (EngineArchMode::Pascal(ChipId::Gp100), None, 2),
+            (EngineArchMode::Pascal(ChipId::Gp106), None, 2),
+            (EngineArchMode::VoltaGv100, None, nv_rs_core::rmapi::channel::MAX_SUBCONTEXTS),
+        ];
+        for (mode, want_chip, want_limit) in cases {
+            let mut engine = LiveEngine::new();
+            engine.arch_mode = mode;
+            assert_eq!(Engine::mmu_v1_chip(&engine, 0), want_chip, "{mode:?}");
+            assert_eq!(Engine::max_subcontexts(&engine, 0), want_limit, "{mode:?}");
+        }
     }
 }

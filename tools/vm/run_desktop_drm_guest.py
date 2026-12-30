@@ -131,7 +131,8 @@ def resolve_kernel_dep_closure(krel: str, project_ko_paths: list[Path]) -> list[
 
 def guest_console_text(serial: str) -> str:
     # printk can insert a full timestamped line into a userspace write to ttyS0.
-    return re.sub(r"\[ *[0-9]+\.[0-9]+\] [^\n]*\n", "", serial)
+    # CONFIG_PRINTK_CALLER places the task or CPU ID immediately after the timestamp.
+    return re.sub(r"\[ *[0-9]+\.[0-9]+\](?:\[ *[TC][0-9]+\])? [^\n]*\n", "", serial)
 
 
 def validate_desktop_serial(serial: str) -> list[str]:
@@ -328,7 +329,8 @@ shutdown_guest
 
     errors: list[str] = []
     try:
-        p = subprocess.run(args, capture_output=True, text=True, check=False, timeout=90)
+        p = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace",
+                           check=False, timeout=90)
         out = (p.stdout or "") + (p.stderr or "")
         exit_code = p.returncode
     except subprocess.TimeoutExpired as exc:
@@ -348,7 +350,7 @@ shutdown_guest
 
     log_path = ROOT / "reports" / "vm-desktop-drm-serial.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(out)
+    log_path.write_text(out, encoding="utf-8")
     errors.extend(validate_desktop_serial(out))
 
     smoke_json = read_smoke_result(out, errors, expected_heads=virtual_heads)
