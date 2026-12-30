@@ -10002,10 +10002,7 @@ fn tesla_vpstates(
 ) -> Result<(), VbiosError> {
     let (table, _) = vpstate_v20(image, true)?;
     let form = table.whole()?.form();
-    if table.version != 0x20
-        || form[0] < 12
-        || !crate::le::idx::eq(&form[1..], &[1, 15, 4, 10])
-    {
+    if table.version != 0x20 || form[0] < 12 || !crate::le::idx::eq(&form[1..], &[1, 15, 4, 10]) {
         return Err(VbiosError::Version);
     }
     for (selector, at) in out.vpstate_selectors.iter_mut().zip(table.at + VP_RATED..) {
