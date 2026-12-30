@@ -1,6 +1,7 @@
 #ifndef DMA_MOCK_H
 #define DMA_MOCK_H
 #include "linux/types.h"
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +30,13 @@ static inline s64 atomic64_cmpxchg(atomic64_t *a,s64 old,s64 new_value){long lon
 #define is_power_of_2(n) ((n)!=0 && (((n)&((n)-1))==0))
 typedef u64 dma_addr_t;
 struct mutex {pthread_mutex_t value;};
+#define DEFINE_MUTEX(n) struct mutex n = {PTHREAD_MUTEX_INITIALIZER}
+#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
+#define THIS_MODULE 0
+static unsigned mock_module_refs;
+static bool mock_module_going;
+static inline bool try_module_get(int module){(void)module;if(mock_module_going)return false;mock_module_refs++;return true;}
+static inline void module_put(int module){(void)module;assert(mock_module_refs);mock_module_refs--;}
 static inline void mutex_init(struct mutex *m){assert(!pthread_mutex_init(&m->value,0));}
 static inline void mutex_lock(struct mutex *m){assert(!pthread_mutex_lock(&m->value));}
 static inline void mutex_unlock(struct mutex *m){assert(!pthread_mutex_unlock(&m->value));}
@@ -37,7 +45,7 @@ static inline void kfree(void *p){free(p);}
 struct device {u64 *dma_mask,coherent_dma_mask;unsigned refs;};
 static inline struct device *get_device(struct device *d){if(d)d->refs++;return d;}
 static inline void put_device(struct device *d){if(d){assert(d->refs);d->refs--;}}
-struct nv_rs_pci {struct device dev;u64 mask;unsigned refs,dma_users,bits;bool removed,bus_master;};
+struct nv_rs_pci {struct device dev;u64 mask,dsn;unsigned refs,dma_users,bits;bool removed,bus_master;};
 static inline bool nv_rs_pci_get(struct nv_rs_pci *p){if(!p||!p->refs)return false;p->refs++;return true;}
 static inline void nv_rs_pci_put(struct nv_rs_pci *p){assert(p->refs);p->refs--;}
 static inline struct device *nv_rs_pci_device(struct nv_rs_pci *p){return &p->dev;}

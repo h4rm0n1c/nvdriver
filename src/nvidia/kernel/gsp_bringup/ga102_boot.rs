@@ -275,7 +275,10 @@ impl LoadedFirmware {
     ) -> Result<(Self, Option<Self>, GspAbiVersion, GspFwRelease), i32> {
         let abi = gsp_abi();
         let mut ver_buf = [0u8; 64];
-        let ver_len = nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver_buf);
+        let ver_len = {
+            let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+            nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver_buf)
+        };
         Self::request_gsp_with(abi, family, &ver_buf[..ver_len], |name| unsafe {
             Self::request_name(pci, name)
         })
@@ -719,20 +722,36 @@ pub(crate) struct Ga102BootWorkspace {
 
 struct HeapGa102Workspace(NonNull<Ga102BootWorkspace>);
 
+const _: () = assert!(!mem::needs_drop::<Ga102BootWorkspace>());
+
 impl HeapGa102Workspace {
     fn allocate() -> Result<Self, i32> {
-        let raw = unsafe { nv_rs_clock_store_alloc(mem::size_of::<Ga102BootWorkspace>()) }
-            .cast::<Ga102BootWorkspace>();
-        NonNull::new(raw).map(Self).ok_or(-12)
+        let ptr = super::alloc_zeroed::<Ga102BootWorkspace>()?;
+        let raw = ptr.as_ptr();
+        // SAFETY: All integer/array fields (`GspFwWprMeta`, byte buffers,
+        // `GspPciInfo`, `bl_img_len`, `libos_args_dma`, `boot_app_version`)
+        // are valid all-zero from `alloc_zeroed`. Explicitly write
+        // the `#[repr(Rust)]` `Option` fields via raw pointer writes before
+        // forming `&mut`.
+        unsafe {
+            ptr::addr_of_mut!((*raw).booter_load_params).write(None);
+            ptr::addr_of_mut!((*raw).bl_desc).write(None);
+        }
+        Ok(Self(ptr))
     }
 
     fn as_mut(&mut self) -> &mut Ga102BootWorkspace {
+        // SAFETY: `self.0` was allocated and fully initialized in `allocate`
+        // and is uniquely owned by `&mut self`.
         unsafe { self.0.as_mut() }
     }
 }
 
 impl Drop for HeapGa102Workspace {
     fn drop(&mut self) {
+        // SAFETY: `self.0` was allocated by `nv_rs_clock_store_alloc` in
+        // `allocate`, `Ga102BootWorkspace` has no `Drop` fields (asserted
+        // above), and this is the sole release of the allocation.
         let _ = unsafe { nv_rs_clock_store_free(self.0.as_ptr().cast()) };
     }
 }
@@ -791,59 +810,66 @@ impl HeapGa102Session {
         fw_radix3: Radix3Owned,
         ucodes_radix3: Option<Radix3Owned>,
     ) -> Result<Self, i32> {
-        let raw = unsafe { nv_rs_clock_store_alloc(mem::size_of::<Ga102BootSession>()) }
-            .cast::<Ga102BootSession>();
-        let Some(ptr) = NonNull::new(raw) else {
-            return Err(-12);
-        };
+        let ptr = super::alloc_zeroed::<Ga102BootSession>()?;
+        let raw = ptr.as_ptr();
+        // SAFETY: `static_info` (`GspStaticInfo`) and `static_info_620`
+        // (`R620GspStaticConfig`) consist solely of integer/array fields whose
+        // all-zero state from `alloc_zeroed` equals `empty()`. Every
+        // remaining field — including enums, `SysmemGspQueue`, `SharedQueueOwned`,
+        // `Option<Radix3Owned>`, `Option<DmaBuffer>`, and `Option<HsFalconExecParams>`
+        // — is initialized via raw pointer writes without forming `&mut` over
+        // uninitialized fields or invoking `Drop` on zeroed values.
         unsafe {
-            let s = &mut *ptr.as_ptr();
-            s.pci = pci;
-            s.gpu_id = gpu_id;
-            s.family = family;
-            s.abi = abi;
-            s.fw_release = fw_release;
-            s.queue = SysmemGspQueue::new();
-            s.shared = shared;
-            s.fw_radix3 = Some(fw_radix3);
-            s.ucodes_radix3 = ucodes_radix3;
-            s.wpr_dma = None;
-            s.rmargs_dma = None;
-            s.libos_args_dma = None;
-            s.loginit_dma = None;
-            s.logintr_dma = None;
-            s.logrm_dma = None;
-            s.logmnoc_dma = None;
-            s.logdbg_dma = None;
-            s.logroot_dma = None;
-            s.logrmon_dma = None;
-            s.logkrnl_dma = None;
-            s.oom_report_dma = None;
-            s.rm_state_monitor_dma = None;
-            s.notify_op_dma = None;
-            s.crash_report_dma = None;
-            s.sysmem_flush_dma = None;
-            s.boot_img_dma = None;
-            s.boot_sig_dma = None;
-            s.booter_load_dma = None;
-            s.booter_unload_dma = None;
-            s.booter_unload_params = None;
-            s.has_static_info = false;
-            s.firmware_dma_exposed = false;
-            s.sysmem_flush_programmed = false;
-            s.unquiesced_hs_exec = false;
-            s.fwsec_dma_retained = false;
+            ptr::addr_of_mut!((*raw).pci).write(pci);
+            ptr::addr_of_mut!((*raw).gpu_id).write(gpu_id);
+            ptr::addr_of_mut!((*raw).family).write(family);
+            ptr::addr_of_mut!((*raw).abi).write(abi);
+            ptr::addr_of_mut!((*raw).fw_release).write(fw_release);
+            ptr::addr_of_mut!((*raw).queue).write(SysmemGspQueue::new());
+            ptr::addr_of_mut!((*raw).shared).write(shared);
+            ptr::addr_of_mut!((*raw).fw_radix3).write(Some(fw_radix3));
+            ptr::addr_of_mut!((*raw).ucodes_radix3).write(ucodes_radix3);
+            ptr::addr_of_mut!((*raw).wpr_dma).write(None);
+            ptr::addr_of_mut!((*raw).rmargs_dma).write(None);
+            ptr::addr_of_mut!((*raw).libos_args_dma).write(None);
+            ptr::addr_of_mut!((*raw).loginit_dma).write(None);
+            ptr::addr_of_mut!((*raw).logintr_dma).write(None);
+            ptr::addr_of_mut!((*raw).logrm_dma).write(None);
+            ptr::addr_of_mut!((*raw).logmnoc_dma).write(None);
+            ptr::addr_of_mut!((*raw).logdbg_dma).write(None);
+            ptr::addr_of_mut!((*raw).logroot_dma).write(None);
+            ptr::addr_of_mut!((*raw).logrmon_dma).write(None);
+            ptr::addr_of_mut!((*raw).logkrnl_dma).write(None);
+            ptr::addr_of_mut!((*raw).oom_report_dma).write(None);
+            ptr::addr_of_mut!((*raw).rm_state_monitor_dma).write(None);
+            ptr::addr_of_mut!((*raw).notify_op_dma).write(None);
+            ptr::addr_of_mut!((*raw).crash_report_dma).write(None);
+            ptr::addr_of_mut!((*raw).sysmem_flush_dma).write(None);
+            ptr::addr_of_mut!((*raw).boot_img_dma).write(None);
+            ptr::addr_of_mut!((*raw).boot_sig_dma).write(None);
+            ptr::addr_of_mut!((*raw).booter_load_dma).write(None);
+            ptr::addr_of_mut!((*raw).booter_unload_dma).write(None);
+            ptr::addr_of_mut!((*raw).booter_unload_params).write(None);
+            ptr::addr_of_mut!((*raw).has_static_info).write(false);
+            ptr::addr_of_mut!((*raw).firmware_dma_exposed).write(false);
+            ptr::addr_of_mut!((*raw).sysmem_flush_programmed).write(false);
+            ptr::addr_of_mut!((*raw).unquiesced_hs_exec).write(false);
+            ptr::addr_of_mut!((*raw).fwsec_dma_retained).write(false);
         }
         Ok(Self(ptr))
     }
 
     fn as_mut(&mut self) -> &mut Ga102BootSession {
+        // SAFETY: `self.0` was allocated and fully initialized in `allocate`
+        // and is uniquely owned by `&mut self`.
         unsafe { self.0.as_mut() }
     }
 }
 
 impl Drop for HeapGa102Session {
     fn drop(&mut self) {
+        // SAFETY: `self.0` was fully initialized in `allocate` and allocated by
+        // `nv_rs_clock_store_alloc`; drop fields in place before freeing once.
         unsafe {
             ptr::drop_in_place(self.0.as_ptr());
             let _ = nv_rs_clock_store_free(self.0.as_ptr().cast());
@@ -879,8 +905,8 @@ impl RetainedGa102Dma {
 }
 
 static GA102_DMA_RETIREMENTS: [super::DmaRetirementSlot<RetainedGa102Dma>;
-    super::MAX_QUARANTINED_GPUS] =
-    [const { super::DmaRetirementSlot::new() }; super::MAX_QUARANTINED_GPUS];
+    crate::gsp_quarantine::MAX_QUARANTINED_GPUS] =
+    [const { super::DmaRetirementSlot::new() }; crate::gsp_quarantine::MAX_QUARANTINED_GPUS];
 
 /// Retries PCI lease abandonment for any retained GA102 diagnostic DMA bundles on `gpu_id`.
 pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
@@ -898,7 +924,7 @@ fn retire_ga102_dma(
     dma: LinuxDma,
     session: &mut Ga102BootSession,
 ) {
-    super::NATIVE_DMA_QUARANTINE.record(gpu_id);
+    crate::gsp_quarantine::record_native_dma_quarantine(gpu_id);
     let bundle = RetainedGa102Dma {
         dma,
         shared: mem::replace(&mut session.shared, SharedQueueOwned::empty()),
@@ -1877,14 +1903,8 @@ fn build_r620_system_info(
         GspFwRelease::V620_73_04 => ("620.73.04", 39357056u32),
         _ => ("620.70.06", 39357056u32),
     };
-    let (pci_config_mirror_base, pci_config_mirror_size) = if matches!(
-        family,
-        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin
-    ) {
-            (0, 0)
-        } else {
-            (0x0008_8000, 0x0000_1000)
-        };
+    let (pci_config_mirror_base, pci_config_mirror_size) =
+        nv_rs_core::gpu::ga10x_gsp::pci_config_mirror_for_arch_family(family);
     R620SystemInfo {
         gpu_phys_addr: p.bar0_phys,
         gpu_phys_fb_addr: p.bar1_phys,
@@ -3077,8 +3097,8 @@ fn send_gsp_rm_control_in_ws<H: GspCallHost>(
     )
 }
 
-/// Queries live FB topology (`FBP_COUNT`, `BUS_WIDTH`, `RAM_TYPE`, `FBP_MASK`, `L2CACHE_SIZE`,
-/// `LTC_COUNT`, `LTC_MASK`, and optional `BANK_SWIZZLE_ALIGNMENT`) from GSP-RM via
+/// Queries live FB topology (`FBP_COUNT`, `BUS_WIDTH`, `RAM_TYPE`, `PARTITION_MASK`, `FBP_MASK`,
+/// `L2CACHE_SIZE`, `LTC_COUNT`, `LTC_MASK`, and optional `BANK_SWIZZLE_ALIGNMENT`) from GSP-RM via
 /// `NV2080_CTRL_CMD_FB_GET_INFO_V2` (`0x2080_1303`).
 #[inline(never)]
 pub(crate) fn probe_gsp_fb_topology(
@@ -3125,10 +3145,11 @@ fn probe_gsp_fb_topology_with_host<H: GspCallHost>(
     max_polls: u32,
 ) -> Option<FbTopology> {
     const V2_BYTES: usize = 1028;
-    const INDICES: [u32; 7] = [
-        0x04, // FBP_COUNT
+    const INDICES: [u32; 8] = [
+        0x19, // FBP_COUNT
         0x0b, // BUS_WIDTH
         0x0d, // RAM_TYPE
+        0x14, // PARTITION_MASK (FBPAs)
         0x1a, // FBP_MASK
         0x1b, // L2CACHE_SIZE
         0x22, // LTC_COUNT
@@ -3163,10 +3184,11 @@ fn probe_gsp_fb_topology_with_host<H: GspCallHost>(
     let fbp_count = idx::u32(&ws.rx_payload, base + 8);
     let bus_width = idx::u32(&ws.rx_payload, base + 16);
     let ram_type = idx::u32(&ws.rx_payload, base + 24);
-    let fbp_mask = idx::u32(&ws.rx_payload, base + 32);
-    let l2_size = idx::u32(&ws.rx_payload, base + 40);
-    let ltc_count = idx::u32(&ws.rx_payload, base + 48);
-    let ltc_mask = idx::u32(&ws.rx_payload, base + 56);
+    let partition_mask = idx::u32(&ws.rx_payload, base + 32);
+    let fbp_mask = idx::u32(&ws.rx_payload, base + 40);
+    let l2_size = idx::u32(&ws.rx_payload, base + 48);
+    let ltc_count = idx::u32(&ws.rx_payload, base + 56);
+    let ltc_mask = idx::u32(&ws.rx_payload, base + 64);
     if bus_width == 0 {
         return None;
     }
@@ -3197,6 +3219,7 @@ fn probe_gsp_fb_topology_with_host<H: GspCallHost>(
         ram_type,
         fbp_count,
         fbp_mask,
+        partition_mask,
         ltc_count,
         ltc_mask,
         lts_count: 0,
@@ -3721,20 +3744,22 @@ mod tests {
         assert_eq!(static_info_620.internal_subdevice, 0x50b0_0001);
 
         // Now queue two synthetic 0x2080_1303 RM_CONTROL replies for `probe_gsp_fb_topology_with_host`:
-        // 1) main 7-entry FB info reply (seq = queue.tx_seq)
+        // 1) main 8-entry FB info reply (seq = queue.tx_seq)
         // 2) bank swizzle alignment reply (seq = queue.tx_seq + 1)
+        // The FBP and FBPA numbers differ (3 against 0xf), so reading one for the other fails.
         host.set_reg(NV_PGSP_CMDQ_TAIL_0, queue.tx_write_ptr);
         let base = RM_CONTROL_HEADER_BYTES;
         let v2_bytes = 1028usize;
         let mut reply1 = std::vec![0u8; base + v2_bytes];
-        idx::put_u32(&mut reply1, base, 7);
-        idx::put_u32(&mut reply1, base + 8, 3); // fbp_count
-        idx::put_u32(&mut reply1, base + 16, 192); // bus_width
-        idx::put_u32(&mut reply1, base + 24, 17); // ram_type (GDDR6)
-        idx::put_u32(&mut reply1, base + 32, 0x7); // fbp_mask
-        idx::put_u32(&mut reply1, base + 40, 3072); // l2_size (KiB)
-        idx::put_u32(&mut reply1, base + 48, 6); // ltc_count
-        idx::put_u32(&mut reply1, base + 56, 0x3f); // ltc_mask
+        idx::put_u32(&mut reply1, base, 8);
+        idx::put_u32(&mut reply1, base + 8, 3); // fbp_count (0x19)
+        idx::put_u32(&mut reply1, base + 16, 192); // bus_width (0x0b)
+        idx::put_u32(&mut reply1, base + 24, 17); // ram_type (0x0d, GDDR6)
+        idx::put_u32(&mut reply1, base + 32, 0xf); // partition_mask (0x14)
+        idx::put_u32(&mut reply1, base + 40, 0x7); // fbp_mask (0x1a)
+        idx::put_u32(&mut reply1, base + 48, 3072); // l2_size (0x1b, KiB)
+        idx::put_u32(&mut reply1, base + 56, 6); // ltc_count (0x22)
+        idx::put_u32(&mut reply1, base + 64, 0x3f); // ltc_mask (0x2b)
         let mut hdr1 = RpcHeader::request(func::GSP_RM_CONTROL, reply1.len() as u32, queue.tx_seq, 0);
         hdr1.rpc_result = 0;
 
@@ -3764,11 +3789,20 @@ mod tests {
         assert_eq!(topo.fbp_count, 3);
         assert_eq!(topo.bus_width, 192);
         assert_eq!(topo.ram_type, 17);
+        assert_eq!(topo.partition_mask, 0xf);
         assert_eq!(topo.fbp_mask, 0x7);
         assert_eq!(topo.l2_size, 3072);
         assert_eq!(topo.ltc_count, 6);
         assert_eq!(topo.ltc_mask, 0x3f);
         assert_eq!(topo.bank_swizzle_alignment, Some(0x1000));
+        // The queued request asks for these indices, in the order that the reply is read. The numbers are
+        // NV2080_CTRL_FB_INFO_INDEX_* of ctrl2080fb.h.
+        let mut request = std::vec![0u8; 4 + 8 * 8];
+        idx::put_u32(&mut request, 0, 8);
+        for (i, index) in [0x19u32, 0x0b, 0x0d, 0x14, 0x1a, 0x1b, 0x22, 0x2b].into_iter().enumerate() {
+            idx::put_u32(&mut request, 4 + i * 8, index);
+        }
+        assert!(shared_buf.windows(request.len()).any(|w| w == &request[..]));
     }
 
     #[test]
@@ -4071,5 +4105,165 @@ mod tests {
                 transcfg_restored: true,
             }
         )));
+    }
+
+    #[test]
+    fn build_r620_system_info_sets_pci_config_mirror_per_family() {
+        let pci = GspPciInfo {
+            bar0_phys: 0xb000_0000,
+            bar1_phys: 0xc000_0000,
+            bar2_phys: 0xd000_0000,
+            domain: 0,
+            bus: 1,
+            device: 0,
+            function: 0,
+            vendor_id: 0x10de,
+            device_id: 0x2b85,
+            subvendor_id: 0x10de,
+            subdevice_id: 0x2b85,
+            revision_id: 0xa1,
+            is_primary: 0,
+            pad: [0; 3],
+            max_user_va: 1 << 47,
+            host_page_size: 4096,
+        };
+        for (family, expected) in [
+            (ArchFamily::Turing, (0x08_8000, 0x1000)),
+            (ArchFamily::Ampere, (0x08_8000, 0x1000)),
+            (ArchFamily::Ada, (0x08_8000, 0x1000)),
+            (ArchFamily::Hopper, (0x09_2000, 0x1000)),
+            (ArchFamily::Blackwell1, (0, 0)),
+            (ArchFamily::Blackwell2, (0x09_2000, 0x1000)),
+            (ArchFamily::Rubin, (0, 0)),
+        ] {
+            let si = build_r620_system_info(
+                family,
+                GspFwRelease::V620_73_04,
+                &pci,
+                0x1000,
+                false,
+                false,
+                false,
+            );
+            assert_eq!(
+                (si.pci_config_mirror_base, si.pci_config_mirror_size),
+                expected,
+                "{family:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn heap_ga102_workspace_and_session_initialize_options_to_none() {
+        unsafe extern "C" {
+            fn nv_rs_test_gsp_free_arm(armed: bool);
+            fn nv_rs_test_gsp_radix3_free_hits(handle: *mut c_void) -> u32;
+            fn nv_rs_test_gsp_radix3_free_total() -> u32;
+            fn nv_rs_test_gsp_queue_free_hits(handle: *mut c_void) -> u32;
+            fn nv_rs_test_gsp_queue_free_total() -> u32;
+        }
+        struct FreeMockGuard;
+        impl Drop for FreeMockGuard {
+            fn drop(&mut self) {
+                // SAFETY: Single-threaded kernel-unit test disarming its own mock state.
+                unsafe { nv_rs_test_gsp_free_arm(false) };
+            }
+        }
+
+        // SAFETY: Single-threaded kernel-unit test arming counting release mocks.
+        unsafe { nv_rs_test_gsp_free_arm(true) };
+        let _mock_guard = FreeMockGuard;
+
+        let mut ws_heap = HeapGa102Workspace::allocate().unwrap();
+        let ws = ws_heap.as_mut();
+        assert!(ws.booter_load_params.is_none());
+        assert!(ws.bl_desc.is_none());
+
+        let mut queue_buf = [0u8; 64];
+        let mut queue_tag = 1u8;
+        let mut fw_tag = 2u8;
+        let mut ucodes_tag = 3u8;
+        let queue_handle = core::ptr::addr_of_mut!(queue_tag).cast::<c_void>();
+        let fw_handle = core::ptr::addr_of_mut!(fw_tag).cast::<c_void>();
+        let ucodes_handle = core::ptr::addr_of_mut!(ucodes_tag).cast::<c_void>();
+        let mut shared = SharedQueueOwned::from_test_slice(&mut queue_buf);
+        shared.handle = queue_handle;
+
+        let mut sess_heap = HeapGa102Session::allocate(
+            ptr::null_mut(),
+            7,
+            ArchFamily::Ampere,
+            GspAbiVersion::R620,
+            GspFwRelease::V620_73_04,
+            shared,
+            Radix3Owned {
+                handle: fw_handle,
+                lvl0_dma: 0x1000,
+            },
+            Some(Radix3Owned {
+                handle: ucodes_handle,
+                lvl0_dma: 0x2000,
+            }),
+        )
+        .unwrap();
+        let s = sess_heap.as_mut();
+        assert_eq!(s.gpu_id, 7);
+        assert_eq!(s.family, ArchFamily::Ampere);
+        assert_eq!(s.abi, GspAbiVersion::R620);
+        assert_eq!(s.fw_release, GspFwRelease::V620_73_04);
+        assert_eq!(s.shared.total_bytes, queue_buf.len());
+        assert_eq!(s.fw_radix3.as_ref().map(|r| r.lvl0_dma), Some(0x1000));
+        assert_eq!(s.ucodes_radix3.as_ref().map(|r| r.lvl0_dma), Some(0x2000));
+        assert!(s.wpr_dma.is_none());
+        assert!(s.rmargs_dma.is_none());
+        assert!(s.libos_args_dma.is_none());
+        assert!(s.loginit_dma.is_none());
+        assert!(s.logintr_dma.is_none());
+        assert!(s.logrm_dma.is_none());
+        assert!(s.logmnoc_dma.is_none());
+        assert!(s.logdbg_dma.is_none());
+        assert!(s.logroot_dma.is_none());
+        assert!(s.logrmon_dma.is_none());
+        assert!(s.logkrnl_dma.is_none());
+        assert!(s.oom_report_dma.is_none());
+        assert!(s.rm_state_monitor_dma.is_none());
+        assert!(s.notify_op_dma.is_none());
+        assert!(s.crash_report_dma.is_none());
+        assert!(s.sysmem_flush_dma.is_none());
+        assert!(s.boot_img_dma.is_none());
+        assert!(s.boot_sig_dma.is_none());
+        assert!(s.booter_load_dma.is_none());
+        assert!(s.booter_unload_dma.is_none());
+        assert!(s.booter_unload_params.is_none());
+        assert!(!s.has_static_info);
+        // SAFETY: Querying single-threaded mock release counters while armed.
+        unsafe {
+            assert_eq!(nv_rs_test_gsp_radix3_free_total(), 0);
+            assert_eq!(nv_rs_test_gsp_queue_free_total(), 0);
+        }
+
+        // Transfer out `ucodes_radix3` and verify dropping it releases only its handle once.
+        let taken_ucodes = s.ucodes_radix3.take().unwrap();
+        assert_eq!(taken_ucodes.lvl0_dma, 0x2000);
+        drop(taken_ucodes);
+        // SAFETY: Querying single-threaded mock release counters while armed.
+        unsafe {
+            assert_eq!(nv_rs_test_gsp_radix3_free_total(), 1);
+            assert_eq!(nv_rs_test_gsp_radix3_free_hits(ucodes_handle), 1);
+            assert_eq!(nv_rs_test_gsp_radix3_free_hits(fw_handle), 0);
+            assert_eq!(nv_rs_test_gsp_queue_free_total(), 0);
+        }
+
+        // Dropping `sess_heap` must release the remaining owned handles once each
+        // without releasing the transferred `ucodes_handle` a second time.
+        drop(sess_heap);
+        // SAFETY: Querying single-threaded mock release counters while armed.
+        unsafe {
+            assert_eq!(nv_rs_test_gsp_radix3_free_total(), 2);
+            assert_eq!(nv_rs_test_gsp_radix3_free_hits(ucodes_handle), 1);
+            assert_eq!(nv_rs_test_gsp_radix3_free_hits(fw_handle), 1);
+            assert_eq!(nv_rs_test_gsp_queue_free_total(), 1);
+            assert_eq!(nv_rs_test_gsp_queue_free_hits(queue_handle), 1);
+        }
     }
 }

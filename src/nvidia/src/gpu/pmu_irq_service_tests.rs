@@ -26,6 +26,8 @@ pub(crate) struct Model {
     pub passes: u32,
     pub tick: u32,
     pub handler_status: u32,
+    pub reset_pending: bool,
+    pub deferred_unmaps: u32,
     halt_result: Result<(), NvStatus>,
     fail_read: Option<u32>,
     fail_write: Option<u32>,
@@ -108,6 +110,8 @@ impl Model {
             passes: 0,
             tick: 0x1000,
             handler_status: 0,
+            reset_pending: false,
+            deferred_unmaps: 0,
             halt_result: Ok(()),
             fail_read: None,
             fail_write: None,
@@ -150,6 +154,15 @@ impl Model {
 
     pub fn joined(&self) -> String {
         self.trace.join(" ")
+    }
+
+    fn unmap_or_defer(&mut self, bit: u32, entry: String) -> Result<(), NvStatus> {
+        if self.reset_pending {
+            self.deferred_unmaps |= 1 << bit;
+        } else {
+            self.trace.push(entry);
+        }
+        Ok(())
     }
 }
 
@@ -310,18 +323,15 @@ impl pmu_unload::Io for Model {
     }
 
     fn surface_cpu_unmap(&mut self) -> Result<(), NvStatus> {
-        self.trace.push(format!("u:{SURFACE:x}:1"));
-        Ok(())
+        self.unmap_or_defer(0, format!("u:{SURFACE:x}:1"))
     }
 
     fn surface_unmap(&mut self) -> Result<(), NvStatus> {
-        self.trace.push(format!("vu:4000000:{SURFACE:x}:0"));
-        Ok(())
+        self.unmap_or_defer(1, format!("vu:4000000:{SURFACE:x}:0"))
     }
 
     fn buffer_unmap(&mut self) -> Result<(), NvStatus> {
-        self.trace.push(format!("vu:5000000:{BUFFER:x}:0"));
-        Ok(())
+        self.unmap_or_defer(2, format!("vu:5000000:{BUFFER:x}:0"))
     }
 }
 
@@ -560,7 +570,7 @@ fn mixed_irq_message_failure_keeps_first_error_and_allows_retry() {
             assert_eq!(runtime_pass(&mut model, &mut transport), Err(INVALID_STATE));
             assert_eq!(
                 model.joined(),
-                "r:10a008:50 r:10a018:387d r:10a01c:10072 r:10a094:0 r:10a4c8:1 r:10a4cc:10 r:10a4cc:10 halt"
+                "r:10a008:50 r:10a018:387d r:10a01c:10072 r:10a094:0 r:10a4c8:1 r:10a4cc:10 halt"
             );
         }
         model.reads.insert(IRQSTAT, vec![BIT_MESSAGE]);
