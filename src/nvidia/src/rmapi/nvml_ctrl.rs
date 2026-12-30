@@ -10038,10 +10038,12 @@ fn tesla_vfe_equs(
     if ees < 0x17 || ecnt == 0 || ecnt > MAX_VFE_EQUS as u32 {
         return Err(VbiosError::Version);
     }
-    // The equations follow the variables; their last byte must lie in the image.
+    // The equations follow the variables, and all of them must lie in the image.
     let vars_end =
         at + u32::from(vars.header_size) + u32::from(vars.entry_size) * u32::from(vars.count);
-    image.u8(vars_end + ecnt * u32::from(ees) - 1)?;
+    if vars_end + ecnt * u32::from(ees) > PROM_BYTES {
+        return Err(VbiosError::Bounds);
+    }
     let u8_idx = |v: u8| if v == 0xff { u16::MAX } else { u16::from(v) };
     let pair_idx = |lo: u32, hi: Option<u32>| match hi {
         Some(hi) => (
@@ -10073,7 +10075,11 @@ fn tesla_vfe_equs(
             1 => (3u8, 0u16, 0u16),
             2 => {
                 let p0 = image.u32(off + 11)?;
-                let hi = if ext_idx { Some(image.u32(off + 15)?) } else { None };
+                let hi = if ext_idx {
+                    Some(image.u32(off + 15)?)
+                } else {
+                    None
+                };
                 let (i0, i1) = pair_idx(p0, hi);
                 (2, i0, i1)
             }
@@ -10082,7 +10088,11 @@ fn tesla_vfe_equs(
                 if ((p1 >> 16) & 0x0f) > 2 {
                     return Err(VbiosError::Version);
                 }
-                let hi = if ext_idx { Some(image.u32(off + 19)?) } else { None };
+                let hi = if ext_idx {
+                    Some(image.u32(off + 19)?)
+                } else {
+                    None
+                };
                 let (i0, i1) = pair_idx(p1, hi);
                 (1, i0, i1)
             }
