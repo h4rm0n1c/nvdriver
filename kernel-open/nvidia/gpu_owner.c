@@ -29,6 +29,7 @@
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
 #include "nv_rs_wq.h"
+#include "hwmon_adapter.h"
 #include "gpu_owner.h"
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
@@ -785,7 +786,7 @@ MODULE_PARM_DESC(pascal_tlb_ack, "Pascal only, the GPU TLB invalidate of client 
 u32 nv_rs_pascal_tlb_ack(void) { return READ_ONCE(pascal_tlb_ack); }
 static bool ri_inforom = true;
 module_param(ri_inforom, bool, 0444);
-MODULE_PARM_DESC(ri_inforom, "GM107 and Pascal other than the P100 PCIe 16 GB (10de:15f8): mount the VBIOS RI-located InfoROM (default 1; 0 disables it; read-only 0444). The mount is refused when NV_PMC_BOOT_0 differs from the value read at PCI probe (stock's lost-GPU signal) or NV_PMC_BOOT_1 reads a PRI fault (stricter than stock). SPI initialization is modelled only for normal first open.");
+MODULE_PARM_DESC(ri_inforom, "Maxwell and Pascal other than the P100 PCIe 16 GB (10de:15f8): mount the VBIOS RI-located InfoROM (default 1; 0 disables it; read-only 0444). The mount is refused when NV_PMC_BOOT_0 differs from the value read at PCI probe (stock's lost-GPU signal) or NV_PMC_BOOT_1 reads a PRI fault (stricter than stock). SPI initialization is modelled only for normal first open.");
 bool nv_rs_ri_inforom(void) { return ri_inforom; }
 static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
@@ -1622,11 +1623,32 @@ u64 nv_rs_pci_dsn(struct nv_rs_pci *pci)
     return pci_get_dsn(to_pci_dev(device));
 }
 
+static bool nv_rs_runtime_hwmon_allowed(const struct nv_rs_gpu_owner *owner)
+{
+    return !smp_load_acquire(&owner->runtime_stopping) &&
+           !nv_rs_gpu_owner_aer_recovering(owner);
+}
+
+static void nv_rs_runtime_prepare_hwmon_cb(void *ctx)
+{
+    struct nv_rs_gpu_owner *owner = ctx;
+    struct device *dev = nv_rs_pci_device(owner->pci);
+
+    /* The startup reads can fill the slot while it is hidden. AER and stop
+     * retire it under the same slot lock, including when they race this start. */
+    nv_rs_hwmon_worker_session_open(dev);
+    if (!nv_rs_runtime_hwmon_allowed(owner))
+        nv_rs_hwmon_worker_stop(dev);
+}
+
 static int runtime_kthread_fn(void *data)
 {
     struct nv_rs_gpu_owner *owner = data;
-    int err = nv_rs_gpu_first_open(&owner->key);
-    int i;
+    int err, i;
+
+    nv_rs_pci_call_unless_suspend_revoked(owner->pci, nv_rs_runtime_prepare_hwmon_cb, owner);
+    err = nv_rs_gpu_first_open(&owner->key);
+    nv_rs_hwmon_worker_stop(nv_rs_pci_device(owner->pci));
     if (!owner->runtime_parked) {
         owner->runtime_error = err ? err : -EIO;
         complete(&owner->runtime_ready);
@@ -1668,7 +1690,10 @@ static struct nv_rs_gpu_owner *find_runtime_owner(struct nv_rs_pci *pci)
 static void nv_rs_runtime_publish_ready_cb(void *ctx)
 {
     struct nv_rs_gpu_owner *owner = ctx;
+    struct device *dev = nv_rs_pci_device(owner->pci);
 
+    if (nv_rs_runtime_hwmon_allowed(owner))
+        nv_rs_hwmon_worker_ready(dev);
     owner->runtime_parked = true;
     owner->runtime_error = 0;
     complete(&owner->runtime_ready);
@@ -2315,6 +2340,7 @@ static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
         smp_store_release(&owner->runtime_stopping, true);
         smp_store_release(&owner->runtime_started, false);
         smp_store_release(&owner->worker_state, NV_RS_WORKER_STOPPING);
+        nv_rs_hwmon_worker_stop(nv_rs_pci_device(owner->pci));
         WRITE_ONCE(owner->runtime_stop_req, true);
         wake_up(&owner->runtime_wq);
         complete(&owner->runtime_stop);
@@ -2412,6 +2438,8 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
     if (!owner)
         return;
     smp_store_release(&owner->aer_recovering, recovering);
+    if (recovering)
+        nv_rs_hwmon_worker_stop(nv_rs_pci_device(owner->pci));
 }
 
 bool nv_rs_gpu_owner_aer_recovering(const struct nv_rs_gpu_owner *owner)
@@ -2707,7 +2735,8 @@ static bool nv_rs_runtime_stop_pending(struct nv_rs_gpu_owner *owner)
            !completion_done(&owner->runtime_stopped);
 }
 
-static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
+/* 0: a ready session can be reused. 1: first-open is needed. Otherwise an error. */
+static int nv_rs_open_admission(struct nv_rs_gpu_owner *owner)
 {
     if (smp_load_acquire(&owner->open_removing))
         return -ENODEV;
@@ -2733,11 +2762,30 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
         nv_rs_runtime_stop_pending(owner) ||
         nv_rs_gpu_owner_aer_recovering(owner))
         return -EBUSY;
+    return 1;
+}
 
-    /* misc_open holds its registration lock through this callback.
-     * Remove joins the callback before retiring and freeing the owner. */
-    nv_rs_open_trace("glue-enter");
-    return nv_rs_gpu_first_open(&owner->key);
+static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
+{
+    int ret = nv_rs_open_admission(owner);
+
+    if (ret <= 0)
+        return ret;
+
+    /* First-open and the runtime worker both bring the GPU up and tear it down.
+     * Worker start and stop hold runtime_lock, so hold it here too, and check
+     * again: a worker or AER recovery can start after the check above. */
+    if (!mutex_trylock(&owner->runtime_lock))
+        return -EBUSY;
+    ret = nv_rs_open_admission(owner);
+    if (ret > 0) {
+        /* misc_open holds its registration lock through this callback.
+         * Remove joins the callback before retiring and freeing the owner. */
+        nv_rs_open_trace("glue-enter");
+        ret = nv_rs_gpu_first_open(&owner->key);
+    }
+    mutex_unlock(&owner->runtime_lock);
+    return ret;
 }
 
 struct nv_rs_gpu_open_file {
