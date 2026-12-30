@@ -1153,6 +1153,36 @@ fn a_preemption_mode_is_not_written_when_a_member_stays_enabled() {
     );
 }
 
+/// A freed channel whose stop is not confirmed can still load the image of the group.
+#[test]
+fn a_preemption_mode_waits_for_a_retiring_channel_of_the_group() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.compute_group(TSG, SHARE);
+    for (channel, slot) in [(CH0, 0), (CH1, 1)] {
+        assert_eq!(world.join_in(TSG, channel, slot, SHARE), 0);
+        let table = &mut world.node.classes.channels;
+        table.set_context_bound(world.client, channel, true);
+    }
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.fail = Some(("preempt", status::TIMEOUT));
+    assert_eq!(world.free(CH1), 0);
+    let mode = |world: &World| {
+        let table = &world.node.classes.channels;
+        table.group(world.client, TSG).unwrap().compute_preempt_mode
+    };
+    let before = mode(&world);
+
+    assert_eq!(set_cilp(&mut world, TSG), status::BUSY_RETRY.0);
+    assert!(world.engine.preempt_modes.is_empty());
+    assert_eq!(mode(&world), before);
+
+    world.engine.fail = None;
+    assert_eq!(set_cilp(&mut world, TSG), 0);
+    assert_eq!(world.engine.preempt_modes.len(), 1);
+    assert_eq!(mode(&world), ComputePreemptMode::Cilp);
+}
+
 #[test]
 fn a_failed_write_of_the_preemption_mode_is_reported() {
     let (timeout, no_image) = (status::TIMEOUT.0, status::NOT_SUPPORTED);

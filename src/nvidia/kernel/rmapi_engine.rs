@@ -9880,11 +9880,13 @@ impl LiveEngine {
         if self.pci.is_null() {
             return status::INVALID_STATE;
         }
-        self.pramin_write32(
+        self.pramin_write32_checked(
             vram + u64::from(nv_rs_core::rmapi::channel::MAIN_COMPUTE_PREEMPT_OFFSET),
             mode,
-        );
-        self.flush_bus_checked().err().unwrap_or(status::OK)
+        )
+        .and_then(|()| self.flush_bus_checked())
+        .err()
+        .unwrap_or(status::OK)
     }
 
     /// Writes a group's stored compute mode into its freshly created MAIN image. The

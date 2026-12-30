@@ -5885,6 +5885,14 @@ impl<A: RmAlloc> Table<A> {
         } else {
             group.compute_preempt_mode
         };
+        // A freed channel whose stop was not confirmed can still load the image of its group, and it is
+        // no member that the bracket below turns off.
+        if self.has_retiring_group_member(group.gpu, group.id) {
+            self.recover_retired_channels(engine, group.gpu);
+            if self.has_retiring_group_member(group.gpu, group.id) {
+                return status::BUSY_RETRY;
+            }
+        }
         if let Some(slot) = self.group_mut(client, group.handle) {
             slot.compute_preempt_mode = mode;
         }
