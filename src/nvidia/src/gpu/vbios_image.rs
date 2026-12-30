@@ -5,6 +5,8 @@ use core::ops::RangeInclusive;
 use crate::gpu::rom_bit::{BitDirHeader, BitTokenId};
 
 const IMAGE_BYTES: u32 = 0x10_0000;
+/// A header with another count is no BIT header.
+const BIT_TOKENS: RangeInclusive<usize> = 1..=64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VbiosError {
@@ -88,6 +90,7 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         let mut bit = None;
         for at in 0..=0x1000 - 12 {
             if let Some(header) = BitDirHeader::read_with(&mut byte, at, IMAGE_BYTES as usize)
+                .filter(|h| BIT_TOKENS.contains(&h.token_count))
                 .and_then(|h| h.validate(&mut byte, IMAGE_BYTES as usize))
             {
                 bit = Some(header);
@@ -143,18 +146,12 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         self.byte(at)
     }
     pub fn u16(&mut self, at: u32) -> Result<u16, VbiosError> {
-        Ok(u16::from_le_bytes([
-            self.byte(at)?,
-            self.byte(at.checked_add(1).ok_or(VbiosError::Bounds)?)?,
-        ]))
+        let next = at.checked_add(1).ok_or(VbiosError::Bounds)?;
+        Ok(u16_of(self.byte(at)?, self.byte(next)?))
     }
     pub fn u32(&mut self, at: u32) -> Result<u32, VbiosError> {
-        Ok(u32::from_le_bytes([
-            self.byte(at)?,
-            self.byte(at.checked_add(1).ok_or(VbiosError::Bounds)?)?,
-            self.byte(at.checked_add(2).ok_or(VbiosError::Bounds)?)?,
-            self.byte(at.checked_add(3).ok_or(VbiosError::Bounds)?)?,
-        ]))
+        let next = at.checked_add(2).ok_or(VbiosError::Bounds)?;
+        Ok(u32::from(self.u16(at)?) | u32::from(self.u16(next)?) << 16)
     }
 
     pub fn token(
@@ -261,6 +258,10 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
     }
 }
 
+fn u16_of(low: u8, high: u8) -> u16 {
+    u16::from(low) | u16::from(high) << 8
+}
+
 fn is_fault_word(word: u32) -> bool {
     word & 0xfff0_0000 == 0xbad0_0000
 }
@@ -275,7 +276,7 @@ fn image_chain(read: &mut impl FnMut(usize) -> Option<u8>) -> (u32, u32) {
             break;
         }
         let pcir = match read((off + 0x18) as usize).zip(read((off + 0x19) as usize)) {
-            Some((a, b)) => off.saturating_add(u32::from(u16::from_le_bytes([a, b]))),
+            Some((a, b)) => off.saturating_add(u32::from(u16_of(a, b))),
             None => break,
         };
         if pcir.checked_add(0x18).is_none_or(|end| end > IMAGE_BYTES)
@@ -287,7 +288,7 @@ fn image_chain(read: &mut impl FnMut(usize) -> Option<u8>) -> (u32, u32) {
             break;
         }
         let len = match read((pcir + 0x10) as usize).zip(read((pcir + 0x11) as usize)) {
-            Some((a, b)) => u32::from(u16::from_le_bytes([a, b])).saturating_mul(512),
+            Some((a, b)) => u32::from(u16_of(a, b)).saturating_mul(512),
             None => break,
         };
         if len == 0 {
@@ -406,6 +407,16 @@ mod tests {
         let mut image = opened(&r);
         assert_eq!(image.token(BitTokenId::Perf, 2..=2, 8).unwrap().at, 0x300);
         drop(image);
+        // The same with a correct checksum, but without a token or with too many.
+        for count in [0u8, 65] {
+            r[0x2a] = count;
+            r[0x2b] = 0;
+            let sum = r[0x20..0x2c].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+            r[0x2b] = 0u8.wrapping_sub(sum);
+            let mut image = opened(&r);
+            let token = image.token(BitTokenId::Perf, 2..=2, 8);
+            assert_eq!(token.map(|t| t.at), Ok(0x300), "{count}");
+        }
         r[0x10b] ^= 1;
         assert_eq!(
             VbiosImage::open(words(&r, None), false).err(),

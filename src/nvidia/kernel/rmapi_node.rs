@@ -23290,6 +23290,10 @@ fn a_gv100_takes_only_a_thermal_policy_table_that_was_read_completely() {
             if at < 0x100 && n == 1 {
                 // The first read is during the decoy scan before the valid BIT at 0x100.
                 assert!(decoded.is_some(), "{at:#x} {bad:x?} read {n}");
+            } else if at == 0x18 && n > 2 {
+                // The second read finds the ROM images for this table. The later ones do it for the power policy
+                // table, which decides only one flag.
+                assert!(decoded.unwrap().as_ref().no_thermal_pwr_policy, "{bad:x?} read {n}");
             } else {
                 assert_eq!(decoded.is_some(), ok, "{at:#x} {bad:x?} read {n}");
             }

@@ -3668,7 +3668,7 @@ pub fn read_prom_vbios_thermal_policy_into(
     mut rd32: impl FnMut(u64) -> u32,
     out: &mut VbiosThermalPolicy,
 ) -> bool {
-    let Ok(mut image) = open_prom_vbios_image(|addr| Some(rd32(addr)), true) else {
+    let Ok(mut image) = open_prom_vbios_image(|addr| Some(rd32(addr)), false) else {
         return false;
     };
     match read_prom_vbios_thermal_policy_from_image(&mut image, out) {
