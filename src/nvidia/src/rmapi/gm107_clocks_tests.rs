@@ -555,6 +555,56 @@ fn unknown_tables_are_refused() {
     assert!(!read_prom_gm107_clocks(GM107, |_| None, &mut clocks));
 }
 
+/// BOOST rows with a limit that is no clock. Row 0 is P8, row 1 is P0.
+#[test]
+fn limits_that_are_no_clock_are_refused() {
+    let good = rom(&gtx_750_ti());
+    let p0 = 0x506 + 12;
+    for (what, at, len) in [
+        ("P8 graphics minimum", 0x508, 2),
+        ("P8 graphics minimum and limit", 0x508, 4),
+        ("P0 graphics minimum", p0 + 2, 2),
+        ("P0 graphics minimum and limit", p0 + 2, 4),
+        ("P0 video minimum and limit", p0 + 8, 4),
+    ] {
+        let mut bad = good.clone();
+        bad[at..at + len].fill(0);
+        assert_eq!(read_rom(GM107, &bad), None, "{what}");
+    }
+}
+
+/// The word that the bus gives for a failed read is not a clock. Before the BIT header it does no harm,
+/// because the search passes over that part.
+#[test]
+fn a_bus_error_in_a_table_is_refused() {
+    const BUS_ERROR: u32 = 0xbadf_5040;
+    const BIT: u64 = 0x30_01b0;
+    let rom = rom(&gtx_750_ti());
+    let good = read_rom(GM107, &rom).unwrap();
+    let word = |at: u64| {
+        let at = at as usize - 0x30_0000;
+        rom.get(at..at + 4).map_or(0, |b| get(b, 0))
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut clocks = Gm107Clocks::EMPTY;
+    let look = |at| {
+        seen.insert(at);
+        Some(word(at))
+    };
+    assert!(read_prom_gm107_clocks(GM107, look, &mut clocks));
+    let tables: Vec<u64> = seen.into_iter().filter(|&at| at >= BIT).collect();
+    // The memory clock of P0.
+    assert!(tables.contains(&0x30_0490));
+    let mut with_error = |bad: u64| {
+        let read = |at| Some(if at == bad { BUS_ERROR } else { word(at) });
+        read_prom_gm107_clocks(GM107, read, &mut clocks).then_some(clocks)
+    };
+    for at in tables {
+        assert_eq!(with_error(at), None, "{at:#x}");
+    }
+    assert_eq!(with_error(0x30_0100), Some(good));
+}
+
 /// A virtual P-state that the VBIOS does not name is not an error of the table.
 #[test]
 fn a_virtual_pstate_can_be_missing() {

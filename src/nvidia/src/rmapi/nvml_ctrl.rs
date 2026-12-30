@@ -8675,21 +8675,26 @@ fn prom_max_clocks(rd32: &mut impl FnMut(u64) -> u32) -> Option<MaxClocks> {
 #[inline(never)]
 pub fn read_prom_gm107_clocks(
     chip: [u32; 2],
-    prom: impl FnMut(u64) -> Option<u32>,
+    mut prom: impl FnMut(u64) -> Option<u32>,
     out: &mut Gm107Clocks,
 ) -> bool {
     if chip != GM107 {
         return false;
     }
     let mut status = PromReadStatus::default();
-    let mut rd32 = status.reader(prom);
-    let done = prom_gm107_clocks(&mut rd32, out);
-    drop(rd32);
+    let Some(header) = status.find_bit(&mut prom, true, true) else {
+        return false;
+    };
+    let done = prom_gm107_clocks(&mut status.pri(true, prom), header, out);
     status.finish(done).is_some()
 }
 
-fn prom_gm107_clocks(rd32: &mut impl FnMut(u64) -> u32, out: &mut Gm107Clocks) -> Option<()> {
-    let tables = prom_perf_tables(rd32, 0x3c)?;
+fn prom_gm107_clocks(
+    rd32: &mut impl FnMut(u64) -> u32,
+    header: BitDirHeader,
+    out: &mut Gm107Clocks,
+) -> Option<()> {
+    let tables = prom_perf_tables_in(rd32, header, 0x3c)?;
     let (raw, end, delta) = (
         tables.perf_table_raw,
         tables.image0_end,
@@ -8722,7 +8727,7 @@ fn prom_gm107_clocks(rd32: &mut impl FnMut(u64) -> u32, out: &mut Gm107Clocks) -
     if out.pstates[0].is_none() || out.pstates[2].is_none() {
         return None;
     }
-    prom_gm107_virtual_pstates(rd32, &steps, &mut out.virtual_pstates)?;
+    prom_gm107_virtual_pstates(rd32, &tables, &steps, &mut out.virtual_pstates)?;
     prom_gm107_steps(rd32, &steps, out)
 }
 
@@ -8730,10 +8735,11 @@ fn prom_gm107_clocks(rd32: &mut impl FnMut(u64) -> u32, out: &mut Gm107Clocks) -
 #[inline(never)]
 fn prom_gm107_virtual_pstates(
     rd32: &mut impl FnMut(u64) -> u32,
+    tables: &PromPerfTables,
     steps: &BoostAndSteps,
     out: &mut [Option<VirtualPstate>; 3],
 ) -> Option<()> {
-    let table = prom_vpstate_v10(rd32)?;
+    let table = prom_vpstate_v10_in(rd32, tables)?;
     let row = steps.boost_row(rd32, PSTATE_P0)?;
     let sys = steps.sys_part(rd32, row)?;
     for (slot, byte) in out.iter_mut().zip(15..) {
@@ -8892,10 +8898,11 @@ impl BoostAndSteps {
         }
         let sys = self.sys_part(rd32, row)?;
         let gpc2_khz = [min, max].map(|mhz| u32::from(mhz) * 1000);
-        (min <= max).then(|| PstateRanges {
-            gpc2_khz,
-            sys2_khz: gpc2_khz.map(|khz| sys.khz(khz)),
-        })
+        let sys2_khz = gpc2_khz.map(|khz| sys.khz(khz));
+        // The tables hold twice the clock.
+        let in_range = |khz: &u32| VBIOS_GPC_KHZ_RANGE.contains(&(khz / 2));
+        (min <= max && gpc2_khz.iter().chain(&sys2_khz).all(in_range))
+            .then_some(PstateRanges { gpc2_khz, sys2_khz })
     }
 }
 
@@ -9130,6 +9137,13 @@ impl VpstateV10 {
 
 fn prom_vpstate_v10(rd32: &mut impl FnMut(u64) -> u32) -> Option<VpstateV10> {
     let tables = prom_perf_tables(rd32, 0x3c)?;
+    prom_vpstate_v10_in(rd32, &tables)
+}
+
+fn prom_vpstate_v10_in(
+    rd32: &mut impl FnMut(u64) -> u32,
+    tables: &PromPerfTables,
+) -> Option<VpstateV10> {
     let at = adjust_prom_ptr(
         tables.vpstate_raw,
         tables.image0_end,
