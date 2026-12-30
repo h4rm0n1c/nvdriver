@@ -19937,11 +19937,23 @@ fn clock_samples_answer_like_the_stock_captures() {
         (481_000_000, 885_000, 715_500),
         (501_000_000, 936_000, 715_500),
     ];
-    // A Tesla P40 and a Tesla P100 have stock's doubled domain. GM107 answers GPCCLK as domain 1 (`0x20809064`).
+    // A Tesla P40, Tesla P100 and GM107 use stock's doubled graphics domain here.
     let p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &P40_ROM.prom());
     let p100 = Gp100Subdevice::new();
-    let gm107 = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
-    for (mut sub, domain, scale) in [(p40, 0x1000, 2), (p100, 0x1000, 2), (gm107, 1, 1)] {
+    let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    gm107.facts().vbios_gm107_pstate_mask = Some(0x8080);
+    gm107.facts().vbios_clocks = Some(crate::rmapi::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 1_019_500,
+        boost_gpc_khz: 1_084_500,
+        cuda_max_gpc_khz: 1_084_500,
+        p0_gpc_max_khz: 0,
+        p0_mclk_khz: 2_700_000,
+    });
+    gm107.facts().vbios_max_clocks = Some(crate::rmapi::nvml_ctrl::MaxClocks {
+        gpc_khz: 1_293_500,
+        video_khz: 1_164_150,
+    });
+    for (mut sub, domain, scale) in [(p40, 0x1000, 2), (p100, 0x1000, 2), (gm107, 0x1000, 2)] {
         let mut ask = |samples: &[(u64, u32, u32)]| {
             let log = sub.node.gpus.clock_log_mut(sub.gpu_id).unwrap();
             log.clear();
@@ -39920,7 +39932,6 @@ fn pascal_video_clock_is_the_live_sys_clock() {
     for (boot0, pci, unread_mhz, read_mhz) in [
         (0x1400_00a1, 0x1db5_10de, 1162, 540),
         (0x1300_00a1, 0x15f8_10de, 1200, 1075),
-        (0x1170_00a2, 0x1380_10de, 1162, 540),
         (P40_IDS.0, P40_IDS.1, 1200, 1075),
     ] {
         let mut sub = if pci == P40_IDS.1 {
@@ -39960,8 +39971,8 @@ fn gm107_gpc_voltage_part_follows_arch_flag_and_voltage_table() {
     assert_eq!(facts.gpc_voltage_part(), GpcVoltagePart::On(voltage));
 }
 
-/// A GTX 750 Ti (GM107, bit 27 of 0x137198 set) shows the SYS clock as the video clock, 405 MHz
-/// at P8 where NVDCLK is 648 MHz, and keeps its maximum of 1164 MHz. Both are stock's values [O].
+/// GM107's public video row is SYS2CLK (`0x8000`) at 32 %, from stock `0x20809064` [E]. The
+/// separate legacy NVDCLK domain follows bit 27 of `0x137198` as stock does [A].
 #[test]
 fn gm107_video_clock_is_the_sys_clock_when_the_board_names_it() {
     use crate::gpu::maxwell_clock::{gm107_video_is_sys2clk, live_core_clocks_khz};
@@ -39984,28 +39995,47 @@ fn gm107_video_clock_is_the_sys_clock_when_the_board_names_it() {
         |at| p8.iter().find(|w| w.0 == at).map(|w| w.1),
         crate::gpu::maxwell_clock::GpcVoltagePart::Off,
     );
-    // "Clocks / Video" and "Max Clocks / Video" in MHz, joined from the replies as NVML does.
-    let shown = |(boot0, pci), word: Option<u32>| {
+    // "Clocks / Video" in MHz, joined from the public domain map as NVML does.
+    let shown = |(boot0, pci), vbios_word: Option<u32>| {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
-        let facts = sub.facts();
-        facts.gm107_video_is_sys2clk = gm107_video_is_sys2clk(facts.arch(), |at| {
-            assert_eq!(at, 0x13_7198);
-            word
-        });
-        facts.live_sys_khz = clocks.sys_khz.unwrap();
-        facts.live_nvd_khz = clocks.nvd_khz.unwrap();
-        // Half of the 2328300 kHz SYS2CLK maximum of that card.
-        facts.vbios_max_clocks = Some(MaxClocks {
-            gpc_khz: 1_293_500,
-            video_khz: 1_164_150,
-        });
-        (
-            shown_video_mhz(&mut sub).unwrap(),
-            nvidia_smi_clock_lines(&mut sub)[4],
-        )
+        let expected_legacy = {
+            let facts = sub.facts();
+            facts.gm107_video_is_sys2clk = gm107_video_is_sys2clk(facts.arch(), |at| {
+                assert_eq!(at, 0x13_7198);
+                vbios_word
+            });
+            facts.live_sys_khz = clocks.sys_khz.unwrap();
+            facts.live_nvd_khz = clocks.nvd_khz.unwrap();
+            facts.vbios_max_clocks = Some(MaxClocks {
+                gpc_khz: 1_293_500,
+                video_khz: 1_164_150,
+            });
+            facts.vbios_gm107_pstate_mask = Some(0x8080);
+            facts.vbios_clocks = Some(crate::rmapi::nvml_ctrl::VbiosP0Clocks {
+                base_gpc_khz: 1_019_500,
+                boost_gpc_khz: 1_084_500,
+                cuda_max_gpc_khz: 1_084_500,
+                p0_gpc_max_khz: 0,
+                p0_mclk_khz: 2_700_000,
+            });
+            if facts.gm107_video_is_sys2clk
+                || (matches!(facts.arch(), [0x130, 2 | 4 | 6..=8, _])
+                    && facts.pci_device_id >> 16 != 0x1b38)
+            {
+                clocks.sys_khz.unwrap()
+            } else {
+                clocks.nvd_khz.unwrap()
+            }
+        };
+        let mut legacy = std::vec![0; 1544];
+        legacy[4..8].copy_from_slice(&1u32.to_le_bytes());
+        legacy[12..16].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut legacy), 0);
+        assert_eq!(word(&legacy, 20), expected_legacy);
+        shown_video_mhz(&mut sub).unwrap()
     };
-    assert_eq!(shown(GM107, Some(0x0800_0000)), (405, 1164));
-    // Bit clear, a PRI error, all ones, no read, or another chip: NVDCLK as before.
+    assert_eq!(shown(GM107, Some(0x0800_0000)), 259);
+    // Bit clear, a PRI error, all ones, no read, or another chip leaves public SYS2CLK mapping.
     for (chip, word) in [
         (GM107, Some(0)),
         (GM107, Some(0xbadf_5040)),
@@ -40014,8 +40044,171 @@ fn gm107_video_clock_is_the_sys_clock_when_the_board_names_it() {
         ((0x1180_00a2, 0x1340_10de), Some(0x0800_0000)),
         ((0x1240_00a1, 0x13c2_10de), Some(0x0800_0000)),
     ] {
-        assert_eq!(shown(chip, word), (648, 1164), "{chip:x?} {word:x?}");
+        let expected = if chip == GM107 { 259 } else { 648 };
+        assert_eq!(shown(chip, word), expected, "{chip:x?} {word:x?}");
     }
+}
+
+/// GM107's stock clock table names doubled GPC2CLK and SYS2CLK domains even though other
+/// Maxwell/Pascal boards use their public clocks in 1x domains. The three public mappings and
+/// live rates below are from stock 580.178.04's 0x20809064/0x20809004 replies [O].
+#[test]
+fn gm107_uses_stock_doubled_clock_table_domains() {
+    use crate::rmapi::nvml_ctrl::MaxClocks;
+    let mut sub = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    sub.facts().live_gpc_khz = 1_019_500;
+    sub.facts().live_sys_khz = 917_550;
+    sub.facts().live_gpu_util_pct = 73;
+    sub.facts().live_mem_util_pct = 41;
+    sub.facts().vbios_clocks = Some(crate::rmapi::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 1_019_500,
+        boost_gpc_khz: 1_084_500,
+        cuda_max_gpc_khz: 1_084_500,
+        p0_gpc_max_khz: 0,
+        p0_mclk_khz: 2_700_000,
+    });
+    sub.facts().vbios_max_clocks = Some(MaxClocks {
+        gpc_khz: 1_164_150,
+        video_khz: 1_049_000,
+    });
+    sub.facts().vbios_gm107_pstate_mask = Some(0x80a0);
+
+    let mut public = std::vec![0; 520];
+    public[4] = 3;
+    for (i, domain) in [1u32, 4, 8].into_iter().enumerate() {
+        public[8 + i * 16..12 + i * 16].copy_from_slice(&domain.to_le_bytes());
+    }
+    assert_eq!(sub.control(CMD_CLK_GET_PUBLIC_DOMAIN_INFO, &mut public), 0);
+    let mapping: Vec<_> = (0..3)
+        .map(|i| {
+            let at = 8 + i * 16;
+            (
+                word(&public, at + 4),
+                word(&public, at + 8),
+                word(&public, at + 12),
+            )
+        })
+        .collect();
+    assert_eq!(mapping, [(0x1000, 1, 32), (0x10, 1, 64), (0x8000, 0, 32)]);
+
+    let mut states = std::vec![0; 14_988];
+    assert_eq!(sub.control(CMD_PERF_PSTATES_GET_INFO, &mut states), 0);
+    assert_eq!((states[0], states[4], states[8]), (2, 0x0b, 0x20));
+    assert_eq!(
+        (word(&states, 0x18), word(&states, 0x0c + 0x1d4 + 12)),
+        (0x10000, 0x10101)
+    );
+    assert_eq!(word(&states, 0x0c + 3 * 0x1d4 + 12), 0x10302);
+
+    let mut incomplete = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    let mut old_states = std::vec![0; 14_988];
+    assert_eq!(
+        incomplete.control(CMD_PERF_PSTATES_GET_INFO, &mut old_states),
+        0
+    );
+    assert_eq!(old_states[0], 4); // keep the previous answer when the P-state source is unread
+    let mut old_domains = std::vec![0; 10800];
+    assert_eq!(
+        incomplete.control(CMD_CLK_DOMAINS_GET_INFO, &mut old_domains),
+        0
+    );
+    assert_eq!(word(&old_domains, 0x34), 1); // the linked clock table stays on its old form
+    incomplete.facts().live_gpc_khz = 1_019_500;
+    let mut old_info = std::vec![0; 1544];
+    old_info[4..8].copy_from_slice(&1u32.to_le_bytes());
+    old_info[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
+    assert_eq!(incomplete.control(CMD_CLK_GET_INFO_V2, &mut old_info), 0);
+    assert_eq!(word(&old_info, 16), 0);
+    let mut old_vp = std::vec![0; 532];
+    old_vp[0..4].copy_from_slice(&0x200u32.to_le_bytes());
+    old_vp[16..20].copy_from_slice(&1u32.to_le_bytes());
+    old_vp[20..24].copy_from_slice(&0x1000u32.to_le_bytes());
+    assert_eq!(
+        incomplete.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut old_vp),
+        0
+    );
+    assert_eq!(word(&old_vp, 28), 0);
+
+    let mut vf_bounds = std::vec![0; 904];
+    assert_eq!(
+        sub.control(crate::rmapi::ctrl_ext4::CMD_CLK_9029, &mut vf_bounds),
+        0
+    );
+    assert_eq!(vf_bounds[0], 0xff);
+    assert!(vf_bounds[1..].iter().all(|&byte| byte == 0));
+    let mut preserved = std::vec![0xa5; 904];
+    assert_eq!(
+        sub.control(crate::rmapi::ctrl_ext4::CMD_CLK_9029, &mut preserved),
+        0
+    );
+    assert_eq!(preserved[0], 0xff);
+    assert!(preserved[1..].iter().all(|&byte| byte == 0xa5));
+    let mut other = Gp100Subdevice::with_chip(0x1340_00a1, 0x1b81_10de);
+    assert_eq!(
+        other.control(crate::rmapi::ctrl_ext4::CMD_CLK_9029, &mut preserved),
+        status::INVALID_STATE.0
+    );
+
+    let mut domain_rows = std::vec![0; 10800];
+    assert_eq!(sub.control(CMD_CLK_DOMAINS_GET_INFO, &mut domain_rows), 0);
+    assert_eq!(
+        [
+            word(&domain_rows, 0x34),
+            word(&domain_rows, 0x424),
+            word(&domain_rows, 0x574)
+        ],
+        [0x1000, 0x10, 0x8000]
+    );
+
+    let mut info = std::vec![0; 1544];
+    info[4] = 2;
+    info[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
+    info[60..64].copy_from_slice(&0x8000u32.to_le_bytes());
+    assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut info), 0);
+    assert_eq!((word(&info, 16), word(&info, 64)), (2_039_000, 1_835_100));
+
+    sub.node
+        .gpus
+        .clock_log_mut(sub.gpu_id)
+        .unwrap()
+        .note(1_019_500, 2_700_000, || Some(1_000_000));
+    let mut log = std::vec![0; 4808];
+    assert_eq!(sub.control(0x2080_9040, &mut log), 0);
+    assert_eq!(word(&log, 8 + 0x0c), 0x1000);
+
+    let mut util = std::vec![0; 1168];
+    util[0] = 2;
+    util[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+    util[20..24].copy_from_slice(&0x8000u32.to_le_bytes());
+    assert_eq!(sub.control(CMD_PERF_GET_UTILIZATION_V2, &mut util), 0);
+    assert_eq!((word(&util, 8), word(&util, 24)), (73, 0));
+    assert_eq!(word(&util, 0x488), 167_000);
+
+    // The GPC2CLK and MCLK rows in 0x2080a026 are source-backed. SYS2CLK is intentionally left
+    // zero until its stock P-state row source is established (SD-157).
+    for (vpstate, expected_gpc) in [
+        (0x200u32, 2_039_000),
+        (0x400, 2_169_000),
+        (0x800, 2_039_000),
+    ] {
+        let mut vp = std::vec![0; 532];
+        vp[0..4].copy_from_slice(&vpstate.to_le_bytes());
+        vp[16..20].copy_from_slice(&3u32.to_le_bytes());
+        for (i, domain) in [0x1000u32, 0x10, 0x8000].into_iter().enumerate() {
+            vp[20 + i * 16..24 + i * 16].copy_from_slice(&domain.to_le_bytes());
+        }
+        assert_eq!(sub.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut vp), 0);
+        assert_eq!(
+            (word(&vp, 28), word(&vp, 44), word(&vp, 60)),
+            (expected_gpc, 2_700_000, 0)
+        );
+    }
+    let mut unnamed = std::vec![0; 532];
+    unnamed[0..4].copy_from_slice(&0x1000u32.to_le_bytes());
+    assert_eq!(
+        sub.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut unnamed),
+        status::NOT_SUPPORTED.0
+    );
 }
 
 #[test]

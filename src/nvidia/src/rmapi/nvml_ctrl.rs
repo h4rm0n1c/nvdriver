@@ -737,6 +737,70 @@ fn prom_pstate40_p0_mclk_khz(
     None
 }
 
+/// P-state ids present in the GM107 P-state Table 4.0 (`BIT 'P'` + 0). Stock's
+/// `0x2080a0a7` uses P8/P5/P0 rows only; return `None` for another state or a
+/// malformed/incomplete table so callers can retain the existing answer.
+#[inline(never)]
+fn prom_gm107_pstate_mask(
+    rd32: &mut impl FnMut(u64) -> u32,
+    perf_table_raw: u32,
+    image0_end: u32,
+    expansion_delta: u32,
+) -> Option<u16> {
+    let pptr = adjust_prom_ptr(perf_table_raw, image0_end, expansion_delta)?;
+    if pptr.checked_add(6)? > PROM_BYTES || prom_u8(rd32, pptr) != 0x40 {
+        return None;
+    }
+    let header_bytes = u32::from(prom_u8(rd32, pptr + 1));
+    let base_bytes = u32::from(prom_u8(rd32, pptr + 2));
+    let clock_bytes = u32::from(prom_u8(rd32, pptr + 3));
+    let clock_count = u32::from(prom_u8(rd32, pptr + 4));
+    let entry_count = u32::from(prom_u8(rd32, pptr + 5));
+    if header_bytes < 6 || base_bytes == 0 || clock_bytes < 2 || clock_count <= 3 {
+        return None;
+    }
+    let stride = base_bytes.checked_add(clock_bytes.checked_mul(clock_count)?)?;
+    let mut entry = pptr.checked_add(header_bytes)?;
+    let mut mask = 0u16;
+    for _ in 0..entry_count {
+        if entry.checked_add(stride)? > PROM_BYTES {
+            return None;
+        }
+        let state = prom_u8(rd32, entry);
+        if state == 0xff {
+            entry += stride;
+            continue;
+        }
+        if !matches!(state, 5 | 7 | 15) {
+            return None;
+        }
+        let bit = 1u16.checked_shl(u32::from(state))?;
+        if mask & bit != 0 {
+            return None;
+        }
+        mask |= bit;
+        entry += stride;
+    }
+    ((mask & 0x8080) == 0x8080).then_some(mask)
+}
+
+/// GM107 P-state ids available to build the 0x20 PERF table object.
+#[inline(never)]
+pub fn read_prom_gm107_pstate_mask(mut rd32: impl FnMut(u64) -> Option<u32>) -> Option<u16> {
+    let mut status = PromReadStatus::default();
+    let mut reader = status.reader(&mut rd32);
+    let header = prom_bit_scan(&mut reader, true)?;
+    let tables = prom_perf_tables_in(&mut reader, header, 4)?;
+    let mask = prom_gm107_pstate_mask(
+        &mut reader,
+        tables.perf_table_raw,
+        tables.image0_end,
+        tables.expansion_delta,
+    );
+    drop(reader);
+    status.finish(mask)
+}
+
 const VBIOS_GPC_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=3_500_000;
 const VBIOS_MCLK_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=10_000_000;
 
@@ -6420,6 +6484,41 @@ pub fn perf_pstates_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// GM107's stock version-0x20 `0x2080a0a7` slots, built from P-state Table 4.0 ids.
+/// The flag rank rule is an inference from six stock replies, not yet a recovered builder path.
+pub fn perf_pstates_info_gm107(state_mask: u16, params: &mut [u8]) -> NvStatus {
+    const SIZE: usize = 14_988;
+    const SLOT_BYTES: usize = 0x1d4;
+    const P8: u16 = 1 << 7;
+    const P5: u16 = 1 << 5;
+    const P0: u16 = 1 << 15;
+    if params.len() < SIZE {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if state_mask & !(P8 | P5 | P0) != 0 || state_mask & (P8 | P0) != (P8 | P0) {
+        return status::NOT_SUPPORTED;
+    }
+    zero_slice(params);
+    params[0] = 2;
+    params[4] = if state_mask & P5 != 0 { 0x0b } else { 0x09 };
+    params[8] = 0x20;
+    params[12] = 1;
+    let states = [(P8, 0usize, 0x100u32), (P5, 1, 0x20), (P0, 3, 1)];
+    let mut rank = 0u32;
+    for (state, slot, bit) in states {
+        if state_mask & state == 0 {
+            continue;
+        }
+        let base = 0x0c + slot * SLOT_BYTES;
+        put(params, base, 1);
+        put(params, base + 4, bit);
+        put(params, base + 8, 0x80);
+        put(params, base + 12, 0x1_0000 | ((slot as u32) << 8) | rank);
+        rank += 1;
+    }
+    status::OK
+}
+
 /// 0x2080a0a8 `_nv058504rm` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_STATUS`, 19724 bytes).
 #[inline(never)]
 pub fn perf_pstates_status(params: &mut [u8]) -> NvStatus {
@@ -6585,6 +6684,26 @@ pub fn clk_domains_info(params: &mut [u8]) -> NvStatus {
     put(params, 0xc0c, 0xffff_ffff);
     put(params, 0xc10, 0xff00);
     status::OK
+}
+
+/// `0x20809019` domain IDs joined with the GM107 `0x20809064` public map. The remaining row
+/// metadata follows the generic pre-GSP table; only the domain selectors used by the joined
+/// graphics, memory, video, and NVDCLK rows are replaced with stock's GM107 IDs [E].
+#[inline(never)]
+pub fn clk_domains_info_gm107(params: &mut [u8]) -> NvStatus {
+    let st = clk_domains_info(params);
+    if st == status::OK {
+        for (at, domain) in [
+            (0x34, 0x1000), // GPC2CLK
+            (0x2d4, 0x2000),
+            (0x424, 0x10),      // MCLK
+            (0x574, 0x8000),    // SYS2CLK
+            (0x814, 0x10_0000), // NVDCLK compatibility row
+        ] {
+            put(params, at, domain);
+        }
+    }
+    st
 }
 
 /// 0x2080a0a4 `_nv058555rm` (`NV2080_CTRL_CMD_PERF_VPSTATES_GET_INFO`, 67396 bytes):
@@ -12477,6 +12596,69 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn gm107_pstate_table_and_perf_slots_follow_the_vbios_states() {
+        for (rows, expected_mask, expected_slots, p0_flags) in [
+            (
+                &[(0x07, 405), (0xff, 0), (0x0f, 2700)][..],
+                0x8080u16,
+                0x09u8,
+                0x10301u32,
+            ),
+            (
+                &[(0x07, 405), (0x05, 810), (0x0f, 2700)][..],
+                0x80a0,
+                0x0b,
+                0x10302,
+            ),
+        ] {
+            let prom = prom_with_pstate40(0x40, 9, rows);
+            let mut reader = prom_reader(&prom);
+            let mask = read_prom_gm107_pstate_mask(|addr| Some(reader(addr))).unwrap();
+            assert_eq!(mask, expected_mask);
+            let mut reply = std::vec![0xa5; 14_988];
+            assert_eq!(perf_pstates_info_gm107(mask, &mut reply), status::OK);
+            assert_eq!(
+                (reply[0], reply[4], reply[8], reply[12]),
+                (2, expected_slots, 0x20, 1)
+            );
+            assert_eq!(
+                (
+                    get(&reply, 0x0c),
+                    get(&reply, 0x10),
+                    get(&reply, 0x14),
+                    get(&reply, 0x18)
+                ),
+                (1, 0x100, 0x80, 0x10000)
+            );
+            let p0 = 0x0c + 3 * 0x1d4;
+            assert_eq!(
+                (
+                    get(&reply, p0),
+                    get(&reply, p0 + 4),
+                    get(&reply, p0 + 8),
+                    get(&reply, p0 + 12)
+                ),
+                (1, 1, 0x80, p0_flags)
+            );
+            if expected_slots == 0x0b {
+                let p5 = 0x0c + 0x1d4;
+                assert_eq!(
+                    (
+                        get(&reply, p5),
+                        get(&reply, p5 + 4),
+                        get(&reply, p5 + 8),
+                        get(&reply, p5 + 12)
+                    ),
+                    (1, 0x20, 0x80, 0x10101)
+                );
+            }
+        }
+        let unsupported = prom_with_pstate40(0x40, 9, &[(0x07, 405), (0x06, 700), (0x0f, 2700)]);
+        let mut reader = prom_reader(&unsupported);
+        assert_eq!(read_prom_gm107_pstate_mask(|addr| Some(reader(addr))), None);
     }
 
     /// No P0 entry, too few clock domains, a clock of 0 or another table version give no

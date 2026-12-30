@@ -8214,6 +8214,14 @@ unsafe fn read_vbios_facts_with_pwr_topology(
         facts.vbios_max_clocks = acpi_max_clocks.or_else(|| {
             nv_rs_core::rmapi::nvml_ctrl::read_prom_max_clocks([arch, implementation], try_rd)
         });
+        facts.vbios_gm107_pstate_mask = if facts.is_gm107()
+            && facts.vbios_clocks.is_some()
+            && facts.vbios_max_clocks.is_some()
+        {
+            nv_rs_core::rmapi::nvml_ctrl::read_prom_gm107_pstate_mask(try_rd)
+        } else {
+            None
+        };
         let no_customer_boost = acpi_no_customer_boost.or_else(|| {
             nv_rs_core::rmapi::nvml_ctrl::read_prom_no_customer_boost([arch, implementation], try_rd)
         });

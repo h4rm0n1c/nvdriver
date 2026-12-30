@@ -3654,7 +3654,8 @@ Existing entries keep their original numbers.
   last record. It runs at the end of the start and then about five times per second (every 200 ms). A shorter change can
   be missed, and the time is the time of the reading. The flags and the source are 0. There is no record if one of the
   two clocks cannot be read, so GP104 and GP108, whose memory clock nvdriver cannot read, have an empty log. The log
-  starts empty at each activation. The graphics clock has the domain of `0x20809064`: plain on GM107, where stock's captures (Tesla M10, Quadro K1200) have the doubled one.
+  starts empty at each activation. The graphics clock now uses the doubled `0x1000` GPC2CLK domain on GM107 as in
+  `0x20809064`; the source and timing of the log records still differ from stock.
   On GV100 the log uses the sampled GPC clock and the HBM session's memory clock. GV11B still returns `INVALID_STATE`.
 - **Why:** nvdriver does not program the clocks of Maxwell and Pascal, so there is no change to log. The samples are what
   the driver reads: on Maxwell the graphics clock of the PLL, on Pascal the graphics clock that is requested (`0x132a58`).
@@ -3699,18 +3700,20 @@ Existing entries keep their original numbers.
 
 ### SD-140: GP102 to GP108 and GM107 answer the video clock as NVDCLK, from the SYS clock
 - **Stock:** `0x20809064` gives SYS2CLK at 50 % for the public video clock (recorded on GP102, GP104 and GP106), and
-  `0x20809004` gives the actual SYS2CLK.
+  `0x20809004` gives the actual SYS2CLK. On GM107, the bit-27 board predicate selects SYS as the video source for
+  the NVDCLK compatibility domain; the public clock map uses SYS2CLK (`0x8000`) at 32 %.
 - **nvdriver:** on GP102 to GP108 except a Tesla P40 or P4 whose clock tables were read, `0x20809064` still names
   NVDCLK at 100 %, and `0x20809004` answers NVDCLK with the SYS clock. The shown value is the same half of SYS2CLK. It
   comes from the frequency request in `0x136e58`, which can be one step (12.7 MHz) above the actual clock in P0. Until
   the first read of that register a query for SYSCLK or NVDCLK alone (on a Tesla P4 also SYS2CLK) gets
   `NOT_SUPPORTED`, and a list gets 0 for them.
   A GM107 with bit 27 of `0x137198` set (stock reads it when its ClockManager loads) names NVDCLK too and answers it from
-  the live SYS2CLK. Before the first read it gives the default SYS clock (1200 MHz), not `NOT_SUPPORTED`.
+  the live SYS2CLK. Before the first read it gives the default SYS clock (1200 MHz), not `NOT_SUPPORTED`. nvdriver now
+  maps the GM107 public domains to GPC2CLK (`0x1000`, 32 %), MCLK (`0x10`, 64 %) and SYS2CLK (`0x8000`, 32 %);
+  `0x20809004` reports twice the live GPC and SYS clocks. The legacy NVDCLK case still follows the bit-27 predicate.
 - **Why:** NVML joins several clock tables by domain: a video domain that `0x20809019` does not list loses Max Clocks
-  Video. nvdriver has them in stock's doubled domains only for GP100 and
-  the Tesla P40 and P4. The status before the first read is our choice: it shows N/A in place of the clock of another
-  chip.
+  Video. nvdriver has them in stock's doubled domains for GM107, GP100 and the Tesla P40 and P4. The status before the
+  first read is our choice: it shows N/A in place of the clock of another chip.
 - **Stock's likely reason:** guess: SYS2CLK drives the video engines on these chips.
 - **Suspect it when:** a program asks `0x20809004` for NVDCLK itself, or the video clock in P0 is 12 or 13 MHz higher
   than under stock.
@@ -4162,6 +4165,10 @@ Existing entries keep their original numbers.
   the virtual P-states `0x200`, `0x400` and `0x800`. `0x2080a06b` cuts the P0 limit of the BOOST table to a step of
   the CSTEP table, and takes a percentage of the result for SYS2CLK. It can raise the SYS limits to the SYS clock of
   the P-state table.
+  A Quadro M1200 (10de:13b6), in a partly initialized stock run, has P8/P5/P0 in slots 0/1/3 and flags
+  `0x10000`, `0x10101`, `0x10302`, the same words as the GTX 950M. Across the six boards now recorded, these fit
+  `0x10000 | (slot << 8) | rank`, with rank counted from P8 across used slots. This remains an inference: the stock
+  code path that builds the PERF table object has not yet been tied to that formula.
 - **nvdriver:** version `0x30`, so NVML uses `0x2080a0a8`, `0x2080a0a4` and `0x2080a0a6`. The rated and the boost clock
   come from the VBIOS. Max Customer Boost shows N/A on GM107 when the VBIOS names no virtual P-state for it, and else
   the boost clock: stock's entry number does not fit our entries. On GM107 the maximum clocks come from the VBIOS as in
@@ -4170,14 +4177,26 @@ Existing entries keep their original numbers.
   curve, which the PMU calculates. On GM108 and GM20x, and when the tables have another form, Max Clocks shows the
   boost clock and a constant for video (1372 MHz).
   `0x800` gives the clock of `0x200`: the same on all GM107 and GM108 images looked at, different on 5 of 289 GM20x
-  images.
+  images. When the P-state Table 4.0, P0 MCLK, and maximum-clock tables all parse, GM107 now answers `0x2080a0a7`
+  with version `0x20`, slots 0/1/3 for P8/P5/P0, and flags `0x10000 | (slot << 8) | rank`. The rank rule is an
+  inference from six stock replies; `_nv058503rm` delegates to its PERF child, and the builder path for these words
+  has not yet been tied to the formula. An unrecognized state or an unread source keeps the previous `0x30` answer.
+  The GM107 live clock map uses stock's `0x1000` GPC2CLK and `0x8000` SYS2CLK domains in `0x20809019`, `0x20809064`,
+  `0x20809004`, `0x20809040`, and `0x2080a097` only when those same table facts are complete; `0x2080a026` uses the
+  doubled GPC2CLK row and keeps SYS2CLK at zero. `0x20809029` now writes only byte 0 as `0xff`, preserving the
+  remaining bytes as stock does.
+  `0x2080a06b` still has only its generic count validation and zero status; its GM107 P8/P5/P0 rows are not built.
+  P-state Table 4.0 identifies MCLK at index 3 and SYS2CLK at index 4; bit 16 of `0x2080a026[8]` remains unknown and
+  zero, and the voltage/offset fields in `0x2080a06b` remain zero because their source is unknown. The 0xa06b SYS2CLK
+  table floors are now traced, but the P5 row builder is still incomplete.
 - **Why:** the controls depend on each other. They must change together.
 - **Stock's likely reason:** guess: the P-state table of these boards (4.0) has no clock ranges.
 - **Suspect it when:** `nvidia-smi -q` shows other Max Clocks on a Maxwell or Pascal board, or a Max Customer Boost
   on a Maxwell board.
-- **Code:** `prom_vpstate_v10_khz`, `prom_max_clocks`, `prom_max_clocks_gp10x`, `prom_no_customer_boost` and `perf_pstates_info` in
-  `src/nvidia/src/rmapi/nvml_ctrl.rs`,
-  `CMD_PERF_GET_VIRTUAL_PSTATE_INFO` in `src/nvidia/src/rmapi/gpu.rs`.
+- **Code:** `prom_gm107_pstate_mask`, `prom_vpstate_v10_khz`, `prom_max_clocks`, `prom_max_clocks_gp10x`,
+  `prom_no_customer_boost`, and `perf_pstates_info_gm107` in `src/nvidia/src/rmapi/nvml_ctrl.rs`;
+  `CMD_PERF_GET_VIRTUAL_PSTATE_INFO` and the GM107 linked-facts gate in `src/nvidia/src/rmapi/gpu.rs`;
+  `clk_9029_gm107` in `src/nvidia/src/rmapi/ctrl_ext4.rs`.
 - **Status:** open.
 
 ### SD-137: the boost query `0x2080a084` reports auto boost when no VBIOS data was read
