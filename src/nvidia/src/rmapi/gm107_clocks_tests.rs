@@ -547,6 +547,12 @@ fn unknown_tables_are_refused() {
         bad[at] = byte;
         assert_eq!(read_rom(GM107, &bad), None, "{what}");
     }
+    // The unused row 2 names steps of P5, which this board does not have: 64 is the last step.
+    for (range, ok) in [([64, 64], true), ([65, 65], false), ([1, 0], false)] {
+        let mut rom = good.clone();
+        rom[0x617..0x61b].copy_from_slice(&[0x40, 1, range[0], range[1]]);
+        assert_eq!(read_rom(GM107, &rom).is_some(), ok, "{range:?}");
+    }
     // GM108, GM204, GP104, GV100.
     for chip in [[0x110, 8], [0x120, 4], [0x130, 4], [0x140, 0]] {
         assert_eq!(read_rom(chip, &good), None);

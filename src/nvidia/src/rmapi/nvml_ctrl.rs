@@ -8772,11 +8772,15 @@ fn prom_gm107_steps(
         let key = prom_u16(rd32, at);
         let [first, last] = [2, 3].map(|byte| prom_u8(rd32, at + byte));
         *range = match (key & 0x1f, (key >> 5 & 0x1f) as u8) {
-            (0, pstate @ (PSTATE_P8 | PSTATE_P5 | PSTATE_P0)) => StepRange {
-                pstate,
-                first,
-                last,
-            },
+            (0, pstate @ (PSTATE_P8 | PSTATE_P5 | PSTATE_P0))
+                if first <= last && u32::from(last) < table.steps =>
+            {
+                StepRange {
+                    pstate,
+                    first,
+                    last,
+                }
+            }
             (0x10, _) => StepRange {
                 pstate: 0,
                 first: 0,
