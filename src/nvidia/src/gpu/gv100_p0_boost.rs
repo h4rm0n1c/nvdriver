@@ -8,7 +8,12 @@
 //! Includes a 1 Hz on-die thermal guard (`NV_THERM_TEMPENC_TEMP_FIXED_POINT` `0x20400`)
 //! with hysteresis that smoothly steps GPC clock & voltage down at `>= 75 C` (`1380 MHz`)
 //! and `>= 81 C` (`1200 MHz`), and cleanly restores boot clocks/voltage on teardown.
-use crate::gpu::{nafll_clock::MAX_NAFLL_NDIV, pmu_volt, registers::RegisterIo};
+use crate::gpu::{
+    clock_order::{set_rail, ClocksFit},
+    nafll_clock::MAX_NAFLL_NDIV,
+    pmu_volt,
+    registers::RegisterIo,
+};
 
 /// `NV_PMC_BOOT_0` chip-ID canary (`0x000000`).
 pub const PMC_BOOT_0: u32 = 0x0000_0000;
@@ -1108,6 +1113,7 @@ fn write_vid_pwm<R: RegisterIo, D: FnMut(u32)>(
     period: u32,
     duty: u32,
     delay_us: &mut D,
+    _: &ClocksFit,
 ) -> VidWriteResult {
     let cur0 = rd(regs, VID0_PWM_0);
     let cur1 = rd(regs, VID0_PWM_1);
@@ -1371,38 +1377,39 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
         orig_ndiv[2].min(pre_sys).min(fabric_cap),
         orig_ndiv[3].min(pre_gpc),
     ];
-    let cur_ndiv = if safe_down_targets != orig_ndiv {
-        if !ramp_naflls(regs, orig_ndiv, safe_down_targets, &mut delay_us) {
-            return P0BoostStatus::NafllNotReady(NAFLL_GPC);
-        }
-        safe_down_targets
-    } else {
-        orig_ndiv
-    };
+    let clocks_fit = ramp_naflls(regs, orig_ndiv, safe_down_targets, &mut delay_us);
 
     // Step 1: Program core voltage rail and wait for VR settling.
-    match write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us) {
-        VidWriteResult::Applied | VidWriteResult::Unchanged => {}
-        VidWriteResult::PreWriteFailed => return P0BoostStatus::NafllNotReady(VID0_PWM_1),
-        VidWriteResult::PostWriteAmbiguous => {
-            // Best-effort rollback of VID0_PWM if the write or trigger poll failed.
-            let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
-            return P0BoostStatus::NafllNotReady(VID0_PWM_1);
+    let rail = set_rail(clocks_fit, |fit| {
+        match write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us, fit) {
+            VidWriteResult::Applied | VidWriteResult::Unchanged => {}
+            VidWriteResult::PreWriteFailed => return None,
+            VidWriteResult::PostWriteAmbiguous => {
+                // Best-effort rollback of VID0_PWM if the write or trigger poll failed.
+                let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us, fit);
+                return None;
+            }
         }
-    }
-    delay_us(VR_SETTLE_US);
+        delay_us(VR_SETTLE_US);
 
-    // Read back the actual hardware rail after the PWM write: on live GV100 silicon,
-    // `VID0_PWM_0/1` is Level-3 PRIV-locked to PMU, so direct writes are dropped and
-    // low-voltage SKUs (Quadro GV100 `duty = 0x3b..0x3f`) stay below Tesla V100's `0x43`.
-    // Cap ALL FOUR NAFLL domains (`XBAR`, `NVD`, `SYS`, `GPC`) to the safe ceiling for
-    // the live rail, and withhold any clock increase if the post-write PWM reading is
-    // a bus error or carries an invalid duty/period (`RailCap::Unknown`).
-    let live_pwm0 = rd(regs, VID0_PWM_0);
-    let live_pwm1 = rd(regs, VID0_PWM_1);
-    let Some(live_cap) = classify_boot_rail_cap(live_pwm0, live_pwm1).ceiling() else {
-        let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
-        return P0BoostStatus::NafllNotReady(VID0_PWM_1);
+        // Read back the actual hardware rail after the PWM write: on live GV100 silicon,
+        // `VID0_PWM_0/1` is Level-3 PRIV-locked to PMU, so direct writes are dropped and
+        // low-voltage SKUs (Quadro GV100 `duty = 0x3b..0x3f`) stay below Tesla V100's `0x43`.
+        // Cap ALL FOUR NAFLL domains (`XBAR`, `NVD`, `SYS`, `GPC`) to the safe ceiling for
+        // the live rail, and withhold any clock increase if the post-write PWM reading is
+        // a bus error or carries an invalid duty/period (`RailCap::Unknown`).
+        let live_pwm0 = rd(regs, VID0_PWM_0);
+        let live_pwm1 = rd(regs, VID0_PWM_1);
+        let cap = classify_boot_rail_cap(live_pwm0, live_pwm1).ceiling();
+        if cap.is_none() {
+            let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us, fit);
+        }
+        cap
+    });
+    let live_cap = match rail {
+        Some(Some(cap)) => cap,
+        Some(None) => return P0BoostStatus::NafllNotReady(VID0_PWM_1),
+        None => return P0BoostStatus::NafllNotReady(NAFLL_GPC),
     };
     let eff_gpc = target_gpc_ndiv.min(live_cap);
     let [eff_xbar, eff_nvd, eff_sys] = fabric_ndiv_for_gpc(eff_gpc, fabric_cap);
@@ -1430,7 +1437,7 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
 
     // Step 3: Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs to effective P0 targets.
     let targets = [eff_xbar, eff_nvd, eff_sys, eff_gpc];
-    if !ramp_naflls(regs, cur_ndiv, targets, &mut delay_us) {
+    if !ramp_naflls(regs, safe_down_targets, targets, &mut delay_us) {
         let _ = restore_gv100_p0(regs, saved, &mut delay_us);
         return P0BoostStatus::NafllNotReady(NAFLL_GPC);
     }
@@ -1534,19 +1541,19 @@ fn lower_thermal_rail<R: RegisterIo, D: FnMut(u32)>(
     ndiv: u16,
     delay_us: &mut D,
 ) {
-    if !thermal_rail_may_change(regs, state.cur_vid_duty, ndiv) {
-        return;
-    }
     let duty = vid_duty_for_ndiv(ndiv);
-    state.cur_vid_duty = match write_vid_pwm(regs, P0_VID_PERIOD, duty, delay_us) {
-        VidWriteResult::Applied => {
-            delay_us(VR_SETTLE_US);
-            duty
-        }
-        VidWriteResult::Unchanged if live_rail_supports_ndiv(regs, ndiv) => duty,
-        VidWriteResult::PreWriteFailed => state.cur_vid_duty,
-        VidWriteResult::Unchanged | VidWriteResult::PostWriteAmbiguous => VID_DUTY_UNKNOWN,
-    };
+    let clocks_fit = thermal_rail_may_change(regs, state.cur_vid_duty, ndiv);
+    set_rail(clocks_fit, |fit| {
+        state.cur_vid_duty = match write_vid_pwm(regs, P0_VID_PERIOD, duty, delay_us, fit) {
+            VidWriteResult::Applied => {
+                delay_us(VR_SETTLE_US);
+                duty
+            }
+            VidWriteResult::Unchanged if live_rail_supports_ndiv(regs, ndiv) => duty,
+            VidWriteResult::PreWriteFailed => state.cur_vid_duty,
+            VidWriteResult::Unchanged | VidWriteResult::PostWriteAmbiguous => VID_DUTY_UNKNOWN,
+        };
+    });
 }
 
 /// Reads GV100 temperature sensors and computes `(temp_c, next_tier)` with hysteresis.
@@ -1684,10 +1691,11 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     } else {
         if !skip_pwm {
             lower_fabric(regs, live, state.fabric_cap, &mut delay_us);
-            if !thermal_rail_may_change(regs, state.cur_vid_duty, next_ndiv) {
-                return None;
-            }
-            match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
+            let clocks_fit = thermal_rail_may_change(regs, state.cur_vid_duty, next_ndiv);
+            let written = set_rail(clocks_fit, |fit| {
+                write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us, fit)
+            })?;
+            match written {
                 VidWriteResult::Applied => delay_us(VR_SETTLE_US),
                 VidWriteResult::Unchanged => {}
                 VidWriteResult::PreWriteFailed => return None,
@@ -1869,23 +1877,18 @@ pub fn restore_gv100_p0_with_rail<R: RegisterIo, D: FnMut(u32)>(
     let (period, duty) = rail.map_or((saved.vid_pwm0, saved.vid_pwm1), |rail| {
         (rail.period(), rail.duty())
     });
-    let vid_restored = if !failed[0]
-        && !failed[1]
-        && !failed[2]
-        && !failed[3]
-        && (rail.is_some()
-            || write_vid_pwm(regs, saved.vid_pwm0, saved.vid_pwm1, &mut delay_us)
-                == VidWriteResult::Applied)
-    {
+    let vid_restored = set_rail(failed == [false; 4], |fit| {
+        // A PMU rollback has set the rail already: only check it.
         if rail.is_some() {
-            vid_pwm_settled_at(regs, period, duty)
-        } else {
-            delay_us(VR_SETTLE_US);
-            true
+            return vid_pwm_settled_at(regs, period, duty);
         }
-    } else {
-        false
-    };
+        let written = write_vid_pwm(regs, saved.vid_pwm0, saved.vid_pwm1, &mut delay_us, fit);
+        let applied = written == VidWriteResult::Applied;
+        if applied {
+            delay_us(VR_SETTLE_US);
+        }
+        applied
+    }) == Some(true);
 
     // Phase 3: Only after both LDIVs and the settled PWM pair are confirmed,
     // ramp UP any domain sitting below `saved.orig_ndiv` so clocks never exceed the live rail.
