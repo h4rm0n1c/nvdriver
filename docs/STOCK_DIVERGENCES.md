@@ -592,7 +592,7 @@ Existing entries keep their original numbers.
   90 %, rounded down in whole MHz as in stock (`docs/gv100-fabric-clocks.md`), but not below 555 MHz and not above 1380,
   1410 and 1350 MHz. The percentages are constants, not read from the VBIOS. The voltage for a GPC clock comes from
   constants made for V100-SXM2 boards; the curve of the card can only raise it, and only above 1290 MHz
-  (SD-RAIL). While the PMU has not confirmed the voltage, the
+  (SD-5031). While the PMU has not confirmed the voltage, the
   driver counts the rail 25 mV below its PWM reading, and if that is less than 718.75 mV, all four run at 555 MHz until
   the PMU confirms the voltage. With a halted PMU the reading counts as it is. The default rail is 750 mV on a Quadro
   once confirmed, and the boot voltage on the Tesla. A step down for heat that cannot read or move one of the three
@@ -630,7 +630,7 @@ Existing entries keep their original numbers.
   and 725 mV at 1170 MHz), three matrix products at a 220 W limit took 6 to 9 % less time than at the defaults on the
   first Quadro, and about the same time (within 3 %) on the second.
 
-### SD-RAIL: above 1290 MHz the curve of a GV100 can raise the rail
+### SD-5031: above 1290 MHz the curve of a GV100 can raise the rail
 
 - **Stock:** the PMU takes the rail of every GPC clock from the V/F curve of the card (PERF table `0x20`, VFE
   equations over voltage, temperature and the speed fuse of the die). It moves a fuse value outside the range of the
@@ -651,7 +651,7 @@ Existing entries keep their original numbers.
   takes more power or has a higher rail there than before. The curve does not show that a die is stable.
 - **Code:** `src/nvidia/src/gpu/gv100_card_rail.rs` (`floor_uv`, `cap`), `src/nvidia/kernel/pmu_bringup.rs`
   (`cap_on_rail`, `runtime_startup_card_rail`), `src/nvidia/src/gpu/gv100_p0_boost.rs` (`vid_duty_on_card`); comment
-  `stock divergence SD-RAIL`.
+  `stock divergence SD-5031`.
 - **Status:** open. No card has run it.
 
 ### SD-4518: Pascal `0x208090a2` recalibrates ADC fuses live from BAR0 instead of cached init-time calibration

@@ -674,7 +674,7 @@ pub const fn vid_duty_for_ndiv(ndiv: u16) -> u32 {
     target_uv.saturating_sub(300_000) / super::pmu_volt::VOLT_STEP_UV
 }
 
-/// [`vid_duty_for_ndiv`], raised to what the curve of this card asks for (stock divergence SD-RAIL).
+/// [`vid_duty_for_ndiv`], raised to what the curve of this card asks for (stock divergence SD-5031).
 fn vid_duty_on_card(card: Option<&CardRail>, ndiv: u16) -> u32 {
     let line = vid_duty_for_ndiv(ndiv);
     match CardRail::floor_uv(card, ndiv) {

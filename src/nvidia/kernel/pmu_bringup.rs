@@ -654,7 +654,7 @@ struct Persist {
     /// Kept through teardown even after the ROM is dropped. None blocks VOLT requests.
     #[cfg(not(nv_rs_edu_guest))]
     vbios_volt_bounds: Option<(u32, u32)>,
-    /// The V/F curve of this card, filled by `log_card_rail` (stock divergence SD-RAIL).
+    /// The V/F curve of this card, filled by `log_card_rail` (stock divergence SD-5031).
     #[cfg(not(nv_rs_edu_guest))]
     card_curve: CardRail,
     #[cfg(not(nv_rs_edu_guest))]
@@ -3570,7 +3570,7 @@ fn run_runtime_engines(
                                                         return None;
                                                     }
                                                 }
-                                                // SD-RAIL: not above what the rail, as it is now, carries.
+                                                // SD-5031: not above what the rail, as it is now, carries.
                                                 #[cfg(not(nv_rs_edu_guest))]
                                                 let ndiv = cap_on_rail(
                                                     regs,
@@ -5477,7 +5477,7 @@ struct RuntimeP0State {
     start_volt_pacing: pmu_volt::VoltAskPacing,
     restore: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     clamp_notice: nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice,
-    /// The curve of this card, if a clock above the automatic one counts it (SD-RAIL).
+    /// The curve of this card, if a clock above the automatic one counts it (SD-5031).
     card: Option<&'static CardRail>,
     /// The clock that the start asks for.
     start_ndiv: u16,
@@ -5520,7 +5520,7 @@ impl RuntimeP0State {
     }
 }
 
-/// The second step of the voltage of the start (SD-RAIL). The PMU reads the speed fuse only after it got the
+/// The second step of the voltage of the start (SD-5031). The PMU reads the speed fuse only after it got the
 /// power groups, which go out after the first voltage. For a clock above the automatic one whose curve asks for
 /// more than the first step set, raises the rail before the first write of that clock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -5612,7 +5612,7 @@ fn runtime_startup_pmu_volt_and_pmgr(
     }
     let groups_clean = power.is_some() && *field!(io, replies_clean);
     let curve = log_card_rail(io, groups_clean);
-    // A fixed voltage is the user's pair of clock and rail (SD-RAIL).
+    // A fixed voltage is the user's pair of clock and rail (SD-5031).
     // SAFETY: the getter takes no arguments and only reads a load-time module parameter.
     st.card = curve.filter(|_| unsafe { nv_rs_v100_p0_volt_uv() } == 0);
     if raised && fan_ok && runtime_result.is_ok() && pmu_fan_startup_pmu_alive(io) {
@@ -6060,7 +6060,7 @@ fn runtime_hbm_teardown(
 /// `ask` the PMU, which has the VFE variables, is asked for the fuse, but only if its reply to each group was complete
 /// and regular (stock divergence SD-28). Otherwise the curve uses the VBIOS default.
 ///
-/// Keeps the curve in `Persist::card_curve` and returns it only if it uses the fuse of this die (SD-RAIL).
+/// Keeps the curve in `Persist::card_curve` and returns it only if it uses the fuse of this die (SD-5031).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn log_card_rail(io: &mut PmuIo<'_, '_>, ask: bool) -> Option<&'static CardRail> {
@@ -7130,7 +7130,7 @@ fn rail_supports_ndiv(volt_raised: bool, live_volt_uv: Option<u32>, ndiv: u16) -
     volt_raised && live_volt_uv.is_some_and(|v| v >= pmu_volt::target_volt_uv_for_ndiv(ndiv))
 }
 
-/// The highest clock up to `ndiv` that the rail, as it is now, carries by the curve of the card (SD-RAIL): the
+/// The highest clock up to `ndiv` that the rail, as it is now, carries by the curve of the card (SD-5031): the
 /// rail that the PMU reported, else what the PWM shows. With the PMU's voltage control in use, a voltage
 /// command without an answer may still lower the rail by one step. An unreadable PWM counts as no rail.
 #[cfg(not(nv_rs_edu_guest))]
@@ -7361,7 +7361,7 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // Stage 25 (fuse bits, scaled value, version with bit 8 for a wrong one): the speed fuse as the PMU read it. No line:
 // the PMU was not asked or gave no answer, and stage 24 uses the VBIOS default.
 // Stage 26 (status, DMEM address of the write positions): the PMU's sample rings.
-// Stage 28: a clock above 1290 MHz is asked for, and the curve of the card is not used (stock divergence SD-RAIL).
+// Stage 28: a clock above 1290 MHz is asked for, and the curve of the card is not used (stock divergence SD-5031).
 // Stage 27 (step, status, detail): GV100 power-balance groundwork (step 1 = startup VOLT
 // groups and VOLT_LOAD without a raise; step 2 = CLK groups 1..5 SET; step 3 = PERF LOAD and class-5 V/F).
 // Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
