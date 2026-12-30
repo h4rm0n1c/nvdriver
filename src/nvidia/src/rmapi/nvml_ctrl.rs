@@ -1015,9 +1015,12 @@ fn has_distinct_cuda_max(
         return Ok(false);
     };
     let Table {
-        at, header_size, ..
+        at,
+        header_size,
+        sub_count,
+        ..
     } = vpstates.0;
-    if u32::from(header_size) <= VP_CUDA {
+    if u32::from(header_size) <= VP_CUDA || domains.gpc >= sub_count {
         return Ok(false);
     }
     Ok(image.u8(at + VP_TURBO)? != image.u8(at + VP_CUDA)?
