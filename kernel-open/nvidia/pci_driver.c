@@ -2100,6 +2100,11 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
         if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000))
             nv_rs_aer_close_access(owner);
         if (nv_rs_aer_access_closed(owner)) {
+            /* slot_reset may have enabled Bus Master again. A closed lease refuses to set it. */
+            pci_clear_master(pdev);
+            if (gpu_id)
+                nv_rs_rmapi_schedule_revoke_lost(gpu_id);
+            nv_rs_dmabuf_invalidate_pdev_nowait(pdev);
             dev_warn(&pdev->dev,
                      "nvidia_rs: AER stop was not confirmed or PCI access stayed closed; leaving recovery closed\n");
             return;
