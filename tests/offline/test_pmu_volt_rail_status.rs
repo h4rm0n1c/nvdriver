@@ -6656,12 +6656,15 @@ fn started_on_curve(io: &mut PmuIo<'_, '_>, parameter: u16, fuse: Option<u32>, m
     runtime_from(io, (p0_state, raised, live), step.applied, ndiv, boot_volt_cap, Some((0, 0x40)))
 }
 
-/// Ticks for `count` seconds. After each tick, the clock that runs is one that the rail carries by the curve.
+/// Ticks for `count` seconds. The rail carries by the curve each clock that was written since the last call, the
+/// start included, and the clock that runs after each tick.
 fn ticks_within_the_curve(io: &mut PmuIo<'_, '_>, run: &mut Runtime, count: u32) {
     for tick in 0..count * 5 {
         tick_once(io, run);
-        let (ndiv, rail) = (io.registers.gpc_ndiv(), io.registers.rail_uv());
-        assert!(CardRail::floor_uv(run.p0_state.card, ndiv) <= rail, "tick {tick}: NDIV {ndiv} on {rail} uV");
+        io.registers.gpc_writes.push((io.registers.gpc_ndiv(), io.registers.rail_uv()));
+        for (ndiv, rail) in io.registers.gpc_writes.drain(..) {
+            assert!(CardRail::floor_uv(run.p0_state.card, ndiv) <= rail, "tick {tick}: NDIV {ndiv} on {rail} uV");
+        }
     }
 }
 
@@ -6706,6 +6709,7 @@ fn a_ceiling_below_the_curve_lowers_the_clock() {
         assert!(CardRail::floor_uv(card, ndiv) <= 875_000 && CardRail::floor_uv(card, ndiv + 1) > 875_000, "{ndiv}");
         assert!((172..190).contains(&ndiv));
         assert!(io.registers.rail_uv() <= 875_000);
+        assert_eq!(CLAMP_LOGS.with(|v| v.borrow().clone()), [(190, ndiv)]);
     });
 }
 

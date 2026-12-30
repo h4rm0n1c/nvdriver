@@ -76,11 +76,12 @@ use nv_rs_core::{
     },
     mmu::{bar2_setup, engine_discovery::EngineRecord, placement},
 };
+use nv_rs_core::gpu::gv100_pmu_tables::card_rail::CardRail;
 // #136 power path: only built outside the EDU guest, like the code that uses it.
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::gpu::{
     acr_load, fan_cooler,
-    gv100_pmu_tables::{self, card_rail::CardRail},
+    gv100_pmu_tables,
     rom, rom_bit, RuntimeVariant,
 };
 
@@ -3254,6 +3255,7 @@ fn run_runtime_engines(
                                 let start_gpc = if runtime_result.is_ok() { req_gpc } else { 0 };
                                 let start_gpc =
                                     startup_gpc_within_power_cap(io, ina3221_loc.is_some(), start_gpc);
+                                let asked_gpc = start_gpc;
                                 #[cfg(not(nv_rs_edu_guest))]
                                 let start_gpc = cap_on_rail(
                                     io.registers,
@@ -3273,7 +3275,10 @@ fn run_runtime_engines(
                                     &mut p0_state,
                                     &mut p0_boost_khz,
                                 );
-                                if gpc_step.report_clamp {
+                                let on_card = p0_state.clamp_notice.lowered_on_card(
+                                    asked_gpc, start_gpc, &gpc_step,
+                                );
+                                if gpc_step.report_clamp || on_card {
                                     log_p0_gpc_clamp(
                                         io.registers.pci_token(),
                                         req_gpc,
@@ -3655,10 +3660,19 @@ fn run_runtime_engines(
                                         // boost already sits at the cap: never before (#367).
                                         // A skipped write names the live clock, which a hot
                                         // thermal tick may have lowered below the cap.
-                                        if gpc_step.report_clamp {
+                                        let on_card = p0_state.clamp_notice.lowered_on_card(
+                                            raw_new_req_gpc,
+                                            CardRail::cap(
+                                                p0_state.card,
+                                                raw_new_req_gpc,
+                                                volt_ceiling_uv(override_uv, vbios_vmax),
+                                            ),
+                                            &gpc_step,
+                                        );
+                                        if gpc_step.report_clamp || on_card {
                                             log_p0_gpc_clamp(
                                                 regs.pci_token(),
-                                                immediate_req_gpc,
+                                                if on_card { raw_new_req_gpc } else { immediate_req_gpc },
                                                 gpc_step.notice_ndiv(
                                                     p0_state.restore.as_ref().map(|st| st.cur_gpc_ndiv),
                                                 ),
