@@ -6,6 +6,7 @@
 //! below the 1,024-byte kernel stack limit.
 use crate::gpu::thermal_power::{NvTemp, ThermalPowerPolicy};
 use crate::rmapi::ctrl_common::zero_slice;
+use crate::rmapi::gm107_clocks::{ClockStep, Gm107Clocks, PstateClocks, StepRange, VirtualPstate};
 use crate::rmapi::maxwell_therm::EVENT_USE;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -706,99 +707,71 @@ fn prom_pstate40_p0_mclk_khz(
     image0_end: u32,
     expansion_delta: u32,
 ) -> Option<u32> {
-    const MCLK_DOMAIN: u32 = 3;
-    const P0: u8 = 0x0f;
-
-    let pptr = adjust_prom_ptr(perf_table_raw, image0_end, expansion_delta)?;
-    if pptr.checked_add(6)? > PROM_BYTES || prom_u8(rd32, pptr) != 0x40 {
-        return None;
-    }
-    let header_bytes = u32::from(prom_u8(rd32, pptr + 1));
-    let base_bytes = u32::from(prom_u8(rd32, pptr + 2));
-    let clock_bytes = u32::from(prom_u8(rd32, pptr + 3));
-    let clock_count = u32::from(prom_u8(rd32, pptr + 4));
-    let entry_count = u32::from(prom_u8(rd32, pptr + 5));
-    if header_bytes < 6 || base_bytes == 0 || clock_bytes < 2 || clock_count <= MCLK_DOMAIN {
-        return None;
-    }
-    let stride = base_bytes.checked_add(clock_bytes.checked_mul(clock_count)?)?;
-    let mut entry = pptr.checked_add(header_bytes)?;
-    for _ in 0..entry_count {
-        if entry.checked_add(stride)? > PROM_BYTES {
-            return None;
+    let table = PstateV40::read(rd32, perf_table_raw, image0_end, expansion_delta)?;
+    for row in 0..table.rows {
+        let entry = table.entry(row)?;
+        if prom_u8(rd32, entry) == PSTATE_P0 {
+            return table.mclk_khz(rd32, entry);
         }
-        if prom_u8(rd32, entry) == P0 {
-            let clock = entry + base_bytes + MCLK_DOMAIN * clock_bytes;
-            let khz = (u32::from(prom_u16(rd32, clock)) & 0x3fff).saturating_mul(1000);
-            return (100_000..=10_000_000).contains(&khz).then_some(khz);
-        }
-        entry += stride;
     }
     None
 }
 
-/// P-state ids present in the GM107 P-state Table 4.0 (`BIT 'P'` + 0). Stock's
-/// `0x2080a0a7` uses P8/P5/P0 rows only; return `None` for another state or a
-/// malformed/incomplete table so callers can retain the existing answer.
-#[inline(never)]
-fn prom_gm107_pstate_mask(
-    rd32: &mut impl FnMut(u64) -> u32,
-    perf_table_raw: u32,
-    image0_end: u32,
-    expansion_delta: u32,
-) -> Option<u16> {
-    let pptr = adjust_prom_ptr(perf_table_raw, image0_end, expansion_delta)?;
-    if pptr.checked_add(6)? > PROM_BYTES || prom_u8(rd32, pptr) != 0x40 {
-        return None;
-    }
-    let header_bytes = u32::from(prom_u8(rd32, pptr + 1));
-    let base_bytes = u32::from(prom_u8(rd32, pptr + 2));
-    let clock_bytes = u32::from(prom_u8(rd32, pptr + 3));
-    let clock_count = u32::from(prom_u8(rd32, pptr + 4));
-    let entry_count = u32::from(prom_u8(rd32, pptr + 5));
-    if header_bytes < 6 || base_bytes == 0 || clock_bytes < 2 || clock_count <= 3 {
-        return None;
-    }
-    let stride = base_bytes.checked_add(clock_bytes.checked_mul(clock_count)?)?;
-    let mut entry = pptr.checked_add(header_bytes)?;
-    let mut mask = 0u16;
-    for _ in 0..entry_count {
-        if entry.checked_add(stride)? > PROM_BYTES {
-            return None;
-        }
-        let state = prom_u8(rd32, entry);
-        if state == 0xff {
-            entry += stride;
-            continue;
-        }
-        if !matches!(state, 5 | 7 | 15) {
-            return None;
-        }
-        let bit = 1u16.checked_shl(u32::from(state))?;
-        if mask & bit != 0 {
-            return None;
-        }
-        mask |= bit;
-        entry += stride;
-    }
-    ((mask & 0x8080) == 0x8080).then_some(mask)
+/// P-state bytes of the VBIOS tables of Maxwell: 15 minus the number of the P-state.
+const PSTATE_P0: u8 = 0x0f;
+const PSTATE_P5: u8 = 0x0a;
+const PSTATE_P8: u8 = 0x07;
+
+/// The header of a P-state Table 4.0 that has a memory clock (domain 3).
+struct PstateV40 {
+    first: u32,
+    base_bytes: u32,
+    clock_bytes: u32,
+    stride: u32,
+    rows: u32,
 }
 
-/// GM107 P-state ids available to build the 0x20 PERF table object.
-#[inline(never)]
-pub fn read_prom_gm107_pstate_mask(mut rd32: impl FnMut(u64) -> Option<u32>) -> Option<u16> {
-    let mut status = PromReadStatus::default();
-    let mut reader = status.reader(&mut rd32);
-    let header = prom_bit_scan(&mut reader, true)?;
-    let tables = prom_perf_tables_in(&mut reader, header, 4)?;
-    let mask = prom_gm107_pstate_mask(
-        &mut reader,
-        tables.perf_table_raw,
-        tables.image0_end,
-        tables.expansion_delta,
-    );
-    drop(reader);
-    status.finish(mask)
+impl PstateV40 {
+    const MCLK_DOMAIN: u32 = 3;
+
+    #[inline(never)]
+    fn read(
+        rd32: &mut impl FnMut(u64) -> u32,
+        perf_table_raw: u32,
+        image0_end: u32,
+        expansion_delta: u32,
+    ) -> Option<Self> {
+        let pptr = adjust_prom_ptr(perf_table_raw, image0_end, expansion_delta)?;
+        if pptr.checked_add(6)? > PROM_BYTES || prom_u8(rd32, pptr) != 0x40 {
+            return None;
+        }
+        let [header_bytes, base_bytes, clock_bytes, clock_count, rows] =
+            [1, 2, 3, 4, 5].map(|i| u32::from(prom_u8(rd32, pptr + i)));
+        // The sizes and counts are bytes, so nothing here can overflow.
+        (header_bytes >= 6
+            && base_bytes != 0
+            && clock_bytes >= 2
+            && clock_count > Self::MCLK_DOMAIN)
+            .then_some(Self {
+                first: pptr + header_bytes,
+                base_bytes,
+                clock_bytes,
+                stride: base_bytes + clock_bytes * clock_count,
+                rows,
+            })
+    }
+
+    /// The address of a row, `None` when it leaves the PROM.
+    fn entry(&self, row: u32) -> Option<u32> {
+        let entry = self.first + row * self.stride;
+        (entry + self.stride <= PROM_BYTES).then_some(entry)
+    }
+
+    fn mclk_khz(&self, rd32: &mut impl FnMut(u64) -> u32, entry: u32) -> Option<u32> {
+        let clock = entry + self.base_bytes + Self::MCLK_DOMAIN * self.clock_bytes;
+        let khz = (u32::from(prom_u16(rd32, clock)) & 0x3fff) * 1000;
+        VBIOS_MCLK_KHZ_RANGE.contains(&khz).then_some(khz)
+    }
 }
 
 const VBIOS_GPC_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=3_500_000;
@@ -6841,41 +6814,6 @@ pub fn perf_pstates_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// GM107's stock version-0x20 `0x2080a0a7` slots, built from P-state Table 4.0 ids.
-/// The flag rank rule is an inference from six stock replies, not yet a recovered builder path.
-pub fn perf_pstates_info_gm107(state_mask: u16, params: &mut [u8]) -> NvStatus {
-    const SIZE: usize = 14_988;
-    const SLOT_BYTES: usize = 0x1d4;
-    const P8: u16 = 1 << 7;
-    const P5: u16 = 1 << 5;
-    const P0: u16 = 1 << 15;
-    if params.len() < SIZE {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if state_mask & !(P8 | P5 | P0) != 0 || state_mask & (P8 | P0) != (P8 | P0) {
-        return status::NOT_SUPPORTED;
-    }
-    zero_slice(params);
-    params[0] = 2;
-    params[4] = if state_mask & P5 != 0 { 0x0b } else { 0x09 };
-    params[8] = 0x20;
-    params[12] = 1;
-    let states = [(P8, 0usize, 0x100u32), (P5, 1, 0x20), (P0, 3, 1)];
-    let mut rank = 0u32;
-    for (state, slot, bit) in states {
-        if state_mask & state == 0 {
-            continue;
-        }
-        let base = 0x0c + slot * SLOT_BYTES;
-        put(params, base, 1);
-        put(params, base + 4, bit);
-        put(params, base + 8, 0x80);
-        put(params, base + 12, 0x1_0000 | ((slot as u32) << 8) | rank);
-        rank += 1;
-    }
-    status::OK
-}
-
 /// 0x2080a0a8 `_nv058504rm` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_STATUS`, 19724 bytes).
 #[inline(never)]
 pub fn perf_pstates_status(params: &mut [u8]) -> NvStatus {
@@ -7041,26 +6979,6 @@ pub fn clk_domains_info(params: &mut [u8]) -> NvStatus {
     put(params, 0xc0c, 0xffff_ffff);
     put(params, 0xc10, 0xff00);
     status::OK
-}
-
-/// `0x20809019` domain IDs joined with the GM107 `0x20809064` public map. The remaining row
-/// metadata follows the generic pre-GSP table; only the domain selectors used by the joined
-/// graphics, memory, video, and NVDCLK rows are replaced with stock's GM107 IDs [E].
-#[inline(never)]
-pub fn clk_domains_info_gm107(params: &mut [u8]) -> NvStatus {
-    let st = clk_domains_info(params);
-    if st == status::OK {
-        for (at, domain) in [
-            (0x34, 0x1000), // GPC2CLK
-            (0x2d4, 0x2000),
-            (0x424, 0x10),      // MCLK
-            (0x574, 0x8000),    // SYS2CLK
-            (0x814, 0x10_0000), // NVDCLK compatibility row
-        ] {
-            put(params, at, domain);
-        }
-    }
-    st
 }
 
 /// 0x2080a0a4 `_nv058555rm` (`NV2080_CTRL_CMD_PERF_VPSTATES_GET_INFO`, 67396 bytes):
@@ -8564,15 +8482,13 @@ pub struct MaxClocks {
 }
 
 /// Architecture and implementation of GM107.
-const GM107: [u32; 2] = [0x110, 7];
+pub const GM107: [u32; 2] = [0x110, 7];
 
 /// Reads [`MaxClocks`] the way stock 580.178.04 finds them for `0x2080a06b` on a GTX 750 Ti [E]:
 /// the P0 row of the BOOST table 1.1 (BIT `'P'` + 0x30) limits the graphics clock, and the last P0
 /// step of the CSTEP table 1.0 (+ 0x34) not above that limit is the maximum. The video maximum is a
-/// percentage of it, cut at the limit in the SYS part of the same BOOST row.
-///
-/// Stock can also raise the SYS limits to the SYS clock of the P-state table; that is not done here
-/// (stock divergence SD-157).
+/// percentage of it, held between the two limits in the SYS part of the same BOOST row. The SYS clock
+/// of the P-state table changes nothing (stock was run with other values there).
 ///
 /// GP102 to GP108 have other tables, see `prom_max_clocks_gp10x`.
 ///
@@ -8604,70 +8520,257 @@ fn prom_max_clocks(rd32: &mut impl FnMut(u64) -> u32) -> Option<MaxClocks> {
     let (image0_end, delta) = (tables.image0_end, tables.expansion_delta);
     // Some images (four of GM108) have a P0 row in BOOST but no P0 in the P-state table.
     prom_pstate40_p0_mclk_khz(rd32, tables.perf_table_raw, image0_end, delta)?;
-    let mut table = |slot: u32| {
-        let raw = prom_u32(rd32, tables.perf_token_ptr + slot);
-        let ptr = adjust_prom_ptr(raw, image0_end, delta)?;
-        (ptr <= PROM_BYTES - 6).then(|| (ptr, [0, 1, 2, 3, 4, 5].map(|i| prom_u8(rd32, ptr + i))))
-    };
-    // Version, header size and row sizes must be the known ones; the counts are bytes, so no sum
-    // below can overflow.
-    let (boost, [0x11, 6, 6, 6, parts, rows]) = table(0x30)? else {
-        return None;
-    };
-    let (cstep, [0x10, 7, 8, ranges, 5, steps]) = table(0x34)? else {
-        return None;
-    };
-    let (parts, rows) = (u32::from(parts), u32::from(rows));
-    let (ranges, steps) = (u32::from(ranges), u32::from(steps));
-    let first_step = cstep + 7 + 8 * ranges;
-    if boost + 6 + rows * (6 + 6 * parts) > PROM_BYTES || first_step + 5 * steps > PROM_BYTES {
-        return None;
-    }
-
-    let row = prom_p0_gpc_row(rd32, boost + 6, 6 + 6 * parts, rows)?;
-    let (min, limit) = (prom_u16(rd32, row + 2), prom_u16(rd32, row + 4));
-    let range = prom_p0_gpc_row(rd32, cstep + 7, 8, ranges)?;
-    let (first, last) = (prom_u8(rd32, range + 2), prom_u8(rd32, range + 3));
-    if u32::from(last) >= steps {
-        return None;
-    }
-    let (mut max, mut before) = (0, 0);
-    for step in first..=last {
-        let at = first_step + 5 * u32::from(step);
-        let mhz = prom_u16(rd32, at);
-        // All steps must be in order, also those above the limit.
-        if mhz <= before {
-            return None;
-        }
-        if mhz <= limit {
-            max = mhz;
-        } else if before < limit && prom_u8(rd32, at + 2) != 0 {
-            // Stock takes the step before only when this byte is 0, else it calculates a clock.
-            return None;
-        }
-        before = mhz;
-    }
-
-    // The part with selector 4 is SYS2CLK, the clock that NVML shows as the video clock.
-    let mut sys = (0..parts)
-        .map(|i| row + 6 + 6 * i)
-        .filter(|&part| prom_u8(rd32, part) == 4);
-    let (Some(part), None) = (sys.next(), sys.next()) else {
-        return None;
-    };
-    let percent = u32::from(prom_u8(rd32, part + 1));
-    let sys_min = u32::from(prom_u16(rd32, part + 2)) * 1000;
-    let sys_limit = u32::from(prom_u16(rd32, part + 4)) * 1000;
-    let sys_max = (u32::from(max) * 10 * percent).min(sys_limit);
+    let clocks = BoostAndSteps::read(rd32, &tables)?.clocks(rd32, PSTATE_P0)?;
     // The tables hold twice the clock that NVML shows.
-    let (gpc_khz, video_khz) = (u32::from(max) * 500, sys_max / 2);
-    let valid = max >= min
-        && (1..=100).contains(&percent)
-        && sys_max >= sys_min
-        && [gpc_khz, video_khz]
-            .iter()
-            .all(|khz| VBIOS_GPC_KHZ_RANGE.contains(khz));
-    valid.then_some(MaxClocks { gpc_khz, video_khz })
+    let [gpc_khz, video_khz] = [clocks.gpc2_khz, clocks.sys2_khz].map(|[_, max]| max / 2);
+    [gpc_khz, video_khz]
+        .iter()
+        .all(|khz| VBIOS_GPC_KHZ_RANGE.contains(khz))
+        .then_some(MaxClocks { gpc_khz, video_khz })
+}
+
+/// Fills `out` with the clock tables of a GM107 VBIOS, for the replies in stock's form (stock divergence
+/// SD-157). `false` for another chip, when a read failed, and when a table is not in the form of the
+/// images looked at; `out` is then only partly written.
+#[must_use]
+#[inline(never)]
+pub fn read_prom_gm107_clocks(
+    chip: [u32; 2],
+    prom: impl FnMut(u64) -> Option<u32>,
+    out: &mut Gm107Clocks,
+) -> bool {
+    if chip != GM107 {
+        return false;
+    }
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.reader(prom);
+    let done = prom_gm107_clocks(&mut rd32, out);
+    drop(rd32);
+    status.finish(done).is_some()
+}
+
+fn prom_gm107_clocks(rd32: &mut impl FnMut(u64) -> u32, out: &mut Gm107Clocks) -> Option<()> {
+    let tables = prom_perf_tables(rd32, 0x3c)?;
+    let (raw, end, delta) = (
+        tables.perf_table_raw,
+        tables.image0_end,
+        tables.expansion_delta,
+    );
+    let steps = BoostAndSteps::read(rd32, &tables)?;
+    let table = PstateV40::read(rd32, raw, end, delta)?;
+    out.pstates = [None; 3];
+    for row in 0..table.rows {
+        let entry = table.entry(row)?;
+        let pstate = prom_u8(rd32, entry);
+        let slot = match pstate {
+            PSTATE_P8 => 0,
+            PSTATE_P5 => 1,
+            PSTATE_P0 => 2,
+            0xff => continue,
+            _ => return None,
+        };
+        let mclk_khz = table.mclk_khz(rd32, entry)?;
+        let ranges = steps.clocks(rd32, pstate)?;
+        let clocks = PstateClocks {
+            mclk_khz,
+            gpc2_khz: ranges.gpc2_khz,
+            sys2_khz: ranges.sys2_khz,
+        };
+        if out.pstates[slot].replace(clocks).is_some() {
+            return None;
+        }
+    }
+    if out.pstates[0].is_none() || out.pstates[2].is_none() {
+        return None;
+    }
+    prom_gm107_virtual_pstates(rd32, &steps, &mut out.virtual_pstates)?;
+    prom_gm107_steps(rd32, &steps, out)
+}
+
+/// Header bytes 15, 16 and 17 name the rows of `0x200`, `0x400` and `0x800`.
+#[inline(never)]
+fn prom_gm107_virtual_pstates(
+    rd32: &mut impl FnMut(u64) -> u32,
+    steps: &BoostAndSteps,
+    out: &mut [Option<VirtualPstate>; 3],
+) -> Option<()> {
+    let table = prom_vpstate_v10(rd32)?;
+    let row = steps.boost_row(rd32, PSTATE_P0)?;
+    let sys = steps.sys_part(rd32, row)?;
+    for (slot, byte) in out.iter_mut().zip(15..) {
+        *slot = None;
+        let Some((row, at)) = table.named_row(rd32, byte) else {
+            continue;
+        };
+        let gpc2_khz = u32::from(prom_u16(rd32, at + 5) & 0x3fff) * 1000;
+        if prom_u8(rd32, at) != PSTATE_P0 || !VBIOS_GPC_KHZ_RANGE.contains(&(gpc2_khz / 2)) {
+            return None;
+        }
+        *slot = Some(VirtualPstate {
+            row,
+            gpc2_khz,
+            sys2_khz: sys.khz(gpc2_khz),
+        });
+    }
+    Some(())
+}
+
+/// The rows of the CSTEP table, for `0x2080a0be`.
+#[inline(never)]
+fn prom_gm107_steps(
+    rd32: &mut impl FnMut(u64) -> u32,
+    table: &BoostAndSteps,
+    out: &mut Gm107Clocks,
+) -> Option<()> {
+    let ranges = out.ranges.get_mut(..table.ranges as usize)?;
+    for (range, at) in ranges.iter_mut().zip((table.ranges_at..).step_by(8)) {
+        let key = prom_u16(rd32, at);
+        let [first, last] = [2, 3].map(|byte| prom_u8(rd32, at + byte));
+        *range = match (key & 0x1f, (key >> 5 & 0x1f) as u8) {
+            (0, pstate @ (PSTATE_P8 | PSTATE_P5 | PSTATE_P0)) => StepRange {
+                pstate,
+                first,
+                last,
+            },
+            (0x10, _) => StepRange {
+                pstate: 0,
+                first: 0,
+                last: 0,
+            },
+            _ => return None,
+        };
+    }
+    let steps = out.steps.get_mut(..table.steps as usize)?;
+    for (step, at) in steps.iter_mut().zip((table.steps_at..).step_by(5)) {
+        let mhz = prom_u16(rd32, at);
+        let [stride, kind] = [2, 3].map(|byte| prom_u8(rd32, at + byte));
+        if !matches!((stride, kind), (0, 0..=2) | (1, 2) | (26, 1)) {
+            return None;
+        }
+        *step = ClockStep { mhz, stride, kind };
+    }
+    (out.range_count, out.step_count) = (table.ranges as u8, table.steps as u8);
+    Some(())
+}
+
+/// Minimum and maximum of GPC2CLK and SYS2CLK in one P-state, twice the clocks that NVML shows.
+struct PstateRanges {
+    gpc2_khz: [u32; 2],
+    sys2_khz: [u32; 2],
+}
+
+/// Where the rows of the BOOST table 1.1 and the CSTEP table 1.0 of a GM107 VBIOS are.
+struct BoostAndSteps {
+    boost: u32,
+    parts: u32,
+    rows: u32,
+    ranges_at: u32,
+    ranges: u32,
+    steps_at: u32,
+    steps: u32,
+}
+
+impl BoostAndSteps {
+    #[inline(never)]
+    fn read(rd32: &mut impl FnMut(u64) -> u32, tables: &PromPerfTables) -> Option<Self> {
+        let mut table = |slot: u32| {
+            let raw = prom_u32(rd32, tables.perf_token_ptr + slot);
+            let ptr = adjust_prom_ptr(raw, tables.image0_end, tables.expansion_delta)?;
+            (ptr <= PROM_BYTES - 6)
+                .then(|| (ptr, [0, 1, 2, 3, 4, 5].map(|i| prom_u8(rd32, ptr + i))))
+        };
+        // Version, header size and row sizes must be the known ones; the counts are bytes, so no sum
+        // below can overflow.
+        let (boost, [0x11, 6, 6, 6, parts, rows]) = table(0x30)? else {
+            return None;
+        };
+        let (cstep, [0x10, 7, 8, ranges, 5, steps]) = table(0x34)? else {
+            return None;
+        };
+        let (parts, rows) = (u32::from(parts), u32::from(rows));
+        let (ranges, steps) = (u32::from(ranges), u32::from(steps));
+        let steps_at = cstep + 7 + 8 * ranges;
+        (boost + 6 + rows * (6 + 6 * parts) <= PROM_BYTES && steps_at + 5 * steps <= PROM_BYTES)
+            .then_some(Self {
+                boost: boost + 6,
+                parts,
+                rows,
+                ranges_at: cstep + 7,
+                ranges,
+                steps_at,
+                steps,
+            })
+    }
+
+    /// The only BOOST row for the graphics clock of the P-state with this byte.
+    fn boost_row(&self, rd32: &mut impl FnMut(u64) -> u32, pstate: u8) -> Option<u32> {
+        prom_gpc_row(rd32, pstate, self.boost, 6 + 6 * self.parts, self.rows)
+    }
+
+    /// The SYS2CLK part (selector 4) of a BOOST row. NVML shows this clock as the video clock.
+    #[inline(never)]
+    fn sys_part(&self, rd32: &mut impl FnMut(u64) -> u32, row: u32) -> Option<SysPart> {
+        let mut parts = (0..self.parts)
+            .map(|i| row + 6 + 6 * i)
+            .filter(|&part| prom_u8(rd32, part) == 4);
+        let (Some(part), None) = (parts.next(), parts.next()) else {
+            return None;
+        };
+        let percent = u32::from(prom_u8(rd32, part + 1));
+        let [min_khz, max_khz] = [2, 4].map(|at| u32::from(prom_u16(rd32, part + at)) * 1000);
+        ((1..=100).contains(&percent) && min_khz <= max_khz).then_some(SysPart {
+            percent,
+            min_khz,
+            max_khz,
+        })
+    }
+
+    /// The clocks of the P-state with this byte, as [`read_prom_max_clocks`] describes them for P0.
+    #[inline(never)]
+    fn clocks(&self, rd32: &mut impl FnMut(u64) -> u32, pstate: u8) -> Option<PstateRanges> {
+        let row = self.boost_row(rd32, pstate)?;
+        let (min, limit) = (prom_u16(rd32, row + 2), prom_u16(rd32, row + 4));
+        let range = prom_gpc_row(rd32, pstate, self.ranges_at, 8, self.ranges)?;
+        let (first, last) = (prom_u8(rd32, range + 2), prom_u8(rd32, range + 3));
+        if u32::from(last) >= self.steps {
+            return None;
+        }
+        let (mut max, mut before) = (0, 0);
+        for step in first..=last {
+            let at = self.steps_at + 5 * u32::from(step);
+            let mhz = prom_u16(rd32, at);
+            // All steps must be in order, also those above the limit.
+            if mhz <= before {
+                return None;
+            }
+            if mhz <= limit {
+                max = mhz;
+            } else if before < limit && prom_u8(rd32, at + 2) != 0 {
+                // Stock takes the step before only when this byte is 0, else it calculates a clock.
+                return None;
+            }
+            before = mhz;
+        }
+        let sys = self.sys_part(rd32, row)?;
+        let gpc2_khz = [min, max].map(|mhz| u32::from(mhz) * 1000);
+        (min <= max).then(|| PstateRanges {
+            gpc2_khz,
+            sys2_khz: gpc2_khz.map(|khz| sys.khz(khz)),
+        })
+    }
+}
+
+/// How SYS2CLK follows GPC2CLK in one P-state.
+struct SysPart {
+    percent: u32,
+    min_khz: u32,
+    max_khz: u32,
+}
+
+impl SysPart {
+    fn khz(&self, gpc2_khz: u32) -> u32 {
+        (gpc2_khz / 100 * self.percent).clamp(self.min_khz, self.max_khz)
+    }
 }
 
 /// [`MaxClocks`] of a GP10x board, as stock 580.178.04 makes the P0 maxima of `0x2080a0a8`
@@ -8802,16 +8905,17 @@ fn prom_board_listed(
     }))
 }
 
-/// The only one of `count` BOOST or CSTEP rows for the graphics clock (domain 0) in P0 (`0xf`).
-fn prom_p0_gpc_row(
+/// The only one of `count` BOOST or CSTEP rows for the graphics clock (domain 0) in this P-state.
+fn prom_gpc_row(
     rd32: &mut impl FnMut(u64) -> u32,
+    pstate: u8,
     first: u32,
     stride: u32,
     count: u32,
 ) -> Option<u32> {
     let mut rows = (0..count)
         .map(|i| first + i * stride)
-        .filter(|&row| prom_u16(rd32, row) & 0x3ff == 0xf << 5);
+        .filter(|&row| prom_u16(rd32, row) & 0x3ff == u16::from(pstate) << 5);
     let row = rows.next()?;
     rows.next().is_none().then_some(row)
 }
@@ -8868,14 +8972,20 @@ struct VpstateV10 {
 }
 
 impl VpstateV10 {
-    /// Whether header byte `byte` names a row with a P-state. `false` past the header's end.
-    fn names_pstate(&self, rd32: &mut impl FnMut(u64) -> u32, byte: u32) -> bool {
+    /// The row that header byte `byte` names and its address, if the row has a P-state. `None` past
+    /// the header's end.
+    fn named_row(&self, rd32: &mut impl FnMut(u64) -> u32, byte: u32) -> Option<(u8, u32)> {
         if byte >= self.header {
-            return false;
+            return None;
         }
         let row = prom_u8(rd32, self.at + byte);
         let at = self.at + self.header + 7 * u32::from(row);
-        row < self.rows && at < PROM_BYTES && (1..=0x0f).contains(&prom_u8(rd32, at))
+        (row < self.rows && at <= PROM_BYTES - 7 && (1..=0x0f).contains(&prom_u8(rd32, at)))
+            .then_some((row, at))
+    }
+
+    fn names_pstate(&self, rd32: &mut impl FnMut(u64) -> u32, byte: u32) -> bool {
+        self.named_row(rd32, byte).is_some()
     }
 }
 
@@ -13384,69 +13494,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gm107_pstate_table_and_perf_slots_follow_the_vbios_states() {
-        for (rows, expected_mask, expected_slots, p0_flags) in [
-            (
-                &[(0x07, 405), (0xff, 0), (0x0f, 2700)][..],
-                0x8080u16,
-                0x09u8,
-                0x10301u32,
-            ),
-            (
-                &[(0x07, 405), (0x05, 810), (0x0f, 2700)][..],
-                0x80a0,
-                0x0b,
-                0x10302,
-            ),
-        ] {
-            let prom = prom_with_pstate40(0x40, 9, rows);
-            let mut reader = prom_reader(&prom);
-            let mask = read_prom_gm107_pstate_mask(|addr| Some(reader(addr))).unwrap();
-            assert_eq!(mask, expected_mask);
-            let mut reply = std::vec![0xa5; 14_988];
-            assert_eq!(perf_pstates_info_gm107(mask, &mut reply), status::OK);
-            assert_eq!(
-                (reply[0], reply[4], reply[8], reply[12]),
-                (2, expected_slots, 0x20, 1)
-            );
-            assert_eq!(
-                (
-                    get(&reply, 0x0c),
-                    get(&reply, 0x10),
-                    get(&reply, 0x14),
-                    get(&reply, 0x18)
-                ),
-                (1, 0x100, 0x80, 0x10000)
-            );
-            let p0 = 0x0c + 3 * 0x1d4;
-            assert_eq!(
-                (
-                    get(&reply, p0),
-                    get(&reply, p0 + 4),
-                    get(&reply, p0 + 8),
-                    get(&reply, p0 + 12)
-                ),
-                (1, 1, 0x80, p0_flags)
-            );
-            if expected_slots == 0x0b {
-                let p5 = 0x0c + 0x1d4;
-                assert_eq!(
-                    (
-                        get(&reply, p5),
-                        get(&reply, p5 + 4),
-                        get(&reply, p5 + 8),
-                        get(&reply, p5 + 12)
-                    ),
-                    (1, 0x20, 0x80, 0x10101)
-                );
-            }
-        }
-        let unsupported = prom_with_pstate40(0x40, 9, &[(0x07, 405), (0x06, 700), (0x0f, 2700)]);
-        let mut reader = prom_reader(&unsupported);
-        assert_eq!(read_prom_gm107_pstate_mask(|addr| Some(reader(addr))), None);
-    }
-
     /// No P0 entry, too few clock domains, a clock of 0 or another table version give no
     /// memory clock: the result is `None`, as before this table was read.
     #[test]
@@ -13685,6 +13732,7 @@ mod tests {
             ),
             (ti, (SYS_PART, 80 << 8 | 4), (2_587_000, 2_069_600)),
             (ti, (SYS_PART + 4, 2000), (2_587_000, 2_000_000)),
+            (ti, (SYS_PART + 2, 2400), (2_587_000, 2_400_000)),
         ] {
             assert_eq!(max_clocks_2x(steps, &[change]), Some(expected));
         }
@@ -13726,7 +13774,7 @@ mod tests {
             ("two SYS parts", SYS_PART + 6, 92 << 8 | 4),
             ("SYS percentage 0", SYS_PART, 4),
             ("SYS percentage 101", SYS_PART, 101 << 8 | 4),
-            ("SYS minimum above the result", SYS_PART + 2, 2400),
+            ("SYS minimum above the SYS limit", SYS_PART + 2, 2614),
         ] {
             assert_eq!(
                 max_clocks_2x(GTX_750_TI_STEPS, &[(at, word)]),

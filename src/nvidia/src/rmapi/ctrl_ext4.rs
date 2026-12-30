@@ -354,15 +354,6 @@ fn perf_a06b(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x20809029` (`_nv057515rm`) on GM107: stock returns `OK` and writes only byte 0 as `0xff`.
-pub fn clk_9029_gm107(params: &mut [u8]) -> NvStatus {
-    let Some(first) = params.first_mut() else {
-        return status::INVALID_PARAM_STRUCT;
-    };
-    *first = 0xff;
-    status::OK
-}
-
 /// `0x2080a070` & `0x2080a071`: `u32@0 == 0` -> `OK`, else `INVALID_ARGUMENT`.
 #[inline(never)]
 fn perf_check_zero_ok_inv(params: &mut [u8]) -> NvStatus {

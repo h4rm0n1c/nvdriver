@@ -3218,9 +3218,11 @@ pub struct GpuFacts {
     /// GM107: the maximum clocks (`nvml_ctrl::read_prom_max_clocks`), for the replies only. `None`
     /// elsewhere or when not read: the replies then keep the boost clock and a constant.
     pub vbios_max_clocks: Option<crate::rmapi::nvml_ctrl::MaxClocks>,
-    /// GM107 P-state ids from the parsed VBIOS P-state Table 4.0. `None` keeps the previous
-    /// linked PERF control answers when the table could not be read completely.
-    pub vbios_gm107_pstate_mask: Option<u16>,
+    /// GM107: the clock tables of the VBIOS (`nvml_ctrl::read_prom_gm107_clocks`). With them all the
+    /// clock table controls answer in stock's form; `None` elsewhere or when a table was not read, and
+    /// all of them then keep the older form (stock divergence SD-157).
+    pub vbios_gm107_clocks:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::gm107_clocks::Gm107Clocks>>,
     /// GM107: the VBIOS names no virtual P-state for NVML's "Max Customer Boost"
     /// (`nvml_ctrl::read_prom_no_customer_boost`). `false` elsewhere or when not read.
     pub vbios_no_customer_boost: bool,
@@ -3654,7 +3656,7 @@ impl GpuFacts {
             vbios_chip_sku: [0; 4],
             vbios_boost_caps: None,
             vbios_max_clocks: None,
-            vbios_gm107_pstate_mask: None,
+            vbios_gm107_clocks: None,
             vbios_no_customer_boost: false,
             vbios_perf_points: None,
             vbios_has_vpstates: None,
@@ -5056,41 +5058,10 @@ fn uses_2x_clock_domains(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() || gpu.tesla_clocks().is_some()
 }
 
-/// GM107 exposes GPC2CLK and SYS2CLK for the public graphics and video clocks in the legacy
-/// clock controls. This predicate is deliberately separate from `uses_2x_clock_domains`: that
-/// helper also selects GP100/Tesla-only table shapes at its other call sites.
-fn is_gm107_clock_table(gpu: &GpuFacts) -> bool {
-    matches!(gpu.arch(), [0x110, 7, _])
-}
-
-/// The linked GM107 PERF/clock answers are selected together only after the VBIOS state list,
-/// P0 MCLK, and maximum-clock tables all decoded successfully.
-fn has_gm107_perf_facts(gpu: &GpuFacts) -> bool {
-    is_gm107_clock_table(gpu)
-        && gpu.vbios_gm107_pstate_mask.is_some()
-        && gpu
-            .vbios_clocks
-            .is_some_and(|clocks| clocks.p0_mclk_khz != 0)
-        && gpu.vbios_max_clocks.is_some()
-}
-
-/// GM107's stock public clock map (`0x20809064`): (internal domain, flags, percent).
-const fn gm107_public_clock_domain(public: u32) -> Option<(u32, u32, u32)> {
-    match public {
-        0x1 => Some((0x1000, 1, 32)),
-        0x4 => Some((0x10, 1, 64)),
-        0x8 => Some((0x8000, 0, 32)),
-        _ => None,
-    }
-}
-
-/// Frequencies for the two doubled domains GM107 uses in its clock-table controls.
-fn gm107_doubled_clock_khz(gpu: &GpuFacts, domain: u32) -> Option<u32> {
-    match domain {
-        0x1000 => Some(gpu.live_gpc_khz.saturating_mul(2)),
-        0x8000 => Some(gpu.live_sys_khz.saturating_mul(2)),
-        _ => None,
-    }
+/// The boards whose public clocks are the doubled domains: those, and a GM107 whose clock tables
+/// were read. GM107 does not have the other words of GP100's replies.
+fn names_2x_clock_domains(gpu: &GpuFacts) -> bool {
+    uses_2x_clock_domains(gpu) || gpu.vbios_gm107_clocks.is_some()
 }
 
 /// `0x20809001` on a Tesla P40 as stock answers [O], and on a Tesla P4 (stock run offline).
@@ -5119,6 +5090,29 @@ fn tesla_clock_table(gpu: &GpuFacts, cmd: u32, params: &mut [u8]) -> Option<NvSt
         CMD_PERF_GET_PSTATES20_BOOST => nvml::perf_pstates20_boost_tesla(params),
         _ => return None,
     })
+}
+
+/// The clock table controls of a GM107 board whose clock tables were read. `None`: the GPU went away.
+#[inline(never)]
+fn gm107_clock_table(
+    clocks: Option<&crate::rmapi::gm107_clocks::Gm107Clocks>,
+    cmd: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    use crate::rmapi::gm107_clocks as gm107;
+    let Some(clocks) = clocks else {
+        return status::INVALID_STATE;
+    };
+    match cmd {
+        CMD_PERF_PSTATES_GET_INFO => gm107::pstates_info(clocks, params),
+        CMD_PERF_GET_PSTATES20_BOOST => gm107::pstates_summary(clocks, params),
+        CMD_PERF_GET_VIRTUAL_PSTATE_INFO => gm107::virtual_pstate_info(clocks, params),
+        CMD_PERF_GET_WORDS_1B98 => gm107::step_counts(clocks, params),
+        ctrl_ext4::CMD_PERF_A06B => gm107::pstate_clocks(clocks, params),
+        ctrl_ext4::CMD_PERF_A0BE => gm107::clock_steps(clocks, params),
+        ctrl_ext4::CMD_CLK_9029 => gm107::clock_offsets(params),
+        _ => status::NOT_SUPPORTED,
+    }
 }
 
 /// `0x20809064` on the recorded GP100 board: (clock domain, flags, percent) for a public
@@ -17605,8 +17599,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 } else {
                     // The domain and rate of 0x20809064.
-                    let (domain, scale) = if has_gm107_perf_facts(gpu) || uses_2x_clock_domains(gpu)
-                    {
+                    let (domain, scale) = if names_2x_clock_domains(gpu) {
                         (GP100_GPC2CLK, 2)
                     } else {
                         (1, 1)
@@ -17768,6 +17761,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 tesla_clock_table(gpu, method.id, params).unwrap_or(status::NOT_SUPPORTED)
             }
+            CMD_PERF_GET_PSTATES20_BOOST
+            | CMD_PERF_PSTATES_GET_INFO
+            | CMD_PERF_GET_VIRTUAL_PSTATE_INFO
+            | CMD_PERF_GET_WORDS_1B98
+            | ctrl_ext4::CMD_CLK_9029
+            | ctrl_ext4::CMD_PERF_A06B
+            | ctrl_ext4::CMD_PERF_A0BE
+                if let Some(tables) = &gpu.vbios_gm107_clocks =>
+            {
+                tables.with_table(|clocks| gm107_clock_table(clocks, method.id, params))
+            }
             // `_nv057529rm` (`0x2080901b`, 1980 B): Pascal Boost 3.0 clock-domain group control.
             // Keep R620 2,108 B (`0x40`-stride) and virtual/non-Tesla GPUs on `ctrl_ext2` fallback.
             ctrl_ext2::CMD_CLK_901B
@@ -17780,9 +17784,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_CLK_DOMAINS_GET_INFO if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::clk_domains_info_gp100(params)
             }
-            CMD_CLK_DOMAINS_GET_INFO if has_gm107_perf_facts(gpu) => {
-                crate::rmapi::nvml_ctrl::clk_domains_info_gm107(params)
-            }
             CMD_CLK_DOMAINS_GET_INFO => crate::rmapi::nvml_ctrl::clk_domains_info(params),
             CMD_PERF_GET_PERF_DECREASE_INFO_A014 => {
                 crate::rmapi::nvml_ctrl::perf_get_perf_decrease_info_a014(params)
@@ -17791,8 +17792,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ctrl_ext4::CMD_CLK_9014 if matches!(gpu.arch(), [0x110, 7, _]) => {
                 crate::rmapi::maxwell_limits::clock_of_domain(params)
             }
-            ctrl_ext4::CMD_PERF_A079 if crate::rmapi::maxwell_limits::rated_khz(gpu).is_some() => {
-                let rated = crate::rmapi::maxwell_limits::rated_khz(gpu).unwrap_or_default();
+            ctrl_ext4::CMD_PERF_A079
+                if let Some(rated) = crate::rmapi::maxwell_limits::rated_clock(gpu) =>
+            {
                 crate::rmapi::maxwell_limits::limits_status(rated, params)
             }
             // GP100 (recorded board): NVIDIA's answer (`gp100_clock_domains::PSTATES_A060_WORDS`).
@@ -17806,9 +17808,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_GET_PSTATES20_BOOST => crate::rmapi::nvml_ctrl::perf_pstates20_boost(params),
             ctrl_ext4::CMD_CLK_9029 if let Some(gpc) = gpu.pre_gsp_clk_domains_gpc() => {
                 crate::gpu::gsp_clk_offset::pre_gsp_clk_domains_info(gpc, params)
-            }
-            ctrl_ext4::CMD_CLK_9029 if is_gm107_clock_table(gpu) => {
-                ctrl_ext4::clk_9029_gm107(params)
             }
             ctrl_ext4::CMD_CLK_9030 if gpu.pre_gsp_clk_domains_gpc().is_some() => {
                 crate::gpu::gsp_clk_offset::pre_gsp_clk_domains_control(params)
@@ -17911,12 +17910,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::perf_pstates_gv100(
                     gpu.vbios_tesla_clocks.unwrap(),
                     method.id == CMD_PERF_PSTATES_GET_INFO,
-                    params,
-                )
-            }
-            CMD_PERF_PSTATES_GET_INFO if has_gm107_perf_facts(gpu) => {
-                crate::rmapi::nvml_ctrl::perf_pstates_info_gm107(
-                    gpu.vbios_gm107_pstate_mask.unwrap_or(0),
                     params,
                 )
             }
@@ -18444,14 +18437,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if count == 1 && get(params, 12) == 0x0000_0010 && mclk_khz.is_none() {
                     return status::NOT_SUPPORTED;
                 }
-                if count == 1
-                    && has_gm107_perf_facts(gpu)
-                    && matches!(get(params, 12), 0x1000 | 0x8000)
-                    && ((get(params, 12) == 0x1000 && gpu.live_gpc_khz == 0)
-                        || (get(params, 12) == 0x8000 && gpu.live_sys_khz == 0))
-                {
-                    return status::NOT_SUPPORTED;
-                }
                 // GP100 (recorded board): a single GPC/XBAR/SYS/NVD query with no measured
                 // value is N/A; the doubled domains NVIDIA's driver names
                 // (`gp100_clock_domains`) likewise, and LTC2CLK and HUB2CLK, which nothing here
@@ -18489,13 +18474,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 48;
                     let dom = get(params, base + 4);
-                    let doubled = gp100_doubled_clock_khz(gpu, dom)
-                        .filter(|_| uses_2x_clock_domains(gpu))
-                        .or_else(|| {
-                            has_gm107_perf_facts(gpu)
-                                .then(|| gm107_doubled_clock_khz(gpu, dom))
-                                .flatten()
-                        });
+                    let doubled =
+                        gp100_doubled_clock_khz(gpu, dom).filter(|_| names_2x_clock_domains(gpu));
                     // Stock `_nv057542rm` (`0x188eb0..0x188ebb`) writes the domain frequency to
                     // actualFreq (+0x08), targetFreq (+0x0c), and resultFreq (+0x14). Before
                     // Pascal, libnvidia-ml (`0x10fd93..0x10fde7`) computes
@@ -18558,12 +18538,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 16;
                     let pub_dom = get(params, base);
-                    let gm107 =
-                        gm107_public_clock_domain(pub_dom).filter(|_| has_gm107_perf_facts(gpu));
                     let gp100 =
-                        gp100_public_clock_domain(pub_dom).filter(|_| uses_2x_clock_domains(gpu));
+                        gp100_public_clock_domain(pub_dom).filter(|_| names_2x_clock_domains(gpu));
                     let (clk_dom, flags, pct) = match pub_dom {
-                        _ if gm107.is_some() => gm107.unwrap_or((0, 0, 0)),
                         _ if gp100.is_some() => gp100.unwrap_or((0, 0, 0)),
                         0x1 => (0x0000_0001, 1, 100), // GRAPHICS -> GPCCLK
                         0x4 => (0x0000_0010, 1, 100), // MEMORY -> MCLK
@@ -18698,7 +18675,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             gpc2_khz
                         }
                         GP100_GPC2CLK if uses_2x_clock_domains(gpu) => gpc_khz.saturating_mul(2),
-                        0x1000 if has_gm107_perf_facts(gpu) => gpc_khz.saturating_mul(2),
                         0x0000_0001 => gpc_khz,  // GPCCLK
                         0x0000_0010 => mclk_khz, // MCLK
                         _ => 0,
@@ -18985,15 +18961,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // map is stock's. Stock answers it with the GPU utilization, two more words per
                 // domain and its own tail [O].
                 let doubled = uses_2x_clock_domains(gpu);
-                let gm107 = has_gm107_perf_facts(gpu);
+                let names_2x = names_2x_clock_domains(gpu);
                 for i in 0..num_domains {
                     let dom = get(params, 4 + 16 * i);
                     let pct = match dom {
                         0x1 => gpu.live_gpu_util_pct.min(100),
                         0x10 => gpu.live_mem_util_pct.min(100),
-                        0x1000 if gm107 => gpu.live_gpu_util_pct.min(100),
-                        0x8000 if gm107 => 0,
-                        0x1000 if doubled => gpu.live_gpu_util_pct.min(100),
+                        0x1000 if names_2x => gpu.live_gpu_util_pct.min(100),
                         0x20 | 0x1000 | 0x10_0000 => 0,
                         _ => return status::INVALID_ARGUMENT,
                     };
@@ -19005,11 +18979,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         put(params, 16 + 16 * i, second);
                     }
                 }
-                if doubled || gm107 {
+                if doubled {
                     put(params, 0x488, 167_000); // samplingPeriodUs
                     put(params, 0x48c, 0); // bValid
                 } else {
-                    put(params, 0x488, 166_667); // samplingPeriodUs
+                    // samplingPeriodUs. GM107: stock's word, offline and with the new domains only [E].
+                    put(params, 0x488, if names_2x { 167_000 } else { 166_667 });
                     put(params, 0x48c, 1); // bValid
                 }
                 status::OK
