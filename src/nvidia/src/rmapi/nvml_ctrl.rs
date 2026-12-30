@@ -1013,7 +1013,12 @@ fn has_distinct_cuda_max(
     let Some(vpstates) = if_usable(vpstate_v20(image, domains.gpc_div2))? else {
         return Ok(false);
     };
-    let at = vpstates.0.at;
+    let Table {
+        at, header_size, ..
+    } = vpstates.0;
+    if u32::from(header_size) <= VP_CUDA {
+        return Ok(false);
+    }
     Ok(image.u8(at + VP_TURBO)? != image.u8(at + VP_CUDA)?
         && vpstate_v20_mhz(image, vpstates, VP_CUDA, domains.gpc)? != 0)
 }
@@ -14376,6 +14381,39 @@ mod tests {
         });
         // This board has no Virtual P-state Table 1.0, so nothing is lost there.
         check_failed_clock_reads(&prom, [None, None, Some(p0), full, full, full]);
+    }
+
+    /// A Virtual P-state header of 11 bytes has no CUDA_MAX row, and the byte after it is not read: its failure
+    /// does not cost the factory overclock.
+    #[test]
+    fn a_short_vpstate_header_keeps_the_factory_boost() {
+        let mut prom = gp10x_prom((3822, 3417), 0, GP104.1);
+        // Factory targets: none for the base clock, 1750 MHz for boost.
+        prom[0x5a5] = 2;
+        prom[0x5b5] = 1;
+        prom[0x5b6..0x5ba].copy_from_slice(&3_500_000u32.to_le_bytes());
+        prom[0x338..0x33c].copy_from_slice(&0x850u32.to_le_bytes());
+        for (header, unread, distinct) in [
+            // CUDA_MAX has row 0, TURBO_BOOST row 1; then both have row 1.
+            (&[0x20, 12, 1, 2, 4, 4, 0, 1, 1, 0, 0, 0][..], None, true),
+            (&[0x20, 12, 1, 2, 4, 4, 0, 1, 1, 0, 0, 1], None, false),
+            (&[0x20, 11, 1, 2, 4, 4, 0, 1, 1, 0, 0], Some(0x858), false),
+        ] {
+            prom[0x850..0x8a0].fill(0);
+            prom[0x850..][..header.len()].copy_from_slice(header);
+            for row in 0..2 {
+                let at = 0x850 + header.len() + 17 * row;
+                prom[at] = 0x0f;
+                prom[at + 1..at + 5].copy_from_slice(&3012u32.to_le_bytes());
+            }
+            let mut rd = prom_reader(&prom);
+            let overlay = try_read_prom_vbios_factory_oc(|addr| {
+                (Some(addr & 0xf_ffff) != unread).then(|| rd(addr))
+            });
+            let overlay = overlay.unwrap();
+            assert_eq!(overlay.boost_gpc_khz, Some(1_750_000));
+            assert_eq!(overlay.preserve_cuda_max, distinct, "{header:?}");
+        }
     }
 
     /// On Maxwell each of the memory, the boost and the rated clock is lost on its own. The rows are those
