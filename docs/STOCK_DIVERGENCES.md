@@ -2424,6 +2424,34 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
 - **Status**: Open.
 
+### SD-5145: Pascal compute preemption requests for CILP fall back to CTA by default
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` (`[A]`): `_nv006052rm` maps GP100 to chip index `0x1d`; `_nv005887rm`
+  installs the `0x20801210` body `_nv033514rm` at `+0xdf8` and `_nv033715rm` at `+0xe08`. `_nv033715rm` writes the
+  requested compute mode to MAIN `+0x84` (`0x66d79a`/`0x66d7a1`) and accepts modes up to 2 (CILP).
+- **nvdriver**: the `0x20801210` handler `set_gp107_compute_preemption` is not wired in production: production
+  engines do not override `uses_pascal_runtime_ramfc`, so the control takes the legacy stub and returns OK for a
+  compute mode up to 2 (`INVALID_ARGUMENT` above) without invoking `set_gp107_compute_preemption`. The `gp100_cilp`
+  parameter and production opt-in wiring are deferred. When the handler does run, it maps a CILP (2) request to CTA
+  (1) (`RMFailOnNoCILP=0`) unless `gp100_cilp` is on, the GPU is a GP100, and the signed Pascal graphics owner is
+  active (`pascal_cilp::cilp_allowed`, default off). With a MAIN image it stores and writes the effective CTA mode
+  and returns OK; without a MAIN image it only stages the mode in the TSG and does not write MAIN.
+- **Why**: PR #332 saw FECS wedge in CILP save on GP102 when two concurrent CUDA processes timesliced on GR0
+  mid-kernel; CTA lets FECS drain executing thread blocks before saving MAIN. CILP stays opt-in for GP100 until that
+  save path is verified.
+- **Stock's likely reason**: Guess: GP10x supports CILP and userspace requests it; the public gp10b path writes CILP
+  (2) to MAIN `0x84` alone.
+- **Suspect it when**: A CUDA program asks for compute mode CILP (2) and the request returns OK without changing
+  compute preemption (the legacy stub answered and `0x20801210` never reached `set_gp107_compute_preemption`);
+  once the handler is wired, when the request gets CTA (long kernels pause only between thread blocks), or a CILP
+  save wedges FECS with `FECS_CTXSW_STATUS_1=0x342` and `SM_PREEMPT_CTL=0x20` while two CUDA processes timeslice on
+  GR0 mid-kernel.
+- **Code**: `src/nvidia/src/rmapi/channel.rs` (`set_gp107_compute_preemption`, `Engine::uses_pascal_runtime_ramfc`,
+  `Engine::gp100_cilp`, comment `stock divergence SD-5145`), `src/nvidia/src/rmapi/gpu.rs` (`0x20801210` dispatch),
+  `src/nvidia/src/gpu/pascal_cilp.rs` (`requested_compute_mode`, `main_compute_mode`, `cilp_allowed`).
+- **Status**: Open. Handler and helpers are unwired in production; `gp100_cilp` defaults off and its parameter and
+  production opt-in wiring are deferred.
+
 ## Timer
 
 ### SD-71: a GPU time that cannot be read is an error, except in the time correlation
