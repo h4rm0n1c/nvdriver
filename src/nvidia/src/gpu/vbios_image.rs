@@ -106,6 +106,11 @@ impl Table {
             .ok_or(VbiosError::Bounds)
     }
 
+    /// The address of the `tail` bytes of the row at `entry`.
+    pub fn tail_of(self, entry: u32) -> u32 {
+        entry + self.stride() - u32::from(self.tail)
+    }
+
     /// Refuses a table with a row that leaves the image.
     pub fn whole(self) -> Result<Self, VbiosError> {
         (self.row(self.count) <= IMAGE_BYTES)
