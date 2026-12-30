@@ -300,6 +300,10 @@ fn a_pstate_or_a_domain_that_stock_refuses_writes_nothing() {
         put(&mut reply, 0, 0x55);
         let want = reply.clone();
         let st = pstate_clocks(&ti, &mut reply);
+        assert!(
+            matches!(st, status::OK | status::INVALID_ARGUMENT),
+            "{st:?}"
+        );
         assert!(st == status::OK || reply == want);
         st == status::INVALID_ARGUMENT
     };
