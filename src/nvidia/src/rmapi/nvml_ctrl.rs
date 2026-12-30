@@ -9774,10 +9774,11 @@ fn gv100_pstates(
         return Err(VbiosError::Version);
     }
     for (index, (row, level)) in table.entries().skip(2).zip([0x0d, PSTATE_P0]).enumerate() {
-        let [is, flags, unused] = image.bytes(row)?;
+        let is = image.u8(row)?;
         if index == 0 && is == 0xff {
             continue;
         }
+        let [flags, unused] = image.bytes(row + 1)?;
         if is != level || !matches!(flags, 8 | 12) || unused != 0xff {
             return Err(VbiosError::Version);
         }

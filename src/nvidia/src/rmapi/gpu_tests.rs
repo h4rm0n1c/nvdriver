@@ -42561,6 +42561,33 @@ fn tesla_slot() -> &'static mut super::nvml_ctrl::VbiosTeslaClocks {
     ))
 }
 
+/// The bytes after a P2 row that is off are not used, so a failed read of them costs nothing.
+#[test]
+fn a_gv100_p2_row_that_is_off_is_not_read_further() {
+    use super::nvml_ctrl::{read_prom_gv100_pstates, VbiosTeslaClocks};
+    use crate::le::idx::{put_u16, put_u32};
+    let mut rom = P40_ROM.prom();
+    // The P2 row starts in the last byte of a word: 0x403 + 10 + 2 * 63 = 0x48b.
+    put_u32(&mut rom, TeslaRom::PERF_TOKEN, 0x403);
+    rom[0x403..0x409].copy_from_slice(&[0x50, 10, 3, 4, 6, 10]);
+    rom[0x48b] = 0xff;
+    rom[0x4ca..0x4cd].copy_from_slice(&[0x0f, 12, 0xff]);
+    for domain in 0..10 {
+        put_u16(&mut rom, 0x4cd + domain * 6, 555);
+        put_u32(&mut rom, 0x4cf + domain * 6, 555 | (1717 << 14));
+    }
+    let read = |broken: u64| {
+        let (mut read, mut clocks) = (tesla_try_reader(&rom), VbiosTeslaClocks::EMPTY);
+        read_prom_gv100_pstates(|at| (at != broken).then(|| read(at)).flatten(), &mut clocks);
+        (clocks.read, clocks.gv100_pstate_flags)
+    };
+    assert_eq!(read(0), (true, [0, 0x400]));
+    assert_eq!(read(0x30_048c), (true, [0, 0x400]));
+    // The row itself and the P0 row are needed.
+    assert!(!read(0x30_0488).0);
+    assert!(!read(0x30_04cc).0);
+}
+
 #[test]
 fn gv100_pstate_status_uses_the_requested_physical_slots() {
     use super::nvml_ctrl::{read_prom_gv100_pstates, VbiosTeslaClocks};
