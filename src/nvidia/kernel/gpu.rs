@@ -134,6 +134,9 @@ impl Gp104PmuI2cRecovery {
     const DMA_RETAINED: u16 = 1 << 15;
     /// `NV_PMC_ENABLE_PGRAPH` was ungated for ACR unload and still needs gating.
     const PGRAPH_RESTORE_GATED: u8 = 1 << 0;
+    /// Owned WPR1 was staged with GP104 GR clients (FECS+GPCCS), so ACR unload
+    /// must ungate `NV_PMC_ENABLE_PGRAPH` before launching `0x11413c0`.
+    const WPR_HAS_GR_CLIENTS: u8 = 1 << 1;
 
     #[inline(always)]
     const fn flag(self, bit: u16) -> bool {
@@ -203,6 +206,21 @@ impl Gp104PmuI2cRecovery {
     pub(crate) fn set_wpr_obligation(&mut self, owned: bool) {
         self.set_wpr_owned(owned);
         self.set_wpr_unresolved(owned);
+        if !owned {
+            self.set_wpr_has_gr_clients(false);
+        }
+    }
+
+    pub(crate) const fn wpr_has_gr_clients(self) -> bool {
+        self.gr_flags & Self::WPR_HAS_GR_CLIENTS != 0
+    }
+
+    pub(crate) fn set_wpr_has_gr_clients(&mut self, value: bool) {
+        if value {
+            self.gr_flags |= Self::WPR_HAS_GR_CLIENTS;
+        } else {
+            self.gr_flags &= !Self::WPR_HAS_GR_CLIENTS;
+        }
     }
 
     pub(crate) const fn pgraph_restore_gated(self) -> bool {
@@ -329,7 +347,7 @@ impl Gp104PmuI2cRecovery {
                 | Self::PMU_UNRESOLVED
                 | Self::RESET_EVIDENCE_REQUIRED
                 | Self::DMA_RETAINED);
-        self.gr_flags |= extra.gr_flags & Self::PGRAPH_RESTORE_GATED;
+        self.gr_flags |= extra.gr_flags & (Self::PGRAPH_RESTORE_GATED | Self::WPR_HAS_GR_CLIENTS);
         if !self.flag(Self::PRAMIN_VALID) && extra.flag(Self::PRAMIN_VALID) {
             self.pramin_restore = extra.pramin_restore;
             self.set_flag(Self::PRAMIN_VALID, true);
@@ -1379,6 +1397,7 @@ impl LockedGpuRegisters {
             let mut rec = rec;
             if rec.is_clean() {
                 rec.set_reset_evidence_required(false);
+                rec.set_wpr_has_gr_clients(false);
             } else if (*gpu).gp104_devinit_posted.get() != Some(true) {
                 // Recording work without having observed POST complete cannot be
                 // retired later by the same clear Devinit level.
@@ -3669,11 +3688,14 @@ fn retire_waiting_gp104_recovery_after_verified_reset_with_hooks(
 /// before `nv_rs_pci_mark_removed` tears down register access.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGpu) -> i32 {
+    // SAFETY: the caller holds the operation lock for the live GPU and its BAR0 mapping.
     unsafe {
         if !valid(storage) {
             return -22;
         }
-        if let Some(saved_p0) = (*storage).retained_gv100_p0.get() {
+        if (*storage).retained_gv100_pmu_volt.get().is_none()
+            && let Some(saved_p0) = (*storage).retained_gv100_p0.get()
+        {
             let mut io = DirectPciRegIo((*storage).pci.as_ptr());
             if nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(
                 &mut io,
@@ -4699,8 +4721,10 @@ mod pm_tests {
             max_gpc_ndiv: 190,
             cur_gpc_ndiv: 190,
             cur_vid_duty: 0x50,
+            fabric_cap: u16::MAX,
             tier: nv_rs_core::gpu::gv100_p0_boost::ThermalTier::Full,
             fabric_pending: false,
+            fabric_retry_lower_only: false,
         };
         let saved_p0_b = nv_rs_core::gpu::gv100_p0_boost::SavedP0State {
             vid_pwm1: 0x48,

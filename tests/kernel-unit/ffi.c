@@ -100,6 +100,7 @@ struct nv_rs_extent;
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t disp_irq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t fifo_irq_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t live_fan_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t vbios_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -116,6 +117,30 @@ void nv_rs_pci_disp_irq_unlock(void *pci, unsigned long flags)
     (void)pci;
     if (flags || pthread_mutex_unlock(&disp_irq_lock))
         abort();
+}
+
+unsigned long nv_rs_pci_fifo_irq_lock(void *pci)
+{
+    (void)pci;
+    if (pthread_mutex_lock(&fifo_irq_lock))
+        abort();
+    return 0;
+}
+
+void nv_rs_pci_fifo_irq_unlock(void *pci, unsigned long flags)
+{
+    (void)pci;
+    if (flags || pthread_mutex_unlock(&fifo_irq_lock))
+        abort();
+}
+
+static unsigned int fixture_irq_mode = 2; /* MSI */
+void fixture_set_irq_mode(unsigned int mode) { fixture_irq_mode = mode; }
+
+unsigned int nv_rs_irq_mode(const void *irq)
+{
+    (void)irq;
+    return fixture_irq_mode;
 }
 
 void nv_rs_vbios_pool_lock(void)
@@ -842,10 +867,9 @@ u64 nv_rs_hwmon_worker_begin(u32 gpu_id, u32 channel)
     return 0;
 }
 
-void nv_rs_hwmon_worker_update(u32 gpu_id, u32 channel,
-                               u64 acquisition, u64 acquired_ns, bool valid, int64_t value)
+void nv_rs_hwmon_publish_gv100_thermal_limits(void *pci, int32_t max_mc, int32_t crit_mc, bool thermal1_sets_max)
 {
-    (void)gpu_id; (void)channel; (void)acquisition; (void)acquired_ns; (void)valid; (void)value;
+    (void)pci; (void)max_mc; (void)crit_mc; (void)thermal1_sets_max;
 }
 
 struct nv_rs_hwmon_sample_head {
@@ -1298,6 +1322,8 @@ void nv_rs_test_set_current_task(
         abort(); \
     }
 
+/* This fixture grants no acquisitions, including for power samples and halt invalidations. */
+UNEXPECTED_KERNEL_CALL(void, nv_rs_hwmon_worker_update, u32, u32, u64, u64, bool, int64_t)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_dev_put, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_nvlink_link_log, u32, u32, u32, u32, u32, u32)
 CURRENT_TASK_STUB(u32, nv_rs_current_tgid, tgid)
@@ -1621,6 +1647,9 @@ void fixture_gp100_events_lock_bind_counts(size_t *free_count, size_t *held_coun
     *held_count = __atomic_load_n(&gp100_events_lock_held_at_bind, __ATOMIC_SEQ_CST);
 }
 
+static int fixture_irq_bind_busy_no_mask;
+void fixture_set_irq_bind_busy_no_mask(int enable) { fixture_irq_bind_busy_no_mask = enable; }
+
 int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
 {
     if (pthread_mutex_trylock(&gp100_events_lock) == 0) {
@@ -1631,9 +1660,16 @@ int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
     }
     if (irq_regs) {
         (void)ptr;
+        if (fixture_irq_bind_busy_no_mask) {
+            fixture_irq_bind_busy_no_mask = 0;
+            return -EBUSY;
+        }
+        int err = (ops && ops->mask) ? ops->mask(context) : 0;
+        if (err && (err != -ESTALE || !ops->mask(context)))
+            return err;
         irq_ops = (const void *)ops;
         irq_ctx = context;
-        return 0;
+        return err;
     }
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
     if (!ops || !context || !ops->mask || !ops->unmask || !ops->top || !ops->thread)
@@ -1769,6 +1805,9 @@ int nv_rs_irq_quiesce(void *ptr)
     }
     if (irq_regs) {
         (void)ptr;
+        int err = irq_ops->mask(irq_ctx);
+        if (err)
+            return err == -ESTALE ? -EIO : err;
         return irq_ops->mask(irq_ctx);
     }
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
@@ -1900,6 +1939,13 @@ int nv_rs_irq_close_notify(void *ptr, void (*retire)(void *))
     int err = nv_rs_irq_quiesce(ptr);
     if (err)
         return err;
+    if (irq_regs) {
+        irq_ops = NULL;
+        irq_ctx = NULL;
+        if (retire)
+            retire(ptr);
+        return 0;
+    }
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
     s->closing = true;
     if (retire)
@@ -2615,6 +2661,7 @@ size_t nv_rs_p100_hbm_ndiv_map_copy(uint8_t *, size_t) { return 0; }
 u32 nv_rs_gddr5x_timing_profile(void) { return 0; }
 u32 nv_rs_gm107_elcg(void) { return 0; }
 u32 nv_rs_gm107_cg(void) { return 0; }
+u32 nv_rs_gm107_gddr5_profile(void) { return 0; }
 size_t nv_rs_gddr5x_timing_map_copy(uint8_t *, size_t) { return 0; }
 void nv_rs_gddr5x_timing_log(u32, u32, u32, u32, u32) {}
 void nv_rs_hbm_clock_arch_log(u32, u32, u32, u32, u32, u32) {}
