@@ -1244,6 +1244,9 @@ fn pstate50_p0(
     if table.count > 16 || table.sub_size < 6 || table.sub_count > 32 {
         return Err(VbiosError::Version);
     }
+    if domains.gpc.max(domains.mclk) >= table.sub_count {
+        return Err(VbiosError::Bounds);
+    }
     let row = image.find(table, PSTATE_P0)?;
     let [gpc, mclk] = [domains.gpc, domains.mclk].map(|domain| table.sub(row, domain));
     let (gpc, mclk) = (gpc?, mclk?);
@@ -14382,6 +14385,22 @@ mod tests {
         });
         // This board has no Virtual P-state Table 1.0, so nothing is lost there.
         check_failed_clock_reads(&prom, [None, None, Some(p0), full, full, full]);
+        // A P-state table without the clock of the graphics or the memory is not used, so its rows are
+        // not read. The Virtual P-states then give all but the P0 maximum.
+        for clocks in [0, 2] {
+            prom[0x485] = clocks;
+            let mut rd = prom_reader(&prom);
+            let answer =
+                try_read_prom_vbios_p0_clocks(|at| (at & 0xf_ffff != 0x488).then(|| rd(at)));
+            assert_eq!(
+                answer,
+                Some(VbiosP0Clocks {
+                    p0_gpc_max_khz: 0,
+                    ..p0
+                }),
+                "{clocks} clocks"
+            );
+        }
     }
 
     /// A Virtual P-state header of 11 bytes has no CUDA_MAX row, and the byte after it is not read: its failure
