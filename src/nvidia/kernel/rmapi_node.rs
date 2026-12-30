@@ -33,6 +33,8 @@ use nv_rs_core::rmapi::gpu;
 use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
 use nv_rs_core::rmapi::memory::{os_desc_prepin_ioctl, OsDescPin};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::rmapi::prom_copy::PromCopy;
 use nv_rs_core::rmapi::server::Caller;
 use nv_rs_core::rmapi::system::{Gpu, ESC_CHECK_VERSION_STR};
 use nv_rs_core::uvm::interface_dispatch::{UvmPageDirectoryRoot, UvmSysmemBacking};
@@ -526,6 +528,36 @@ pub(crate) struct Ga10xVbiosFacts {
     pub(crate) reopened: bool,
 }
 
+/// Memory for the [`PromCopy`] of one activation. Without memory the readers read BAR0 themselves.
+#[cfg(not(nv_rs_edu_guest))]
+struct PromBuffer(Option<crate::devinit_bringup::HeapBuf>);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl PromBuffer {
+    fn new() -> Self {
+        Self(crate::devinit_bringup::HeapBuf::alloc(PromCopy::BYTES))
+    }
+
+    fn copy(&mut self) -> Option<PromCopy<'_>> {
+        PromCopy::new(self.0.as_mut()?.as_mut_slice())
+    }
+}
+
+/// Reads a word for a VBIOS reader: from `prom` when it has the word, or else through `try_rd`.
+/// Not for the InfoROM: its readers compare two reads of the same word.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(always)]
+fn read_prom_copy(
+    prom: Option<PromCopy<'_>>,
+    address: u64,
+    try_rd: impl FnOnce(u64) -> Option<u32>,
+) -> Option<u32> {
+    match prom {
+        Some(prom) => prom.read(address, try_rd),
+        None => try_rd(address),
+    }
+}
+
 /// Reads the VBIOS-derived facts a GSP-RM GPU publishes (`BIOSDATA` version, P0 clocks, perf
 /// test spec, ECC gate, `PWR_POLICY` power envelope and chip SKU) from the GPU PROM, with the
 /// same ACPI `_ROM` fallback as the pre-GSP activation path. Reads only; no register writes.
@@ -535,13 +567,14 @@ pub(crate) struct Ga10xVbiosFacts {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn ga10x_read_vbios_facts(pci: *mut core::ffi::c_void) -> Ga10xVbiosFacts {
-    let rd = |off: u64| -> u32 {
+    let try_rd = |off: u64| -> Option<u32> {
         let mut v = 0u32;
         // SAFETY: Caller guarantees `pci` is a live PCI adapter handle.
-        let _ = unsafe { nv_rs_pci_read32(pci, off, &mut v) };
-        v
+        (unsafe { nv_rs_pci_read32(pci, off, &mut v) } == 0).then_some(v)
     };
-    read_ga10x_vbios_facts_from(pci, rd)
+    let mut prom_buffer = PromBuffer::new();
+    let prom = prom_buffer.copy();
+    read_ga10x_vbios_facts_from(pci, |off| read_prom_copy(prom, off, try_rd).unwrap_or(0))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -7635,11 +7668,6 @@ unsafe fn finish_runtime_activation(
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             f.gv100_gr_static_info_loaded =
                 (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
-            let rd = |off: u64| -> u32 {
-                let mut v = 0u32;
-                let _ = nv_rs_pci_read32(pci, off, &mut v);
-                v
-            };
             let try_rd = |off: u64| -> Option<u32> {
                 let mut v = 0u32;
                 if nv_rs_pci_read32(pci, off, &mut v) != 0 {
@@ -7659,8 +7687,12 @@ unsafe fn finish_runtime_activation(
                 f.gv100_gr_partners = read_gv100_gr_partners(pci);
             }
             let policy_slot = f.is_gv100().then_some(&mut thermal_policy);
+            let mut prom_buffer = PromBuffer::new();
+            let prom = prom_buffer.copy();
+            let prom_try_rd = |off: u64| read_prom_copy(prom, off, try_rd);
+            let prom_rd = |off: u64| prom_try_rd(off).unwrap_or(0);
             let (vbios, power_limits) =
-                read_vbios_facts(pci, f, rd, try_rd, true, None, policy_slot, None);
+                read_vbios_facts(pci, f, prom_rd, prom_try_rd, true, None, policy_slot, None);
             bios = vbios;
             vbios_power_limits = power_limits;
             f.thermal_event_regs =
@@ -8994,6 +9026,7 @@ fn the_clock_log_takes_only_changed_clocks_that_were_read() {
         fn fixture_mmio_disable();
         fn fixture_mmio_set(offset: u64, value: u32);
         fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+        fn nv_rs_test_link_caps_arm(on: bool);
     }
     const BAD: u32 = 0xbadf_5040;
     let test_node = test_rmapi_node();
@@ -9060,6 +9093,7 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         fn fixture_mmio_disable();
         fn fixture_mmio_set(offset: u64, value: u32);
         fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+        fn nv_rs_test_link_caps_arm(on: bool);
     }
     let test_node = test_rmapi_node();
     let node = test_node.node;
@@ -10227,11 +10261,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
         };
         let mut legacy_impl = 0u32;
         let mut legacy_ecc = false;
-        let rd = |off: u64| -> u32 {
-            let mut v = 0u32;
-            let _ = nv_rs_pci_read32(pci, off, &mut v);
-            v
-        };
         let try_rd = |off: u64| -> Option<u32> {
             let mut v = 0u32;
             if nv_rs_pci_read32(pci, off, &mut v) != 0 {
@@ -10258,12 +10287,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
             // replacing a valid ACPI thermal-device table with a PROM pair on GP100.
             let thermal_channel_slot =
                 (!matches!(facts.arch(), [0x130, 0, _])).then_some(&mut decoded_thermal_channel);
+            let mut prom_buffer = PromBuffer::new();
+            let prom = prom_buffer.copy();
+            let prom_try_rd = |off: u64| read_prom_copy(prom, off, try_rd);
+            let prom_rd = |off: u64| prom_try_rd(off).unwrap_or(0);
             bios = read_legacy_vbios_facts(
                 pci,
                 facts,
                 gpu_id,
-                rd,
-                try_rd,
+                prom_rd,
+                prom_try_rd,
                 Some(&mut decoded_thermal_device),
                 Some(&mut decoded_thermal_policy),
                 thermal_channel_slot,
@@ -16382,7 +16415,9 @@ fn bios_version_publication_is_one_node_lock_section() {
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn ga10x_facts_publishes_vbios_facts_from_prom() {
-    use crate::rmapi_node::{apply_ga10x_vbios_facts, read_ga10x_vbios_facts_from};
+    use crate::rmapi_node::{
+        apply_ga10x_vbios_facts, read_ga10x_vbios_facts_from, read_prom_copy, PromBuffer,
+    };
     use nv_rs_core::gpu::ga10x_gsp::GcxSupport;
     use nv_rs_core::rmapi::nvml_ctrl::{PerfTestSpec, PwrLimits, VbiosP0Clocks};
 
@@ -16449,7 +16484,28 @@ fn ga10x_facts_publishes_vbios_facts_from_prom() {
             0
         }
     };
-    let vbios = read_ga10x_vbios_facts_from(ptr::null_mut(), rd);
+    let direct = read_ga10x_vbios_facts_from(ptr::null_mut(), rd);
+
+    // Through the shared copy: the same facts, and a second pass reads no PROM word again.
+    let reads = core::cell::Cell::new(0u32);
+    let mut prom_buffer = PromBuffer::new();
+    let copy = prom_buffer.copy();
+    assert!(copy.is_some());
+    let through_copy = |addr: u64| {
+        read_prom_copy(copy, addr, |addr| {
+            reads.set(reads.get() + 1);
+            Some(rd(addr))
+        })
+        .unwrap_or(0)
+    };
+    let vbios = read_ga10x_vbios_facts_from(ptr::null_mut(), through_copy);
+    assert_eq!(vbios.bios, direct.bios);
+    assert_eq!(vbios.clocks, direct.clocks);
+    assert_eq!(vbios.pwr_limits, direct.pwr_limits);
+    assert_eq!(vbios.chip_sku, direct.chip_sku);
+    assert_ne!(reads.replace(0), 0);
+    let _ = read_ga10x_vbios_facts_from(ptr::null_mut(), through_copy);
+    assert_eq!(reads.get(), 0);
 
     let expected_clocks = VbiosP0Clocks {
         base_gpc_khz: 0,
@@ -19293,7 +19349,8 @@ unsafe fn execute(
                     {
                         if matches!(
                             cmd,
-                            0x2080_a618
+                            0x2080_852b
+                                | 0x2080_a618
                                 | 0x2080_a619
                                 | 0x2080_a61a
                                 | 0x2080_a61c
@@ -20041,12 +20098,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
 /// `node` was initialized; the caller holds the node mutex.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i32 {
+    // SAFETY: `node` was initialized and the caller holds the node mutex, serializing
+    // access to `*node` and `ANY_CE_INVALIDATED`.
     unsafe {
         if !valid(node) {
             return EINVAL;
         }
         match (&mut *node).gpu_open(minor) {
-            Ok(()) => 0,
+            Ok(()) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                if (&*node).gpus.any_ce_invalidated() {
+                    ANY_CE_INVALIDATED = true;
+                }
+                0
+            }
             Err(error) => error,
         }
     }
@@ -20186,7 +20251,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
         match (&mut *node).gpu_attach_registers(minor, &words) {
             Ok(()) => {
                 #[cfg(not(nv_rs_edu_guest))]
-                retry_prom_read(&mut *node, minor);
+                {
+                    retry_prom_read(&mut *node, minor);
+                    if (&*node).gpus.any_ce_invalidated() {
+                        ANY_CE_INVALIDATED = true;
+                    }
+                }
                 // The QEMU EDU fixture supplies the recorded GV100 static info alongside its
                 // register transcript. It has no FECS or physical graphics engine to start.
                 #[cfg(nv_rs_edu_guest)]

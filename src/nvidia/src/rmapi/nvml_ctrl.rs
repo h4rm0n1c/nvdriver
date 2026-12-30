@@ -32,7 +32,7 @@ fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {
 }
 
 /// BAR0 window of the GPU's PROM (`NV_PROM_DATA`, 1 MiB).
-const PROM_BASE: u64 = 0x30_0000;
+pub(crate) const PROM_BASE: u64 = 0x30_0000;
 pub(crate) const PROM_BYTES: u32 = 0x10_0000;
 
 /// 4 KiB-paged PROM reader over `PROM_BASE..PROM_BASE + PROM_BYTES`.
@@ -1072,14 +1072,19 @@ fn prom_factory_oc_in(
     if s2_start.checked_add(s2_bytes)? > PROM_BYTES {
         return None;
     }
-    let unused = [(s1_start, s1_cnt, s1_esz), (s2_start, s2_cnt, s2_esz)]
-        .into_iter()
-        .all(|(start, count, size)| {
-            (0..count).all(|i| {
-                let at = start + i * size;
-                prom_u8(&mut rd32, at) <= 1 && prom_u32(&mut rd32, at + 1) == 0
-            })
-        });
+    let mut unused = true;
+    for (start, count, size) in [(s1_start, s1_cnt, s1_esz), (s2_start, s2_cnt, s2_esz)] {
+        for i in 0..count {
+            let at = start + i * size;
+            if prom_u8(&mut rd32, at) > 1 || prom_u32(&mut rd32, at + 1) != 0 {
+                unused = false;
+                break;
+            }
+        }
+        if !unused {
+            break;
+        }
+    }
     if unused {
         return Some(None);
     }
@@ -2748,6 +2753,145 @@ pub fn fan_cooler_get_control(
     status::OK
 }
 
+/// Length of `NV2080_CTRL_FAN_POLICY_INFO_PARAMS` (`0x20808532`, `_nv057644rm`, 336 B).
+pub const LEN_FAN_POLICY_GET_INFO: usize = 336;
+
+/// Decoded VBIOS Fan Policy Table 1.0 (`BIT 'P'` v2 `+0x5c`, `_nv013030rm`) for `0x20808532`.
+/// `header` = `[default, arbiter]`; entry = `[cooler, therm_ch, per_lo, per_hi, flags, topo, hold_lo, hold_hi]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosFanPolicies {
+    pub read: bool,
+    pub policy_mask: u32,
+    pub header: [u8; 2],
+    pub entries: [[u8; 8]; 16],
+}
+impl VbiosFanPolicies {
+    pub const EMPTY: Self = Self {
+        read: false,
+        policy_mask: 0,
+        header: [0; 2],
+        entries: [[0; 8]; 16],
+    };
+    pub const fn is_valid(&self) -> bool {
+        self.read && (self.policy_mask & 0xffff) != 0
+    }
+    #[inline(never)]
+    pub fn reset(&mut self) {
+        (self.read, self.policy_mask, self.header) = (false, 0, [0; 2]);
+        for e in &mut self.entries {
+            crate::le::idx::zero(e);
+        }
+    }
+}
+
+/// Decodes VBIOS Fan Policy Table 1.0 (`BIT 'P'` v2 `+0x5c`, `_nv000200rm` -> `_nv013030rm`)
+/// gated by an active Fan Cooler Table (`+0x58`, `_nv027163rm` -> `_nv027043rm`, `SD-85`/`SD-94`).
+#[inline(never)]
+pub fn try_read_prom_vbios_fan_policies_into(
+    mut try_rd32: impl FnMut(u64) -> Option<u32>,
+    pri: bool,
+    out: &mut VbiosFanPolicies,
+) -> bool {
+    out.reset();
+    let mut s = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        let header = s.find_bit(&mut try_rd32, pri, true)?;
+        let mut rd = s.pri(pri, &mut try_rd32);
+        let Some((dptr, tok_sz)) = prom_token_in_header(&mut rd, header, PERF_V2, 0x5c) else {
+            prom_token_in_header(&mut rd, header, PERF_V2, 0)?;
+            out.read = true;
+            return Some(());
+        };
+        out.read = true; // cleared by `out.reset()` on any later `None` or read fault.
+        let (end, delta) = prom_expansion_rom_delta(&mut rd);
+        let loc = (dptr, end, delta);
+        let Some(coolers) = PerfGroupTable::at_slot(&mut rd, loc, 0x58)? else {
+            return Some(());
+        };
+        let cmask = coolers.fan_cooler_mask(&mut rd)?;
+        if cmask == 0 || tok_sz < 0x60 {
+            return Some(());
+        }
+        let Some(pol) = PerfGroupTable::at_slot(&mut rd, loc, 0x5c)? else {
+            return Some(());
+        };
+        if !pol.v1_fits(0x21) {
+            return None;
+        }
+        let (ptr, hs, es) = (pol.ptr, pol.header_size, pol.entry_size);
+        let (def, mut arb) = (if hs < 5 { 0 } else { pol.byte4 }, 0xff);
+        if hs >= 6 {
+            arb = prom_u8(&mut rd, ptr + 5);
+        }
+        let mut eo = ptr + hs;
+        for slot in 0..pol.count {
+            if prom_u8(&mut rd, eo) == 1 {
+                let (rf, ci) = (prom_u8(&mut rd, eo + 1), prom_u8(&mut rd, eo + 2));
+                let per = prom_u16(&mut rd, eo + 3);
+                let (mut hold, mut topo, mut ch) = (0, 0, 0xff);
+                if es >= 0x35 {
+                    (hold, topo) = (prom_u16(&mut rd, eo + 0x2f), prom_u8(&mut rd, eo + 0x31));
+                }
+                if es >= 0x36 {
+                    ch = prom_u8(&mut rd, eo + 0x35);
+                }
+                let bad_stop = (rf & 6) == 4 || ((rf & 2) != 0 && hold == 0);
+                if slot >= 16 || ci >= 32 || (cmask >> ci) & 1 == 0 || per == 0 || bad_stop {
+                    return None;
+                }
+                let dst = &mut out.entries[slot as usize];
+                (dst[0], dst[1], dst[4], dst[5]) =
+                    (ci, ch, u8::from((rf & 1) == 0) | (rf & 0x06), topo);
+                crate::le::idx::put_u16(dst, 2, per);
+                crate::le::idx::put_u16(dst, 6, hold);
+                out.policy_mask |= 1u32 << slot;
+            }
+            eo += es;
+        }
+        if out.policy_mask != 0 {
+            let bad = |i: u8| i != 0xff && (i >= 16 || (out.policy_mask >> i) & 1 == 0);
+            if (def == arb && def != 0xff) || bad(def) || bad(arb) {
+                return None;
+            }
+            out.header = [def, arb];
+        }
+        Some(())
+    })();
+    if s.finish(ok).is_some() {
+        return true;
+    }
+    out.reset();
+    false
+}
+
+/// Serves `0x20808532` (`NV2080_CTRL_CMD_FAN_POLICY_GET_INFO`, 336 B, `_nv057644rm`).
+#[inline(never)]
+pub fn fan_policy_get_info(policies: Option<&VbiosFanPolicies>, params: &mut [u8]) -> NvStatus {
+    use crate::le::idx::{put_u16, u16 as le16};
+    if params.len() < LEN_FAN_POLICY_GET_INFO {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(p) = policies.filter(|p| p.is_valid()) else {
+        return status::OK;
+    };
+    let mask = p.policy_mask & 0xffff;
+    (params[0], params[0x0c], params[0x0d], params[0x0e]) = (0xff, 1, p.header[0], p.header[1]);
+    put(params, 0x04, mask);
+    put(params, 0x08, mask);
+    for (slot, e) in p.entries.iter().enumerate() {
+        if (mask >> slot) & 1 == 0 {
+            continue;
+        }
+        let b = 0x10 + slot * 20;
+        (params[b], params[b + 1], params[b + 4], params[b + 0x0e]) = (1, e[1], e[0], e[5]);
+        put_u16(params, b + 6, le16(e, 2));
+        put_u16(params, b + 0x0c, le16(e, 6));
+        (params[b + 9], params[b + 10], params[b + 11]) =
+            (e[4] & 1, (e[4] >> 1) & 1, (e[4] >> 2) & 1);
+    }
+    status::OK
+}
+
 /// Minimum `UFXP16_16` level (30%) for stock's alternate bounded fan-level scaling mode
 /// (`OBJPMU+0x91a` set by `_nv019486rm` at `0x87108`).
 const FAN_COOLER_BOUNDED_LEVEL_MIN: u32 = 0x4ccd;
@@ -4058,6 +4202,142 @@ fn thermal_policy_control_gv100(params: &mut [u8]) -> NvStatus {
         (0xc8, 0x5008),
     ];
     apply_words(params, &WORDS);
+    status::OK
+}
+
+/// Semantic `NV2080_CTRL_PMGR_PWR_POLICY_IDX_*` for `THERM_POLICY_DTC_PWR` `pwr_policy_type`
+/// (`0..=6`), from stock 580.178.04 `_nv058837rm` (`+0x8`) via `_nv016301rm` -> `_nv016313rm`.
+const DTC_PWR_POLICY_IDX: [u8; 7] = [4, 5, 10, 12, 13, 14, 15];
+
+fn thermal_policy_channel_temp_fxp(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    vc: Option<&VbiosThermalChannel>,
+    ch_idx: u8,
+) -> i32 {
+    if ch_idx == 28 && gpu.is_gv100() {
+        return gpu.hbm_celsius.map_or(0, |h| i32::from(h) << 8);
+    }
+    let ch = usize::from(ch_idx);
+    if gpu.temp_celsius <= 0 {
+        return 0;
+    }
+    let Some(vc) = vc else {
+        return if ch_idx == 0 || (ch_idx == 1 && gpu.is_gv100()) {
+            gpu.temp_celsius << 8
+        } else {
+            0
+        };
+    };
+    if ch >= MAX_VBIOS_THERMAL_CHANNELS || (vc.channel_mask & (1u32 << ch)) == 0 {
+        return 0;
+    }
+    resolve_channel_offset_sw_fxp(
+        &vc.entries[ch],
+        gpu.vbios_thermal_device,
+        gpu.thermal_event_regs.as_ref(),
+    )
+    .map_or(0, |off| (gpu.temp_celsius << 8).saturating_add(off))
+}
+
+fn fill_thermal_policy_status_core(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    policy: Option<&VbiosThermalPolicy>,
+    constructed: bool,
+    params: &mut [u8],
+) -> Result<(u32, [u8; MAX_VBIOS_THERMAL_POLICIES]), NvStatus> {
+    if params.len() < 2836 {
+        return Err(status::INVALID_PARAM_STRUCT);
+    }
+    let policy_mask = if constructed {
+        policy.map_or(0x3, |tp| tp.policy_mask & 0xffff)
+    } else {
+        0
+    };
+    let (req4, req8) = (get(params, 0x04), get(params, 0x08));
+    // `_nv016271rm`: when `super.objMask` (+0x04) is 0, copy legacy `policyMask` (+0x08) first.
+    if req4 == 0 && req8 != 0 {
+        put(params, 0x04, req8);
+    }
+    let req_mask = if req4 != 0 { req4 } else { req8 };
+    if (req_mask & policy_mask) != req_mask {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if !constructed {
+        return Err(status::INVALID_STATE);
+    }
+    // stock divergence SD-4926: PMU offload diagnostics/violations/dtc.level stay 0; limitCurr=max_mw.
+    let gv = gpu.is_gv100();
+    let has_tgp = !gpu.is_gp100()
+        && !gpu.vbios_pwr_limits_not_tgp
+        && if gv {
+            !gpu.vbios_no_pwr_limit
+        } else {
+            gpu.vbios_pwr_limits.is_some()
+        };
+    let has_rtp = has_tgp && policy.map_or(!gv, |t| !gv || !t.no_thermal_pwr_policy);
+    let max_mw = if has_tgp { gpu.pwr_limits().max_mw } else { 0 };
+    zero_slice(params);
+    apply_words(params, &[(0x00, 0xff), (0x04, req_mask), (0x08, req8)]);
+    let mut ch_idxs = [0u8; MAX_VBIOS_THERMAL_POLICIES];
+    for (i, ch_slot) in ch_idxs.iter_mut().enumerate() {
+        if (req_mask & (1u32 << i)) == 0 {
+            continue;
+        }
+        let (pt, ch_idx, ppt) = policy.map_or((4, if i == 0 { 0 } else { 28 }, 0), |tp| {
+            let e = &tp.entries[i];
+            (e.policy_type, e.ch_idx, e.pwr_policy_type)
+        });
+        *ch_slot = ch_idx;
+        let base = 0x114 + i * 0xa0;
+        params[base] = pt;
+        if (1..=3).contains(&pt) {
+            put(params, base + 0x84, u32::MAX);
+            put(params, base + 0x88, u32::MAX);
+            put(params, base + 0x8c, u32::MAX);
+        } else if pt == 4 {
+            // `_nv016301rm` + `_nv058837rm`: ppt 0 (TGP) needs bit 4; ppt 1 (RTP) needs bit 4+5.
+            let pwr_idx = match ppt {
+                1 if has_rtp => Some(5),
+                0 | 3..=6 if has_tgp => Some(DTC_PWR_POLICY_IDX[usize::from(ppt)]),
+                _ => None,
+            };
+            put(params, base + 0x84, pwr_idx.map_or(0, |_| max_mw));
+            params[base + 0x88] = pwr_idx.unwrap_or(0xff);
+        }
+    }
+    Ok((req_mask, ch_idxs))
+}
+
+/// 0x2080852b `_nv058654rm` (`NV2080_CTRL_CMD_THERMAL_POLICY_GET_STATUS`, 2836 B;
+/// stock divergence SD-4926).
+#[inline(never)]
+pub fn thermal_policy_status_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    // Resolve policy and release its lock before touching thermal channels so two Live handles
+    // never nest on the shared non-recursive VBIOS pool mutex.
+    let res = if gpu.is_gp100() {
+        fill_thermal_policy_status_core(gpu, Some(&VbiosThermalPolicy::EMPTY), true, params)
+    } else if let Some(h) = gpu.vbios_thermal_policy {
+        h.with_table(|tp| fill_thermal_policy_status_core(gpu, tp, tp.is_some(), params))
+    } else {
+        fill_thermal_policy_status_core(gpu, None, true, params)
+    };
+    let (req_mask, ch_idxs) = match res {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    if req_mask != 0 {
+        with_gpu_vbios_thermal_channel(gpu, |vc| {
+            for (i, &ch) in ch_idxs.iter().enumerate() {
+                if (req_mask & (1u32 << i)) != 0 {
+                    let t = thermal_policy_channel_temp_fxp(gpu, vc, ch);
+                    put(params, 0x114 + i * 0xa0 + 0x04, t as u32);
+                }
+            }
+        });
+    }
     status::OK
 }
 
@@ -5979,6 +6259,20 @@ pub fn gp100_pcie_pwr_policy_info(limits: PwrLimits, params: &mut [u8]) -> NvSta
     status::OK
 }
 
+const GV100_PWR_POLICY_IDX_MAP: &[(u8, usize)] = &[(1, 4), (4, 15)];
+const GP100_PCIE_PWR_POLICY_IDX_MAP: &[(u8, usize)] =
+    &[(1, GP100_PCIE_BOARD_POLICY), (4, 15), (5, 14)];
+
+fn resolve_pwr_policy_idx(idx: u8, map: &[(u8, usize)]) -> Result<usize, NvStatus> {
+    if idx > PWR_POLICY_IDX_MAX {
+        return Err(status::NOT_SUPPORTED);
+    }
+    match map.iter().find(|&&(k, _)| k == idx) {
+        Some(&(_, v)) => Ok(v),
+        None => Err(status::NOT_SUPPORTED),
+    }
+}
+
 fn pwr_policy_idx_dst<'a>(
     params: &'a mut [u8],
     map: &[(u8, usize)],
@@ -5986,14 +6280,7 @@ fn pwr_policy_idx_dst<'a>(
     if params.len() < LEN_PMGR_PWR_POLICY_IDX_INFO_GET {
         return Err(status::INVALID_PARAM_STRUCT);
     }
-    let idx = params[0];
-    if idx > PWR_POLICY_IDX_MAX {
-        return Err(status::NOT_SUPPORTED);
-    }
-    let slot = match map.iter().find(|&&(k, _)| k == idx) {
-        Some(&(_, v)) => v,
-        None => return Err(status::NOT_SUPPORTED),
-    };
+    let slot = resolve_pwr_policy_idx(params[0], map)?;
     let start = PWR_POLICY_ENTRY_BASE + slot * PWR_POLICY_ENTRY_STRIDE;
     let dst = match params[4..].first_chunk_mut::<PWR_POLICY_ENTRY_STRIDE>() {
         Some(dst) => dst,
@@ -6096,7 +6383,7 @@ pub(crate) fn put_pwr_policy_idx_word(
 /// bytes, and the entire buffer on error.
 #[inline(never)]
 pub fn pmgr_pwr_policy_idx_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
-    let (slot, start, end, dst) = match pwr_policy_idx_dst(params, &[(1, 4), (4, 15)]) {
+    let (slot, start, end, dst) = match pwr_policy_idx_dst(params, GV100_PWR_POLICY_IDX_MAP) {
         Ok(v) => v,
         Err(st) => return st,
     };
@@ -6120,11 +6407,10 @@ pub fn pmgr_pwr_policy_idx_info_for_limits(limits: PwrLimits, params: &mut [u8])
 /// [`gp100_pcie_pwr_policy_info`].
 #[inline(never)]
 pub fn gp100_pcie_pwr_policy_idx_info(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
-    let (slot, start, end, dst) =
-        match pwr_policy_idx_dst(params, &[(1, GP100_PCIE_BOARD_POLICY), (4, 15), (5, 14)]) {
-            Ok(v) => v,
-            Err(st) => return st,
-        };
+    let (slot, start, end, dst) = match pwr_policy_idx_dst(params, GP100_PCIE_PWR_POLICY_IDX_MAP) {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
     let policy_type = if slot == GP100_PCIE_BOARD_POLICY {
         0x00
     } else {
@@ -6208,7 +6494,8 @@ pub fn pmgr_pwr_policy_without_limit(cmd: u32, params: &mut [u8]) -> NvStatus {
         c::CMD_PMGR_PWR_POLICY_GET_INFO => 8620,
         c::CMD_PMGR_PWR_POLICY_GET_CONTROL => 4432,
         c::CMD_PMGR_PWR_POLICY_IDX_INFO_GET => LEN_PMGR_PWR_POLICY_IDX_INFO_GET,
-        c::CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => 8,
+        c::CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET
+        | c::CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET => 8,
         _ => 12,
     };
     if params.len() < size {
@@ -6439,6 +6726,59 @@ pub fn pmgr_pwr_policy_limit_arb_input_get_mw(limit_mw: u32, params: &mut [u8]) 
 #[inline(never)]
 pub fn pmgr_pwr_policy_limit_arb_input_get(params: &mut [u8]) -> NvStatus {
     pmgr_pwr_policy_limit_arb_input_get_mw(PMGR_PWR_LIMIT_DEFAULT_MW, params)
+}
+
+/// `0x2080a629` `_nv058599rm` -> `_nv051706rm` (`limitId = 7`, 12 bytes):
+/// resolves `policyIdx = params[0]` (`0..=0x12`, `_nv015619rm`) and dispatches
+/// `pPolicy->0x2c0`. Non-`TOTAL_GPU` policies inherit `_nv015696rm` (`NOT_SUPPORTED`);
+/// `TOTAL_GPU` (GP100 PCIe slot 2, `bSupported=1, bEnabled=0`) hits `_nv015700rm` ->
+/// `_nv053537rm`, returning `OK` without modifying `params`.
+#[inline(never)]
+pub fn pmgr_pwr_policy_idx_tgp_limit_arb_input_get(
+    is_gp100_pcie: bool,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let map = if is_gp100_pcie {
+        GP100_PCIE_PWR_POLICY_IDX_MAP
+    } else {
+        GV100_PWR_POLICY_IDX_MAP
+    };
+    let slot = match resolve_pwr_policy_idx(params[0], map) {
+        Ok(slot) => slot,
+        Err(st) => return st,
+    };
+    if is_gp100_pcie && slot == GP100_PCIE_BOARD_POLICY {
+        status::OK
+    } else {
+        status::NOT_SUPPORTED
+    }
+}
+
+/// `0x2080a62b` `_nv058601rm` -> `_nv051708rm` (`limitId = 7`, 8 bytes):
+/// resolves `policyIdx = params[0]` (`0..=0x12`, `_nv015619rm`) and dispatches
+/// `pPolicy->0x2c8`. Both base `PWR_POLICY` (`_nv015706rm`) and `TOTAL_GPU` with
+/// `bSupported=1, bEnabled=0` (`_nv015710rm` -> `_nv053539rm`) return `OK` without
+/// modifying `params`.
+#[inline(never)]
+pub fn pmgr_pwr_policy_idx_tgp_limit_arb_output_get(
+    is_gp100_pcie: bool,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let map = if is_gp100_pcie {
+        GP100_PCIE_PWR_POLICY_IDX_MAP
+    } else {
+        GV100_PWR_POLICY_IDX_MAP
+    };
+    match resolve_pwr_policy_idx(params[0], map) {
+        Ok(_) => status::OK,
+        Err(st) => st,
+    }
 }
 
 /// Architecture-aware `0x2080a61f` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`).
@@ -7164,6 +7504,67 @@ pub fn clk_domains_control_tesla(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+const fn is_master_clk_prog_kind(kind: u8) -> bool {
+    kind == 3 || kind == 4
+}
+
+/// `0x2080901f` (`NV2080_CTRL_CMD_CLK_CLK_PROGS_GET_CONTROL`, 19416 B) on Tesla P4/P40 from VBIOS
+/// Clock Programming Table 1.0 (`_nv057560rm` -> `_nv017919rm` -> `_nv012210rm` -> `_nv012783rm`
+/// -> `_nv020754rm` / `_nv020752rm` / `_nv020768rm` / `_nv020769rm` / `_nv020770rm`).
+#[inline(never)]
+pub fn clk_progs_control_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
+    if params.len() < 19_416 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = usize::from(clocks.clk_prog_count).min(MAX_CLK_PROGS);
+    let scnt = usize::from(clocks.clk_prog_slave_count).min(MAX_CLK_PROG_SLAVES);
+    if !clocks.clk_progs_read || count == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    // `_nv017919rm` writes `version = 0xff` (`_nv017926rm`) before importing/validating `objMask`.
+    params[0] = 0xff;
+    // `_nv018047rm` masks off unused bit 255 in word 7 before `_nv018067rm` subset check (`0x25`).
+    for w in 0..8usize {
+        let req =
+            crate::le::idx::u32(params, 4 + w * 4) & if w == 7 { 0x7fff_ffff } else { u32::MAX };
+        let rem = count.saturating_sub(w * 32);
+        let valid = if rem >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << rem) - 1
+        };
+        if (req & !valid) != 0 {
+            return status::INVALID_DATA;
+        }
+    }
+    for idx in 0..count {
+        if (crate::le::idx::u32(params, 4 + (idx / 32) * 4) >> (idx % 32)) & 1 == 0 {
+            continue;
+        }
+        let prog = &clocks.clk_progs[idx];
+        let kind = prog[0];
+        let e = &mut params[0x24 + idx * 0x4c..0x24 + (idx + 1) * 0x4c];
+        (e[0], e[1]) = (kind, kind);
+        if is_master_clk_prog_kind(kind) {
+            crate::le::idx::zero(&mut e[0x08..0x30]);
+            if kind == 3 {
+                crate::le::idx::fill(&mut e[0x31..0x3d], 0xff);
+                for s in 0..scnt {
+                    (e[0x31 + s * 2], e[0x32 + s * 2]) = (prog[1 + s * 3], prog[2 + s * 3]);
+                }
+            } else {
+                crate::le::idx::fill(&mut e[0x32..0x4a], 0xff);
+                for s in 0..scnt {
+                    let off = 0x32 + s * 4;
+                    (e[off], e[off + 1], e[off + 2], e[off + 3]) =
+                        (prog[1 + s * 3], 0, prog[2 + s * 3], prog[3 + s * 3]);
+                }
+            }
+        }
+    }
+    status::OK
+}
+
 /// `NV2080_CTRL_CLK_DOMAIN_*` bit per `clocksHAL == 2` domain (matches `TESLA_CLK_DOMAINS_WORDS`).
 const TESLA_CLK_DOMAIN_MASKS: [u32; 9] = [
     0x1000, 0x4000, 0x10, 0x8000, 0x1_0000, 0x10_0000, 0x8_0000, 0x40, 0x20_0000,
@@ -7201,57 +7602,118 @@ fn adc_fuse_decode(id: u8, rev: u8, raw: u32) -> [u32; 2] {
     [slope, intercept]
 }
 
+/// `0x20808543` (`NV2080_CTRL_CMD_THERM_THERM_MONITORS_GET_INFO`, 76 B) on Tesla P4/P40 from
+/// VBIOS Thermal Monitor Table 1.0 (`_nv058635rm` -> `_nv016250rm` -> `_nv017920rm` ->
+/// `_nv016248rm`).
+#[inline(never)]
+pub fn therm_monitors_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
+    if params.len() < 76 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !clocks.therm_monitors_read {
+        return status::NOT_SUPPORTED;
+    }
+    // `_nv017920rm` writes `super.type` (`0xff`, `_nv017926rm`) at `+0x00` and `objMask` at
+    // `+0x04`, leaving padding bytes `1..4` and inactive monitor slots untouched; `_nv016250rm`
+    // writes `utilsClkFreqKhz` at `+0x08` (`0` when mask is empty per `_nv059442rm` `0xa67036`,
+    // else fixed `108_000` kHz `XTAL4X` without live `0x13718c` BAR0 readout; stock divergence SD-4857).
+    params[0] = 0xff;
+    let mask = clocks.therm_monitor_mask;
+    let utils_khz = if mask != 0 { PASCAL_UTILSCLK_KHZ } else { 0 };
+    put(params, 4, mask);
+    put(params, 8, utils_khz);
+    for (idx, &[ty, phy]) in clocks.therm_monitors.iter().enumerate() {
+        if (mask >> idx) & 1 != 0 {
+            let at = 0x0c + idx * 2;
+            params[at] = ty;
+            params[at + 1] = phy;
+        }
+    }
+    status::OK
+}
+
+fn tesla_adc_active(&[slot, rail, id]: &[u8; 3], gpc_mask: u32) -> bool {
+    slot < 32 && rail <= 1 && clk_gpc_bit(id, 13).is_none_or(|b| (gpc_mask >> b) & 1 != 0)
+}
+
+fn tesla_adc_selected(d: &[u8; 3], gpc_mask: u32, slot_mask: u32) -> bool {
+    tesla_adc_active(d, gpc_mask) && (slot_mask >> d[0]) & 1 != 0
+}
+
+fn adc_fuse_reg(id: u8) -> u32 {
+    ADC_REGS.get(usize::from(id)).copied().unwrap_or(0)
+}
+
+fn tesla_adc_obj_mask(clocks: &VbiosTeslaClocks, gpc_mask: u32) -> Result<u32, NvStatus> {
+    let devs = clocks.adc_devices();
+    let mut obj_mask = 0u32;
+    for d in devs.iter().filter(|d| tesla_adc_active(d, gpc_mask)) {
+        if d[2] != 3 && adc_fuse_reg(d[2]) == 0 {
+            return Err(status::NOT_SUPPORTED);
+        }
+        obj_mask |= 1u32 << d[0];
+    }
+    (obj_mask != 0)
+        .then_some(obj_mask)
+        .ok_or(status::NOT_SUPPORTED)
+}
+
+fn tesla_adc_calibrate(
+    clocks: &VbiosTeslaClocks,
+    gpc_mask: u32,
+    slot_mask: u32,
+    mut read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
+    cal: &mut [[u32; 2]; MAX_ADC_DEVICES],
+) -> Result<u8, NvStatus> {
+    let mut rd = |r, m| {
+        let w = read_bar0(r)?;
+        let ok = !crate::gpu::bar0_poll::is_pri_fault_word(w) && (m <= 3 || w & m != m);
+        ok.then_some(w & m).ok_or(status::NOT_SUPPORTED)
+    };
+    for slot in cal.iter_mut() {
+        *slot = clocks.adc_vbios_cal;
+    }
+    let fuse_rev = rd(0x2_164c, 0x3)? as u8;
+    let base = adc_fuse_decode(3, fuse_rev, rd(0x2_1650, 0x0fff_ffff)?);
+    let base_ok = base[0] != 0 && base[1] != 0;
+    for (i, d) in clocks.adc_devices().iter().enumerate() {
+        if !tesla_adc_selected(d, gpc_mask, slot_mask) {
+            continue;
+        }
+        let (s, ic) = if d[2] == 3 {
+            (Some(base[0]), Some(base[1]))
+        } else {
+            let raw = rd(adc_fuse_reg(d[2]), 0x7f_ffff)?;
+            let d = adc_fuse_decode(d[2], fuse_rev, raw);
+            let sgn = |m| if raw & m != 0 { -1i32 } else { 1 };
+            let s = base[0].checked_add_signed(d[0] as i32 * sgn(0x800));
+            (s, base[1].checked_add_signed(d[1] as i32 * sgn(0x40_0000)))
+        };
+        let (s, ic) = (s.unwrap_or(0), ic.unwrap_or(0));
+        if base_ok && s != 0 && ic != 0 {
+            cal[i] = [s, ic];
+        }
+    }
+    Ok(fuse_rev)
+}
+
 /// `0x208090a0` (`NV2080_CTRL_CMD_CLK_ADC_DEVICES_GET_INFO`, 1704 B) on Tesla P4/P40 from VBIOS
 /// ADC Device Table 1.0 (`_nv000181rm`) and GP102/GP104/GP106 BAR0 fuse calibration (`_nv021167rm`).
 #[inline(never)]
 pub fn clk_adc_devices_info_tesla(
     clocks: &VbiosTeslaClocks,
     gpc_mask: u32,
-    mut read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
+    read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
     params: &mut [u8],
 ) -> NvStatus {
     (|| -> Result<(), NvStatus> {
         if params.len() < 1704 {
             return Err(status::INVALID_PARAM_STRUCT);
         }
-        let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
+        let obj_mask = tesla_adc_obj_mask(clocks, gpc_mask)?;
+        let mut cal = [[0u32; 2]; MAX_ADC_DEVICES];
+        let fuse_rev = tesla_adc_calibrate(clocks, gpc_mask, obj_mask, read_bar0, &mut cal)?;
         let gpc_on = |id, hi| clk_gpc_bit(id, hi).is_none_or(|b| (gpc_mask >> b) & 1 != 0);
-        let active = |&[slot, rail, id]: &[u8; 3]| slot < 32 && rail <= 1 && gpc_on(id, 13);
-        let mut obj_mask = 0u32;
-        let reg_for = |id: u8| ADC_REGS.get(usize::from(id)).copied().unwrap_or(0);
-        for d in devs.iter().filter(|d| active(d)) {
-            if d[2] != 3 && reg_for(d[2]) == 0 {
-                return Err(status::NOT_SUPPORTED);
-            }
-            obj_mask |= 1u32 << d[0];
-        }
-        if obj_mask == 0 {
-            return Err(status::NOT_SUPPORTED);
-        }
-        let mut rd = |r, m| {
-            let w = read_bar0(r)?;
-            let ok = !crate::gpu::bar0_poll::is_pri_fault_word(w) && (m <= 3 || w & m != m);
-            ok.then_some(w & m).ok_or(status::NOT_SUPPORTED)
-        };
-        let mut cal: [[u32; 2]; MAX_ADC_DEVICES] = core::array::from_fn(|_| clocks.adc_vbios_cal);
-        let fuse_rev = rd(0x2_164c, 0x3)? as u8;
-        let base = adc_fuse_decode(3, fuse_rev, rd(0x2_1650, 0x0fff_ffff)?);
-        let base_ok = base[0] != 0 && base[1] != 0;
-        for (i, &[_, _, id]) in devs.iter().enumerate().filter(|(_, d)| active(d)) {
-            let (s, ic) = if id == 3 {
-                (Some(base[0]), Some(base[1]))
-            } else {
-                let raw = rd(reg_for(id), 0x7f_ffff)?;
-                let d = adc_fuse_decode(id, fuse_rev, raw);
-                let sgn = |m| if raw & m != 0 { -1i32 } else { 1 };
-                let s = base[0].checked_add_signed(d[0] as i32 * sgn(0x800));
-                (s, base[1].checked_add_signed(d[1] as i32 * sgn(0x40_0000)))
-            };
-            let (s, ic) = (s.unwrap_or(0), ic.unwrap_or(0));
-            if base_ok && s != 0 && ic != 0 {
-                cal[i] = [s, ic];
-            }
-        }
         zero_slice(params);
         let fl = u32::from(clocks.adc_flags);
         #[rustfmt::skip]
@@ -7261,7 +7723,11 @@ pub fn clk_adc_devices_info_tesla(
         ];
         apply_words(params, &hdr);
         let naflls = &clocks.nafll_devices[..usize::from(clocks.nafll_count).min(MAX_NAFLL_DEVICES)];
-        for (i, &[slot, rail, id]) in devs.iter().enumerate().filter(|(_, d)| active(d)) {
+        for (i, d) in clocks.adc_devices().iter().enumerate() {
+            if !tesla_adc_active(d, gpc_mask) {
+                continue;
+            }
+            let [slot, rail, id] = *d;
             let shared = naflls.iter().fold(0u32, |m, n| {
                 let hit = (n[6] == slot || n[7] == slot) && n[0] < 32 && n[1] < 9 && n[2] < 32;
                 m | (u32::from(hit && gpc_on(n[2], 12)) << (n[2] & 31))
@@ -7276,6 +7742,60 @@ pub fn clk_adc_devices_info_tesla(
     })()
     .err()
     .unwrap_or(status::OK)
+}
+
+/// `0x208090a2` (`NV2080_CTRL_CMD_CLK_ADC_DEVICES_GET_CONTROL`, 524 B) on Tesla P4/P40 from VBIOS
+/// ADC Device Table 1.0 (`_nv057510rm`, `_nv012403rm`, `_nv017919rm`, `_nv012211rm`, `_nv018067rm`,
+/// `_nv012401rm`, `_nv012389rm`, `_nv016988rm`, `_nv016989rm`, `_nv000181rm`, `_nv021167rm`).
+#[inline(never)]
+pub fn clk_adc_devices_control_tesla(
+    clocks: &VbiosTeslaClocks,
+    gpc_mask: u32,
+    read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 524 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let obj_mask = match tesla_adc_obj_mask(clocks, gpc_mask) {
+        Ok(mask) => mask,
+        Err(st) => return st,
+    };
+    // `_nv012403rm` selects `pAdcObjs->super` (`version = 3`, `_nv020139rm`) when input
+    // `params[8]` (`bDefault`) is 0 and `superDefault` (`version = 0xff`, `_nv017926rm`) when
+    // non-zero. `_nv017919rm` writes `params[0]` then imports input `super.objMask` at
+    // `params[4..8]` (`_nv012211rm` -> `_nv018067rm`), rejecting bits outside `obj_mask` with
+    // `NV_ERR_INVALID_DATA` without modifying `params[4..8]` or `params[8..12]`.
+    let version = if params[8] == 0 { 3 } else { 0xff };
+    let req_mask = crate::le::idx::u32(params, 4);
+    if (req_mask & !obj_mask) != 0 {
+        params[0] = version;
+        return status::INVALID_DATA;
+    }
+    if req_mask == 0 {
+        params[0] = version;
+        return status::OK;
+    }
+    let mut cal = [[0u32; 2]; MAX_ADC_DEVICES];
+    // stock divergence SD-4518: recalibrates live BAR0 fuses; maps BAR0/PRI errors to NOT_SUPPORTED.
+    if tesla_adc_calibrate(clocks, gpc_mask, req_mask, read_bar0, &mut cal).is_err() {
+        return status::NOT_SUPPORTED;
+    }
+    params[0] = version;
+    // `_nv012401rm` indexes entries at `0x0c + slot * 0x10`; V10 subclass `_nv012389rm` calls
+    // `_nv016988rm` -> `_nv016989rm` (`super.type`, `type` = V10, `overrideMode = 1` `USE_HW_REQ`)
+    // then copies 12 B `[0, slope, intercept]` (`dev[0x78..0x84]`) into `entry[0x04..0x10]`,
+    // leaving `entry[3]` and unrequested slots untouched.
+    for (i, d) in clocks.adc_devices().iter().enumerate() {
+        if !tesla_adc_selected(d, gpc_mask, req_mask) {
+            continue;
+        }
+        let at = 0x0c + usize::from(d[0]) * 0x10;
+        (params[at], params[at + 1], params[at + 2]) = (1, 1, 1);
+        let words = [(at + 4, 0), (at + 8, cal[i][0]), (at + 12, cal[i][1])];
+        apply_words(params, &words);
+    }
+    status::OK
 }
 
 /// `0x208090b0` (`NV2080_CTRL_CMD_CLK_NAFLL_DEVICES_GET_INFO`, 928 B) on Tesla P4/P40 from VBIOS
@@ -7512,6 +8032,60 @@ pub fn perf_pstates_status_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -
                 (flags, row, if flags == 3 { [0; 3] } else { row })
             });
         put_pstate_rows(params, base, rows);
+    }
+    status::OK
+}
+
+/// `0x2080a0a9` `_nv058502rm` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_CONTROL`, 17676 bytes) on a
+/// Tesla P40 and P4 (`PSTATES_30` `_nv015375rm` -> `_nv050914rm` -> `_nv017919rm` -> `_nv015071rm`
+/// stride `0x228` from `0x0c`, per-P-state `_nv015060rm` -> `_nv053273rm` -> `_nv050895rm`):
+/// validates the caller mask at `+0x04` against `0x9` (slot 0 = P8, slot 3 = P0) before touching
+/// `params` (`INVALID_ARGUMENT` on unsupported bits), sets `params[0] = 4` and `params[8] = 0x30`,
+/// preserves the caller mask and unrequested slots, writes `[type=3, type=3]` at `+0x00`, each
+/// present voltage rail entry (`base + 0x10 + rail * 0x24`: `type = 2`, `+1 = 0`, `+4 = 0` per
+/// stock divergence SD-4875, `+12 = 0` offset) for `CLK_DOMAINS_30`, and 9 16-byte clock entries
+/// (`[clk_type, min, max, nom]`) from `+0x98` for each requested P-state.
+#[inline(never)]
+pub fn perf_pstates_control_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
+    const SIZE: usize = 17676;
+    const SUPPORTED_MASK: u32 = 0x9;
+    if params.len() < SIZE {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mask = get(params, 4);
+    if (mask & !SUPPORTED_MASK) != 0 {
+        return status::INVALID_ARGUMENT;
+    }
+    params[0] = 0x04;
+    params[8] = 0x30;
+    let rails = clocks.rail_mask & 0xf;
+    for (state, slot) in [(0usize, 0usize), (1, 3)] {
+        if (mask & (1u32 << slot)) == 0 {
+            continue;
+        }
+        let base = 0x0c + slot * 0x228;
+        params[base] = 3;
+        params[base + 1] = 3;
+        for rail in 0..4usize {
+            if (rails & (1u32 << rail)) == 0 {
+                continue;
+            }
+            let vent = base + 0x10 + rail * 0x24;
+            params[vent] = 2;
+            params[vent + 1] = 0;
+            // Live PMU/VFE-evaluated nominal voltage (`_nv049911rm` -> `freqToVolt`) is absent on
+            // Pascal (stock divergence SD-4875); report 0 uV alongside default 0 uV offset.
+            put(params, vent + 4, 0);
+            put(params, vent + 12, 0);
+        }
+        for (domain, &flags) in TESLA_CLOCK_FLAGS.iter().enumerate() {
+            let [min, max, nom] = tesla_clock_row(clocks, state, domain);
+            let row = base + 0x98 + domain * 0x10;
+            params[row] = flags as u8;
+            put(params, row + 4, min);
+            put(params, row + 8, max);
+            put(params, row + 12, nom);
+        }
     }
     status::OK
 }
@@ -8533,6 +9107,15 @@ impl TeslaDomainSteps {
 /// Maximum active entries decoded from VBIOS NAFLL Device Table 1.0 (P4/P40 + SYS/XBAR/LTC).
 pub const MAX_NAFLL_DEVICES: usize = 12;
 pub const MAX_ADC_DEVICES: usize = 12;
+/// Maximum Clock Programming Table 1.0 entries (`BOARDOBJGRP_E255` = 255) and slave subentries
+/// (`NV2080_CTRL_CLK_PROG_1X_MASTER_MAX_SLAVE_ENTRIES` = 6) cached for `0x2080901f`.
+pub const MAX_CLK_PROGS: usize = 255;
+pub const MAX_CLK_PROG_SLAVES: usize = 6;
+/// `BOARDOBJGRP_E32` slot count for VBIOS Thermal Monitor Table 1.0 (`0x20808543`).
+pub const MAX_THERM_MONITORS: usize = 32;
+/// Pascal `XTAL4X` `UTILSCLK` frequency in kHz (`0x1a5e0`; stock divergence SD-4857: skips live
+/// `NV_PTRIM_SYS_UTILSCLK_OUT_SWITCH` `0x13718c` readout from `_nv059442rm` -> `_nv021004rm`).
+const PASCAL_UTILSCLK_KHZ: u32 = 108_000;
 
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
 /// (`gpu::GpuFacts::tesla_clocks`). The nine domains are in the order of the Clock Domains table,
@@ -8546,8 +9129,12 @@ pub struct VbiosTeslaClocks {
     pub read: bool,
     /// Clock Programming Table 1.0 steps were decoded cleanly for `0x2080901a`.
     pub clock_steps_read: bool,
+    /// Clock Programming Table 1.0 entries were decoded cleanly for `0x2080901f`.
+    pub clk_progs_read: bool,
     /// NAFLL Device Table 1.0 was decoded cleanly for `0x208090b0`.
     pub nafll_read: bool,
+    /// Thermal Monitor Table 1.0 (`BIT 'P'` v2 `+0x94`) was decoded cleanly for `0x20808543`.
+    pub therm_monitors_read: bool,
     /// P-state Table 5.0, `[P8, P0]` on Pascal or `[P2, P0]` on GV100. Each domain
     /// gives min, max and nominal MHz, or the PCIe generation for PCIEGENCLK.
     pub pstates: [[[u16; 3]; 9]; 2],
@@ -8563,6 +9150,10 @@ pub struct VbiosTeslaClocks {
     pub rail_mask: u32,
     /// Clock Programming Table 1.0 step descriptors per domain (`0..9`).
     pub clock_steps: [TeslaDomainSteps; 9],
+    /// VBIOS Clock Programming Table 1.0 entries (`[kind, (dom, lo, hi) * 6]`) and slave count.
+    pub clk_prog_count: u8,
+    pub clk_prog_slave_count: u8,
+    pub clk_progs: [[u8; 1 + MAX_CLK_PROG_SLAVES * 3]; MAX_CLK_PROGS],
     /// VBIOS NAFLL Device Table 1.0 `maxOverlaySlew` (`+4..+5`) and active entries
     /// `[table_idx, dom_idx, id, mdiv, skip_pldiv, regime, adc_logic, adc_sram, rail, vfe, hyst,
     /// 0, input_mhz_lo, hi, fixed_limit_lo, hi]`.
@@ -8575,6 +9166,9 @@ pub struct VbiosTeslaClocks {
     pub adc_vbios_cal: [u32; 2],
     pub adc_count: u8,
     pub adc_devices: [[u8; 3]; MAX_ADC_DEVICES],
+    /// Active Thermal Monitor `BOARDOBJGRP_E32` mask and `[rm_type (class_id + 1), phy_inst_idx]`.
+    pub therm_monitor_mask: u32,
+    pub therm_monitors: [[u8; 2]; MAX_THERM_MONITORS],
 }
 
 impl VbiosTeslaClocks {
@@ -8583,7 +9177,9 @@ impl VbiosTeslaClocks {
         gv100_pstate_flags: [0; 2],
         read: false,
         clock_steps_read: false,
+        clk_progs_read: false,
         nafll_read: false,
+        therm_monitors_read: false,
         pstates: [[[0; 3]; 9]; 2],
         programming: [0; 9],
         fixed_mhz: [0; 2],
@@ -8591,6 +9187,9 @@ impl VbiosTeslaClocks {
         vpstate_selectors: [0; 6],
         rail_mask: 0,
         clock_steps: [TeslaDomainSteps::UNSUPPORTED; 9],
+        clk_prog_count: 0,
+        clk_prog_slave_count: 0,
+        clk_progs: [[0; 1 + MAX_CLK_PROG_SLAVES * 3]; MAX_CLK_PROGS],
         nafll_max_overlay_slew: 0,
         nafll_count: 0,
         nafll_devices: [[0; 16]; MAX_NAFLL_DEVICES],
@@ -8598,7 +9197,23 @@ impl VbiosTeslaClocks {
         adc_vbios_cal: [0; 2],
         adc_count: 0,
         adc_devices: [[0; 3]; MAX_ADC_DEVICES],
+        therm_monitor_mask: 0,
+        therm_monitors: [[0; 2]; MAX_THERM_MONITORS],
     };
+
+    #[inline(never)]
+    fn clear_clk_progs(&mut self) {
+        self.clk_progs_read = false;
+        self.clk_prog_count = 0;
+        self.clk_prog_slave_count = 0;
+        for prog in &mut self.clk_progs {
+            crate::le::idx::zero(prog);
+        }
+    }
+
+    fn adc_devices(&self) -> &[[u8; 3]] {
+        &self.adc_devices[..usize::from(self.adc_count).min(MAX_ADC_DEVICES)]
+    }
 
     fn clear_nafll(&mut self) {
         self.nafll_read = false;
@@ -8615,6 +9230,14 @@ impl VbiosTeslaClocks {
         self.adc_count = 0;
         for dev in &mut self.adc_devices {
             crate::le::idx::zero(dev);
+        }
+    }
+
+    fn clear_therm_monitors(&mut self) {
+        self.therm_monitors_read = false;
+        self.therm_monitor_mask = 0;
+        for mon in &mut self.therm_monitors {
+            crate::le::idx::zero(mon);
         }
     }
 
@@ -8649,8 +9272,10 @@ impl VbiosTeslaClocks {
         for step in &mut self.clock_steps {
             step.clear();
         }
+        self.clear_clk_progs();
         self.clear_nafll();
         self.clear_adc();
+        self.clear_therm_monitors();
     }
 }
 
@@ -8718,14 +9343,17 @@ pub fn read_prom_vbios_tesla_clocks(
 ) {
     out.read = false;
     out.clock_steps_read = false;
+    out.clear_clk_progs();
     out.clear_nafll();
     out.clear_adc();
+    out.clear_therm_monitors();
     // Some fields have no value that shows a failed read, so any failed read rejects the record.
     let mut status = PromReadStatus::default();
     let mut rd32 = status.pri(true, &mut try_rd32);
     let mut prog_tables = None;
     let mut nafll_tables = None;
     let mut adc_ptr = None;
+    let mut therm_mon_token = None;
     // `None` below is a rejected table.
     let mut fill = || -> Option<()> {
         if prom_factory_oc(&mut rd32) != Some(None) {
@@ -8739,6 +9367,12 @@ pub fn read_prom_vbios_tesla_clocks(
             .nafll_ptr_offset
             .map(|off| (off, tables.image0_end, tables.expansion_delta));
         adc_ptr = tables.adc_ptr_offset;
+        therm_mon_token = Some((
+            tables.perf_token_ptr,
+            tables.perf_token_size,
+            tables.image0_end,
+            tables.expansion_delta,
+        ));
         let table = |raw: u32, len: u32| {
             adjust_prom_ptr(raw, tables.image0_end, tables.expansion_delta)
                 .filter(|&at| at <= PROM_BYTES - len)
@@ -8864,6 +9498,78 @@ pub fn read_prom_vbios_tesla_clocks(
                 read_tesla_adc_devices(&mut try_rd32, (adc, img_end, delta), out);
             }
         }
+        if let Some(token) = therm_mon_token {
+            read_tesla_therm_monitors(&mut try_rd32, token, out);
+        }
+    }
+}
+
+/// Decodes VBIOS Thermal Monitor Table 1.0 (`BIT 'P'` v2 `+0x94`, `_nv037435rm` -> `_nv060095rm`
+/// -> `_nv000265rm` -> `_nv059442rm`) into `out.therm_monitors` for `0x20808543`. Fails closed
+/// without disturbing `out.read`.
+#[inline(never)]
+fn read_tesla_therm_monitors(
+    try_rd32: &mut impl FnMut(u64) -> Option<u32>,
+    (perf_ptr, perf_size, img_end, delta): (u32, u32, u32, u32),
+    out: &mut VbiosTeslaClocks,
+) {
+    out.clear_therm_monitors();
+    // `_nv037435rm` (`0x26259b`): BIT 'P' v2 size < 0x98 leaves pointer 0 -> `_nv000265rm` returns
+    // `NOT_SUPPORTED`, which `_nv059442rm` (`0xa67003`) treats as a valid empty E32 group.
+    if perf_size < 0x98 {
+        out.therm_monitors_read = true;
+        return;
+    }
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.pri(true, try_rd32);
+    let mut parse = || -> Option<()> {
+        let ptr_off = perf_ptr
+            .checked_add(0x94)
+            .filter(|&at| at <= PROM_BYTES - 4)?;
+        let raw = prom_u32(&mut rd32, ptr_off);
+        if raw == 0 {
+            return Some(());
+        }
+        let base = adjust_prom_ptr(raw, img_end, delta).filter(|&at| at <= PROM_BYTES - 4)?;
+        // `_nv000265rm` (`0x2a4c1c`, `0x2a4c9c`, `0x2a4ccc`): major 1.x first, then hsz >= 4, esz >= 2.
+        if (prom_u8(&mut rd32, base) & 0xf0) != 0x10 {
+            return None;
+        }
+        let hsz = u32::from(prom_u8(&mut rd32, base + 1));
+        let esz = u32::from(prom_u8(&mut rd32, base + 2));
+        let ecnt = usize::from(prom_u8(&mut rd32, base + 3));
+        if hsz < 4 || esz < 2 {
+            return None;
+        }
+        let end = base
+            .checked_add(hsz)?
+            .checked_add((ecnt as u32).checked_mul(esz)?)?;
+        if end > PROM_BYTES {
+            return None;
+        }
+        for idx in 0..ecnt {
+            let ep = base + hsz + idx as u32 * esz;
+            let class_id = prom_u8(&mut rd32, ep);
+            let phy_inst = prom_u8(&mut rd32, ep + 1);
+            // `_nv000265rm` (`0x2a4cf3`): skip `class_id > 0x0b` (e.g. `0xff` INVALID).
+            if class_id > 0x0b {
+                continue;
+            }
+            if idx >= MAX_THERM_MONITORS {
+                return None;
+            }
+            out.therm_monitor_mask |= 1u32 << idx;
+            out.therm_monitors[idx][0] = class_id + 1;
+            out.therm_monitors[idx][1] = phy_inst;
+        }
+        Some(())
+    };
+    let ok = parse();
+    drop(parse);
+    drop(rd32);
+    out.therm_monitors_read = status.finish(ok).is_some();
+    if !out.therm_monitors_read {
+        out.clear_therm_monitors();
     }
 }
 
@@ -8996,7 +9702,8 @@ fn read_tesla_clock_prog_steps(
     out: &mut VbiosTeslaClocks,
 ) {
     let mut status = PromReadStatus::default();
-    let mut rd32 = status.pri(true, try_rd32);
+    let mut rd32 = status.pri(true, &mut *try_rd32);
+    let mut hdr = None;
     let mut parse = || -> Option<()> {
         let clk_prog_table_raw = prom_u32(&mut rd32, clk_prog_ptr_offset);
         if clk_prog_table_raw == 0 {
@@ -9024,6 +9731,7 @@ fn read_tesla_clock_prog_steps(
         if end > PROM_BYTES {
             return None;
         }
+        hdr = Some([base + hsz, bsz, ecnt, ssz, scnt, vfsz, vfcnt, stride]);
         for (domain, step) in out.clock_steps.iter_mut().enumerate() {
             step.clear();
             if domain == 5 || domain == 6 {
@@ -9077,7 +9785,68 @@ fn read_tesla_clock_prog_steps(
     let ok = parse();
     drop(parse);
     drop(rd32);
-    out.clock_steps_read = status.finish(ok).is_some();
+    let prom_ok = status.finish(Some(())).is_some();
+    out.clock_steps_read = prom_ok && ok.is_some();
+    if let Some(hdr) = hdr
+        && prom_ok
+    {
+        read_tesla_clk_progs_ctrl(try_rd32, hdr, out);
+    }
+}
+
+/// Decodes VBIOS Clock Programming Table 1.0 entries (`_nv013018rm`) into `out.clk_progs`
+/// for `0x2080901f`. Fails closed (`out.clk_progs_read = false`) without disturbing `out.read`
+/// or `out.clock_steps_read`.
+#[inline(never)]
+fn read_tesla_clk_progs_ctrl(
+    try_rd32: &mut impl FnMut(u64) -> Option<u32>,
+    [entries_base, bsz, ecnt, ssz, scnt, vfsz, vfcnt, stride]: [u32; 8],
+    out: &mut VbiosTeslaClocks,
+) {
+    if ecnt > MAX_CLK_PROGS as u32
+        || ssz < 3
+        || scnt > MAX_CLK_PROG_SLAVES as u32
+        || vfsz < 2
+        || vfcnt > 3
+    {
+        return;
+    }
+    let mut status = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        let mut rd32 = status.pri(true, try_rd32);
+        for idx in 0..ecnt {
+            let entry_off = entries_base + idx * stride;
+            let flags = prom_u8(&mut rd32, entry_off);
+            if ((flags >> 4) & 0x7) > 2 {
+                return None;
+            }
+            let kind = match flags & 0xf {
+                0 => 3u8, // CLK_PROG_1X_MASTER_RATIO
+                1 => 4u8, // CLK_PROG_1X_MASTER_TABLE
+                2 => 1u8, // CLK_PROG_1X (slave)
+                _ => return None,
+            };
+            let prog = &mut out.clk_progs[idx as usize];
+            crate::le::idx::zero(prog);
+            prog[0] = kind;
+            if is_master_clk_prog_kind(kind) {
+                for s in 0..scnt {
+                    let sub_off = entry_off + bsz + s * ssz;
+                    let base = 1 + (s as usize) * 3;
+                    prog[base] = prom_u8(&mut rd32, sub_off);
+                    let word =
+                        prom_u16(&mut rd32, sub_off + 1) & if kind == 3 { 0xff } else { 0x3fff };
+                    (prog[base + 1], prog[base + 2]) = (word as u8, (word >> 8) as u8);
+                }
+            }
+        }
+        (out.clk_prog_count, out.clk_prog_slave_count) = (ecnt as u8, scnt as u8);
+        Some(())
+    })();
+    out.clk_progs_read = status.finish(ok).is_some();
+    if !out.clk_progs_read {
+        out.clear_clk_progs();
+    }
 }
 
 /// VBIOS Voltage Device Table 5.0 (`BIT 'P'` slot `0x0c`, regulator mode `3` = PWM)
@@ -10066,30 +10835,33 @@ impl PerfGroupTable {
         self.any_entry_type(rd32, |t| (1..=5).contains(&t))
     }
 
-    /// `_nv000199rm` -> `_nv013029rm`: version `0x1x`, header size 4 or more, entry size `0x16`
-    /// or more (`0x40` otherwise). Stock reads a 22-byte layout through stride 25 and a
-    /// 26-byte layout from stride 26. Both place the RPM pair at row byte 14. Only types
-    /// 1 (`ACTIVE`) and 2 (`ACTIVE_PWM`) reach the cooler constructors.
-    fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
-        const MAX_FAN_SLOTS: u32 = 32;
-        // Stock divergence SD-85: preflight the declared extent before inspecting entries.
-        if self.version & 0xf0 != 0x10
-            || self.header_size < 4
-            || self.entry_size < 0x16
-            || !crate::gpu::rom_bit::table_extent_fits(
+    fn v1_fits(&self, min_entry: u32) -> bool {
+        self.version & 0xf0 == 0x10
+            && self.header_size >= 4
+            && self.entry_size >= min_entry
+            && crate::gpu::rom_bit::table_extent_fits(
                 PROM_BYTES as usize,
                 self.ptr as usize,
                 self.header_size as usize,
                 self.entry_size as usize,
                 self.count as usize,
             )
-        {
+    }
+
+    /// `_nv000199rm` -> `_nv013029rm`: version `0x1x`, header size 4 or more, entry size `0x16`
+    /// or more (`0x40` otherwise). Stock reads a 22-byte layout through stride 25 and a
+    /// 26-byte layout from stride 26. Both place the RPM pair at row byte 14. Only types
+    /// 1 (`ACTIVE`) and 2 (`ACTIVE_PWM`) reach the cooler constructors.
+    fn fan_cooler_mask(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<u32> {
+        const MAX_FAN_SLOTS: u32 = 32;
+        // Stock divergence SD-85: preflight the declared extent before inspecting entries.
+        if !self.v1_fits(0x16) {
             return None;
         }
-        let mut built = false;
+        let mut mask = 0u32;
         // The extent check above bounds the stride arithmetic and all RPM reads.
         let mut entry = self.ptr + self.header_size;
-        for _ in 0..self.count {
+        for slot in 0..self.count {
             if matches!(prom_u8(rd32, entry), 1 | 2) {
                 // Passive rows consume no slots. The cap applies once we see an active row.
                 if self.count > MAX_FAN_SLOTS {
@@ -10102,11 +10874,15 @@ impl PerfGroupTable {
                 if (rpm & 0xffff) > (rpm >> 16) {
                     return None;
                 }
-                built = true;
+                mask |= 1u32 << slot;
             }
             entry += self.entry_size;
         }
-        Some(built)
+        Some(mask)
+    }
+
+    fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+        self.fan_cooler_mask(rd32).map(|m| m != 0)
     }
 }
 
