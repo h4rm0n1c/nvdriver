@@ -16,8 +16,9 @@
 /// ```
 pub struct ClocksFit(());
 
-/// Runs `set` only if `clocks_fit` is confirmed: every clock reads at or below what the new rail carries, or the rail
-/// only rises. `set` writes and checks the rail. Clocks go up after it, sized by what it returns.
+/// Runs `set` only if `clocks_fit`: every clock reads at or below what the new rail carries, or the rail only rises.
+/// The caller makes that check from readbacks; the type only makes sure that there is one. `set` writes and checks
+/// the rail. Clocks go up after it, sized by what it returns.
 pub fn set_rail<T>(clocks_fit: bool, set: impl FnOnce(&ClocksFit) -> T) -> Option<T> {
     clocks_fit.then(|| set(&ClocksFit(())))
 }
