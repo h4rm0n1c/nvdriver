@@ -3,16 +3,14 @@
 //! Stock gets a clock's voltage from the VBIOS V/F curve: a chain of VFE equations (PERF table `0x20`) that
 //! the GPC program of the Clock Programming table names. The curve depends on the voltage, the temperature
 //! and a speed fuse of the die. The PMU evaluates it in stock; here the CPU does, with integers. For a clock
-//! that somebody asks for, [`CardNeed`] makes the result the lowest rail (stock divergence SD-RAIL).
+//! above 1290 MHz the result is the lowest rail ([`CardRail::floor_uv`], stock divergence SD-RAIL).
 //!
 //! [O] An equation is clamped to its own range, then its `next` equation is added. These rules
 //! reproduce 14 curve points that stock reported on two Tesla V100 PCIe (#534), with one fitted fuse value for each
 //! card. Anything else in the tables gives `None`.
 
 use super::{parse_clk_prog_master_ratio, vfe, Vbios, Vfe};
-use crate::gpu::gv100_p0_boost::{
-    AUTO_OPEN_LOOP_MAX_GPC_NDIV, MAX_SAFE_GPC_NDIV, MIN_SAFE_GPC_NDIV, TEMP_HOT_ENTER_C,
-};
+use crate::gpu::gv100_p0_boost::{AUTO_OPEN_LOOP_MAX_GPC_NDIV, TEMP_HOT_ENTER_C};
 use crate::gpu::pmu_clk_groups::ClkTables;
 use crate::gpu::pmu_volt::{MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV, VOLT_STEP_UV};
 
@@ -95,63 +93,31 @@ impl CardRail {
         let step = self.reach.iter().position(reached)?;
         Some(MIN_SAFE_VOLT_UV + step as u32 * VOLT_STEP_UV)
     }
-}
 
-impl Default for CardRail {
-    fn default() -> Self {
-        Self::BLANK
-    }
-}
-
-/// What a requested GPC clock needs from the rail of one card, on top of what the driver asks of every card.
-#[derive(Clone, Copy, Debug)]
-pub struct CardNeed<'a> {
-    /// `None`: no curve with this card's own fuse. Then nothing is added.
-    pub curve: Option<&'a CardRail>,
-    /// Somebody asks for a clock now.
-    pub asked: bool,
-}
-
-impl CardNeed<'_> {
-    pub const NONE: Self = Self {
-        curve: None,
-        asked: false,
-    };
-
-    /// Whether the parameter `v100_p0_gpc_ndiv` or the floor of `nvidia-smi -lgc` asks for a clock above the
-    /// boot clock. 511 is the automatic clock and no request.
-    pub fn asks(parameter: u32, lock_min_ndiv: u16) -> bool {
-        let explicit = u32::from(MIN_SAFE_GPC_NDIV) + 1..=u32::from(MAX_SAFE_GPC_NDIV);
-        explicit.contains(&parameter) || lock_min_ndiv > MIN_SAFE_GPC_NDIV
-    }
-
-    /// The lowest rail in uV that this card may have at `ndiv`. 0: the curve adds nothing. `u32::MAX`: no rail
-    /// up to 1,050 mV is enough. A clock above the automatic one comes from a request, also one that has ended.
-    pub fn floor_uv(self, ndiv: u16) -> u32 {
-        let applies =
-            ndiv > MIN_SAFE_GPC_NDIV && (self.asked || ndiv > AUTO_OPEN_LOOP_MAX_GPC_NDIV);
-        let Some(curve) = self.curve.filter(|_| applies) else {
+    /// The lowest rail in uV that `card` may have at `ndiv`. 0: the curve adds nothing, also for every clock up
+    /// to the automatic one. `u32::MAX`: no rail up to 1,050 mV is enough.
+    pub fn floor_uv(card: Option<&Self>, ndiv: u16) -> u32 {
+        let Some(card) = card.filter(|_| ndiv > AUTO_OPEN_LOOP_MAX_GPC_NDIV) else {
             return 0;
         };
-        curve
-            .curve_uv(ndiv)
+        card.curve_uv(ndiv)
             .map(|uv| uv + MARGIN_UV)
             .filter(|&uv| uv <= MAX_SAFE_VOLT_UV)
             .unwrap_or(u32::MAX)
     }
 
-    /// Whether a rail of `rail_uv` is enough for `ndiv`, as far as the curve goes.
-    pub fn carries(self, ndiv: u16, rail_uv: u32) -> bool {
-        let floor = self.floor_uv(ndiv);
-        floor != u32::MAX && floor <= rail_uv
-    }
-
-    /// The highest clock up to `ndiv` that `rail_uv` carries. Never below the boot clock if `ndiv` is above it.
-    pub fn cap(self, mut ndiv: u16, rail_uv: u32) -> u16 {
-        while ndiv > MIN_SAFE_GPC_NDIV && !self.carries(ndiv, rail_uv) {
+    /// The highest clock up to `ndiv` that `rail_uv` carries by the curve. It does not go below the automatic one.
+    pub fn cap(card: Option<&Self>, mut ndiv: u16, rail_uv: u32) -> u16 {
+        while Self::floor_uv(card, ndiv) > rail_uv {
             ndiv -= 1;
         }
         ndiv
+    }
+}
+
+impl Default for CardRail {
+    fn default() -> Self {
+        Self::BLANK
     }
 }
 

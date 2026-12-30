@@ -283,7 +283,8 @@ fn card_rail_uses_last_valid_bit_c_v2_token() {
 }
 
 /// The clocks and rails in mV of the table that was made from VBIOS images of real cards: 1290, 1380, 1425, 1485
-/// and 1530 MHz. Where the table's rail is above the fixed line, the curve is that rail less the margin.
+/// and 1530 MHz. Where the table's rail is above the fixed line, the curve is that rail less the margin. At
+/// 1290 MHz every card has the fixed line.
 #[test]
 fn the_rail_of_a_request_is_the_higher_of_the_line_and_the_curve() {
     const NDIV: [u16; 5] = [172, 184, 190, 198, 204];
@@ -292,22 +293,22 @@ fn the_rail_of_a_request_is_the_higher_of_the_line_and_the_curve() {
         (
             "Quadro GV100, 1935",
             [731_250, 762_500, 793_750, 831_250, 856_250],
-            [775_000, 806_250, 837_500, 875_000, 900_000],
+            [750_000, 806_250, 837_500, 875_000, 900_000],
         ),
         (
             "Quadro GV100, 1885",
             [750_000, 781_250, 793_750, 831_250, 856_250],
-            [793_750, 825_000, 837_500, 875_000, 900_000],
+            [750_000, 825_000, 837_500, 875_000, 900_000],
         ),
         (
             "V100 PCIe, 1959",
             [750_000, 781_250, 800_000, 837_500, 862_500],
-            [793_750, 825_000, 843_750, 881_250, 906_250],
+            [750_000, 825_000, 843_750, 881_250, 906_250],
         ),
         (
             "slowest die",
             [850_000, 906_250, 937_500, 1_000_000, 1_012_500],
-            [893_750, 950_000, 981_250, 1_043_750, 0],
+            [750_000, 950_000, 981_250, 1_043_750, 0],
         ),
     ] {
         let mut card = CardRail::BLANK;
@@ -316,13 +317,9 @@ fn the_rail_of_a_request_is_the_higher_of_the_line_and_the_curve() {
             let reached = NDIV.iter().zip(curve).filter(|&(_, at)| uv >= at);
             reached.map(|(&ndiv, _)| ndiv as u8).max().unwrap_or(0)
         });
-        let need = CardNeed {
-            curve: Some(&card),
-            asked: true,
-        };
         for (ndiv, expected) in NDIV.into_iter().zip(rail) {
             let line = target_volt_uv_for_ndiv(ndiv);
-            let got = line.max(need.floor_uv(ndiv));
+            let got = line.max(CardRail::floor_uv(Some(&card), ndiv));
             assert_eq!(
                 if got > MAX_SAFE_VOLT_UV { 0 } else { got },
                 expected,
@@ -333,37 +330,15 @@ fn the_rail_of_a_request_is_the_higher_of_the_line_and_the_curve() {
 }
 
 #[test]
-fn only_a_request_above_the_boot_clock_needs_the_curve() {
+fn only_a_clock_above_1290_mhz_needs_the_curve() {
     let card = card(1949);
-    let need = |asked| CardNeed {
-        curve: Some(&card),
-        asked,
-    };
-    let floors = |need: CardNeed<'_>| [74, 172, 190, 204].map(|ndiv| need.floor_uv(ndiv));
-    assert_eq!(floors(need(true)), [0, 825_000, 912_500, u32::MAX]);
-    // A clock above the automatic one comes from a request, also after it has ended.
-    assert_eq!(floors(need(false)), [0, 0, 912_500, u32::MAX]);
-    assert_eq!(floors(CardNeed::NONE), [0; 4]);
-    assert_eq!(need(true).cap(190, 912_500), 190);
-    assert!(need(true).cap(190, 912_499) < 190);
-    assert_eq!(need(true).cap(172, 0), 74);
-    assert!(!need(true).carries(204, u32::MAX));
-    // The parameter 511 is the automatic clock. A floor of `-lgc` above the boot clock is a request.
-    for (parameter, lock_min, asks) in [
-        (511, 0, false),
-        (0, 0, false),
-        (74, 74, false),
-        (75, 0, true),
-        (204, 0, true),
-        (205, 0, false),
-        (511, 75, true),
-    ] {
-        assert_eq!(
-            CardNeed::asks(parameter, lock_min),
-            asks,
-            "{parameter} {lock_min}"
-        );
-    }
+    let floors = |card| [74, 172, 190, 204].map(|ndiv| CardRail::floor_uv(card, ndiv));
+    assert_eq!(floors(Some(&card)), [0, 0, 912_500, u32::MAX]);
+    assert_eq!(floors(None), [0; 4]);
+    let cap = |ndiv, uv| CardRail::cap(Some(&card), ndiv, uv);
+    assert_eq!(cap(190, 912_500), 190);
+    assert!(cap(190, 912_499) < 190);
+    assert_eq!((cap(204, 0), cap(172, 0), cap(100, 0)), (172, 172, 100));
 }
 
 #[test]
