@@ -4361,16 +4361,37 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_policy_without_limit`).
 - **Status:** open.
 
-### SD-268: a Tesla P100 lists the power channels of a GV100
+### SD-268: a Tesla P100 lists ten power channels and has no power producer
 
 - **Stock:** on a Tesla P100 PCIe 16 GB (`10de:15f8`) 580.178.04 names ten channels in `0x2080a612`: 0 to 7, 10 and 11
-  (mask 0xcff). Observed in replies to `nvidia-smi`.
-- **nvdriver:** legacy Maxwell/Pascal runtime activation (`runtime_engines=1`) now decodes VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`) into `VBIOS_PWR_TOPOLOGY` and answers `0x2080a612` from that live table (`pmgr_pwr_monitor_info_for_gpu` -> `pmgr_pwr_monitor_info_with_topology`), falling back to the GV100 three-channel table (0, 1 and 7, mask `0x83`) when pre-activation (`runtime_engines=0`), on pool exhaustion, or when the board's Power Topology Table is absent, unreadable, or contains unmodelled channel/relationship classes.
-- **Why:** pre-activation queries and boards without a readable/modelled Power Topology Table 2.0 still keep the GV100 fallback (`0x83`); NVML takes power limits from `0x2080a618` independently (`SD-163`).
-- **Stock's likely reason:** stock decodes Power Topology Table 2.0 (`_nv013045rm`) and Power Policy Table from the same VBIOS image.
-- **Suspect it when:** a board whose Power Topology Table 2.0 uses unmodelled channel/relationship classes, failed PROM/ACPI decode, or pre-activation query falls back to the 3-channel `0x83` reply.
-- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_monitor_info`, `pmgr_pwr_monitor_info_with_topology`, `pmgr_pwr_monitor_info_for_gpu`, `try_read_prom_vbios_power_topology_into`, `gp100_pcie_pwr_policy_info`), `src/nvidia/kernel/rmapi_node.rs` (`VBIOS_PWR_TOPOLOGY`).
-- **Status:** partially closed — legacy Maxwell/Pascal runtime activation with modelled Power Topology Table 2.0 now publishes VBIOS channels (offline 0-diff vs stock `580.178.04` captures verified on Tesla P4 GP104 and Tesla P40 GP102; Tesla P100 `10de:15f8` live hardware check and unmodelled-class / pre-activation fallback remain open).
+  (mask 0xcff), with channel 0 selected. Observed in replies to `nvidia-smi`.
+- **nvdriver:** legacy Maxwell/Pascal runtime activation (`runtime_engines=1`) decodes VBIOS Power Topology Table 2.0
+  (`BIT 'P'` v2 slot `0x3c`) into `VBIOS_PWR_TOPOLOGY` and answers `0x2080a612` from that live table
+  (`pmgr_pwr_monitor_info_for_gpu` -> `pmgr_pwr_monitor_info_with_topology`). A Tesla P100 PCIe 16 GB (`10de:15f8`)
+  without a live table (pre-activation, pool exhaustion, or absent/unreadable/unmodelled VBIOS table) gets
+  `pmgr_pwr_monitor_info_gp100`: mask `0xcff` (channels 0..7, 10 and 11) and channel 0 selection, with the remaining
+  offsets zero because the P100 per-channel calibration and relationship words were not recorded. The policies 3, 4, 7
+  and 10 of its `0x2080a618` table name channels 3 and 4, which this mask holds. GV100 and the other, unrecorded GP100
+  boards keep the GV100 three-channel fallback (0, 1 and 7, mask `0x83`). There is still no P100 power producer:
+  `0x2080a613` keeps its generic/worker power and energy reply (SD-3278), so per-channel draw is not reported.
+- **Why:** P100 stock's per-channel words beyond the recorded mask and channel-0 selection are not documented, and
+  nvdriver does not run stock's PMU power monitor on a P100. NVML takes power limits from `0x2080a618` independently
+  (`SD-163`).
+- **Stock's likely reason:** stock decodes Power Topology Table 2.0 (`_nv013045rm`) and Power Policy Table from the
+  same VBIOS image; that its PMU samples every channel is a guess (no closed-driver source
+  was captured for it).
+- **Suspect it when:** a tool reads P100 per-channel scaling or relationship words from `0x2080a612`, expects live
+  per-channel draw or energy on a P100, an unrecorded GP100 board or unmodelled VBIOS table takes the fallback, or
+  pre-activation falls back before the table is published.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_monitor_info`, `pmgr_pwr_monitor_info_gp100`,
+  `pmgr_pwr_monitor_info_with_topology`, `pmgr_pwr_monitor_info_for_gpu`, `try_read_prom_vbios_power_topology_into`,
+  `gp100_pcie_pwr_policy_info`), `src/nvidia/src/rmapi/gpu.rs` (`is_gp100_recorded_board`),
+  `src/nvidia/kernel/rmapi_node.rs` (`VBIOS_PWR_TOPOLOGY`).
+- **Status:** partially closed — legacy Maxwell/Pascal runtime activation with modelled Power Topology Table 2.0
+  publishes VBIOS channels, and the recorded Tesla P100 PCIe 16 GB fallback now lists the stock ten-channel mask
+  `0xcff` with channels 3 and 4 matching its power policies (offline 0-diff vs stock `580.178.04` captures verified on
+  Tesla P4 GP104 and Tesla P40 GP102). Tesla P100 `10de:15f8` live hardware check, P100 per-channel words, and the
+  P100 power producer remain open.
 
 ### SD-3278: GV100 and legacy Maxwell/Pascal energy counter (`0x2080a613`) integrates runtime worker power readings instead of reading PMU energy channels
 
@@ -5616,6 +5637,31 @@ Existing entries keep their original numbers.
   channel that stock reports on a board with I2C/HBM2 sensors, or omits the hotspot channel after a BAR0 PRI fault.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`sampled_thermal_channel_mask`, `resolve_channel_offset_sw_fxp`).
 - **Status:** open.
+
+### SD-5059: PCIe GV100 publishes a worker-cached hotspot and a threshold-matched hwmon alarm
+
+- **Stock:** 580.178.04 routes `0x2080853b` through `_nv058639rm` to the thermal channel status path.
+  The VBIOS GPU_MAX channel on PCIe Quadro GV100 and Tesla V100 16 GiB selects thermal device 0,
+  provider 6. `_nv059303rm` decodes the signed, calibrated reading at `0x20478`. Stock's
+  `_nv059319rm`, `_nv059351rm` and `_nv059325rm` select enabled thermal event levels using
+  `0x20798` and `0x20780` and the event mask set by `_nv058847rm`.
+- **nvdriver:** the existing worker reads provider 6 once per tick. RM channel 1 takes its signed
+  24.8 result from a two-second cache. Hwmon serves the same sample as signed millidegrees Celsius
+  in `temp2_input` with label `hotspot`. `temp1_max_alarm` is read-only on the two PCIe profiles.
+  A sample requires a fresh activation policy in which event `0x0d` (THERMAL_1, trigger bit 6) is
+  the unique minimum behind `temp1_max`. A disabled comparator yields 0. Cold, failed, expired,
+  halted or retired cache samples yield `ENODATA` in hwmon. An unavailable hotspot is omitted from
+  the RM result mask. The dedicated shutdown threshold and HBM2 have no verified corresponding
+  comparator readout, so `temp1_crit_alarm` and `temp3_crit` are absent.
+- **Why:** the worker avoids synchronous device access from sysfs and reuses one TSENSE sample for RM.
+  It reads only the enable and non-clearing level words for the alarm. Interrupt pending at
+  `0x2078c` is outside this sampling path.
+- **Stock's likely reason:** the thermal objects support other sensor providers and PMU-managed
+  status and event delivery, including consumers of the interrupt acknowledgment path.
+- **Suspect it when:** channel 1 is missing immediately after activation or a PMU halt, or
+  `temp1_max_alarm` remains unavailable on a board whose minimum slowdown threshold is elsewhere.
+- **Code:** `pmu_bringup.rs`, `rmapi_node.rs`, `nvml_ctrl.rs` (`thermal_channel_status_gv100`),
+  and `hwmon_adapter.c`. **Status:** open.
 
 ### SD-250: R620's `FB_GET_REMAPPED_BANKS` on 580 GSP-RM is NOT_SUPPORTED on every GPU
 - **Stock:** 620.85.02 exports `0x20801361` as `NV2080_CTRL_CMD_FB_GET_REMAPPED_BANKS` (8,208 B, flags 0x58:

@@ -1109,10 +1109,11 @@ fn factory_oc_deltas(
     deltas: Table,
     out: &mut VbiosFactoryOcOverlay,
 ) -> Result<(), VbiosError> {
-    // The Tesla P40 (device 1b38 in the PCIR of the image) takes its clocks from its own tables
-    // ([`read_prom_vbios_tesla_clocks`]), which have no rule for a delta: none is read for it.
+    // The Tesla P40 (1b38) and Tesla P4 (1bb3) take their clocks from their own tables
+    // ([`read_prom_vbios_tesla_clocks`]), which have no rule for a delta: none is read for them.
     let pcir = u32::from(image.u16(0x18)?);
-    let takes_gpc_delta = domains.gpc_div2 && image.u16(pcir + 6)? != 0x1b38;
+    let takes_gpc_delta =
+        domains.gpc_div2 && !matches!(image.u16(pcir + 6)?, 0x1b38 | 0x1bb3);
     let table = domains.table;
     if table.entry_size < 7 || table.count > 32 || table.whole().is_err() {
         return Ok(());
@@ -3000,6 +3001,31 @@ pub struct ThermalEventRegs {
     pub evt_thermal1_20718: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100HwmonLimits {
+    pub max_mc: i32,
+    pub crit_mc: i32,
+    pub thermal1_sets_max: bool,
+}
+
+/// The PCIe boards with GPU_MAX on calibrated TSENSE provider 6.
+pub const fn is_qualified_pcie_gv100(device: u16) -> bool {
+    matches!(device, 0x1dba | 0x1db4)
+}
+
+/// Read the THERMAL_1 comparator level from the stock GV100 event class
+/// (`_nv058847rm`, `_nv059325rm`) and its enable word (`_nv059319rm`).
+/// A disabled comparator contributes zero even if its trigger bit is set.
+pub fn gv100_thermal1_alarm(mut read: impl FnMut(u64) -> Option<u32>) -> Option<bool> {
+    const EVENT_CLASS: u32 = 0x13f0_7fff;
+    const THERMAL_1: u32 = 1 << 6; // RM event 0x0d, threshold 0x20718
+    let mut checked =
+        |offset| read(offset).filter(|&word| !crate::gpu::bar0_poll::is_pri_fault_word(word));
+    let enabled = checked(EVENT_USE)?;
+    let level = checked(THERM_EVENT_TRIGGER)?;
+    Some(level & enabled & EVENT_CLASS & THERMAL_1 != 0)
+}
+
 impl ThermalEventRegs {
     /// Reads the `NV_THERM` threshold and offset registers from BAR0.
     ///
@@ -3054,7 +3080,7 @@ impl ThermalEventRegs {
     /// `_nv058936rm`, and `_nv059298rm`.
     #[inline]
     pub fn decode_nv_therm_temp_fxp(reg: u32) -> i32 {
-        (((reg << 15) as i32) >> 18) << 3
+        NvTemp::from_tsense_raw(reg).0
     }
 
     /// Decodes one `0x20808546` event from captured `NV_THERM` registers, matching
@@ -3127,6 +3153,49 @@ impl ThermalEventRegs {
         }
         Some((temp_fxp as u32, factor_a, factor_b, flags))
     }
+
+    /// Returns the slowdown and shutdown pair in millidegrees on GV100's average die scale.
+    /// The caller supplies the complete policy and register capture from the same activation.
+    pub fn gv100_hwmon_limits(&self, policy: &VbiosThermalPolicy) -> Option<Gv100HwmonLimits> {
+        use crate::gpu::hwmon_telemetry::{
+            fxp24_8_to_millic, THERMAL_EVENT_SHUTDOWN, THERMAL_EVENT_SLOWDOWN,
+        };
+
+        let offset = policy.hotspot_offset_fxp;
+        if policy.policy_mask == 0 || matches!(offset, 0 | VbiosThermalPolicy::NO_HOTSPOT_OFFSET) {
+            return None;
+        }
+        let average = |event| {
+            let (raw, _, _, flags) = self.decode_event(event, false, false)?;
+            let (avg, domain) = gv100_thermal_event_domain(raw, flags, false, Some(offset));
+            let avg = avg as i32;
+            (matches!(domain, 5 | 7) && avg > 0).then_some(avg)
+        };
+        // Match NVML's minimum across the three slowdown events, with no RM fallback.
+        let other = average(0x0a)?.min(average(0x0c)?);
+        let thermal1 = average(THERMAL_EVENT_SLOWDOWN)?;
+        let shutdown = average(THERMAL_EVENT_SHUTDOWN)?;
+        let slowdown = other.min(thermal1);
+        (slowdown <= shutdown).then_some(Gv100HwmonLimits {
+            max_mc: fxp24_8_to_millic(slowdown),
+            crit_mc: fxp24_8_to_millic(shutdown),
+            thermal1_sets_max: thermal1 < other,
+        })
+    }
+}
+
+/// `_nv058647rm` converts hotspot domains 4/6 and average domains 5/7.
+fn gv100_thermal_event_domain(
+    temp_fxp: u32,
+    flags: u8,
+    apply_offset: bool,
+    offset: Option<u32>,
+) -> (u32, u8) {
+    match (offset, apply_offset, flags) {
+        (Some(o), false, 4 | 6) => (temp_fxp.wrapping_sub(o), flags + 1),
+        (Some(o), true, 5 | 7) => (temp_fxp.wrapping_add(o), flags - 1),
+        _ => (temp_fxp, flags),
+    }
 }
 
 /// 0x20808546 `_nv058647rm` -> `_nv016237rm` (`NV2080_CTRL_CMD_THERMAL_GENERIC_CTRL` /
@@ -3134,6 +3203,44 @@ impl ThermalEventRegs {
 #[inline(never)]
 pub fn thermal_event_temp(params: &mut [u8]) -> NvStatus {
     thermal_event_temp_for_board(false, params)
+}
+
+/// NVIDIA's GPU Slowdown and GPU Shutdown temperatures on a Tesla P100 (GP100), as stock
+/// 580.178.04 reports them (`nvidia-smi` and control `0x20808546`): 82 C and 85 C.
+pub const GP100_THERMAL_SLOWDOWN_C: u32 = 82;
+pub const GP100_THERMAL_SHUTDOWN_C: u32 = 85;
+
+/// `0x20808546` on GP100 (`Tesla P100`): events `0x0d` and `0x16` decode the captured
+/// `NV_THERM` threshold registers and `0x204a0` SW offset like other pre-GP106 Pascal GPUs
+/// (`_nv016237rm`), including the requested offset conversion in byte `0x8`. When a register
+/// is unreadable or unprogrammed, the reply falls back to the board's stock thresholds,
+/// [`GP100_THERMAL_SLOWDOWN_C`] and [`GP100_THERMAL_SHUTDOWN_C`]; other events stay
+/// `NV_ERR_NOT_SUPPORTED`.
+#[inline(never)]
+pub fn thermal_event_temp_gp100(regs: Option<&ThermalEventRegs>, params: &mut [u8]) -> NvStatus {
+    if params.len() < 24 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let (event_id, fallback) = match params[0] {
+        0x0d => (0x0d, (GP100_THERMAL_SLOWDOWN_C, 0x80, 0x100)),
+        0x16 => (0x16, (GP100_THERMAL_SHUTDOWN_C, 0x1, 0x1)),
+        _ => return status::NOT_SUPPORTED,
+    };
+    if let Some((temp_fxp, factor_a, factor_b, flags)) =
+        regs.and_then(|regs| regs.decode_event(event_id, params[8] != 0, true))
+    {
+        put(params, 0x04, temp_fxp);
+        put(params, 0x0c, factor_a);
+        put(params, 0x10, factor_b);
+        params[0x14] = flags;
+        return status::OK;
+    }
+    let (celsius, factor_a, factor_b) = fallback;
+    put(params, 0x04, celsius << 8);
+    put(params, 0x0c, factor_a);
+    put(params, 0x10, factor_b);
+    params[0x14] = 0x7;
+    status::OK
 }
 
 /// 0x20808546 (`_nv058647rm` -> `_nv016237rm`) using the board's live `NV_THERM_EVT_*` /
@@ -3194,11 +3301,8 @@ fn thermal_event_ctrl_for_gpu(
                         .filter(|&o| o != VbiosThermalPolicy::NO_HOTSPOT_OFFSET)
                 })
                 .flatten();
-            let (temp_fxp, flags) = match (offset, apply_offset, flags) {
-                (Some(o), false, 4 | 6) => (temp_fxp.wrapping_sub(o), flags + 1),
-                (Some(o), true, 5 | 7) => (temp_fxp.wrapping_add(o), flags - 1),
-                _ => (temp_fxp, flags),
-            };
+            let (temp_fxp, flags) =
+                gv100_thermal_event_domain(temp_fxp, flags, apply_offset, offset);
             put(params, 0x04, temp_fxp);
             put(params, 0x0c, factor_a);
             put(params, 0x10, factor_b);
@@ -5252,10 +5356,10 @@ fn thermal_channel_status_inner(
     offset_sw_for: impl Fn(usize) -> i32,
     params: &mut [u8],
 ) -> NvStatus {
-    if params.len() < 1832 {
+    let Some(requested) = thermal_channel_status_request(params) else {
         return status::INVALID_PARAM_STRUCT;
-    }
-    let eff = eff_mask(get(params, 4));
+    };
+    let eff = eff_mask(requested);
     if zero_when_empty && eff == 0 {
         zero_slice(params);
         return status::OK;
@@ -5263,18 +5367,29 @@ fn thermal_channel_status_inner(
     if temp_celsius <= 0 {
         return status::NOT_SUPPORTED;
     }
+    let die = NvTemp::from_celsius(temp_celsius).0;
+    write_thermal_channel_status(params, eff, |ch| die.saturating_add(offset_sw_for(ch)))
+}
+
+fn thermal_channel_status_request(params: &[u8]) -> Option<u32> {
+    (params.len() >= crate::gpu::hwmon_telemetry::LEN_THERMAL_CHANNEL_GET_STATUS)
+        .then(|| get(params, 4))
+}
+
+/// The validated 1832-byte reply fits all 32 slots. Each sample is already signed 24.8.
+fn write_thermal_channel_status(
+    params: &mut [u8],
+    mask: u32,
+    sample: impl Fn(usize) -> i32,
+) -> NvStatus {
     zero_slice(params);
     put(params, 0, 0x1);
-    put(params, 4, eff);
-    let temp_fxp = temp_celsius << 8;
+    put(params, 4, mask);
     for ch in 0..32usize {
-        if (eff & (1u32 << ch)) != 0 {
+        if mask & (1 << ch) != 0 {
             let base = 0x28 + ch * 0x38;
-            if base + 8 <= params.len() {
-                put(params, base, 0x1);
-                let ch_temp = temp_fxp.saturating_add(offset_sw_for(ch)) as u32;
-                put(params, base + 4, ch_temp);
-            }
+            put(params, base, 0x1);
+            put(params, base + 4, sample(ch) as u32);
         }
     }
     status::OK
@@ -5343,10 +5458,9 @@ pub fn thermal_channel_status_with_tables(
 /// never report a fabricated GPU die temperature.
 #[inline(never)]
 pub fn thermal_channel_status_gp100(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
-    if params.len() < 1832 {
+    let Some(req_mask) = thermal_channel_status_request(params) else {
         return status::INVALID_PARAM_STRUCT;
-    }
-    let req_mask = get(params, 4);
+    };
     thermal_channel_status_inner(
         temp_celsius,
         req_mask != 0,
@@ -5356,25 +5470,39 @@ pub fn thermal_channel_status_gp100(temp_celsius: i32, params: &mut [u8]) -> NvS
     )
 }
 
-/// 0x2080853b on a GV100: the memory channel (28 of [`thermal_channel_info`]) reports
-/// `memory_celsius`. Without that reading it is not in the mask of the reply. NVML looks only there,
-/// and would show 0 C otherwise.
+/// GV100 0x2080853b reports HBM2 on channel 28 and the qualified PCIe hotspot on channel 1.
+/// Omit missing readings from the mask so NVML does not report them as measured zeroes.
 #[inline(never)]
 pub fn thermal_channel_status_gv100(
-    temp_celsius: i32,
-    memory_celsius: Option<u8>,
+    gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
+    const HOTSPOT: usize = 1;
     const MEMORY: usize = 28;
-    let absent = u32::from(memory_celsius.is_none()) << MEMORY;
-    let above_gpu = memory_celsius.map_or(0, |memory| i32::from(memory) - temp_celsius);
-    thermal_channel_status_inner(
-        temp_celsius,
-        false,
-        |mask| mask & !absent,
-        |channel| if channel == MEMORY { above_gpu << 8 } else { 0 },
-        params,
-    )
+    let Some(requested) = thermal_channel_status_request(params) else {
+        return status::INVALID_PARAM_STRUCT;
+    };
+    let qualified = gpu.is_physical() && is_qualified_pcie_gv100((gpu.pci_device_id >> 16) as u16);
+    // stock divergence SD-5059: the worker samples hotspot and HBM2 independently of the die.
+    let die = (gpu.temp_celsius > 0).then(|| NvTemp::from_celsius(gpu.temp_celsius));
+    let hotspot = if qualified { gpu.gv100_hotspot } else { die };
+    let memory = gpu.hbm_celsius.map(|t| NvTemp::from_celsius(i32::from(t)));
+    let die_channels = !((1 << HOTSPOT) | (1 << MEMORY));
+    let available = (if die.is_some() { die_channels } else { 0 })
+        | (u32::from(hotspot.is_some()) << HOTSPOT)
+        | (u32::from(memory.is_some()) << MEMORY);
+    let mask = requested & available;
+    if mask == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    write_thermal_channel_status(params, mask, |ch| {
+        match ch {
+            HOTSPOT => hotspot,
+            MEMORY => memory,
+            _ => die,
+        }
+        .map_or(0, |temp| temp.0)
+    })
 }
 
 /// 0x2080853b for an attached GPU, supplying decoded VBIOS channel/device tables and live
@@ -5791,6 +5919,21 @@ pub fn pmgr_pwr_monitor_info_with_topology(
     status::OK
 }
 
+/// Fallback of [`pmgr_pwr_monitor_info_for_gpu`] when no live decoded Power Topology Table 2.0 is
+/// available. A Tesla P100 PCIe 16 GB (`10de:15f8`) gets its recorded ten-channel reply; every other
+/// board, including a GV100 and unrecorded GP100 variants, keeps the GV100 reply.
+#[inline(never)]
+fn pmgr_pwr_monitor_info_fallback(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    if crate::rmapi::gpu::is_gp100_recorded_board(gpu) {
+        pmgr_pwr_monitor_info_gp100(params)
+    } else {
+        pmgr_pwr_monitor_info(params)
+    }
+}
+
 /// 0x2080a612 for an attached GPU, reading its live decoded VBIOS Power Topology Table when present.
 #[inline(never)]
 pub fn pmgr_pwr_monitor_info_for_gpu(
@@ -5798,13 +5941,41 @@ pub fn pmgr_pwr_monitor_info_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     match gpu.vbios_pwr_topology {
-        Some(tref) => tref.with_table(|t| pmgr_pwr_monitor_info_with_topology(t, params)),
-        None => pmgr_pwr_monitor_info(params),
+        Some(tref) => tref.with_table(|t| match t.filter(|t| t.masks[0] != 0) {
+            Some(t) => pmgr_pwr_monitor_info_with_topology(Some(t), params),
+            None => pmgr_pwr_monitor_info_fallback(gpu, params),
+        }),
+        None => pmgr_pwr_monitor_info_fallback(gpu, params),
     }
 }
 
-/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes): the channels of a GV100, also
-/// on a Tesla P100 (stock divergence SD-268).
+/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes) on a
+/// Tesla P100 PCIe 16 GB (`GP100`, `10de:15f8`): stock 580.178.04 names ten channels, 0 to 7, 10
+/// and 11 (mask `0xcff`), with channel 0 selected [O] (stock divergence SD-268). The matching
+/// power policies of [`gp100_pcie_pwr_policy_info`] name channels 3 and 4, which this mask holds.
+/// P100 per-channel calibration and relationship words were not recorded, so only the validated
+/// header fields are set and the remaining offsets stay zero.
+#[inline(never)]
+pub fn pmgr_pwr_monitor_info_gp100(params: &mut [u8]) -> NvStatus {
+    if params.len() < 11680 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    const WORDS: [(usize, u32); 4] = [
+        (0x0000, 0x1),
+        (0x0008, 0xcff),
+        (0x000c, 0x1),
+        (0x0018, 0x64),
+    ];
+    apply_words(params, &WORDS);
+    // +0x10 holds the selected channel index in its low byte: 0 selects channel 0.
+    params[0x10] = 0;
+    status::OK
+}
+
+/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes): the
+/// channels of a GV100. A Tesla P100 PCIe 16 GB uses [`pmgr_pwr_monitor_info_gp100`]
+/// (stock divergence SD-268).
 #[inline(never)]
 pub fn pmgr_pwr_monitor_info(params: &mut [u8]) -> NvStatus {
     if params.len() < 11680 {
@@ -6011,6 +6182,18 @@ pub const GP102_GTX_1080_TI_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 300_000,
 };
 
+/// Tesla P4 (`GP104`, `10de:1bb3`) fallback board envelope: min 60 W, default 75 W, max 75 W,
+/// observed via stock `580.178.04` `nvidia-smi -q -d POWER` (`Min Power Limit: 60.00 W`,
+/// `Default Power Limit: 75.00 W`, `Max Power Limit: 75.00 W`, VBIOS `86.04.55.00.01`,
+/// Power Policy v3.0 `tgpPolicyIdx = 2`) [O].
+/// Used only when VBIOS `PWR_POLICY` has not been captured (offline tests or without PROM read);
+/// live hardware loads VBIOS limits via `read_prom_vbios_pwr_limits`, matching stock behavior.
+pub const GP104_TESLA_P4_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 60_000,
+    default_mw: 75_000,
+    max_mw: 75_000,
+};
+
 /// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
 /// device/vendor word when VBIOS `PWR_POLICY` limits have not been loaded.
 pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
@@ -6019,6 +6202,8 @@ pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimi
         GP100_PCIE_16GB_PWR_LIMITS
     } else if arch[0] == 0x130 && arch[1] == 2 && dev == 0x1b06 {
         GP102_GTX_1080_TI_PWR_LIMITS
+    } else if arch[0] == 0x130 && arch[1] == 4 && dev == 0x1bb3 {
+        GP104_TESLA_P4_PWR_LIMITS
     } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6 | 0x1dba) {
         GV100_PCIE_PWR_LIMITS
     } else if arch[0] == 0x160 && dev == 0x1e30 {
@@ -6101,8 +6286,8 @@ fn write_gp100_pwr_policy_entry(dst: &mut [u8], at: usize, kind: u32, mw: &[u32;
 }
 
 /// `0x2080a618` on a Tesla P100 PCIe 16 GB: stock's policy table with the board limits of this GPU. A table to read:
-/// nothing here acts on a policy.
-/// stock divergence SD-268: `0x2080a612` does not have the power channels that go with this table.
+/// nothing here acts on a policy. The type words of policies 3, 4, 7 and 10 name channels 3 and 4,
+/// which the Tesla P100 `0x2080a612` mask `0xcff` holds (stock divergence SD-268).
 #[inline(never)]
 pub fn gp100_pcie_pwr_policy_info(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
     if params.len() < 8620 {
@@ -13269,6 +13454,64 @@ mod tests {
         assert_eq!(filled[0x14], 0x7);
         assert!(!fill_thermal_event_temp_reply(&mut filled, 0x15, 0));
 
+        // 0x2080_8546 on a Tesla P100 (GP100): fallback constants and captured registers
+        let mut gp100_ev = [0u8; 24];
+        gp100_ev[0] = 0x16;
+        assert_eq!(thermal_event_temp_gp100(None, &mut gp100_ev), status::OK);
+        assert_eq!(parse_thermal_event_temp_c(&gp100_ev), Some((0x16, 85)));
+        assert_eq!(get(&gp100_ev, 0x0c), 1);
+        assert_eq!(get(&gp100_ev, 0x10), 1);
+        assert_eq!(gp100_ev[0x14], 0x7);
+        let mut gp100_ev = [0u8; 24];
+        gp100_ev[0] = 0x0d;
+        assert_eq!(thermal_event_temp_gp100(None, &mut gp100_ev), status::OK);
+        assert_eq!(parse_thermal_event_temp_c(&gp100_ev), Some((0x0d, 82)));
+        assert_eq!(get(&gp100_ev, 0x0c), 0x80);
+        assert_eq!(get(&gp100_ev, 0x10), 0x100);
+        // Recorded P100 shutdown 0x5500 (85 C) and +20 C SW offset (0x1400); the slowdown
+        // word 0x0200_5300 (83 C, slow_idx 2 -> factor_a 0x80, flags 0) distinguishes live
+        // decoding from the 82 C fallback.
+        let gp100_regs = ThermalEventRegs {
+            shutdown_20054: 0x0000_5500,
+            offset_204a0: 0x0000_1400,
+            offset_206f8: 0,
+            evt_ext_overt_2070c: 0,
+            evt_thermal0_20714: 0,
+            evt_thermal1_20718: 0x0200_5300,
+        };
+        let mut gp100_ev = [0u8; 24];
+        gp100_ev[0] = 0x16;
+        gp100_ev[8] = 1;
+        assert_eq!(
+            thermal_event_temp_gp100(Some(&gp100_regs), &mut gp100_ev),
+            status::OK
+        );
+        assert_eq!(parse_thermal_event_temp_c(&gp100_ev), Some((0x16, 105)));
+        assert_eq!(gp100_ev[0x14], 1);
+        let mut gp100_ev = [0u8; 24];
+        gp100_ev[0] = 0x0d;
+        assert_eq!(
+            thermal_event_temp_gp100(Some(&gp100_regs), &mut gp100_ev),
+            status::OK
+        );
+        assert_eq!(parse_thermal_event_temp_c(&gp100_ev), Some((0x0d, 83)));
+        assert_eq!(get(&gp100_ev, 0x0c), 0x80);
+        assert_eq!(get(&gp100_ev, 0x10), 0x100);
+        assert_eq!(gp100_ev[0x14], 0);
+        gp100_ev[0] = 0x0a;
+        assert_eq!(
+            thermal_event_temp_gp100(Some(&gp100_regs), &mut gp100_ev),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            thermal_event_temp_gp100(None, &mut gp100_ev),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            thermal_event_temp_gp100(None, &mut [0u8; 23]),
+            status::INVALID_PARAM_STRUCT
+        );
+
         // 0x2080_a613 power monitor (10.05 W = 10050 mW)
         let mut pwr = [0u8; 64];
         put(&mut pwr, 0x008, 10_050);
@@ -13978,8 +14221,8 @@ mod tests {
             merged.map(|c| (c.p0_gpc_max_khz, c.boost_gpc_khz, c.cuda_max_gpc_khz)),
             Some((1_582_000, 1_582_000, 1_582_000))
         );
-        // A Tesla P40 takes no graphics delta: its own clock tables have no rule for one.
-        for (device, delta) in [(0x1b06u16, Some(254_000)), (0x1b38, None)] {
+        // Tesla P40 (1b38) and Tesla P4 (1bb3) take no graphics delta: their own clock tables have no rule for one.
+        for (device, delta) in [(0x1b06u16, Some(254_000)), (0x1b38, None), (0x1bb3, None)] {
             let mut rom = zotac1070;
             rom[0x46..0x48].copy_from_slice(&device.to_le_bytes());
             (rom[0x2800 + 11], rom[0x2800 + 16], rom[0x2800 + 21]) = (0, 0, 0);
@@ -18007,6 +18250,29 @@ mod tests {
             pwr_limits_for_board(GP102_ARCH, GP102_P40_PCI),
             pwr_limits_for_arch(GP102_ARCH)
         );
+        // Tesla P4 (GP104, 10de:1bb3) uses its 60..=75 W fallback envelope while other GP104
+        // boards (e.g. GTX 1080 10de:1b80) stay on the generic GP10x fallback.
+        const GP104_ARCH: [u32; 3] = [0x130, 4, 0xa1];
+        assert_eq!(
+            pwr_limits_for_board(GP104_ARCH, 0x1bb3_10de),
+            GP104_TESLA_P4_PWR_LIMITS
+        );
+        assert_eq!(
+            pwr_limits_for_board(GP104_ARCH, 0x1b80_10de),
+            pwr_limits_for_arch(GP104_ARCH)
+        );
+        let mut p4_facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+        assert_eq!(p4_facts.pwr_limits(), GP104_TESLA_P4_PWR_LIMITS);
+        assert_eq!(p4_facts.power_limit_mw, 75_000);
+        assert_pwr_arb_cases(
+            &mut p4_facts,
+            &[
+                (75_000, true, 75_000),
+                (76_000, false, 75_000),
+                (59_000, false, 75_000),
+                (60_000, true, 60_000),
+            ],
+        );
 
         // Before VBIOS limits are loaded, GpuFacts uses the 125..=300 W GTX 1080 Ti fallback
         // (default 250 W) and arbitration preserves the current cap on rejected requests.
@@ -18131,6 +18397,132 @@ mod tests {
         rom[perf_off + 0x50..perf_off + 0x54].copy_from_slice(&slot50_val.to_le_bytes());
         rom[table_off..table_off + table.len()].copy_from_slice(table);
         rom
+    }
+
+    #[test]
+    fn gv100_hwmon_thermal_limits_require_a_complete_new_policy_and_event_capture() {
+        // Post-init PCIe threshold words: Quadro GV100 and Tesla V100, respectively.
+        for (slowdown, expected) in [(0x0260_6700, 88_000), (0x0260_6600, 87_000)] {
+            let regs = ThermalEventRegs {
+                shutdown_20054: 0x0864_6900,
+                offset_204a0: 0x1400, // SW offset differs from the VBIOS hotspot offset.
+                offset_206f8: 0,
+                evt_ext_overt_2070c: 0x0e60_6900,
+                evt_thermal0_20714: 0x0e60_6800,
+                evt_thermal1_20718: slowdown,
+            };
+            let table = [
+                0x10, 10, 28, 1, 0xff, 0xff, 0xff, 0xe0, 1, 0xff, // 15 C hotspot offset
+                1, 0, 0, 0x0a, 0, 0x0a, 0, 0x0a, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            ];
+            let mut rom = build_prom_with_thermal_policy(0x300, 0x300, &table);
+            bit_header_at(&mut rom, 0x100, 12, 6, 2, true);
+            crate::le::idx::copy(&mut rom[0x112..0x118], &[b'i', 2, 0x60, 0, 0, 5]);
+            let decode = |rom: &[u8], fault: Option<(u64, Option<u32>)>| {
+                let mut policy = VbiosThermalPolicy::EMPTY;
+                let mut read = prom_reader(rom);
+                try_read_prom_vbios_thermal_policy_into(
+                    true,
+                    true,
+                    |at| match fault {
+                        Some((addr, result)) if at == addr => result,
+                        _ => Some(read(at)),
+                    },
+                    &mut policy,
+                )
+                .then_some(policy)
+            };
+            let policy = decode(&rom, None).unwrap();
+            assert_eq!(
+                regs.gv100_hwmon_limits(&policy),
+                Some(Gv100HwmonLimits {
+                    max_mc: expected,
+                    crit_mc: 90_000,
+                    thermal1_sets_max: true
+                })
+            );
+            for fault in [None, Some(0xbadf_1002)] {
+                // A late required row read fails after the offset has already been decoded.
+                assert!(decode(&rom, Some((PROM_BASE + 0x320, fault))).is_none());
+            }
+            assert_eq!(regs.gv100_hwmon_limits(&VbiosThermalPolicy::EMPTY), None);
+            for offset in [0u16, 255 * 32, 110 * 32] {
+                crate::le::idx::put_u16(&mut rom, 0x307, offset);
+                assert_eq!(regs.gv100_hwmon_limits(&decode(&rom, None).unwrap()), None);
+            }
+            for word in [0, u32::MAX, 0xbadf_1002, 0x0220_6700] {
+                let invalid_slow = ThermalEventRegs {
+                    evt_thermal1_20718: word,
+                    ..regs
+                };
+                let invalid_crit = ThermalEventRegs {
+                    shutdown_20054: word,
+                    ..regs
+                };
+                assert_eq!(invalid_slow.gv100_hwmon_limits(&policy), None);
+                assert_eq!(invalid_crit.gv100_hwmon_limits(&policy), None);
+            }
+            let already_average = ThermalEventRegs {
+                evt_thermal1_20718: 0x0270_0000 | ((expected as u32 / 1000) << 8),
+                shutdown_20054: 0x0874_5a00,
+                ..regs
+            };
+            assert_eq!(
+                already_average.gv100_hwmon_limits(&policy),
+                Some(Gv100HwmonLimits {
+                    max_mc: expected,
+                    crit_mc: 90_000,
+                    thermal1_sets_max: true
+                })
+            );
+            let fractional = ThermalEventRegs {
+                evt_thermal1_20718: slowdown + 0x10,
+                shutdown_20054: 0x0864_6918,
+                ..regs
+            };
+            let offset_fraction = VbiosThermalPolicy {
+                hotspot_offset_fxp: policy.hotspot_offset_fxp + 8,
+                ..policy
+            };
+            assert_eq!(
+                fractional.gv100_hwmon_limits(&offset_fraction),
+                Some(Gv100HwmonLimits {
+                    max_mc: expected + 31,
+                    crit_mc: 90_062,
+                    thermal1_sets_max: true
+                })
+            );
+            let earlier_slowdown = ThermalEventRegs {
+                evt_thermal0_20714: 0x0e60_6500,
+                ..regs
+            };
+            assert_eq!(
+                earlier_slowdown.gv100_hwmon_limits(&policy),
+                Some(Gv100HwmonLimits {
+                    max_mc: 86_000,
+                    crit_mc: 90_000,
+                    thermal1_sets_max: false
+                })
+            );
+            let tied = ThermalEventRegs {
+                evt_thermal0_20714: slowdown,
+                ..regs
+            };
+            assert_eq!(
+                tied.gv100_hwmon_limits(&policy),
+                Some(Gv100HwmonLimits {
+                    max_mc: expected,
+                    crit_mc: 90_000,
+                    thermal1_sets_max: false
+                })
+            );
+            let reversed = ThermalEventRegs {
+                shutdown_20054: 0x0864_6400,
+                ..regs
+            };
+            assert_eq!(reversed.gv100_hwmon_limits(&policy), None);
+        }
     }
 
     /// Table headers of GV100 boards and `_nv059219rm`; a Tesla V100 PCIe answers like stock [O].
@@ -19686,9 +20078,12 @@ mod tests {
         }
         let mut expected = std::vec![0u8; 11680];
         assert_eq!(pmgr_pwr_monitor_info(&mut expected), status::OK);
+        let mut p100_expected = std::vec![0u8; 11680];
+        assert_eq!(pmgr_pwr_monitor_info_gp100(&mut p100_expected), status::OK);
+        assert_eq!(crate::le::u32(&p100_expected, 8), 0xcff);
+        assert_eq!(p100_expected[0x10], 0);
 
-        let mut facts = crate::rmapi::gpu::GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
-        for tref in [
+        let refs = [
             None,
             Some(VbiosTableRef::Unavailable),
             Some(VbiosTableRef::Live {
@@ -19696,7 +20091,10 @@ mod tests {
                 generation: 1,
                 with_table: retired_provider,
             }),
-        ] {
+            Some(VbiosTableRef::Static(&VbiosPowerTopology::EMPTY)),
+        ];
+        let mut facts = crate::rmapi::gpu::GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+        for tref in refs {
             facts.vbios_pwr_topology = tref;
             let mut out = std::vec![0x5au8; 11680];
             assert_eq!(pmgr_pwr_monitor_info_for_gpu(&facts, &mut out), status::OK);
@@ -19707,6 +20105,34 @@ mod tests {
                 status::INVALID_PARAM_STRUCT
             );
             assert!(short.iter().all(|&b| b == 0x5a));
+        }
+
+        // The recorded Tesla P100 PCIe 16 GB gets its ten-channel fallback for the same refs; the
+        // other recorded GP100 boards keep the GV100 reply.
+        for (boot0, pci) in [
+            (0x1300_00a1, 0x15f8_10de),
+            (0x1300_00a1, 0x15f7_10de),
+            (0x1400_00a1, 0x1db5_10de),
+        ] {
+            let recorded_p100 = pci == 0x15f8_10de;
+            let mut facts = crate::rmapi::gpu::GpuFacts::new(boot0, pci, 0, 0xa1);
+            for tref in refs {
+                facts.vbios_pwr_topology = tref;
+                let mut out = std::vec![0x5au8; 11680];
+                assert_eq!(pmgr_pwr_monitor_info_for_gpu(&facts, &mut out), status::OK);
+                let want = if recorded_p100 {
+                    &p100_expected
+                } else {
+                    &expected
+                };
+                assert_eq!(&out, want);
+                let mut short = std::vec![0x5au8; 11679];
+                assert_eq!(
+                    pmgr_pwr_monitor_info_for_gpu(&facts, &mut short),
+                    status::INVALID_PARAM_STRUCT
+                );
+                assert!(short.iter().all(|&b| b == 0x5a));
+            }
         }
     }
 

@@ -2730,7 +2730,8 @@ static bool nv_rs_runtime_stop_pending(struct nv_rs_gpu_owner *owner)
            !completion_done(&owner->runtime_stopped);
 }
 
-static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
+/* 0: a ready session can be reused. 1: first-open is needed. Otherwise an error. */
+static int nv_rs_open_admission(struct nv_rs_gpu_owner *owner)
 {
     if (smp_load_acquire(&owner->open_removing))
         return -ENODEV;
@@ -2756,11 +2757,30 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
         nv_rs_runtime_stop_pending(owner) ||
         nv_rs_gpu_owner_aer_recovering(owner))
         return -EBUSY;
+    return 1;
+}
 
-    /* misc_open holds its registration lock through this callback.
-     * Remove joins the callback before retiring and freeing the owner. */
-    nv_rs_open_trace("glue-enter");
-    return nv_rs_gpu_first_open(&owner->key);
+static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
+{
+    int ret = nv_rs_open_admission(owner);
+
+    if (ret <= 0)
+        return ret;
+
+    /* First-open and the runtime worker both bring the GPU up and tear it down.
+     * Worker start and stop hold runtime_lock, so hold it here too, and check
+     * again: a worker or AER recovery can start after the check above. */
+    if (!mutex_trylock(&owner->runtime_lock))
+        return -EBUSY;
+    ret = nv_rs_open_admission(owner);
+    if (ret > 0) {
+        /* misc_open holds its registration lock through this callback.
+         * Remove joins the callback before retiring and freeing the owner. */
+        nv_rs_open_trace("glue-enter");
+        ret = nv_rs_gpu_first_open(&owner->key);
+    }
+    mutex_unlock(&owner->runtime_lock);
+    return ret;
 }
 
 struct nv_rs_gpu_open_file {

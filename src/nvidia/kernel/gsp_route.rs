@@ -16,6 +16,7 @@ use crate::rmapi_node::Node;
 use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::fb_heap_gmc;
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::gpu::gsp_pointer_controls as pointers;
 use nv_rs_core::gpu::rm_ctrl_cache::{tail_route_is_default, Lookup, RmCtrlCache};
 use nv_rs_core::rmapi::channel::Engine;
 use nv_rs_core::rmapi::gpu::{BoundMemory, DmaMapMade};
@@ -4451,6 +4452,20 @@ pub(crate) fn pre_for_file(
         wr(top, 28, 0);
         return Some(0);
     }
+    if cmd == pointers::SET_MSA_PROPERTIES {
+        if m.class != nv_rs_core::gpu::display::display_channels::NV04_DISPLAY_COMMON || rd(top, 12) != 0 {
+            return None;
+        }
+        let st = pointers::set_msa_properties(params, nested, |v2_cmd, v2| {
+            if let Err(st) = validate(v2_cmd, v2.len(), owner == KERNEL_MODESET_OWNER, false, None) {
+                return st;
+            }
+            let reply = g.rm_control_with_copyback(client, object, v2_cmd, v2);
+            status(require_copyback(reply))
+        });
+        wr(top, 28, st);
+        return Some(0);
+    }
     // the host-only controls (`gsp_host_side_control`) stay on nvdriver's host Node on the GMCAPI path too; every
     // other control, including GSS-legacy 0x2080_8165 (bit 15, ROUTE_TO_PHYSICAL as in stock), goes through
     // `pass_through_gmc` to GSP-RM
@@ -5555,8 +5570,8 @@ pub(crate) fn pre_for_file(
         nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580
     };
     // A flat block would carry the caller's NvP64 into GSP-RM as a GSP-side pointer.
-    if !nv_rs_core::gpu::gsp_pointer_controls::ga10x_route_forwards_flat(cmd, nested.is_empty())
-        || nv_rs_core::gpu::gsp_pointer_controls::holds_user_pointer(abi, cmd)
+    if !pointers::ga10x_route_forwards_flat(cmd, nested.is_empty())
+        || pointers::holds_user_pointer(abi, cmd)
     {
         trace(
             b"control with user pointers: nvdriver's (object, command)\0",
@@ -26758,6 +26773,33 @@ mod tests {
         let mut engine = nv_rs_core::rmapi::channel::NoEngine;
         let handled = pre(node, &mut engine, owner, true, 0x2a, &mut top, params, nested);
         (handled, rd(&top, 28))
+    }
+
+    #[test]
+    fn msa_clear_reaches_gsp_as_inline_v2() {
+        let (gpu, owner, client, object) = (0x632, KERNEL_MODESET_OWNER, 0xc1d0_0632, 0x7300_0632);
+        let mut node = Node::new();
+        let mut v1 = [0u8; 64];
+        wr(&mut v1, 4, 0x20);
+        v1[10] = 1;
+        let reply = control_reply(0x731381, 0, &[0xaa; 80]);
+        crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_CONTROL, &reply)], |gsp| {
+            let before = v1;
+            let result = ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+                assert!(add(Mirror { gpu, owner, client, parent: client, object, class: 0x73, ..EMPTY }));
+                let r = control_through_pre(&mut node, (client, owner), object, 0x73136a, &mut v1, &mut []);
+                drop_client(gpu, client);
+                r
+            });
+            assert_eq!(result, (Some(0), 0));
+            assert_eq!(v1, before);
+            assert_eq!(gsp.test_cmdq_writes(), 1);
+            let sent = gsp.test_cmdq_payload(0, 120);
+            assert_eq!((rd(&sent, 8), rd(&sent, 16)), (0x731381, 80));
+            assert_eq!(&sent[40..92], &before[..52]);
+            assert_eq!(&sent[92..], &[0; 28]);
+        });
     }
 
     #[test]

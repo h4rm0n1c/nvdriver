@@ -10655,6 +10655,55 @@ fn gsp_fb_info_v2_bar1_avail_matches_stock_cpu_rm_cap() {
 }
 
 #[test]
+fn gv100_pcie_thermal_channel_one_uses_the_signed_provider_sample() {
+    use crate::gpu::thermal_power::NvTemp;
+    let mut gpu = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    const HBM: u32 = 1 << 28;
+    let fractional = Some(NvTemp(-8));
+    for (die, hotspot, hbm, request, expected) in [
+        (42, None, None, 3, 1),
+        (42, None, None, 2, 0),
+        (42, fractional, None, 3, 3),
+        (42, Some(NvTemp(54 * 256 + 8)), None, 3, 3),
+        (0, fractional, None, 2, 2),
+        (0, fractional, None, 3, 2),
+        (-1, Some(NvTemp(0)), Some(55), HBM | 7, HBM | 2),
+        (0, None, Some(0), HBM | 3, HBM),
+        (0, None, None, 3, 0),
+        (0, fractional, Some(55), 1, 0),
+        (0, None, Some(55), 2, 0),
+        (42, Some(NvTemp(i32::MIN)), None, 2, 2),
+    ] {
+        let facts = gpu.facts();
+        facts.temp_celsius = die;
+        facts.gv100_hotspot = hotspot;
+        facts.hbm_celsius = hbm;
+        let mut reply = std::vec![0xa5; 1832];
+        crate::le::idx::put_u32(&mut reply, 4, request);
+        let before = reply.clone();
+        let result = gpu.control(CMD_THERMAL_CHANNEL_GET_STATUS, &mut reply);
+        if expected == 0 {
+            assert_eq!(result, status::NOT_SUPPORTED.0);
+            assert_eq!(reply, before);
+            continue;
+        }
+        assert_eq!(result, status::OK.0);
+        assert_eq!(word(&reply, 4), expected);
+        for (channel, temp) in [
+            (0, die << 8),
+            (1, hotspot.map_or(0, |temp| temp.0)),
+            (28, i32::from(hbm.unwrap_or(0)) << 8),
+        ] {
+            let base = 0x28 + channel * 0x38;
+            let present = expected & (1 << channel) != 0;
+            assert_eq!(word(&reply, base), u32::from(present));
+            let expected_temp = if present { temp } else { 0 };
+            assert_eq!(word(&reply, base + 4) as i32, expected_temp);
+        }
+    }
+}
+
+#[test]
 fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
     use crate::rmapi::nvml_ctrl;
     // 1. Newly constructed GpuFacts must NOT fabricate a plausible healthy temperature (30/35 C):
@@ -16939,6 +16988,65 @@ fn gp100_power_policies_match_stock() {
     }
 }
 
+/// Tesla P100 PCIe 16 GB `0x2080a612`: stock 580.178.04 names ten channels, 0 to 7, 10 and 11
+/// (mask `0xcff`), with channel 0 selected [O] (SD-268). The per-channel words were not recorded,
+/// so only the validated header fields are emitted; GV100 and other GP100 boards keep GV100's
+/// three-channel reply.
+#[test]
+fn gp100_power_monitor_info_lists_stock_channels() {
+    use crate::rmapi::nvml_ctrl;
+    let mut p100 = Gp100Subdevice::new();
+    let mut info = std::vec![0xa5u8; 11680];
+    assert_eq!(p100.control(CMD_PMGR_PWR_MONITOR_GET_INFO, &mut info), 0);
+    assert_eq!(word(&info, 0x00), 1);
+    assert_eq!(word(&info, 0x08), 0xcff);
+    assert_eq!(word(&info, 0x0c), 1);
+    assert_eq!(info[0x10], 0); // channel 0 selection
+    assert_eq!(word(&info, 0x18), 0x64);
+    let nonzero: Vec<_> = (0..11680)
+        .step_by(4)
+        .map(|at| (at, word(&info, at)))
+        .filter(|&(_, value)| value != 0)
+        .collect();
+    assert_eq!(nonzero, [(0x00, 1), (0x08, 0xcff), (0x0c, 1), (0x18, 0x64)]);
+    assert!(info[0x11..0x18].iter().all(|&b| b == 0));
+
+    // Every channel named by a P100 power policy's type word is in the power-monitor mask.
+    let mut policies = std::vec![0u8; 8620];
+    assert_eq!(p100.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut policies), 0);
+    let mut policy_channels = 0u32;
+    for slot in 0..19 {
+        let at = 0x58 + slot * 0xe4;
+        if word(&policies, at) == 0x30 {
+            let channel = (word(&policies, at + 4) >> 8) & 0xff;
+            assert!(
+                channel < 32 && (0xcff & (1u32 << channel)) != 0,
+                "policy slot {slot} channel {channel}"
+            );
+            policy_channels |= 1u32 << channel;
+        }
+    }
+    assert_eq!(policy_channels, 0x9b); // channels 0, 1, 3, 4 and 7
+
+    // GV100 keeps the three-channel reply; the other GP100 boards were not recorded.
+    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1300_00a1, 0x15f7_10de)] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        let mut reply = std::vec![0xa5u8; 11680];
+        assert_eq!(other.control(CMD_PMGR_PWR_MONITOR_GET_INFO, &mut reply), 0);
+        let mut expected = std::vec![0u8; 11680];
+        assert_eq!(nvml_ctrl::pmgr_pwr_monitor_info(&mut expected), status::OK);
+        assert_eq!(reply, expected);
+        assert_eq!(word(&reply, 0x08), 0x83);
+    }
+
+    let mut short = std::vec![0x5au8; 11679];
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_monitor_info_gp100(&mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert!(short.iter().all(|&b| b == 0x5a));
+}
+
 /// `0x2080a61a` on a Tesla P100 with a mask that was not observed: this is nvdriver's own answer, not stock's. No mask
 /// means the board policy, and with every policy of the table only the board policy has a limit.
 #[test]
@@ -22615,6 +22723,64 @@ fn gp100_thermal_tables_match_stock() {
         for (at, want) in channels(0) {
             assert_eq!(word(&params, at), want, "+{at:#x}");
         }
+    }
+}
+
+/// `0x20808546` on GP100: captured `NV_THERM` registers and the `0x204a0` SW offset drive
+/// events `0x0d` and `0x16`, with the Tesla P100 constants (82 C, 85 C) as fallback [O].
+#[test]
+fn gp100_thermal_event_temp_uses_captured_registers_and_falls_back() {
+    use crate::rmapi::nvml_ctrl::ThermalEventRegs;
+    let mut p100 = Gp100Subdevice::new();
+    let ask = |gpu: &mut Gp100Subdevice, event: u8, offset: u8| {
+        let mut p = std::vec![0u8; 24];
+        (p[0], p[8]) = (event, offset);
+        assert_eq!(gpu.control(CMD_THERMAL_EVENT_TEMP, &mut p), status::OK.0);
+        (word(&p, 4) >> 8, word(&p, 0x0c), word(&p, 0x10), p[0x14])
+    };
+    // Recorded P100 shutdown 0x5500 (85 C) and +20 C SW offset (0x1400); the slowdown
+    // word 0x0200_5300 (83 C, slow_idx 2 -> factor_a 0x80, flags 0) distinguishes live
+    // decoding from the 82 C fallback.
+    p100.facts().thermal_event_regs = ThermalEventRegs::read_with(|off| {
+        Some(match off {
+            0x2_0054 => 0x0000_5500,
+            0x2_04a0 => 0x0000_1400,
+            0x2_0718 => 0x0200_5300,
+            _ => 0,
+        })
+    });
+    assert_eq!(ask(&mut p100, 0x16, 0), (85, 1, 1, 0));
+    // params[8] = 1 adds the +20 C sensor offset: 85 + 20 = 105 C, flags 1.
+    assert_eq!(ask(&mut p100, 0x16, 1), (105, 1, 1, 1));
+    assert_eq!(ask(&mut p100, 0x0d, 0), (83, 0x80, 0x100, 0));
+    assert_eq!(ask(&mut p100, 0x0d, 1), (103, 0x80, 0x100, 1));
+    // Other events stay unsupported even with captured registers.
+    for event in [0x0au8, 0x0c, 0x15, 0xff] {
+        let mut p = std::vec![0xaau8; 24];
+        p[0] = event;
+        let before = p.clone();
+        assert_eq!(
+            p100.control(CMD_THERMAL_EVENT_TEMP, &mut p),
+            status::NOT_SUPPORTED.0,
+            "event {event:#x}"
+        );
+        assert_eq!(p, before, "event {event:#x}");
+    }
+    // No capture, unprogrammed words and PRI-fault words fall back to the GP100 constants.
+    let faulted = ThermalEventRegs::read_with(|off| {
+        Some(match off {
+            0x2_0054 => 0xbadf_5040,
+            0x2_04a0 => 0x0000_1400,
+            0x2_0718 => u32::MAX,
+            _ => 0,
+        })
+    });
+    let all_zero = ThermalEventRegs::read_with(|_| Some(0));
+    for regs in [None, faulted, all_zero] {
+        p100.facts().thermal_event_regs = regs;
+        assert_eq!(ask(&mut p100, 0x16, 0), (85, 1, 1, 0x7));
+        assert_eq!(ask(&mut p100, 0x0d, 0), (82, 0x80, 0x100, 0x7));
+        assert_eq!(ask(&mut p100, 0x16, 1), (85, 1, 1, 0x7));
     }
 }
 
@@ -48550,6 +48716,104 @@ fn semsurf_split_failure_table_reserve_recover_and_rollback() {
     assert_eq!(find(&f, 2, 0), Some(FK::Poisoned));
     drop(SplitFailureReservation::new(&mut f, r_new).unwrap());
     assert_eq!(find(&f, 10, 999), None);
+}
+
+#[test]
+fn semsurf_pending_threshold_defer_and_rescan_progress() {
+    use super::gpu::*;
+    use super::status::{BUSY_RETRY, INVALID_ARGUMENT, OK};
+
+    let off = |s: u64| s * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF;
+    let reg = |c: &mut GpuClasses<16>, r: &SemSurfEntry, i, v, os: &mut RollbackTestOs| {
+        let w = SemSurfWaiter {
+            semsurf_id: r.id,
+            gpu: 1,
+            client: 1,
+            handle: 1,
+            index: i,
+            wait_val: v,
+            new_val: 0,
+            notify_handle: 0,
+            callback_fn: 0,
+            callback_arg: 0,
+            os_record: 0,
+            order: 0,
+            threshold_pending: false,
+        };
+        assert_eq!(c.register_semsurf_waiter(r, w, os), OK);
+    };
+
+    // 1. Deferred threshold recording, transient retry, permanent error, and flush completion.
+    let (mut c, mut os) = (GpuClasses::<16>::new(), RollbackTestOs::default());
+    let r = c.insert_test_monitored_semsurf(1, 10, 4);
+    for (i, v) in [(0, 7), (1, 11)] {
+        reg(&mut c, &r, i, v, &mut os);
+    }
+    for s in [0, 2] {
+        os.set(10, off(s), 0);
+    }
+    os.err.insert(10, BUSY_RETRY);
+    assert_eq!(c.update_semsurf_threshold_or_defer(&r, 0, &mut os), Ok(()));
+    assert!(c.has_pending_semsurf_thresholds() && c.has_pending_semsurf_threshold_entry(10, 0));
+    c.refresh_semsurf_threshold_after_removal(&r, 2, &mut os);
+    assert_eq!((c.pending_semsurf_threshold_count(), os.cnt[2]), (2, 2));
+    c.flush_pending_semsurf_thresholds(&mut os);
+    assert_eq!(c.pending_semsurf_threshold_count(), 2);
+    os.err.insert(10, INVALID_ARGUMENT);
+    assert!(c.update_semsurf_threshold_or_defer(&r, 1, &mut os) == Err(INVALID_ARGUMENT));
+    c.flush_pending_semsurf_thresholds(&mut os);
+    assert!(
+        c.pending_semsurf_threshold_count() == 1 && c.has_pending_semsurf_threshold_entry(10, 0)
+    );
+    os.err.remove(&10);
+    c.flush_pending_semsurf_thresholds(&mut os);
+    assert!(!c.has_pending_semsurf_thresholds() && os.get(10, off(0)) == 7);
+
+    // 2. Push OOM arms buffered rescan; without_growth exercises unbuffered fallback + revisit.
+    for (unbuf, id, pages, step, extra, wait) in [
+        (false, 1u32, 20u64, MAX_BUFFERED_RESCAN_SLOTS, 4u64, 99u64),
+        (true, 2, 30, MAX_UNBUFFERED_RESCAN_SLOTS, 2, 55),
+    ] {
+        let slots = step as u64 + extra;
+        let mut g = GpuClasses::<16>::new();
+        let s = g.insert_test_monitored_semsurf(id, pages, slots);
+        reg(&mut g, &s, slots - 1, wait, &mut os);
+        os.set(pages, off(slots - 1), 0);
+        if unbuf {
+            g.arm_semsurf_threshold_rescan_from(pages, 0);
+        } else {
+            crate::rmapi::slab::without_growth(|| g.record_pending_semsurf_threshold(s.id, 0));
+        }
+        os.cnt[1] = 0;
+        let run = |g: &mut GpuClasses<16>, os: &mut RollbackTestOs| {
+            g.flush_pending_semsurf_thresholds(os);
+            assert!(g.pending_semsurf_threshold_rescan_armed() && os.cnt[1] == step);
+            assert_eq!(os.get(pages, off(slots - 1)), 0);
+            g.flush_pending_semsurf_thresholds(os);
+        };
+        if unbuf {
+            crate::rmapi::slab::without_growth(|| run(&mut g, &mut os));
+        } else {
+            run(&mut g, &mut os);
+        }
+        assert!(!g.has_pending_semsurf_thresholds() && os.cnt[1] == slots as usize);
+        assert_eq!(os.get(pages, off(slots - 1)), wait);
+        if unbuf {
+            let s2 = g.insert_test_monitored_semsurf(3, pages + 10, 4);
+            reg(&mut g, &s2, 1, 77, &mut os);
+            os.set(pages + 10, off(1), 0);
+            os.err.insert(pages, BUSY_RETRY);
+            crate::rmapi::slab::without_growth(|| {
+                g.record_pending_semsurf_threshold(s.id, 0);
+                g.record_pending_semsurf_threshold(s2.id, 1);
+                g.flush_pending_semsurf_thresholds(&mut os);
+                g.flush_pending_semsurf_thresholds(&mut os);
+            });
+            assert!(g.pending_semsurf_threshold_rescan_armed() && os.get(pages + 10, off(1)) == 77);
+            g.clear_semsurf_threshold_rescan();
+            assert!(!g.has_pending_semsurf_thresholds());
+        }
+    }
 }
 
 #[test]
