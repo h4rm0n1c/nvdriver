@@ -2794,6 +2794,52 @@ fn schedule_needs_bound_graphics_channels() {
         (info.share, info.space, info.context_bound),
         (copy_group.legacy_shares.unwrap()[0], SPACE, false)
     );
+    assert!(!info.has_graphics_object);
+    let compute = world
+        .node
+        .classes
+        .channels
+        .channel_info(client, CH0)
+        .unwrap();
+    assert!(compute.has_graphics_object);
+    // A copy-only channel on runlist 0 has no graphics object: the runlist alone does not imply
+    // one.
+    const COPY_GRAPHICS_TSG: u32 = 0x5c00_0031;
+    const COPY_GRAPHICS_SHARE: u32 = 0x5c00_0032;
+    const COPY_GRAPHICS_CH: u32 = 0x5c00_0033;
+    world.compute_group(COPY_GRAPHICS_TSG, COPY_GRAPHICS_SHARE);
+    assert_eq!(
+        world
+            .channel(
+                COPY_GRAPHICS_TSG,
+                COPY_GRAPHICS_CH,
+                &ChannelParams::workload(10, 0, COPY_GRAPHICS_SHARE)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                COPY_GRAPHICS_CH,
+                0x5c00_0061,
+                channel::CLASS_COPY,
+                &copy_params(0, 1)
+            )
+            .0,
+        0
+    );
+    let copy_on_graphics = world
+        .node
+        .classes
+        .channels
+        .channel_info(client, COPY_GRAPHICS_CH)
+        .unwrap();
+    assert_eq!(
+        (copy_on_graphics.runlist, copy_on_graphics.runlist_set),
+        (0, true)
+    );
+    assert!(!copy_on_graphics.has_graphics_object);
 }
 
 /// The 580 Vulkan driver names a context DMA (class 0x0002) at 0x50 into a system-memory page

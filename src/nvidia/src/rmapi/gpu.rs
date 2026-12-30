@@ -3119,11 +3119,16 @@ pub struct GpuFacts {
     pub fb_geo: Option<FbGeometry>,
     /// L2 layout of each partition, read at activation (`0x20801328`).
     pub l2_layout: Option<super::l2_layout::L2Layout>,
-    /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
+    /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`),
+    /// as reported to RMAPI/NVML (the `disable_ecc=1` override clears this reported bit).
     pub ecc_enabled: bool,
     /// Whether `ecc_enabled` has received a valid non-PRI reading of `0x9a050c`
     /// (stock divergence SD-237).
     pub ecc_enabled_known: bool,
+    /// Unmodified hardware reading of `0x9a050c` bit 0 before any `disable_ecc=1` reporting
+    /// override; `None` while unknown. Only `Some(false)` lets the `0xc0e1` fault-address
+    /// controls skip live ECC count checks.
+    pub ecc_raw_enabled: Option<bool>,
     /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
     /// `None` when unknown, mixed or with `disable_ecc=1`. Only `ecc_units_enabled` uses it.
     pub gv100_ecc_units: Option<bool>,
@@ -3647,6 +3652,7 @@ impl GpuFacts {
             l2_layout: None,
             ecc_enabled: false,
             ecc_enabled_known: false,
+            ecc_raw_enabled: None,
             gv100_ecc_units: None,
             ecc_modes: None,
             active_nvlink_mask: 0,
@@ -4096,12 +4102,21 @@ impl GpuFacts {
             _ => None,
         }
     }
-    /// Updates `ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`, attach slot 22).
-    /// A PRI-fault word leaves the previously known state unchanged.
+    /// Updates the reported `ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`, attach slot
+    /// 22), which may carry the `disable_ecc=1` reporting override. A PRI-fault word leaves the
+    /// previously known state unchanged. The unmodified hardware reading is tracked separately
+    /// by [`Self::update_raw_ecc_enabled`].
     pub fn update_ecc_enabled(&mut self, ecc_ctl: u32) {
         if !crate::gpu::bar0_poll::is_pri_fault_word(ecc_ctl) {
             self.ecc_enabled = (ecc_ctl & 1) != 0;
             self.ecc_enabled_known = true;
+        }
+    }
+    /// Updates [`Self::ecc_raw_enabled`] from the unmodified hardware reading of `0x9a050c`.
+    /// A PRI-fault word leaves the previously known raw state unchanged.
+    pub fn update_raw_ecc_enabled(&mut self, raw_ecc_ctl: u32) {
+        if !crate::gpu::bar0_poll::is_pri_fault_word(raw_ecc_ctl) {
+            self.ecc_raw_enabled = Some((raw_ecc_ctl & 1) != 0);
         }
     }
     /// Returns `Some(ecc_enabled)` once `0x9a050c` has been read validly, or `None` while the
@@ -4327,6 +4342,7 @@ impl GpuFacts {
             ltc_ecc_enabled: is_gp100 && self.ecc_enabled,
             is_gp100,
             geometry_valid,
+            ecc_disabled_known: self.ecc_raw_enabled == Some(false),
         }
     }
     /// Active FBPA subpartition mask used to map logical `0xc0e1` partition indices onto
@@ -4791,9 +4807,14 @@ impl GpuFacts {
     }
     /// Current performance state index (`0` for `P0`, `8` for `P8`) derived from the
     /// idle P-state governor flag and live GPC clock (kHz). `boot0` selects the
-    /// NAFLL step whose NDIV-74 ceiling bounds P8.
+    /// NAFLL step whose NDIV-74 ceiling bounds P8; a chip with a zero ceiling
+    /// (`GP100`, P0-only) is always `P0`, even when the low-power flag is set.
     pub fn pstate_index_for(low_power: bool, live_gpc_khz: u32, boot0: u32) -> u32 {
-        if low_power || (live_gpc_khz > 0 && live_gpc_khz < Self::p8_ceiling_khz(boot0)) {
+        let ceiling_khz = Self::p8_ceiling_khz(boot0);
+        if ceiling_khz == 0 {
+            return 0;
+        }
+        if low_power || (live_gpc_khz > 0 && live_gpc_khz < ceiling_khz) {
             8
         } else {
             0
@@ -19238,6 +19259,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gpu.tesla_gpc_mask(),
                     params,
                 )
+            }
+            ctrl_ext4::CMD_PERF_A0B3
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.vfe_vars_read) =>
+            {
+                crate::rmapi::nvml_ctrl::perf_vfe_vars_control_tesla(clocks, params)
             }
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(

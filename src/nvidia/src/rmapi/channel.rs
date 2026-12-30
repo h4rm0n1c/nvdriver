@@ -2330,6 +2330,11 @@ pub struct ChannelInfo {
     pub space: u32,
     pub instance: Instance,
     pub context_bound: bool,
+    /// Whether the channel has an object whose engine is `ENGINE_GR0`. Compute objects count, so
+    /// a channel of the graphics copy engine may also contain one. False when the channel has no
+    /// `ENGINE_GR0` object, including when it has no engine objects or its last graphics object
+    /// has been freed.
+    pub has_graphics_object: bool,
 }
 
 /// Interleave mode actually submitted for a runlist build.
@@ -7269,6 +7274,11 @@ impl<A: RmAlloc> Table<A> {
             space: channel.space,
             instance: channel.instance,
             context_bound: channel.context_bound,
+            has_graphics_object: self.objects.iter().flatten().any(|object| {
+                object.client == client
+                    && object.channel == channel.handle
+                    && object.engine == ENGINE_GR0
+            }),
         })
     }
 }
