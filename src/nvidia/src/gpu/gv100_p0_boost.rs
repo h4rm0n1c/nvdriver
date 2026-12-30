@@ -1091,14 +1091,20 @@ fn live_rail_supports_ndiv<R: RegisterIo>(regs: &mut R, target_ndiv: u16) -> boo
     }
 }
 
-/// The highest GPC clock up to `ndiv` that the rail, as the PWM reads now, carries by the curve of this card
-/// (stock divergence SD-5031). An unreadable PWM counts as no rail. Without a curve there is no register read.
-fn live_rail_ndiv_on_card<R: RegisterIo>(regs: &mut R, card: Option<&CardRail>, ndiv: u16) -> u16 {
+/// The highest GPC clock up to `ndiv` that the rail, as the PWM reads now less `margin_uv`, carries by the curve of
+/// this card (stock divergence SD-5031). An unreadable PWM counts as no rail. Without a curve there is no register read.
+pub fn live_rail_ndiv_on_card<R: RegisterIo>(
+    regs: &mut R,
+    card: Option<&CardRail>,
+    ndiv: u16,
+    margin_uv: u32,
+) -> u16 {
     if CardRail::floor_uv(card, ndiv) == 0 {
         return ndiv;
     }
     let (pwm0, pwm1) = (rd(regs, VID0_PWM_0), rd(regs, VID0_PWM_1));
-    CardRail::cap(card, ndiv, vid_pwm_to_rail_uv(pwm0, pwm1).unwrap_or(0))
+    let rail_uv = vid_pwm_to_rail_uv(pwm0, pwm1).map_or(0, |uv| uv.saturating_sub(margin_uv));
+    CardRail::cap(card, ndiv, rail_uv)
 }
 
 #[inline]
@@ -1423,7 +1429,7 @@ pub fn boost_gv100_p0_on_card<R: RegisterIo, D: FnMut(u32)>(
             return P0BoostStatus::NafllNotReady(VID0_PWM_1);
         }
     }
-    .min(live_rail_ndiv_on_card(regs, card, target_gpc_ndiv));
+    .min(live_rail_ndiv_on_card(regs, card, target_gpc_ndiv, 0));
     let eff_gpc = target_gpc_ndiv.min(live_cap);
     let [eff_xbar, eff_nvd, eff_sys] = fabric_ndiv_for_gpc(eff_gpc, fabric_cap);
 
@@ -1578,7 +1584,7 @@ fn lower_thermal_rail<R: RegisterIo, D: FnMut(u32)>(
         }
         VidWriteResult::Unchanged
             if live_rail_supports_ndiv(regs, ndiv)
-                && live_rail_ndiv_on_card(regs, card, ndiv) == ndiv =>
+                && live_rail_ndiv_on_card(regs, card, ndiv, 0) == ndiv =>
         {
             duty
         }
@@ -1602,7 +1608,7 @@ fn lower_gpc_to_settled_rail<R: RegisterIo, D: FnMut(u32)>(
     let Some(live) = ramp_ndiv(rd(regs, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ)) else {
         return;
     };
-    let ndiv = live_rail_ndiv_on_card(regs, card, live);
+    let ndiv = live_rail_ndiv_on_card(regs, card, live, 0);
     if ndiv < live {
         let followed = lower_fabric(regs, ndiv, state.fabric_cap, delay_us);
         state.fabric_pending = true;
@@ -1767,7 +1773,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         }
         // With the rail held, the caller has checked the curve on the PMU's voltage.
         if !live_rail_supports_ndiv(regs, next_ndiv)
-            || (!hold_rail && live_rail_ndiv_on_card(regs, card, next_ndiv) < next_ndiv)
+            || (!hold_rail && live_rail_ndiv_on_card(regs, card, next_ndiv, 0) < next_ndiv)
         {
             state.cur_vid_duty = VID_DUTY_UNKNOWN;
             if !hold_rail {

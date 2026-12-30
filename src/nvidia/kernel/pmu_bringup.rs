@@ -7256,19 +7256,13 @@ fn cap_on_rail(
     pmu_volt_loaded: bool,
     live_volt_uv: Option<u32>,
 ) -> u16 {
-    if CardRail::floor_uv(card, ndiv) == 0 {
-        return ndiv;
-    }
-    let rail_uv = match live_volt_uv.filter(|_| pmu_volt_loaded) {
-        Some(uv) => uv,
+    match live_volt_uv.filter(|_| pmu_volt_loaded) {
+        Some(uv) => CardRail::cap(card, ndiv, uv),
         None => {
-            let (pwm0, pwm1) = read_vid0_pwm_pair(regs);
             let margin_uv = if pmu_volt_loaded { pmu_volt::MAX_VOLT_STEP_UV } else { 0 };
-            nv_rs_core::gpu::gv100_p0_boost::vid_pwm_to_rail_uv(pwm0, pwm1)
-                .map_or(0, |uv| uv.saturating_sub(margin_uv))
+            nv_rs_core::gpu::gv100_p0_boost::live_rail_ndiv_on_card(regs, card, ndiv, margin_uv)
         }
-    };
-    CardRail::cap(card, ndiv, rail_uv)
+    }
 }
 
 #[inline]
