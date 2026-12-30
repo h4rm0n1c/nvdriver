@@ -5,6 +5,7 @@
 //! All handlers are `#[inline(never)]` to keep the main `gpu.rs` dispatch frame well
 //! below the 1,024-byte kernel stack limit.
 use crate::gpu::thermal_power::{NvTemp, ThermalPowerPolicy};
+use crate::gpu::vbios_image::{TableRule, VbiosError, VbiosImage};
 use crate::rmapi::ctrl_common::zero_slice;
 use crate::rmapi::maxwell_therm::EVENT_USE;
 use crate::rmapi::status;
@@ -33,6 +34,24 @@ fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {
 
 /// BAR0 window of the GPU's PROM (`NV_PROM_DATA`, 1 MiB).
 pub(crate) const PROM_BASE: u64 = 0x30_0000;
+
+fn open_prom_vbios_image<R>(
+    mut rd: R,
+    pri_filter: bool,
+) -> Result<VbiosImage<impl FnMut(u32) -> Option<u32>>, VbiosError>
+where
+    R: FnMut(u64) -> Option<u32>,
+{
+    VbiosImage::open(
+        move |at| rd(PROM_BASE.checked_add(u64::from(at))?),
+        pri_filter,
+    )
+}
+
+fn vbios_image_add(at: u32, offset: u32) -> Result<u32, VbiosError> {
+    at.checked_add(offset).ok_or(VbiosError::Bounds)
+}
+
 pub(crate) const PROM_BYTES: u32 = 0x10_0000;
 
 /// 4 KiB-paged PROM reader over `PROM_BASE..PROM_BASE + PROM_BYTES`.
@@ -832,22 +851,21 @@ pub struct PerfTestSpec {
 /// 0 this deliberately differs from stock, which reads the image header at offset 0 as a table.
 #[inline(never)]
 pub fn read_prom_perf_test_spec(mut rd32: impl FnMut(u64) -> u32) -> Option<PerfTestSpec> {
-    let mut image =
-        crate::gpu::vbios_image::VbiosImage::open_at(|addr| Some(rd32(addr)), PROM_BASE).ok()?;
-    read_prom_perf_test_spec_from_image(&mut image)
+    let mut image = open_prom_vbios_image(|addr| Some(rd32(addr)), false).ok()?;
+    read_prom_perf_test_spec_from_image(&mut image).ok()
 }
 
 pub(crate) fn read_prom_perf_test_spec_from_image<R>(
-    image: &mut crate::gpu::vbios_image::VbiosImage<R>,
-) -> Option<PerfTestSpec>
+    image: &mut VbiosImage<R>,
+) -> Result<PerfTestSpec, VbiosError>
 where
     R: FnMut(u32) -> Option<u32>,
 {
-    let token = image.token(BitTokenId::Perf, 2..=2, 0x48).ok()?;
-    let ptr = image.pointer(&token, 0x44).ok()?;
-    let size = image.u8(ptr.checked_add(1)?).ok()?;
+    let token = image.token(BitTokenId::Perf, 2..=2, 0x48)?;
+    let ptr = image.pointer(&token, 0x44)?;
+    let size = image.u8(vbios_image_add(ptr, 1)?)?;
     let long = match size {
-        0..=12 => return None,
+        0..=12 => return Err(VbiosError::Bounds),
         13 => false,
         _ => true,
     };
@@ -855,23 +873,23 @@ where
     put(
         &mut reply,
         0,
-        u32::from(image.u8(ptr.checked_add(2)?).ok()?) << 8,
+        u32::from(image.u8(vbios_image_add(ptr, 2)?)?) << 8,
     );
-    crate::le::idx::put_u16(&mut reply, 4, image.u16(ptr.checked_add(3)?).ok()?);
-    put(&mut reply, 8, image.u32(ptr.checked_add(5)?).ok()?);
+    crate::le::idx::put_u16(&mut reply, 4, image.u16(vbios_image_add(ptr, 3)?)?);
+    put(&mut reply, 8, image.u32(vbios_image_add(ptr, 5)?)?);
     let mut k = 0u32;
     while k < 4 {
-        reply[12 + k as usize] = image.u8(ptr.checked_add(9 + k)?).ok()?;
+        reply[12 + k as usize] = image.u8(vbios_image_add(ptr, 9 + k)?)?;
         k += 1;
     }
     if long {
         put(
             &mut reply,
             16,
-            u32::from(image.u8(ptr.checked_add(13)?).ok()?) << 8,
+            u32::from(image.u8(vbios_image_add(ptr, 13)?)?) << 8,
         );
     }
-    Some(PerfTestSpec { reply })
+    Ok(PerfTestSpec { reply })
 }
 
 /// Decodes the Clock Domains 3.0/3.5 header (`BIT 'C'[2]`, `clocksHAL` at `+4`, `_nv059905rm`),
@@ -3458,15 +3476,15 @@ pub fn copy_vbios_thermal_policy(dst: &mut VbiosThermalPolicy, src: &VbiosTherma
 }
 
 fn decode_thermal_policy_common_fields(
-    rd32: &mut impl FnMut(u64) -> u32,
+    image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
     eptr: u32,
-) -> (u8, i16, i16, i16) {
-    let ch_idx = prom_u8(rd32, eptr + 1);
+) -> Result<(u8, i16, i16, i16), VbiosError> {
+    let ch_idx = image.u8(eptr + 1)?;
     // `_nv013046rm` / `_nv013047rm`: both v1.0 and v2.0 encode w0=limit_rated, w1=limit_min, w2=limit_max.
-    let limit_rated_raw = prom_u16(rd32, eptr + 2) as i16;
-    let limit_min_raw = prom_u16(rd32, eptr + 4) as i16;
-    let limit_max_raw = prom_u16(rd32, eptr + 6) as i16;
-    (ch_idx, limit_rated_raw, limit_min_raw, limit_max_raw)
+    let limit_rated_raw = image.u16(eptr + 2)? as i16;
+    let limit_min_raw = image.u16(eptr + 4)? as i16;
+    let limit_max_raw = image.u16(eptr + 6)? as i16;
+    Ok((ch_idx, limit_rated_raw, limit_min_raw, limit_max_raw))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3511,14 +3529,16 @@ pub fn read_prom_vbios_thermal_policy_into(
     mut rd32: impl FnMut(u64) -> u32,
     out: &mut VbiosThermalPolicy,
 ) -> bool {
-    let Ok(mut image) = crate::gpu::vbios_image::VbiosImage::open_at_with_pri_filter(
-        |addr| Some(rd32(addr)),
-        PROM_BASE,
-        true,
-    ) else {
+    let Ok(mut image) = open_prom_vbios_image(|addr| Some(rd32(addr)), true) else {
         return false;
     };
-    read_prom_vbios_thermal_policy_from_image(&mut image, out)
+    match read_prom_vbios_thermal_policy_from_image(&mut image, out) {
+        Ok(ok) => ok,
+        Err(_) => {
+            reset_vbios_thermal_policy(out);
+            false
+        }
+    }
 }
 
 /// Fallible thermal policy decoder separating BIT scan from required reads (`pri` rejects `0xbad*`).
@@ -3534,16 +3554,18 @@ pub fn try_read_prom_vbios_thermal_policy_into(
     #[rustfmt::skip]
     const TESLA_V100: [&[u8]; 5] = [b"G5000200", b"G5000201", b"G5030200", b"G5030201", b"G5030202"];
     let mut s = PromReadStatus::default();
-    let Some(ph) = s.find_bit(&mut rd, pri, true) else {
+    let Ok(mut image) = open_prom_vbios_image(&mut rd, pri) else {
         return false;
     };
-    let mut ok = {
-        let Ok(mut image) =
-            crate::gpu::vbios_image::VbiosImage::open_at_with_pri_filter(&mut rd, PROM_BASE, pri)
-        else {
+    let ph = image.bit_header();
+    let result = read_prom_vbios_thermal_policy_from_image(&mut image, out);
+    drop(image);
+    let mut ok = match result {
+        Ok(ok) => ok,
+        Err(_) => {
+            reset_vbios_thermal_policy(out);
             return false;
-        };
-        read_prom_vbios_thermal_policy_from_image(&mut image, out)
+        }
     };
     if ok && gv100 {
         let [no_off, no_idx] = {
@@ -3570,95 +3592,61 @@ pub fn try_read_prom_vbios_thermal_policy_into(
 
 #[inline(never)]
 fn read_prom_vbios_thermal_policy_from_image<R>(
-    image: &mut crate::gpu::vbios_image::VbiosImage<R>,
+    image: &mut VbiosImage<R>,
     out: &mut VbiosThermalPolicy,
-) -> bool
+) -> Result<bool, VbiosError>
 where
     R: FnMut(u32) -> Option<u32>,
 {
     const THERMAL_POLICY_TOKEN_SLOT: u32 = 0x50;
-    let Ok(token) = image.token(BitTokenId::Perf, 2..=2, 0x54) else {
-        return false;
-    };
-    let raw = match image.u32(token.at + THERMAL_POLICY_TOKEN_SLOT) {
-        Ok(value) => value,
-        Err(_) => return false,
-    };
-    if raw == 0 {
-        reset_vbios_thermal_policy(out);
-        return true;
-    }
-    let Ok(ptr) = image.pointer(&token, THERMAL_POLICY_TOKEN_SLOT) else {
-        return false;
-    };
-    let rule = crate::gpu::vbios_image::TableRule {
-        version: |version| matches!(version, 0x10 | 0x20),
-        min_header: 6,
-        min_entry: 24,
+    let rule = TableRule {
+        sizes: |version| match version {
+            0x10 => Some((6, 24)),
+            0x20 => Some((11, 40)),
+            _ => None,
+        },
         max_count: MAX_VBIOS_THERMAL_POLICIES as u8,
     };
-    let Ok(table) = image.table(ptr, &rule) else {
-        return false;
+    let Some(table) = image.perf_table(THERMAL_POLICY_TOKEN_SLOT, &rule)? else {
+        reset_vbios_thermal_policy(out);
+        return Ok(true);
     };
+    let ptr = table.at;
     let ver = table.version;
     let hdr_sz = u32::from(table.header_size);
     let ent_sz = u32::from(table.entry_size);
     let raw_cnt = usize::from(table.count);
-    if ver == 0x20 && (hdr_sz < 11 || ent_sz < 40) {
-        return false;
-    }
-
-    let mut failed = false;
-    let mut rd32 = |addr: u64| {
-        let Some(at) = addr
-            .checked_sub(PROM_BASE)
-            .and_then(|v| u32::try_from(v).ok())
-        else {
-            failed = true;
-            return 0;
-        };
-        match image.u32(at) {
-            Ok(value) => value,
-            Err(_) => {
-                failed = true;
-                0
-            }
-        }
-    };
 
     reset_vbios_thermal_policy(out);
     match ver {
         0x10 => {
             // RM stores [gps, acoustic, mem, sw_slow] -> [0x180, 0x181, 0x182, 0x183].
-            out.indices[1] = prom_u8(&mut rd32, ptr + 4);
-            out.indices[0] = prom_u8(&mut rd32, ptr + 5);
+            out.indices[1] = image.u8(ptr + 4)?;
+            out.indices[0] = image.u8(ptr + 5)?;
             if hdr_sz >= 7 {
-                out.indices[2] = prom_u8(&mut rd32, ptr + 6);
+                out.indices[2] = image.u8(ptr + 6)?;
             }
             // `_nv013046rm`: from header size 9 on (`0x2a11ea`), and index 3 from 10 on (`0x2a11bd`).
             if hdr_sz >= 9 {
-                out.hotspot_offset_fxp = u32::from(prom_u16(&mut rd32, ptr + 7)) << 3;
+                out.hotspot_offset_fxp = u32::from(image.u16(ptr + 7)?) << 3;
             }
             if hdr_sz >= 10 {
-                out.indices[3] = prom_u8(&mut rd32, ptr + 9);
+                out.indices[3] = image.u8(ptr + 9)?;
             }
         }
         0x20 => {
-            out.hotspot_offset_fxp = u32::from(prom_u16(&mut rd32, ptr + 5)) << 3;
-            out.indices[1] = prom_u8(&mut rd32, ptr + 7);
-            out.indices[0] = prom_u8(&mut rd32, ptr + 8);
-            out.indices[2] = prom_u8(&mut rd32, ptr + 9);
-            out.indices[3] = prom_u8(&mut rd32, ptr + 10);
+            out.hotspot_offset_fxp = u32::from(image.u16(ptr + 5)?) << 3;
+            out.indices[1] = image.u8(ptr + 7)?;
+            out.indices[0] = image.u8(ptr + 8)?;
+            out.indices[2] = image.u8(ptr + 9)?;
+            out.indices[3] = image.u8(ptr + 10)?;
         }
-        _ => return false,
+        _ => return Err(VbiosError::Version),
     }
 
     for i in 0..raw_cnt {
-        let Some(eptr) = table.entry(i as u8) else {
-            reset_vbios_thermal_policy(out);
-            return false;
-        };
-        let cls = prom_u8(&mut rd32, eptr);
+        let eptr = table.entry(i as u8).ok_or(VbiosError::Bounds)?;
+        let cls = image.u8(eptr)?;
         if ver == 0x10 {
             // `_nv013046rm` (`0x2a140f..0x2a141a`, `0x2a16b2`): v1.0 skips `cls == 0` and
             // `cls == 2`, parses `cls == 1`, and returns `0x40` (`NV_ERR_INVALID_DATA`) on any
@@ -3667,26 +3655,24 @@ where
                 continue;
             }
             if cls != 1 {
-                reset_vbios_thermal_policy(out);
-                return false;
+                return Err(VbiosError::Version);
             }
-            let d0 = prom_u32(&mut rd32, eptr + 8);
+            let d0 = image.u32(eptr + 8)?;
             let (policy_type, is_pwr) = match (d0 >> 28) & 0x7 {
                 1 => (1, false),
                 2 => (2, false),
                 3 => (7, false),
                 4 => (4, true),
                 _ => {
-                    reset_vbios_thermal_policy(out);
-                    return false;
+                    return Err(VbiosError::Version);
                 }
             };
             let (ch_idx, limit_rated_raw, limit_min_raw, limit_max_raw) =
-                decode_thermal_policy_common_fields(&mut rd32, eptr);
-            let d2 = prom_u32(&mut rd32, eptr + 16);
-            let d3 = prom_u32(&mut rd32, eptr + 20);
+                decode_thermal_policy_common_fields(image, eptr)?;
+            let d2 = image.u32(eptr + 16)?;
+            let d3 = image.u32(eptr + 20)?;
             let d4 = if ent_sz >= 28 {
-                prom_u32(&mut rd32, eptr + 24)
+                image.u32(eptr + 24)?
             } else {
                 0
             };
@@ -3729,27 +3715,25 @@ where
         } else {
             let policy_type = match cls {
                 0 | 3..=5 => continue,
-                1 => match prom_u8(&mut rd32, eptr + 24) & 0x7 {
+                1 => match image.u8(eptr + 24)? & 0x7 {
                     1 => 1,
                     2 => 2,
                     3 => 4,
                     _ => {
-                        reset_vbios_thermal_policy(out);
-                        return false;
+                        return Err(VbiosError::Version);
                     }
                 },
                 2 => 7,
                 _ => {
-                    reset_vbios_thermal_policy(out);
-                    return false;
+                    return Err(VbiosError::Version);
                 }
             };
             let (ch_idx, limit_rated_raw, limit_min_raw, limit_max_raw) =
-                decode_thermal_policy_common_fields(&mut rd32, eptr);
-            let d6 = prom_u32(&mut rd32, eptr + 32);
+                decode_thermal_policy_common_fields(image, eptr)?;
+            let d6 = image.u32(eptr + 32)?;
             let dtc_deltas_raw = if cls == 1 {
-                let d1 = prom_u32(&mut rd32, eptr + 12);
-                let d2 = prom_u32(&mut rd32, eptr + 16);
+                let d1 = image.u32(eptr + 12)?;
+                let d2 = image.u32(eptr + 16)?;
                 [
                     ((d1 >> 16) & 0xffff) as i16,
                     (d1 & 0xffff) as i16,
@@ -3779,13 +3763,7 @@ where
     for slot in &mut out.indices {
         *slot = sanitize_policy_index(*slot, out.policy_mask);
     }
-    drop(rd32);
-    if failed {
-        reset_vbios_thermal_policy(out);
-        false
-    } else {
-        true
-    }
+    Ok(true)
 }
 
 /// Whether the Power Policy Table names no thermal power policy. `None` if the table is refused.
@@ -4259,45 +4237,36 @@ pub fn read_prom_vbios_thermal_device_into(
     mut rd32: impl FnMut(u64) -> u32,
     out: &mut VbiosThermalDevice,
 ) -> bool {
-    let Ok(mut image) =
-        crate::gpu::vbios_image::VbiosImage::open_at(|addr| Some(rd32(addr)), PROM_BASE)
-    else {
+    let Ok(mut image) = open_prom_vbios_image(|addr| Some(rd32(addr)), false) else {
+        reset_vbios_thermal_device(out);
         return false;
     };
-    read_prom_vbios_thermal_device_from_image(&mut image, out)
+    match read_prom_vbios_thermal_device_from_image(&mut image, out) {
+        Ok(ok) => ok,
+        Err(_) => {
+            reset_vbios_thermal_device(out);
+            false
+        }
+    }
 }
 
 pub(crate) fn read_prom_vbios_thermal_device_from_image<R>(
-    image: &mut crate::gpu::vbios_image::VbiosImage<R>,
+    image: &mut VbiosImage<R>,
     out: &mut VbiosThermalDevice,
-) -> bool
+) -> Result<bool, VbiosError>
 where
     R: FnMut(u32) -> Option<u32>,
 {
-    let Ok(token) = image.token(BitTokenId::Perf, 2..=2, 0x18) else {
-        return false;
-    };
-    let raw = match image.u32(token.at + 0x14) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    if raw == 0 {
-        reset_vbios_thermal_device(out);
-        return true;
-    }
-    let Ok(ptr) = image.pointer(&token, 0x14) else {
-        return false;
-    };
-    let rule = crate::gpu::vbios_image::TableRule {
-        version: |v| v & 0xf0 == 0x10,
-        min_header: 4,
-        min_entry: 0,
+    let rule = TableRule {
+        sizes: |v| (v & 0xf0 == 0x10).then_some((4, 0)),
         max_count: MAX_VBIOS_THERMAL_DEVICES as u8,
     };
-    // The stock thermal-device reader treats strides below three as three-byte rows.
-    let Ok(table) = image.table(ptr, &rule) else {
-        return false;
+    let Some(table) = image.perf_table(0x14, &rule)? else {
+        reset_vbios_thermal_device(out);
+        return Ok(true);
     };
+    let ptr = table.at;
+    // The stock thermal-device reader treats strides below three as three-byte rows.
     let header_size = u32::from(table.header_size);
     let raw_entry_size = u32::from(table.entry_size);
     let entry_count = u32::from(table.count);
@@ -4307,20 +4276,16 @@ where
         .and_then(|v| v.checked_add(entry_count.checked_mul(entry_stride)?))
         .is_none_or(|end| end > PROM_BYTES)
     {
-        return false;
+        return Err(VbiosError::Bounds);
     }
 
     reset_vbios_thermal_device(out);
     for idx in 0..entry_count {
-        let Some(eoff) = ptr
+        let eoff = ptr
             .checked_add(header_size)
             .and_then(|v| v.checked_add(idx.checked_mul(entry_stride)?))
-        else {
-            return false;
-        };
-        let Ok(vbios_class) = image.u8(eoff) else {
-            return false;
-        };
+            .ok_or(VbiosError::Bounds)?;
+        let vbios_class = image.u8(eoff)?;
         let rm_class = map_vbios_thermal_device_v10_class(vbios_class);
         if rm_class == 0 {
             continue;
@@ -4332,20 +4297,14 @@ where
                 // `GPU_SCI+0xe8` (`+0x05` in `0x20808536`). With `entry_size == 3` (Tesla P4
                 // `01 00 00`), stock `580.178.04` reports `0x01` at `+0x05` (matching GV100).
                 if raw_entry_size > 3 {
-                    match image.u8(eoff + 1) {
-                        Ok(v) => v & 1,
-                        Err(_) => return false,
-                    }
+                    image.u8(eoff + 1)? & 1
                 } else {
                     1
                 }
             }
-            0x02 | 0x09 | 0x0b..=0x0e | 0x10 | 0x12 => match image.u8(eoff + 1) {
-                Ok(v) => v,
-                Err(_) => return false,
-            },
+            0x02 | 0x09 | 0x0b..=0x0e | 0x10 | 0x12 => image.u8(eoff + 1)?,
             0x03 | 0x04 | 0x05 | 0x11 | 0x13 => 0,
-            _ => return false,
+            _ => return Err(VbiosError::Version),
         };
         out.device_mask |= 1u32 << idx;
         out.entries[idx as usize] = VbiosThermalDeviceEntry {
@@ -4353,7 +4312,7 @@ where
             param0,
         };
     }
-    true
+    Ok(true)
 }
 
 /// Maximum number of thermal channel entries in `NV2080_CTRL_BOARDOBJGRP_E32`.
@@ -4518,114 +4477,71 @@ pub fn read_prom_vbios_thermal_channel_into(
     mut rd32: impl FnMut(u64) -> u32,
     out: &mut VbiosThermalChannel,
 ) -> bool {
+    let Ok(mut image) = open_prom_vbios_image(|addr| Some(rd32(addr)), false) else {
+        reset_vbios_thermal_channel(out);
+        return false;
+    };
+    match read_prom_vbios_thermal_channel_from_image(&mut image, out) {
+        Ok(ok) => ok,
+        Err(_) => {
+            reset_vbios_thermal_channel(out);
+            false
+        }
+    }
+}
+
+fn read_prom_vbios_thermal_channel_from_image<R>(
+    image: &mut VbiosImage<R>,
+    out: &mut VbiosThermalChannel,
+) -> Result<bool, VbiosError>
+where
+    R: FnMut(u32) -> Option<u32>,
+{
     const THERMAL_CHANNEL_TOKEN_SLOT: u32 = 0x48;
     const THERMAL_CHANNEL_ADJ_TOKEN_SLOT: u32 = 0x4c;
-    let Ok(mut image) =
-        crate::gpu::vbios_image::VbiosImage::open_at(|addr| Some(rd32(addr)), PROM_BASE)
-    else {
-        return false;
-    };
-    let Ok(token) = image.token(
-        BitTokenId::Perf,
-        2..=2,
-        THERMAL_CHANNEL_TOKEN_SLOT as u16 + 4,
-    ) else {
-        return false;
-    };
-    let raw = match image.u32(token.at + THERMAL_CHANNEL_TOKEN_SLOT) {
-        Ok(value) => value,
-        Err(_) => return false,
-    };
-    if raw == 0 {
-        reset_vbios_thermal_channel(out);
-        return true;
-    }
-    let Ok(ptr) = image.pointer(&token, THERMAL_CHANNEL_TOKEN_SLOT) else {
-        return false;
-    };
-    let rule = crate::gpu::vbios_image::TableRule {
-        version: |version| version & 0xf0 == 0x10,
-        min_header: 9,
-        min_entry: 5,
+    let rule = TableRule {
+        sizes: |version| (version & 0xf0 == 0x10).then_some((9, 5)),
         max_count: MAX_VBIOS_THERMAL_CHANNELS as u8,
     };
-    let Ok(table) = image.table(ptr, &rule) else {
-        return false;
+    let Some(table) = image.perf_table(THERMAL_CHANNEL_TOKEN_SLOT, &rule)? else {
+        reset_vbios_thermal_channel(out);
+        return Ok(true);
     };
+    let ptr = table.at;
     let raw_cnt = usize::from(table.count);
-    let adj_table = if token.size >= (THERMAL_CHANNEL_ADJ_TOKEN_SLOT + 4) as u16 {
-        let raw_adj = match image.u32(token.at + THERMAL_CHANNEL_ADJ_TOKEN_SLOT) {
-            Ok(value) => value,
-            Err(_) => return false,
-        };
-        if raw_adj == 0 {
-            None
-        } else {
-            let Ok(adj_ptr) = image.pointer(&token, THERMAL_CHANNEL_ADJ_TOKEN_SLOT) else {
-                reset_vbios_thermal_channel(out);
-                return false;
-            };
-            let adj_rule = crate::gpu::vbios_image::TableRule {
-                version: |version| version & 0xf0 == 0x10,
-                min_header: 4,
-                min_entry: 0,
-                max_count: u8::MAX,
-            };
-            let Ok(adj) = image.table(adj_ptr, &adj_rule) else {
-                reset_vbios_thermal_channel(out);
-                return false;
-            };
-            if adj.count > 0 && adj.entry_size < 5 {
-                reset_vbios_thermal_channel(out);
-                return false;
-            }
-            Some(adj)
-        }
-    } else {
-        None
+    let adj_rule = TableRule {
+        sizes: |version| (version & 0xf0 == 0x10).then_some((4, 0)),
+        max_count: u8::MAX,
     };
-    let mut failed = false;
-    let mut rd32 = |addr: u64| {
-        let Some(at) = addr
-            .checked_sub(PROM_BASE)
-            .and_then(|v| u32::try_from(v).ok())
-        else {
-            failed = true;
-            return 0;
-        };
-        match image.u32(at) {
-            Ok(value) => value,
-            Err(_) => {
-                failed = true;
-                0
-            }
-        }
+    let adj_table = match image.perf_table(THERMAL_CHANNEL_ADJ_TOKEN_SLOT, &adj_rule) {
+        Ok(table) => table,
+        Err(VbiosError::Absent) => None,
+        Err(error) => return Err(error),
     };
+    if adj_table.is_some_and(|adj| adj.count > 0 && adj.entry_size < 5) {
+        return Err(VbiosError::Bounds);
+    }
 
     reset_vbios_thermal_channel(out);
     for (k, dst) in out.pri_ch_idx.iter_mut().enumerate() {
-        *dst = prom_u8(&mut rd32, ptr + 4 + k as u32);
+        *dst = image.u8(ptr + 4 + k as u32)?;
     }
 
     for idx in 0..raw_cnt {
-        let Some(ep) = table.entry(idx as u8) else {
-            reset_vbios_thermal_channel(out);
-            return false;
-        };
-        let class_id = prom_u8(&mut rd32, ep);
+        let ep = table.entry(idx as u8).ok_or(VbiosError::Bounds)?;
+        let class_id = image.u8(ep)?;
         if class_id != 1 {
             continue;
         }
-        let dev_idx = prom_u8(&mut rd32, ep + 1);
-        let dev_prov_idx = prom_u8(&mut rd32, ep + 2);
-        let rel_byte = prom_u8(&mut rd32, ep + 3);
-        let flags = prom_u8(&mut rd32, ep + 4);
+        let dev_idx = image.u8(ep + 1)?;
+        let dev_prov_idx = image.u8(ep + 2)?;
+        let rel_byte = image.u8(ep + 3)?;
+        let flags = image.u8(ep + 4)?;
         let rel_loc = rel_byte & 0x0f;
         let tgt_gpu = (rel_byte >> 4) & 0x01;
         // Matches `_nv000263rm` `0x2a4a24..0x2a4a44`: relLoc <= 4 and bit 7 must be clear.
         if rel_loc > 4 || (rel_byte & 0x80) != 0 {
-            reset_vbios_thermal_channel(out);
-            return false;
+            return Err(VbiosError::Version);
         }
 
         // Provider min/max bounds (`_nv016161rm`); `offset_sw_fxp` comes from BAR0
@@ -4653,20 +4569,13 @@ pub fn read_prom_vbios_thermal_channel_into(
     if let Some(adj) = adj_table {
         let adj_cnt = usize::from(adj.count);
         for i in 0..adj_cnt {
-            let Some(ep) = adj.entry(i as u8) else {
-                reset_vbios_thermal_channel(out);
-                return false;
-            };
-            let ch_idx = usize::from(prom_u8(&mut rd32, ep));
+            let ep = adj.entry(i as u8).ok_or(VbiosError::Bounds)?;
+            let ch_idx = usize::from(image.u8(ep)?);
             if ch_idx >= MAX_VBIOS_THERMAL_CHANNELS || (out.channel_mask & (1u32 << ch_idx)) == 0 {
                 continue;
             }
-            let scaling =
-                crate::le::idx::u16(&[prom_u8(&mut rd32, ep + 1), prom_u8(&mut rd32, ep + 2)], 0)
-                    as i16;
-            let offset_hw =
-                crate::le::idx::u16(&[prom_u8(&mut rd32, ep + 3), prom_u8(&mut rd32, ep + 4)], 0)
-                    as i16;
+            let scaling = image.u16(ep + 1)? as i16;
+            let offset_hw = image.u16(ep + 3)? as i16;
             let e = &mut out.entries[ch_idx];
             let (raw_min, raw_max) = raw_provider_temp_bounds(e.therm_dev_prov_idx);
             e.scaling_supported = 1;
@@ -4683,13 +4592,7 @@ pub fn read_prom_vbios_thermal_channel_into(
             *dst = 0xff;
         }
     }
-    drop(rd32);
-    if failed {
-        reset_vbios_thermal_channel(out);
-        false
-    } else {
-        true
-    }
+    Ok(true)
 }
 
 /// Provider raw min/max FXP bounds (`_nv016161rm`) before any `0x4c` adjustment scaling.
@@ -9494,35 +9397,41 @@ use crate::gpu::gv100_pmu_tables::sign_extend_volt_22 as sign_extend_volt_v50_22
 /// with no stack ROM buffer.
 #[inline(never)]
 pub fn read_prom_vbios_volt_pwm_v50(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosVoltPwmV50> {
+    let mut image = open_prom_vbios_image(|addr| Some(rd32(addr)), false).ok()?;
+    read_prom_vbios_volt_pwm_v50_from_image(&mut image).ok()
+}
+
+fn read_prom_vbios_volt_pwm_v50_from_image<R>(
+    image: &mut VbiosImage<R>,
+) -> Result<VbiosVoltPwmV50, VbiosError>
+where
+    R: FnMut(u32) -> Option<u32>,
+{
     const VOLT_DEV_SLOT: u32 = 0x0c;
     const HEADER_MIN_BYTES: u32 = 26;
     const REGULATOR_MODE_PWM: u8 = 3;
-    let mut image =
-        crate::gpu::vbios_image::VbiosImage::open_at(|addr| Some(rd32(addr)), PROM_BASE).ok()?;
-    let token = image
-        .token(BitTokenId::Perf, 2..=2, (VOLT_DEV_SLOT + 4) as u16)
-        .ok()?;
-    let ptr = image.pointer(&token, VOLT_DEV_SLOT).ok()?;
-    if ptr.checked_add(HEADER_MIN_BYTES)? > PROM_BYTES {
-        return None;
+    let token = image.token(BitTokenId::Perf, 2..=2, (VOLT_DEV_SLOT + 4) as u16)?;
+    let ptr = image.pointer(&token, VOLT_DEV_SLOT)?;
+    let ver = image.u8(ptr)?;
+    let hsz = u32::from(image.u8(ptr + 1)?);
+    if ver != 0x50 {
+        return Err(VbiosError::Version);
     }
-    let ver = image.u8(ptr).ok()?;
-    let hsz = u32::from(image.u8(ptr + 1).ok()?);
-    if ver != 0x50 || hsz < HEADER_MIN_BYTES || ptr.checked_add(hsz)? > PROM_BYTES {
-        return None;
+    if hsz < HEADER_MIN_BYTES || ptr.checked_add(hsz).is_none_or(|end| end > PROM_BYTES) {
+        return Err(VbiosError::Bounds);
     }
-    let mode = image.u8(ptr + 4).ok()? & 0x0f;
+    let mode = image.u8(ptr + 4)? & 0x0f;
     if mode != REGULATOR_MODE_PWM {
-        return None;
+        return Err(VbiosError::Version);
     }
-    let min_uv = image.u32(ptr + 10).ok()? & 0x001f_ffff;
-    let max_uv = image.u32(ptr + 14).ok()? & 0x001f_ffff;
-    let base_uv = sign_extend_volt_v50_22(image.u32(ptr + 18).ok()?);
-    let offset_scale_uv = sign_extend_volt_v50_22(image.u32(ptr + 22).ok()?);
+    let min_uv = image.u32(ptr + 10)? & 0x001f_ffff;
+    let max_uv = image.u32(ptr + 14)? & 0x001f_ffff;
+    let base_uv = sign_extend_volt_v50_22(image.u32(ptr + 18)?);
+    let offset_scale_uv = sign_extend_volt_v50_22(image.u32(ptr + 22)?);
     if min_uv < 400_000 || max_uv > 1_600_000 || min_uv > max_uv || offset_scale_uv == 0 {
-        return None;
+        return Err(VbiosError::Bounds);
     }
-    Some(VbiosVoltPwmV50 {
+    Ok(VbiosVoltPwmV50 {
         min_uv,
         max_uv,
         base_uv,
@@ -10500,7 +10409,7 @@ struct PromPwrPolicyIndex {
 /// 0xff: TGP (`+0x28`), table entry 8 (`+0x2a`), then table entry 3 (`+0x47`).
 #[inline(never)]
 pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosPwrPolicy> {
-    let PromPwrPolicyIndex { family, tgp, entry } = prom_pwr_policy_index(&mut rd32)??;
+    let PromPwrPolicyIndex { family, tgp, entry } = prom_pwr_policy_index(&mut rd32).ok()??;
     let entry = entry?;
     let first = prom_u8(&mut rd32, entry);
     if !tgp && first & 0x10 != 0 {
@@ -10535,8 +10444,8 @@ pub fn try_read_prom_vbios_no_pwr_limit(rd32: impl FnMut(u64) -> Option<u32>) ->
     // This comes first: the index lookup ends with the check that the device is still there.
     let usable = last_perf_token_is_usable(&mut rd32);
     let no_limit = match prom_pwr_policy_index(&mut rd32) {
-        Some(None) => usable.then_some(true),
-        index => index.map(|_| false),
+        Ok(None) => usable.then_some(true),
+        index => index.ok().map(|_| false),
     };
     drop(rd32);
     status.finish(no_limit)
@@ -10573,50 +10482,55 @@ fn prom_pwr_policy_table(
     (ptr.checked_add(4)? <= PROM_BYTES).then_some(Some(ptr))
 }
 
-/// Finds the policy index that NVML takes. `Some(None)`: the VBIOS names no policy. `None`: the
-/// image or the table is not usable.
-fn prom_pwr_policy_index(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<PromPwrPolicyIndex>> {
-    let mut image =
-        crate::gpu::vbios_image::VbiosImage::open_at(|addr| Some(rd32(addr)), PROM_BASE).ok()?;
+/// Finds the policy index that NVML takes. `Ok(None)`: the VBIOS names no policy. `Err`: the image or
+/// the table is not usable.
+fn prom_pwr_policy_index(
+    rd32: &mut impl FnMut(u64) -> u32,
+) -> Result<Option<PromPwrPolicyIndex>, VbiosError> {
+    let mut image = open_prom_vbios_image(|addr| Some(rd32(addr)), false)?;
     let token = match image.token(BitTokenId::Perf, 2..=2, 0x30) {
         Ok(token) => token,
-        Err(_) => {
-            return image
-                .token(BitTokenId::Perf, 2..=2, 0)
-                .is_ok()
-                .then_some(None);
+        Err(VbiosError::Absent) => {
+            return if image.token(BitTokenId::Perf, 2..=2, 0).is_ok() {
+                Ok(None)
+            } else {
+                Err(VbiosError::Absent)
+            };
         }
+        Err(error) => return Err(error),
     };
-    let raw = image.u32(token.at + 0x2c).ok()?;
-    if raw == 0 {
-        return Some(None);
-    }
-    let ptr = image.pointer(&token, 0x2c).ok()?;
-    if ptr.checked_add(4)? > PROM_BYTES {
-        return None;
-    }
-    let ver = image.u8(ptr).ok()?;
+    let ptr = match image.pointer(&token, 0x2c) {
+        Ok(ptr) => ptr,
+        Err(VbiosError::Absent) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let ver = image.u8(ptr)?;
     // 3.x is `_nv013040rm`; 2.x is `_nv000255rm`'s 0x20 arm. 0x1x builds no policy and 0x4x
     // has its own parser (`_nv013041rm`), which is not modelled here.
     let family = ver & 0xf0;
+    if family == 0x10 {
+        return Ok(None);
+    }
+    let table_rule = TableRule {
+        sizes: |version| match version & 0xf0 {
+            0x20 => Some((0x0b, 22)),
+            0x30 => Some((0x0b, 14)),
+            _ => None,
+        },
+        max_count: 32,
+    };
+    let table = image.table(ptr, &table_rule)?;
     // Header offsets of the policy indices in NVML's order, each with the smallest header
     // from which stock reads it.
-    let (idx_offs, min_ent_sz): (&[(u32, u32)], u32) = match family {
-        0x30 => (&[(0x0a, 0x0b), (0x26, 0x27), (0x0d, 0x0e)], 14),
-        0x20 => (&[(0x09, 0x0b), (0x0e, 0x1f)], 22),
-        0x10 => return Some(None),
-        _ => return None,
+    let idx_offs: &[(u32, u32)] = match family {
+        0x30 => &[(0x0a, 0x0b), (0x26, 0x27), (0x0d, 0x0e)],
+        0x20 => &[(0x09, 0x0b), (0x0e, 0x1f)],
+        _ => return Err(VbiosError::Version),
     };
-    let hdr_sz = u32::from(image.u8(ptr + 1).ok()?);
-    let ent_sz = u32::from(image.u8(ptr + 2).ok()?);
-    let ent_cnt = u32::from(image.u8(ptr + 3).ok()?);
-    if hdr_sz <= 0x0a
-        || ent_sz < min_ent_sz
-        || ent_cnt == 0
-        || ent_cnt > 32
-        || ptr.checked_add(hdr_sz)? > PROM_BYTES
-    {
-        return None;
+    let hdr_sz = u32::from(table.header_size);
+    let ent_cnt = u32::from(table.count);
+    if ent_cnt == 0 {
+        return Err(VbiosError::Bounds);
     }
     // The first index that is not 0xff decides, even when its entry is unusable.
     let mut found = None;
@@ -10625,7 +10539,7 @@ fn prom_pwr_policy_index(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<Pro
         if hdr_sz < min_hdr {
             continue;
         }
-        let idx = u32::from(image.u8(ptr + off).ok()?);
+        let idx = u32::from(image.u8(vbios_image_add(ptr, off)?)?);
         if idx != 0xff {
             found = Some((nth, idx));
             break;
@@ -10635,15 +10549,21 @@ fn prom_pwr_policy_index(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<Pro
     let Some((nth, idx)) = found else {
         // `_nv013040rm` refuses a header below 0x1e bytes. A table that leaves the PROM window
         // is damaged. A device that is gone also reads 0xff, so the version must still be there.
-        let refused =
-            (family == 0x30 && hdr_sz < 0x1e) || ptr + hdr_sz + ent_cnt * ent_sz > PROM_BYTES;
-        return (!refused && image.u8(ptr).ok()? == ver).then_some(None);
+        let refused = family == 0x30 && hdr_sz < 0x1e;
+        if refused || image.u8(ptr)? != ver {
+            return Err(VbiosError::Bounds);
+        }
+        return Ok(None);
     };
-    let entry = ptr + hdr_sz + idx * ent_sz;
-    Some(Some(PromPwrPolicyIndex {
+    let entry = if idx < ent_cnt {
+        table.entry(idx as u8)
+    } else {
+        None
+    };
+    Ok(Some(PromPwrPolicyIndex {
         family,
         tgp: nth == 0,
-        entry: (idx < ent_cnt && entry + 14 <= PROM_BYTES).then_some(entry),
+        entry,
     }))
 }
 
@@ -16840,6 +16760,19 @@ mod tests {
         rom.resize(PROM_BYTES as usize, 0);
         rom[(PROM_BYTES - 0x40) as usize..][..4].copy_from_slice(&[0x30, 0x21, 0x2e, 1]);
         assert!(decode(&rom, None).unwrap().no_thermal_pwr_policy);
+
+        // The index names row 1. A failed read of that word must not end as index 0, a row that builds a policy.
+        let mut pwr = pwr3(0x24, 0x2e, 2, 1, 1, 0);
+        pwr[0x24] = 1;
+        let rom = mk_rom(0x600, &pwr);
+        assert!(!decode(&rom, None).unwrap().no_thermal_pwr_policy);
+        for marker in [Some(0xbadf_5040), None] {
+            assert!(
+                decode(&rom, Some((0x620, marker)))
+                    .unwrap()
+                    .no_thermal_pwr_policy
+            );
+        }
 
         let rom = mk_rom(0x600, &pwr3(0x21, 0x2e, 1, 0, 1, 0));
         for marker in [Some(0xbadf_5040), None] {

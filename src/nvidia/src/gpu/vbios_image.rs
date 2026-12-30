@@ -23,9 +23,7 @@ pub struct Token {
 
 #[derive(Clone, Copy, Debug)]
 pub struct TableRule {
-    pub version: fn(u8) -> bool,
-    pub min_header: u8,
-    pub min_entry: u8,
+    pub sizes: fn(u8) -> Option<(u8, u8)>,
     pub max_count: u8,
 }
 
@@ -59,21 +57,32 @@ pub struct VbiosImage<R> {
 }
 
 impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
-    pub fn open(read: R) -> Result<Self, VbiosError> {
-        Self::open_with_pri_filter(read, false)
-    }
-
-    pub fn open_with_pri_filter(mut read: R, filter_pri_faults: bool) -> Result<Self, VbiosError> {
+    pub fn open(mut read: R, filter_pri_faults: bool) -> Result<Self, VbiosError> {
         let unread = core::cell::Cell::new(false);
+        let strict = core::cell::Cell::new(false);
+        let cached_at = core::cell::Cell::new(u32::MAX);
+        let cached_word = core::cell::Cell::new(None);
         let mut byte = |at: usize| -> Option<u8> {
             if at >= IMAGE_BYTES as usize {
                 return None;
             }
             let aligned = (at as u32) & !3;
-            let Some(word) = read(aligned) else {
+            let word = if cached_at.get() == aligned {
+                cached_word.get()
+            } else {
+                let word = read(aligned);
+                cached_at.set(aligned);
+                cached_word.set(word);
+                word
+            };
+            let Some(word) = word else {
                 unread.set(true);
                 return None;
             };
+            if strict.get() && filter_pri_faults && is_fault_word(word) {
+                unread.set(true);
+                return None;
+            }
             Some((word >> ((at & 3) * 8)) as u8)
         };
         let mut bit = None;
@@ -93,7 +102,17 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
                 VbiosError::Absent
             });
         };
-        // Failed reads while checking earlier BIT candidates do not poison a later valid BIT.
+        cached_at.set(u32::MAX);
+        cached_word.set(None);
+        strict.set(true);
+        if bit.validate(&mut byte, IMAGE_BYTES as usize).is_none() {
+            drop(byte);
+            return Err(if unread.get() {
+                VbiosError::Unread
+            } else {
+                VbiosError::Absent
+            });
+        }
         unread.set(false);
         let (image0_end, expansion_delta) = image_chain(&mut byte);
         drop(byte);
@@ -107,11 +126,6 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
             expansion_delta,
             filter_pri_faults,
         })
-    }
-
-    /// Applies the caller's existing BAR0 PRI-fault policy to subsequent reads.
-    pub fn filter_pri_faults(&mut self, enabled: bool) {
-        self.filter_pri_faults = enabled;
     }
 
     fn byte(&mut self, at: u32) -> Result<u8, VbiosError> {
@@ -180,6 +194,10 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         }
     }
 
+    pub(crate) fn bit_header(&self) -> BitDirHeader {
+        self.bit
+    }
+
     pub fn pointer(&mut self, token: &Token, slot: u32) -> Result<u32, VbiosError> {
         if slot
             .checked_add(4)
@@ -206,13 +224,11 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
 
     pub fn table(&mut self, at: u32, rule: &TableRule) -> Result<Table, VbiosError> {
         let version = self.u8(at)?;
-        if !(rule.version)(version) {
-            return Err(VbiosError::Version);
-        }
+        let (min_header, min_entry) = (rule.sizes)(version).ok_or(VbiosError::Version)?;
         let header_size = self.u8(at.checked_add(1).ok_or(VbiosError::Bounds)?)?;
         let entry_size = self.u8(at.checked_add(2).ok_or(VbiosError::Bounds)?)?;
         let count = self.u8(at.checked_add(3).ok_or(VbiosError::Bounds)?)?;
-        if header_size < rule.min_header || entry_size < rule.min_entry || count > rule.max_count {
+        if header_size < min_header || entry_size < min_entry || count > rule.max_count {
             return Err(VbiosError::Bounds);
         }
         let end = at
@@ -231,40 +247,17 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         })
     }
 
-    pub fn table_at(
-        &mut self,
-        token: &Token,
-        slot: u32,
-        rule: &TableRule,
-    ) -> Result<Table, VbiosError> {
-        let at = self.pointer(token, slot)?;
-        self.table(at, rule)
-    }
-}
-
-impl VbiosImage<()> {
-    pub fn open_at<R>(
-        mut read: R,
-        base: u64,
-    ) -> Result<VbiosImage<impl FnMut(u32) -> Option<u32>>, VbiosError>
-    where
-        R: FnMut(u64) -> Option<u32>,
-    {
-        VbiosImage::open(move |at| read(base.checked_add(u64::from(at))?))
-    }
-
-    pub fn open_at_with_pri_filter<R>(
-        mut read: R,
-        base: u64,
-        filter_pri_faults: bool,
-    ) -> Result<VbiosImage<impl FnMut(u32) -> Option<u32>>, VbiosError>
-    where
-        R: FnMut(u64) -> Option<u32>,
-    {
-        VbiosImage::open_with_pri_filter(
-            move |at| read(base.checked_add(u64::from(at))?),
-            filter_pri_faults,
-        )
+    pub fn perf_table(&mut self, slot: u32, rule: &TableRule) -> Result<Option<Table>, VbiosError> {
+        let min_size = slot
+            .checked_add(4)
+            .and_then(|size| u16::try_from(size).ok())
+            .ok_or(VbiosError::Bounds)?;
+        let token = self.token(BitTokenId::Perf, 2..=2, min_size)?;
+        match self.pointer(&token, slot) {
+            Ok(at) => self.table(at, rule).map(Some),
+            Err(VbiosError::Absent) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -332,6 +325,7 @@ mod tests {
         r[0x10c] = b'P';
         r[0x10d] = 2;
         r[0x10e] = 8;
+        r[0x10f] = 0;
         r[0x110] = 0x00;
         r[0x111] = 0x03;
         r[0x112] = 0;
@@ -383,7 +377,7 @@ mod tests {
     }
 
     fn opened(r: &[u8]) -> VbiosImage<impl FnMut(u32) -> Option<u32> + '_> {
-        VbiosImage::open(words(r, None)).unwrap()
+        VbiosImage::open(words(r, None), false).unwrap()
     }
 
     fn image_chain(r: &mut [u8]) {
@@ -414,7 +408,7 @@ mod tests {
         drop(image);
         r[0x10b] ^= 1;
         assert_eq!(
-            VbiosImage::open(words(&r, None)).err(),
+            VbiosImage::open(words(&r, None), false).err(),
             Some(VbiosError::Absent)
         );
     }
@@ -433,9 +427,7 @@ mod tests {
         assert_eq!(image.pointer(&token, 0), Err(VbiosError::Absent));
         drop(image);
         let rule = TableRule {
-            version: |v| v == 0x20,
-            min_header: 4,
-            min_entry: 2,
+            sizes: |v| (v == 0x20).then_some((4, 2)),
             max_count: 4,
         };
         let mut image = opened(&r);
@@ -446,6 +438,26 @@ mod tests {
         let mut image = opened(&r);
         let short = image.token(BitTokenId::Perf, 2..=2, 6).unwrap();
         assert_eq!(image.pointer(&short, 4), Err(VbiosError::Absent));
+    }
+
+    #[test]
+    fn perf_table_distinguishes_zero_pointer_and_short_slot() {
+        let rule = TableRule {
+            sizes: |version| (version == 0x20).then_some((4, 2)),
+            max_count: 4,
+        };
+        let r = rom();
+        let mut image = opened(&r);
+        assert_eq!(image.perf_table(4, &rule), Ok(None));
+
+        let mut r = rom();
+        r[0x10e] = 4;
+        let mut image = opened(&r);
+        assert_eq!(
+            image.token(BitTokenId::Perf, 2..=2, 8),
+            Err(VbiosError::Absent)
+        );
+        assert_eq!(image.perf_table(4, &rule), Err(VbiosError::Absent));
     }
 
     #[test]
@@ -463,8 +475,8 @@ mod tests {
         r[0x400..0x404].copy_from_slice(&0xbadf_5040u32.to_le_bytes());
         let mut image = opened(&r);
         assert_eq!(image.u32(0x400), Ok(0xbadf_5040));
-        image.filter_pri_faults(true);
-        assert_eq!(image.u32(0x400), Err(VbiosError::Unread));
+        let mut filtered = VbiosImage::open(words(&r, None), true).unwrap();
+        assert_eq!(filtered.u32(0x400), Err(VbiosError::Unread));
     }
 
     #[test]
@@ -488,17 +500,58 @@ mod tests {
         r.resize(0x10_0000, 0xff);
         r[0x400..0x404].copy_from_slice(&[0x20, 4, 4, 0]);
         let rule = TableRule {
-            version: |v| v == 0x20,
-            min_header: 4,
-            min_entry: 4,
+            sizes: |v| (v == 0x20).then_some((4, 4)),
             max_count: 8,
         };
         r[0xffffd..0x100000].copy_from_slice(&[0x20, 4, 4]);
         let mut image = opened(&r);
         assert_eq!(image.table(0xffffd, &rule), Err(VbiosError::Bounds));
         for fail in 0..4 {
-            let mut image = VbiosImage::open(words_fail_call(&r, 0x400, fail)).unwrap();
+            let mut image = VbiosImage::open(words_fail_call(&r, 0x400, fail), false).unwrap();
             assert_eq!(image.table(0x400, &rule), Err(VbiosError::Unread));
         }
+    }
+
+    #[test]
+    fn pri_filter_checks_the_bit_and_every_image_chain_word() {
+        let mut r = rom();
+        image_chain(&mut r);
+        r[0x40..0x44].copy_from_slice(&0xbadf_1234u32.to_le_bytes());
+        assert!(VbiosImage::open(words(&r, None), true).is_ok());
+
+        let chain_words = [
+            0x000, 0x018, 0x020, 0x030, 0x034, 0x200, 0x218, 0x220, 0x230, 0x234, 0x400, 0x418,
+            0x420, 0x430, 0x434,
+        ];
+        for at in chain_words {
+            let mut fault = r.clone();
+            fault[at as usize..at as usize + 4].copy_from_slice(&0xbadf_5040u32.to_le_bytes());
+            assert_eq!(
+                VbiosImage::open(words(&fault, None), true).err(),
+                Some(VbiosError::Unread),
+                "fault at {at:#x}"
+            );
+            assert_eq!(
+                VbiosImage::open(words(&r, Some(at)), true).err(),
+                Some(VbiosError::Unread),
+                "failed read at {at:#x}"
+            );
+        }
+
+        let mut token_fault = rom();
+        token_fault[0x10c..0x110].copy_from_slice(&0xbadf_5040u32.to_le_bytes());
+        let mut image = VbiosImage::open(words(&token_fault, None), true).unwrap();
+        assert_eq!(
+            image.token(BitTokenId::Perf, 2..=2, 8),
+            Err(VbiosError::Unread)
+        );
+
+        let token_read_fault = rom();
+        let mut image =
+            VbiosImage::open(words_fail_call(&token_read_fault, 0x10c, 0), true).unwrap();
+        assert_eq!(
+            image.token(BitTokenId::Perf, 2..=2, 8),
+            Err(VbiosError::Unread)
+        );
     }
 }

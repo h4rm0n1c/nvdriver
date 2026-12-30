@@ -23258,7 +23258,34 @@ fn a_gv100_takes_only_a_thermal_policy_table_that_was_read_completely() {
     assert_eq!(got.as_ref().map(|s| s.as_ref().policy_mask), Some(1));
     nv_rs_core::le::idx::copy(&mut moved[0..2], &[0x55, 0xaa]); nv_rs_core::le::idx::copy(&mut moved[0x40..0x56], b"PCIR\0\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0\0\x80"); nv_rs_core::le::idx::copy(&mut moved[0x80..0x8c], &hdr); for (at, v) in [(0x18, 0x40), (0x250, 0x80), (0x92, 0x4000_0000)] { put_u32(&mut moved, at, v); }
     for (at, bad, ok) in [(0usize, None, true), (0x18, None, false), (0x18, Some(0xbadf_0040), false), (0x80, None, false), (0x80, Some(0xbadf_0a10), false), (0x8c, None, false), (0x8c, Some(0xbadf_1300), false)] {
-        let mut n = 0usize; assert_eq!(decode_vbios_thermal_policy_for(true, true, |a| { n += usize::from(at != 0 && a == 0x30_0000 + at as u64); if at != 0 && a == 0x30_0000 + at as u64 && n == 5 { bad } else { get(&moved, a) } }).is_some(), ok, "{at:#x} {bad:x?}");
+        let mut n = 1usize;
+        let mut reached = 0usize;
+        loop {
+            let mut reads = 0usize;
+            let decoded = decode_vbios_thermal_policy_for(true, true, |a| {
+                if at != 0 && a == 0x30_0000 + at as u64 {
+                    reads += 1;
+                    if reads == n {
+                        return bad;
+                    }
+                }
+                get(&moved, a)
+            });
+            if reads < n {
+                break;
+            }
+            reached += 1;
+            if at < 0x100 && n == 1 {
+                // The first read is during the decoy scan before the valid BIT at 0x100.
+                assert!(decoded.is_some(), "{at:#x} {bad:x?} read {n}");
+            } else {
+                assert_eq!(decoded.is_some(), ok, "{at:#x} {bad:x?} read {n}");
+            }
+            n += 1;
+        }
+        if at != 0 {
+            assert!(reached > 0, "{at:#x} {bad:x?} was never read");
+        }
     }
 }
 
