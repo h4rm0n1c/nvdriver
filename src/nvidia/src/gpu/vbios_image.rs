@@ -177,18 +177,17 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
             usize::from(min_size),
         );
         drop(rd);
-        match selected {
-            Some((version, at, size)) => Ok(Token {
-                version,
-                at: at as u32,
-                size: size as u16,
-            }),
-            None => Err(if unread {
-                VbiosError::Unread
-            } else {
-                VbiosError::Absent
-            }),
+        // The last usable entry counts. One that did not read may be it, so an earlier one is no
+        // answer.
+        if unread {
+            return Err(VbiosError::Unread);
         }
+        let (version, at, size) = selected.ok_or(VbiosError::Absent)?;
+        Ok(Token {
+            version,
+            at: at as u32,
+            size: size as u16,
+        })
     }
 
     pub(crate) fn bit_header(&self) -> BitDirHeader {
@@ -449,6 +448,32 @@ mod tests {
         let mut image = opened(&r);
         let short = image.token(BitTokenId::Perf, 2..=2, 6).unwrap();
         assert_eq!(image.pointer(&short, 4), Err(VbiosError::Absent));
+    }
+
+    #[test]
+    fn a_later_token_that_does_not_read_is_no_reason_to_take_an_earlier_one() {
+        let mut r = rom();
+        // A second PERF entry, at 0x114, with its data at 0x308.
+        r[0x10a] = 2;
+        r[0x114..0x11c].copy_from_slice(&[b'P', 2, 8, 0, 0x08, 0x03, 0, 0]);
+        r[0x10b] = 0;
+        let sum = r[0x100..0x10b].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        r[0x10b] = 0u8.wrapping_sub(sum);
+        let token = |fail| {
+            VbiosImage::open(words(&r, fail), false)
+                .unwrap()
+                .token(BitTokenId::Perf, 2..=2, 8)
+                .map(|t| t.at)
+        };
+        assert_eq!(token(None), Ok(0x308));
+        for word in [0x114, 0x118] {
+            assert_eq!(token(Some(word)), Err(VbiosError::Unread), "{word:#x}");
+        }
+        // The later entry reads but is no PERF entry of version 2: the earlier one counts.
+        r[0x115] = 1;
+        let mut image = opened(&r);
+        let token = image.token(BitTokenId::Perf, 2..=2, 8);
+        assert_eq!(token.map(|t| t.at), Ok(0x300));
     }
 
     #[test]
