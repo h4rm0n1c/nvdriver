@@ -158,6 +158,7 @@ const GR_BUSY: u32 = 0x10_a518;
 
 struct Reg {
     retained_volt: Vec<gpu::PendingPmuVoltRestore>,
+    retained_p0: Option<SavedP0State>,
     cpuctl: Cell<u32>,
     pwm0: Cell<u32>,
     pwm1: Cell<u32>,
@@ -235,6 +236,7 @@ impl Default for Reg {
     fn default() -> Self {
         Self {
             retained_volt: Vec::new(),
+            retained_p0: None,
             cpuctl: Cell::new(0),
             pwm0: Cell::new(0x00a0),
             pwm1: Cell::new(0x0043),
@@ -288,9 +290,9 @@ impl Reg {
         gv100_p0_boost::vid_pwm_to_rail_uv(self.pwm0.get(), self.pwm1.get()).unwrap()
     }
 
-    fn retain_gv100_p0(&mut self, _: SavedP0State) {}
+    fn retain_gv100_p0(&mut self, saved: SavedP0State) { self.retained_p0 = Some(saved); }
 
-    fn clear_retained_gv100_p0(&mut self) {}
+    fn clear_retained_gv100_p0(&mut self) { self.retained_p0 = None; }
 
     fn retain_gv100_idle_pcie_gen(&mut self, _: nv_rs_core::gpu::pcie_bif::PcieSpeed) {}
 
@@ -309,7 +311,7 @@ impl Reg {
     }
 
     fn retained_gv100_p0(&self) -> Option<SavedP0State> {
-        None
+        self.retained_p0
     }
 
     fn reserve_gv100_recovery_slot(&mut self) -> bool {
@@ -3842,7 +3844,7 @@ fn start_up(io: &mut PmuIo<'_, '_>) -> (RuntimeP0State, bool, Option<u32>) {
 
 fn start_up_with(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (RuntimeP0State, bool, Option<u32>) {
     let mut st = RuntimeP0State {
-        baseline: Some(SavedP0State {
+        baseline: (!io.registers.clocks.contains_key(&gv100_p0_boost::PMC_BOOT_0)).then(|| SavedP0State {
             vid_pwm0: io.registers.pwm0.get(),
             vid_pwm1: io.registers.pwm1.get(),
             ldiv0: 0x8710_0404,
@@ -3851,9 +3853,12 @@ fn start_up_with(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (RuntimeP0State, boo
             max_gpc_ndiv: 0,
             cur_gpc_ndiv: 0,
             cur_vid_duty: 0,
+            fabric_cap: u16::MAX,
+            fabric_retry_lower_only: false,
             tier: ThermalTier::Full,
             fabric_pending: false,
-        }),
+        }).or_else(|| io.registers.retained_gv100_p0()
+            .or_else(|| gv100_p0_boost::snapshot_gv100_p0_baseline(&mut io.registers))),
         touched: false,
         boost_dirty: false,
         pending_pmu_volt: io.registers.retained_gv100_pmu_volt(),
@@ -4129,6 +4134,125 @@ fn unload(io: &mut PmuIo<'_, '_>, run: &Runtime) {
     let RuntimeP0State { restore, baseline, touched, pending_pmu_volt, pmu_volt_loaded, .. } = &run.p0_state;
     let (restore, baseline) = (restore.as_ref(), baseline.as_ref());
     teardown_gv100_p0_and_volt(io, restore, baseline, *touched, pending_pmu_volt.as_ref(), *pmu_volt_loaded);
+}
+
+fn runtime_pmu_volt_restore_to(io: &mut PmuIo<'_, '_>, cur: u32, target: u32, loaded: bool) -> Result<(), u32> {
+    restore_to_measured_rail(io, cur, target, loaded).map(drop)
+}
+
+fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target: u32, saved: Option<u32>) -> pmu_volt::PmuVoltInitResult {
+    init_and_scale_with_baseline(io, target, saved, None)
+}
+
+#[test]
+fn startup_and_voltage_only_rollback_require_four_safe_clocks() {
+    let domains = [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC];
+    for (base, ndiv) in domains.into_iter().zip([155, 145, 150, 172]) {
+        runtime_case(700_000, |io| {
+            io.registers.set_boot_clocks();
+            io.registers.clocks.insert(base + NAFLL_OFF_SW_FREQ_REQ, ndiv << 4);
+            let (st, raised, _) = start_up_to(io, 800_000);
+            assert!(!raised && io.set_rpcs.is_empty());
+            assert!(st.pending_pmu_volt.is_none() && st.start_volt_tries == 0);
+        });
+    }
+    runtime_case(700_000, |io| {
+        io.registers.set_boot_clocks();
+        let (_, raised, _) = start_up_to(io, 800_000);
+        assert!(raised);
+        let pending = io.registers.retained_gv100_pmu_volt().unwrap();
+        io.set_rpcs.clear();
+        for base in domains {
+            let req = base + NAFLL_OFF_SW_FREQ_REQ;
+            for (ctrl, word) in [(0, 74 << 4), (gv100_p0_boost::NAFLL_LOCKED_MASK, 204 << 4),
+                                 (gv100_p0_boost::NAFLL_LOCKED_MASK, 0xbad0_0001)] {
+                io.registers.clocks.insert(base, ctrl);
+                io.registers.clocks.insert(req, word);
+                teardown_gv100_p0_and_volt(io, None, None, false, None, true);
+                assert!(io.set_rpcs.is_empty(), "{base:x}/{ctrl:x}/{word:x}");
+                assert_eq!(io.registers.retained_gv100_pmu_volt(), Some(pending));
+            }
+            io.registers.set_boot_clocks();
+        }
+        teardown_gv100_p0_and_volt(io, None, None, false, None, true);
+        assert_eq!((io.registers.rail_uv(), io.registers.retained_gv100_pmu_volt()), (700_000, None));
+    });
+}
+
+#[test]
+fn split_rail_limits_startup_and_rollback_clocks() {
+    // PWM rounds to 700 mV. GPC limits are 154 there, 149 at 695 mV and 148 at the rollback floor.
+    for (ndiv, final_ndiv) in [(149, 149), (154, 148)] {
+        runtime_case(695_000, |io| {
+            io.registers.set_boot_clocks();
+            assert_eq!(io.registers.rail_uv(), 700_000);
+            io.registers.clocks.insert(GPC_REQUEST, ndiv << 4);
+            let (_, raised, _) = start_up_to(io, 800_000);
+            assert!(!raised && io.set_rpcs.is_empty());
+            assert!(io.registers.retained_gv100_pmu_volt().is_none());
+
+            io.registers.retain_gv100_pmu_volt(gpu::PendingPmuVoltRestore {
+                cur_uv: 800_000,
+                target_uv: 700_000,
+            });
+            teardown_gv100_p0_and_volt(io, None, None, false, None, true);
+            assert!(io.registers.retained_gv100_pmu_volt().is_some());
+            assert!(io.set_rpcs.is_empty());
+
+            let saved = gv100_p0_boost::snapshot_gv100_p0_baseline(&mut io.registers).unwrap();
+            teardown_gv100_p0_and_volt(io, Some(&saved), None, false, None, true);
+            assert_eq!(io.registers.gpc_ndiv(), final_ndiv);
+            assert_eq!(io.registers.retained_gv100_p0(), (ndiv > 149).then_some(saved));
+            assert_eq!(io.registers.retained_gv100_pmu_volt().is_some(), ndiv > 149);
+        });
+    }
+}
+
+#[test]
+fn failed_voltage_only_close_retains_the_original_snapshot() {
+    runtime_case(700_000, |io| {
+        io.registers.set_boot_clocks();
+        io.registers.fan_source = 0; // This fixture has no fan tables.
+        let (st, raised, _) = start_up_to(io, 800_000);
+        assert!(raised && !st.touched && st.restore.is_none());
+        assert!(st.baseline.is_some() && st.pending_pmu_volt.is_some());
+        assert!(io.registers.retained_gv100_p0().is_none());
+        io.registers.fail_read = Some(gv100_p0_boost::PMC_BOOT_0);
+        teardown_gv100_p0_and_volt(
+            io,
+            st.restore.as_ref(),
+            st.baseline.as_ref(),
+            st.touched,
+            st.pending_pmu_volt.as_ref(),
+            st.pmu_volt_loaded,
+        );
+        assert_eq!(io.registers.retained_gv100_p0(), st.baseline);
+        assert_eq!(io.registers.retained_gv100_pmu_volt(), st.pending_pmu_volt);
+    });
+}
+
+#[test]
+fn inherited_rollback_uses_the_measured_rail_and_preserves_an_unsafe_baseline() {
+    for (live, saved_ndiv, final_ndiv, boot_fault) in
+        [(650_000, 90, 90, false), (825_000, 193, 148, false), (825_000, 193, 193, true)]
+    {
+        runtime_case(live, |io| {
+            io.registers.set_boot_clocks();
+            let mut saved = gv100_p0_boost::snapshot_gv100_p0_baseline(&mut io.registers).unwrap();
+            saved.vid_pwm1 = 84; // Stale raised duty, even when the later session starts in P8.
+            saved.orig_ndiv[3] = saved_ndiv;
+            let pending = saved_ndiv == 193;
+            io.registers.clocks.insert(GPC_REQUEST, (if pending { 193 } else { 18 }) << 4);
+            io.registers.fail_read = boot_fault.then_some(gv100_p0_boost::PMC_BOOT_0);
+            io.registers.retain_gv100_p0(saved);
+            io.registers.retain_gv100_pmu_volt(gpu::PendingPmuVoltRestore { cur_uv: 825_000, target_uv: 700_000 });
+            teardown_gv100_p0_and_volt(io, Some(&SavedP0State { orig_ndiv: [74, 74, 74, 154], ..saved }), None, false, None, false);
+            assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv(), io.registers.pwm_writes), (if boot_fault { live } else { 700_000 }, final_ndiv, 0));
+            assert!(!boot_fault || (io.set_rpcs.is_empty() && io.registers.p0_register_writes.is_empty()));
+            assert_eq!(io.registers.retained_gv100_p0(), pending.then_some(saved));
+            assert_eq!(io.registers.retained_gv100_pmu_volt().is_some(), pending);
+        });
+    }
 }
 
 type Writer = (&'static str, fn(&mut PmuIo<'_, '_>, &mut Runtime));

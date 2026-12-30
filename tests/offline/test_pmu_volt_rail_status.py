@@ -212,7 +212,8 @@ def extract_production(bringup_path: Path) -> str:
             end_io = body.index("\n        };", start_io) + len("\n        };")
             body = body[:start_io] + "let pio = io;" + body[end_io:]
             body = body.replace("runtime_pmu_volt_step_dir(&mut pio,", "runtime_pmu_volt_step_dir(pio,")
-        chunks.append(body)
+        chunks.append(body.replace("runtime_pmu_volt_restore_to(", "restore_to_measured_rail(")
+                      .replace("runtime_pmu_volt_init_and_scale(", "init_and_scale_with_baseline("))
     start = source.index("fn pmu_unload_step(")
     start = source.index("    let mut io = PmuIo { registers, parts };\n", start)
     entry = source[source.index("\n", start):source.index("    let state =", start)]
@@ -248,7 +249,8 @@ def extract_production(bringup_path: Path) -> str:
         assert source.count(check) == 1, check
     bar1 = (bringup_path.parent / "bar1_bringup.rs").read_text(encoding="utf-8")
     gate = bar1[bar1.index("        // The first wait below lets the opener go on.\n"):]
-    gate = gate[:gate.index("        let startup = startup.and_then(")].replace("io.registers", "io")
+    assert gate.index("        let startup = startup.map(") < gate.index("        let startup = startup.and_then(")
+    gate = gate[:gate.index("        let startup = startup.map(")].replace("io.registers", "io")
     chunks.append(
         "fn bar1_pre_park_gate(startup: Result<(), i32>, io: &mut PmuIo<'_, '_>,\n"
         "    on_active: &dyn Fn(&mut PmuIo<'_, '_>) -> bool) -> Result<(), i32> {\n"

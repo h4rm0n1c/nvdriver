@@ -4171,6 +4171,40 @@ pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3
     }
 }
 
+/// Allocates a lifetime-pinned native-UVM channel retain token for `(client, handle)`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_pin_native_channel(
+    client: u32,
+    handle: u32,
+) -> Result<u64, nv_rs_abi::NvStatus> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        (&mut *ptr).classes.channels.uvm_pin_native(client, handle)
+    }
+}
+
+/// Resolves `(client, handle, gpu_id)` strictly for the live (`!retire_pending`) channel
+/// authorized by native-UVM retain `retained`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_handles_by_uvm_pin(
+    retained: u64,
+) -> Result<(u32, u32, u32), nv_rs_abi::NvStatus> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        (&*ptr)
+            .classes
+            .channels
+            .live_channel_handles_by_uvm_pin(retained)
+            .ok_or(nv_rs_core::rmapi::status::INVALID_CHANNEL)
+    }
+}
+
 /// Resolves the GPU id of a channel object without mutating its context-bound state.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_rs_abi::NvStatus> {
@@ -4302,6 +4336,99 @@ pub(crate) fn stop_live_channel(
     Some(stopped)
 }
 
+/// Stops a retained pre-GSP / GV100 channel bound to its lifetime-pinned `UvmPin`
+/// (`retained`) rather than a wrapping `cid`, so `cid` or handle reuse can never redirect
+/// the stop to another channel. Reports `ChannelStop::Unconfirmed` while a `retire_pending`
+/// runlist entry or deferred `BoundGrInstance` WFI eviction for the pinned instance remains
+/// unconfirmed.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn stop_channel_context_by_uvm_pin(
+    retained: u64,
+    immediate: bool,
+) -> nv_rs_core::uvm::channel_stop::ChannelStop {
+    use nv_rs_core::uvm::channel_stop::ChannelStop;
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return ChannelStop::Stopped;
+        }
+        let (pin, live_handles) = {
+            let node = &*ptr;
+            let Some(pin) = node.classes.channels.uvm_pin_info(retained) else {
+                return ChannelStop::Stopped;
+            };
+            let live_handles = node
+                .classes
+                .channels
+                .live_channel_handles_by_uvm_pin(retained)
+                .map(|(client, handle, _)| (client, handle));
+            (pin, live_handles)
+        };
+        if let Some((client, handle)) = live_handles {
+            if stop_channel_context(client, handle, immediate) != ChannelStop::Stopped {
+                return ChannelStop::Unconfirmed;
+            }
+            let node = &*ptr;
+            if (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).has_pending_gr_evict_for_instance(
+                pin.gpu,
+                pin.address,
+                &node.classes.channels,
+            ) {
+                return ChannelStop::Unconfirmed;
+            }
+            return ChannelStop::Stopped;
+        }
+        let node = &mut *ptr;
+        if let Some((gpu, runlist, _, _, _)) =
+            node.classes.channels.retiring_channel_by_uvm_pin_full(retained)
+        {
+            node.classes.channels.reap_retired_channels(
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                gpu,
+                runlist,
+            );
+            if let Some((gpu, _, group_id, chid, instance)) =
+                node.classes.channels.retiring_channel_by_uvm_pin_full(retained)
+            {
+                if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu) {
+                    if eng.active {
+                        use nv_rs_core::rmapi::channel::Engine;
+                        let _ = eng.evict_ctx(gpu, group_id, chid, instance);
+                    }
+                }
+                return ChannelStop::Unconfirmed;
+            }
+        }
+        if (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).has_pending_gr_evict_for_instance(
+            pin.gpu,
+            pin.address,
+            &node.classes.channels,
+        ) {
+            return ChannelStop::Unconfirmed;
+        }
+        ChannelStop::Stopped
+    }
+}
+
+/// Attempts to reap a `retire_pending` channel pinned under UVM bridge retain `retained`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn reap_retiring_pinned_channel(retained: u64) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return;
+        }
+        let node = &mut *ptr;
+        if let Some((gpu, runlist)) = node.classes.channels.retiring_channel_by_uvm_pin(retained) {
+            node.classes.channels.reap_retired_channels(
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                gpu,
+                runlist,
+            );
+        }
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_void) -> bool {
@@ -4360,15 +4487,34 @@ pub(crate) fn retire_deferred_irq_removed_pcis() -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
-    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-    let drained = engines.retire_removed_pci(gpu_id, |pci| {
+    let mut drained = true;
+    let mut stopped_fault_ring = false;
+    let mut retired_mask = 0u32;
+    let mut start = 0;
+    loop {
+        // End the `LIVE_ENGINES` borrow before running teardown callbacks (`nv_rs_rmapi_retire_pci_dma`
+        // -> `SysmemPageTree::destroy` -> `uvm_unpin_memory` / `uvm_unpin_channel`), which borrow
+        // `LIVE_ENGINES` themselves.
+        // SAFETY: caller serializes `LIVE_ENGINES` under the RM API lock; shared borrow ends here.
+        let Some((slot, pci)) =
+            (unsafe { &*ptr::addr_of!(LIVE_ENGINES) }).next_removed_pci_slot(gpu_id, start)
+        else {
+            break;
+        };
+        start = slot + 1;
         if crate::irq::has_deferred_cold_irq_closes_for_pci(pci) {
-            return false;
+            drained = false;
+            continue;
         }
+        // SAFETY: `pci` is the retained removed PCI handle recorded on `slot`.
         if unsafe { nv_rs_pci_drain_removed_dma(pci) } != 0 {
-            return false;
+            drained = false;
+            continue;
         }
+        // SAFETY: `LIVE_ENGINES` is unborrowed here, so page-tree teardown may safely unpin
+        // deferred memory objects and kept native-UVM channels without aliasing `LIVE_ENGINES`.
         unsafe { nv_rs_rmapi_retire_pci_dma(pci) };
+        // SAFETY: caller serializes `RMAPI_NODE_PTR` under the RM API lock.
         if let Some(node) = unsafe { RMAPI_NODE_PTR.as_mut() } {
             node.recover_mem_mapper_map_pins(
                 &mut KernelOs,
@@ -4381,10 +4527,22 @@ pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
         }
         #[cfg(not(feature = "host"))]
         crate::uvm_interface_ffi::queue_backing_reclaim();
+        // SAFETY: releases the PCI reference retained by `defer_pci_removal_engine`.
         unsafe { nv_rs_pci_put(pci) };
-        true
-    });
-    publish_retirement_pending_locked(engines);
+        // SAFETY: all teardown callbacks finished; exclusive borrow of `LIVE_ENGINES` does not alias.
+        let (slot_stopped, slot_mask) = unsafe {
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                .finish_retire_removed_pci_slot(slot, gpu_id, pci)
+        };
+        stopped_fault_ring |= slot_stopped;
+        retired_mask |= slot_mask;
+    }
+    // SAFETY: caller serializes `LIVE_ENGINES` under the RM API lock; no teardown callback active.
+    unsafe {
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        engines.finish_stopped_fault_rings(stopped_fault_ring, retired_mask);
+        publish_retirement_pending_locked(engines);
+    }
     drained
 }
 
@@ -7937,6 +8095,12 @@ mod recovery_tests {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct Gv100RuntimeFacts {
+    pub(crate) thermal_limits: Option<nv_rs_core::rmapi::nvml_ctrl::Gv100HwmonLimits>,
+    pub(crate) bar1_static_bytes: Option<u64>,
+}
+
 /// # Safety
 /// `pci` is a live PCI handle. Caller holds the RM API lock and may take the node lock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -7945,12 +8109,13 @@ pub(crate) unsafe fn activate_runtime(
     main_ctx_size: u64,
     bar1_base: u64,
     bar1_bytes: u64,
+    initial_bar1_verified: bool,
     use_dynamic_bar1: bool,
     vram_usable: u64,
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
     bar2_plan: &nv_rs_core::mmu::bar2_setup::Plan,
-) -> Result<Option<nv_rs_core::rmapi::nvml_ctrl::Gv100HwmonLimits>, i32> {
+) -> Result<Gv100RuntimeFacts, i32> {
     // SAFETY: Caller holds the RM API lock, which keeps the node and PCI registration live.
     // The guard serializes node and engine access and is dropped before BAR1 publication.
     unsafe {
@@ -8004,20 +8169,33 @@ pub(crate) unsafe fn activate_runtime(
         } else {
             bar1_bytes
         };
+        let bar1_static_bytes = engines.by_gpu(gpu_id).and_then(|engine| {
+            if use_dynamic_bar1 && engine.has_dynamic_bar1() {
+                // This GV100 runtime left the root sparse before setting up
+                // dynamic BAR1. No static identity mapping was installed.
+                Some(0)
+            } else if initial_bar1_verified && engine.bar1_identity_base != 0 {
+                // The extension is set only after its own successful invalidate.
+                Some(engine.bar1_ext_bytes.max(engine.bar1_identity_bytes))
+            } else {
+                None
+            }
+        });
         drop(node_guard);
         if dynamic_bar1 {
             mark_dyn_bar1_ready(gpu_id, static_end);
         } else if static_end != 0 {
             mark_bar1_static_ready(gpu_id, static_end);
         }
-        finish_runtime_activation(
+        let thermal_limits = finish_runtime_activation(
             node_ptr,
             pci,
             gpu_id,
             clamped_vram,
             (pma_base, pma_limit),
             nvlink_ready,
-        )
+        )?;
+        Ok(Gv100RuntimeFacts { thermal_limits, bar1_static_bytes })
     }
 }
 
@@ -16058,6 +16236,135 @@ pub(crate) unsafe fn test_client(node: *mut Node, gpu: u32, owner: u64, root: u3
     alloc(&[(0, client), (4, client), (8, device), (12, 0x80)], &mut params);
     alloc(&[(0, client), (4, device), (8, sub), (12, 0x2080)], &mut [0; 4]);
     client
+}
+
+/// Exercise the ordinary server and nested-list admission with a live GSP topology.
+/// The AD102 instance list and class order come from stock R580 GET_ENGINE_CLASSLIST.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn ada_r580_engine_classes_follow_the_target_gpu() {
+    check_r580_engine_classes(0x1920_00a1, 0x2684);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn quadro_r580_engine_classes_follow_the_target_gpu() {
+    check_r580_engine_classes(0x1620_00a1, 0x1e30);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+fn check_r580_engine_classes(boot: u32, device: u16) {
+    use nv_rs_core::gpu::chip_arch::BootId;
+    use nv_rs_core::le::idx::u32 as rd;
+    use nv_rs_core::rmapi::{ctrl_ext3::CMD_GPU_0124, escape, memory::NoOs, status};
+
+    const OWNER: u64 = 0xdead_0124;
+    const SUB: u32 = 0x2080_0124;
+    const LIST: u32 = 0x2000;
+    let _lock = lock_test_engine_pool();
+    let test = test_rmapi_node();
+    let gpu = add_test_gpu(test.node, 7, device, boot);
+    if device == 0x1e30 {
+        // SAFETY: the fixture owns the node before opening the client.
+        unsafe { (*test.node).gpus.facts_mut(gpu).unwrap().pci_subsystem_id = 0x12ba_10de };
+    }
+    // SAFETY: this test owns the node and holds the engine pool lock.
+    let client = unsafe { test_client(test.node, 0, OWNER, 0, SUB) };
+    let query = |engine: u32, capacity: u32, pointer: u32| {
+        let mut params = test_block(16, &[(0, engine), (4, capacity), (8, pointer)]);
+        let mut top = test_block(32, &[(0, client), (4, SUB), (8, CMD_GPU_0124), (16, 0x1000), (24, 16)]);
+        let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+        let mut nested = std::vec![0xa5; len];
+        let call = Call {
+            caller: Caller { owner: OWNER, pid: 0, admin: false, gpu_access: u32::MAX, pinned: false },
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        // SAFETY: the node and pool are exclusive for the duration of this call.
+        let rc = unsafe {
+            (*test.node).execute_full(
+                &mut NoOs,
+                &mut *test_engine_pool(),
+                &call,
+                &mut top,
+                &mut params,
+                &mut nested,
+                &mut UserWrites::default(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let words: std::vec::Vec<_> = (0..len / 4).map(|i| rd(&nested, 4 * i)).collect();
+        (NvStatus(rd(&top, 28)), rd(&params, 4), words)
+    };
+    assert_eq!(query(9, 0, 0).0, status::INVALID_POINTER);
+    crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+        gsp.boot_id = BootId::from_pmc_boot(boot, boot);
+        crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+            let g = crate::ga10x::get(gpu).unwrap();
+            g.mem.ce_class_db = true;
+            if device == 0x1e30 {
+                g.mem.info.engine_caps = [1 << 9, 0, 0];
+                assert_eq!(query(9, 0, 0).0, status::INVALID_POINTER);
+                crate::ga10x::get(gpu).unwrap().test_report_engine(9);
+                assert_eq!(query(9, 0, 0), (status::OK, 1, std::vec![]));
+                assert_eq!(query(9, 1, LIST), (status::OK, 1, std::vec![0xc5b5]));
+                crate::ga10x::get(gpu).unwrap().mem.ce_stubbed = 1;
+                assert_eq!(query(9, 0, 0).0, status::INVALID_POINTER);
+                return;
+            }
+            g.mem.info.engine_caps = [
+                1 << 1 | 0xf << 9 | 1 << 19 | 1 << 28 | 1 << 29,
+                1 << (34 - 32) | 1 << (51 - 32),
+                0,
+            ];
+            // A capability bit alone cannot establish a copy engine.
+            assert_eq!(query(9, 0, 0).0, status::INVALID_POINTER);
+            let g = crate::ga10x::get(gpu).unwrap();
+            for ce in 9..=12 {
+                g.test_report_engine(ce);
+            }
+            for (engine, class) in [
+                (9, 0xc7b5), (10, 0xc7b5), (11, 0xc7b5), (12, 0xc7b5),
+                (19, 0xc9b0), (28, 0xc9b7), (29, 0xc9b7), (51, 0xc9fa),
+            ] {
+                assert_eq!(query(engine, 0, 0), (status::OK, 1, std::vec![]));
+                assert_eq!(query(engine, 1, LIST), (status::OK, 1, std::vec![class]));
+            }
+            for engine in [0x26, 0x2b, 0x2c, 0x2d, 0x2e] {
+                assert_eq!(query(engine, 0, 0).0, status::INVALID_POINTER);
+            }
+            let g = crate::ga10x::get(gpu).unwrap();
+            g.mem.sec2_class = true;
+            g.mem.info.engine_caps[1] |= 1 << (0x26 - 32) | 0xf << (0x2b - 32);
+            assert_eq!(query(0x26, 2, LIST), (status::OK, 2, std::vec![0xb6b9, 0x95a1]));
+            for engine in 0x2b..=0x2e {
+                assert_eq!(query(engine, 1, LIST), (status::OK, 1, std::vec![0xc9d1]));
+            }
+            let sw = [0x9072, 0x9074, 0xc076, 0x40, 0x7d, 0x5080];
+            assert_eq!(query(34, 0, 0), (status::OK, 6, std::vec![]));
+            let (st, count, list) = query(34, 7, LIST);
+            assert_eq!((st, count), (status::OK, 6));
+            assert_eq!(list[..6], sw);
+            assert_eq!(list[6], 0xa5a5_a5a5);
+            assert_eq!(query(34, 2, LIST), (status::INVALID_PARAM_STRUCT, 2, sw[..2].to_vec()));
+            for (count, pointer) in [(1, 0), (0, LIST), (0x4_0001, LIST)] {
+                assert_eq!(query(9, count, pointer), (status::INVALID_ARGUMENT, count, std::vec![]));
+            }
+            // Synthetic stubbed CE, absent instances and unrelated engines keep the fallback.
+            crate::ga10x::get(gpu).unwrap().mem.ce_stubbed = 1;
+            for engine in [9, 13, 20, 27] {
+                assert_eq!(query(engine, 0, 0).0, status::INVALID_POINTER);
+            }
+            assert_eq!(query(0, 0, 0).0, status::INVALID_ARGUMENT);
+
+            // SAFETY: the fixture owns this node. No control is running.
+            unsafe { (*test.node).gpus.facts_mut(gpu).unwrap().props.is_virtual = true };
+            for engine in [10, 19, 34] {
+                assert_eq!(query(engine, 0, 0).0, status::INVALID_POINTER);
+            }
+        });
+        assert_eq!(gsp.test_cmdq_writes(), 0);
+    });
 }
 
 /// An RM_ALLOC of file `owner` that changes only the node, with `words` in its top block. Returns the new handle.
