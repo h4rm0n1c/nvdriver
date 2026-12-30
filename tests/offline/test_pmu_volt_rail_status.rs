@@ -59,7 +59,6 @@ struct State {
     pmu_vbios: RefCell<Option<PmuVbios>>,
     vbios_volt_bounds: RefCell<Option<(u32, u32)>>,
     vbios_standard_pwm: RefCell<bool>,
-    card_curve: RefCell<CardRail>,
     fan_channel_row: RefCell<Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>>,
     fan: RefCell<Option<FanSession>>,
     therm_loaded: RefCell<bool>,
@@ -6990,7 +6989,7 @@ fn started_on_curve(io: &mut PmuIo<'_, '_>, parameter: u16, fuse: Option<u32>, m
     POWER_ACCEPTED.set(Some(Some((1, 1, u32::MAX))));
     let (raised, live) = runtime_startup_pmu_volt_and_pmgr(io, target_uv, true, &mut p0_state, &mut Ok(()));
     POWER_ACCEPTED.set(None);
-    let start = cap_on_rail(&mut io.registers, p0_state.card, ndiv, p0_state.pmu_volt_loaded, live);
+    let start = cap_on_rail(&mut io.registers, p0_state.card.as_ref(), ndiv, p0_state.pmu_volt_loaded, live);
     let supported = rail_supports_ndiv(raised, live, start);
     let step = runtime_startup_p0_boost(&mut io.registers, start, supported, boot_volt_cap, &mut p0_state, &mut None);
     runtime_from(io, (p0_state, raised, live), step.applied, ndiv, boot_volt_cap, Some((0, 0x40)))
@@ -7003,7 +7002,7 @@ fn ticks_within_the_curve(io: &mut PmuIo<'_, '_>, run: &mut Runtime, count: u32)
         tick_once(io, run);
         io.registers.gpc_writes.push((io.registers.gpc_ndiv(), io.registers.rail_uv()));
         for (ndiv, rail) in io.registers.gpc_writes.drain(..) {
-            assert!(CardRail::floor_uv(run.p0_state.card, ndiv) <= rail, "tick {tick}: NDIV {ndiv} on {rail} uV");
+            assert!(CardRail::floor_uv(run.p0_state.card.as_ref(), ndiv) <= rail, "tick {tick}: NDIV {ndiv} on {rail} uV");
         }
     }
 }
@@ -7045,7 +7044,7 @@ fn a_ceiling_below_the_curve_lowers_the_clock() {
     runtime_case(693_750, |io| {
         let mut run = started_on_curve(io, 190, Some(1949), 875_000);
         ticks_within_the_curve(io, &mut run, 5);
-        let (ndiv, card) = (io.registers.gpc_ndiv(), run.p0_state.card);
+        let (ndiv, card) = (io.registers.gpc_ndiv(), run.p0_state.card.as_ref());
         assert!(CardRail::floor_uv(card, ndiv) <= 875_000 && CardRail::floor_uv(card, ndiv + 1) > 875_000, "{ndiv}");
         assert!((172..190).contains(&ndiv));
         assert!(io.registers.rail_uv() <= 875_000);

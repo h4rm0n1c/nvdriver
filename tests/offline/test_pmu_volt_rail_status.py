@@ -294,7 +294,7 @@ def extract_production(bringup_path: Path) -> str:
     tail = source[start:source.index("    (raised, live_volt_uv)\n}", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
     tail = tail.replace("unsafe { nv_rs_v100_power_balance() }", "nv_rs_v100_power_balance()")
     # The second voltage step needs the whole state of the start. `runtime_startup_pmu_volt_and_pmgr` runs it.
-    tail = tail.replace("let curve = log_card_rail(", "let _ = log_card_rail(")
+    tail = tail.replace("log_card_rail(io, &mut st.card, ", "log_card_rail(io, &mut None, ")
     tail, n = re.subn(r"    // A fixed voltage is.*?runtime_startup_card_rail\([^;]*\);\s*\}\n", "", tail, flags=re.S)
     assert n == 1
     chunks.append(
