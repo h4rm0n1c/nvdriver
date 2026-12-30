@@ -988,11 +988,12 @@ fn vpstate_v20_mhz(
     byte: u32,
     domain: u8,
 ) -> Result<u32, VbiosError> {
+    if domain >= table.sub_count {
+        return Ok(0);
+    }
     match vpstate_row(image, table, byte, pascal)? {
-        Some((_, row)) if domain < table.sub_count => {
-            Ok(image.u32(table.sub(row, domain)?)? & 0x3fff)
-        }
-        _ => Ok(0),
+        Some((_, row)) => Ok(image.u32(table.sub(row, domain)?)? & 0x3fff),
+        None => Ok(0),
     }
 }
 
@@ -14398,6 +14399,12 @@ mod tests {
             (&[0x20, 12, 1, 2, 4, 4, 0, 1, 1, 0, 0, 0][..], None, true),
             (&[0x20, 12, 1, 2, 4, 4, 0, 1, 1, 0, 0, 1], None, false),
             (&[0x20, 11, 1, 2, 4, 4, 0, 1, 1, 0, 0], Some(0x858), false),
+            // No clock domains: the P-state byte of the row is not needed.
+            (
+                &[0x20, 12, 1, 2, 4, 0, 0, 1, 1, 0, 0, 0],
+                Some(0x85c),
+                false,
+            ),
         ] {
             prom[0x850..0x8a0].fill(0);
             prom[0x850..][..header.len()].copy_from_slice(header);
