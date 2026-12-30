@@ -120,6 +120,8 @@ pub(super) struct RecordingEngine {
     pub reused: Vec<u64>,
     /// `(group id, mode)` of every MAIN compute-preemption write.
     pub preempt_modes: Vec<(u32, u32)>,
+    /// The answer of `gp107_has_gr_main`.
+    pub gr_main: Result<bool, NvStatus>,
     /// (channel, compute mode) of each graphics object that was allocated or joined.
     pub gr_alloc_modes: Vec<(u32, u32)>,
     /// The BAR0 registers a control can read; every other one is refused.
@@ -134,6 +136,8 @@ pub(super) struct RecordingEngine {
     pub p2p_link: Option<[(u32, u32, u8); 2]>,
     /// `channel::restarts()` when a channel was last switched on.
     pub restarts: u64,
+    /// The signed Pascal runtime owns the compute-preemption path on this engine.
+    pub pascal_runtime_ramfc: bool,
 }
 
 impl Default for RecordingEngine {
@@ -179,6 +183,7 @@ impl Default for RecordingEngine {
             unavailable_userd_block: None,
             reused: Vec::new(),
             preempt_modes: Vec::new(),
+            gr_main: Ok(true),
             gr_alloc_modes: Vec::new(),
             pinned_userd_block_owner: None,
             quarantined_groups: Vec::new(),
@@ -195,6 +200,7 @@ impl Default for RecordingEngine {
             peer_ids: None,
             p2p_link: None,
             restarts: 0,
+            pascal_runtime_ramfc: false,
         }
     }
 }
@@ -248,6 +254,16 @@ impl Engine for RecordingEngine {
     }
     fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
         self.policy
+    }
+    fn uses_pascal_runtime_ramfc(&self, _: u32) -> bool {
+        self.pascal_runtime_ramfc
+    }
+    fn gp107_has_gr_main(&self, _: u32, _: u32) -> Result<bool, NvStatus> {
+        if self.pascal_runtime_ramfc {
+            Ok(false)
+        } else {
+            self.gr_main
+        }
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
@@ -613,7 +629,13 @@ impl Engine for RecordingEngine {
         ));
         self.result("preempt")
     }
-    fn set_compute_preempt_mode(&mut self, _: u32, group: u32, mode: u32) -> NvStatus {
+    fn gp107_write_compute_preemption(
+        &mut self,
+        _: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        let mode = mode as u32;
         let result = self.result("compute-preempt");
         if result == status::OK {
             self.log
@@ -12952,6 +12974,47 @@ fn ctxsw_preemption_mode_after_schedule_uses_the_tsg_handle() {
     );
 }
 
+/// A running group whose MAIN image is not made yet, or is being retired, is not stopped. Without
+/// an image the mode is kept for it; a retiring image refuses the request and nothing changes.
+#[test]
+fn ctxsw_preemption_mode_stops_no_group_without_a_usable_image() {
+    for (gr_main, reply, stored) in [
+        (Ok(false), status::OK, ComputePreemptMode::Cilp),
+        (
+            Err(status::STATE_IN_USE),
+            status::STATE_IN_USE,
+            ComputePreemptMode::Wfi,
+        ),
+    ] {
+        let mut world = World::new();
+        world.node.gpus.props.v100_cilp = true;
+        world.compute_group(TSG, SHARE);
+        let made = world.channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE));
+        assert_eq!(made.0, 0);
+        let client = world.client;
+        let table = &mut world.node.classes.channels;
+        table.set_context_bound(client, CH0, true);
+        assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+        world.engine.take();
+        world.engine.gr_main = gr_main;
+        // The preemption of a group that never ran on GR does not end.
+        world.engine.fail = Some(("preempt", status::TIMEOUT));
+        let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+        let set = world.control(SUBDEVICE, cmd, &preempt_params(1, TSG, 0, 2));
+        assert_eq!(set.0, reply.0);
+        let log = world.engine.take();
+        assert!(
+            !log.iter()
+                .any(|line| ["disable", "preempt", "compute-preempt"]
+                    .contains(&line.split(' ').next().unwrap())),
+            "{log:?}"
+        );
+        assert!(world.engine.preempt_modes.is_empty());
+        let group = world.node.classes.channels.group(client, TSG).unwrap();
+        assert_eq!(group.compute_preemption, stored);
+    }
+}
+
 /// A preemption that times out writes nothing, returns the wait's error and leaves
 /// the group re-enabled, as `_nv027707rm` does.
 #[test]
@@ -13003,7 +13066,7 @@ fn ctxsw_preemption_mode_preempt_timeout_writes_nothing() {
             .channels
             .group(world.client, TSG)
             .unwrap()
-            .compute_preempt_mode,
+            .compute_preemption,
         ComputePreemptMode::Cilp
     );
 }
@@ -13147,4 +13210,44 @@ fn ctxsw_preemption_mode_does_not_write_a_group_of_another_gpu() {
         0
     );
     assert_eq!(world.engine.preempt_modes, vec![(group_a, 2)]);
+}
+
+#[test]
+fn pascal_runtime_routes_set_ctxsw_preemption_mode() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let mut params = [0u8; 32];
+    put(&mut params, 0, 1);
+    put(&mut params, 4, 0xdead_0001);
+    put(&mut params, 12, 1);
+
+    // Without the Pascal runtime predicate the legacy stub answers, as before.
+    let (st, _) = world.control(SUBDEVICE, gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE, &params);
+    assert_eq!(st, status::OK.0);
+
+    // With the signed/Pascal runtime predicate the handler resolves the handle and records
+    // the group's mode.
+    world.engine.pascal_runtime_ramfc = true;
+    let (st, _) = world.control(SUBDEVICE, gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE, &params);
+    assert_eq!(st, status::OBJECT_NOT_FOUND.0);
+    put(&mut params, 4, TSG);
+    let (st, _) = world.control(SUBDEVICE, gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE, &params);
+    assert_eq!(st, status::OK.0);
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .gp107_compute_preemption(GPU, group.id),
+        Some(ComputePreemptMode::Cta)
+    );
+    put(&mut params, 12, 3);
+    let (st, _) = world.control(SUBDEVICE, gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE, &params);
+    assert_eq!(st, status::INVALID_ARGUMENT.0);
 }

@@ -4404,7 +4404,7 @@ pub(crate) unsafe fn lookup_channel(
             node.classes
                 .channels
                 .group(client, info.group)
-                .map_or(0, |group| group.compute_preempt_mode as u32)
+                .map_or(0, |group| group.compute_preemption as u32)
         } else {
             0
         };

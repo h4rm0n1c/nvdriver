@@ -1136,7 +1136,7 @@ fn a_preemption_mode_set_through_a_copy_stops_the_running_group() {
         assert_eq!(world.engine.preempt_modes, [(id, 2)]);
         let table = &world.node.classes.channels;
         let owner = table.group(world.client, TSG).unwrap();
-        assert_eq!(owner.compute_preempt_mode, ComputePreemptMode::Cilp);
+        assert_eq!(owner.compute_preemption, ComputePreemptMode::Cilp);
     }
 }
 
@@ -1169,7 +1169,7 @@ fn a_preemption_mode_waits_for_a_retiring_channel_of_the_group() {
     assert_eq!(world.free(CH1), 0);
     let mode = |world: &World| {
         let table = &world.node.classes.channels;
-        table.group(world.client, TSG).unwrap().compute_preempt_mode
+        table.group(world.client, TSG).unwrap().compute_preemption
     };
     let before = mode(&world);
 
@@ -1188,8 +1188,6 @@ fn a_failed_write_of_the_preemption_mode_is_reported() {
     for (failure, reply) in [
         (status::TIMEOUT, status::TIMEOUT.0),
         (status::INVALID_STATE, status::INVALID_STATE.0),
-        // No image yet: only the stored mode counts.
-        (status::NOT_SUPPORTED, 0),
     ] {
         let (mut world, _) = running_group_with_a_copy();
         world.engine.fail = Some(("compute-preempt", failure));

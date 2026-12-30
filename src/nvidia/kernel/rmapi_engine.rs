@@ -11,6 +11,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ord
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
+use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
 use nv_rs_core::gpu::gp100_cold_post;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
@@ -9907,6 +9908,21 @@ impl LiveEngine {
         }
     }
 
+    /// The MAIN image of a group in VRAM, `None` before it is made. `STATE_IN_USE` while the image
+    /// is being retired: the GPU may still load or save it.
+    fn group_main_image(&self, group_id: u32) -> Result<Option<u64>, NvStatus> {
+        match self
+            .tsg_gr_ctxs
+            .iter()
+            .find(|slot| slot.active && slot.group_id == group_id)
+        {
+            Some(slot) if slot.retire_unconfirmed || slot.release_requested => {
+                Err(status::STATE_IN_USE)
+            }
+            slot => Ok(slot.map(|slot| slot.vram)),
+        }
+    }
+
     /// Returns a per-TSG GR MAIN context buffer in VRAM, initializing it on first use by
     /// copying the immutable FECS-saved golden context image (`gr_ctx_vram`, `_nv033210rm`).
     /// Propagates `NV_ERR_TIMEOUT` (`0x65`) when a timed-out CE scrub/copy cannot be retired so
@@ -9922,13 +9938,8 @@ impl LiveEngine {
         if self.gr_ctx_vram == 0 || !self.gr_golden_ready || main_sz == 0 {
             return Ok((0, 0));
         }
-        for slot in self.tsg_gr_ctxs.iter() {
-            if slot.active && slot.group_id == group_id {
-                if slot.retire_unconfirmed || slot.release_requested {
-                    return Err(status::STATE_IN_USE);
-                }
-                return Ok((slot.vram, main_sz));
-            }
+        if let Some(vram) = self.group_main_image(group_id)? {
+            return Ok((vram, main_sz));
         }
         if self.scrub_ce.retire_pending
             && !runlists.is_some_and(|rl| self.stop_scrub_ce(rl))
@@ -16107,22 +16118,28 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn set_compute_preempt_mode(&mut self, gpu: u32, group: u32, mode: u32) -> NvStatus {
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
         // An engine that is not active yet has no image either.
+        if !self.active || gpu != self.gpu_id {
+            return Err(status::NOT_SUPPORTED);
+        }
+        Ok(self.group_main_image(group)?.is_some())
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
         if !self.active || gpu != self.gpu_id {
             return status::NOT_SUPPORTED;
         }
-        let Some(vram) = self
-            .tsg_gr_ctxs
-            .iter()
-            .find(|slot| slot.active && slot.group_id == group)
-            .map(|slot| slot.vram)
-        else {
-            // The group's MAIN image is made later, on the promote path or by a join; both
-            // get the stored mode. Without the image there is nothing to write.
-            return status::NOT_SUPPORTED;
-        };
-        self.write_main_compute_preempt(vram, mode)
+        match self.group_main_image(group) {
+            Ok(Some(vram)) => self.write_main_compute_preempt(vram, mode as u32),
+            Ok(None) => status::NOT_SUPPORTED,
+            Err(refused) => refused,
+        }
     }
 
     fn evict_ctx(&mut self, gpu: u32, group: u32, channel: u32, instance: Instance) -> NvStatus {
@@ -19243,9 +19260,20 @@ impl Engine for LiveEnginePool {
         }
     }
 
-    fn set_compute_preempt_mode(&mut self, gpu: u32, group: u32, mode: u32) -> NvStatus {
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
+        self.by_gpu(gpu)
+            .ok_or(status::NOT_SUPPORTED)?
+            .gp107_has_gr_main(gpu, group)
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
-            Some(e) => e.set_compute_preempt_mode(gpu, group, mode),
+            Some(e) => e.gp107_write_compute_preemption(gpu, group, mode),
             None => status::NOT_SUPPORTED,
         }
     }
@@ -24053,18 +24081,18 @@ mod tests {
                 vram,
             })
             .is_some());
-        assert_eq!(eng.set_compute_preempt_mode(0x100, 7, 2), status::OK);
+        assert_eq!(eng.gp107_write_compute_preemption(0x100, 7, ComputePreemptMode::Cilp), status::OK);
         mock.with(|p| {
             assert_eq!(p.vram.get(&(vram + 0x84)).copied(), Some(2));
         });
         assert_eq!(
-            eng.set_compute_preempt_mode(0x100, 8, 2),
+            eng.gp107_write_compute_preemption(0x100, 8, ComputePreemptMode::Cilp),
             status::NOT_SUPPORTED
         );
         // A read of all ones: the card does not answer, and the image keeps its mode.
         mock.with(|p| p.win = u32::MAX);
         assert_eq!(
-            eng.set_compute_preempt_mode(0x100, 7, 1),
+            eng.gp107_write_compute_preemption(0x100, 7, ComputePreemptMode::Cta),
             status::INVALID_STATE
         );
         mock.with(|p| {
@@ -24072,11 +24100,44 @@ mod tests {
         });
         eng.active = false;
         assert_eq!(
-            eng.set_compute_preempt_mode(0x100, 7, 1),
+            eng.gp107_write_compute_preemption(0x100, 7, ComputePreemptMode::Cta),
             status::NOT_SUPPORTED
         );
         eng.active = true;
         eng.clear_and_free();
+    }
+
+    /// The GPU may still use an image that is being retired: it is no image to write, by either mark.
+    #[test]
+    fn a_retiring_main_image_gets_no_compute_preempt_write() {
+        for (retire_unconfirmed, release_requested) in [(true, false), (false, true)] {
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.pci = mock.pci();
+            eng.gpu_id = 0x100;
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            let vram = 0x2_0000u64;
+            assert!(eng
+                .tsg_gr_ctxs
+                .push(TsgGrCtx {
+                    active: true,
+                    retire_unconfirmed,
+                    release_requested,
+                    join_recovery_pending: false,
+                    group_id: 7,
+                    vram,
+                })
+                .is_some());
+            assert_eq!(eng.gp107_has_gr_main(0x100, 7), Err(status::STATE_IN_USE));
+            assert_eq!(eng.gp107_has_gr_main(0x100, 8), Ok(false));
+            assert_eq!(
+                eng.gp107_write_compute_preemption(0x100, 7, ComputePreemptMode::Cilp),
+                status::STATE_IN_USE
+            );
+            mock.with(|p| assert_eq!(p.vram.get(&(vram + 0x84)), None));
+            eng.clear_and_free();
+        }
     }
 
     /// The pool routes a compute preemption write to the engine of that GPU, and a GPU
@@ -24104,12 +24165,15 @@ mod tests {
                 vram,
             })
             .is_some());
-        assert_eq!(pool.set_compute_preempt_mode(0x100, 7, 2), status::OK);
+        assert_eq!(pool.gp107_has_gr_main(0x100, 7), Ok(true));
+        assert_eq!(pool.gp107_has_gr_main(0x100, 8), Ok(false));
+        assert_eq!(pool.gp107_has_gr_main(0x101, 7), Err(status::NOT_SUPPORTED));
+        assert_eq!(pool.gp107_write_compute_preemption(0x100, 7, ComputePreemptMode::Cilp), status::OK);
         mock.with(|p| {
             assert_eq!(p.vram.get(&(vram + 0x84)).copied(), Some(2));
         });
         assert_eq!(
-            pool.set_compute_preempt_mode(0x101, 7, 2),
+            pool.gp107_write_compute_preemption(0x101, 7, ComputePreemptMode::Cilp),
             status::NOT_SUPPORTED
         );
         pool.engines[0].clear_and_free();
