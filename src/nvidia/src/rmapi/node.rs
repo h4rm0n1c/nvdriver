@@ -7886,6 +7886,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
 #[cfg(test)]
 mod version_negotiation_tests {
+    extern crate std;
     use super::*;
     use nv_rs_abi::{RmApiVersion, Wire};
 
