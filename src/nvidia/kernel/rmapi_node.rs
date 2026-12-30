@@ -14231,6 +14231,12 @@ fn a_gv100_start_reads_the_graphics_partners_from_its_device_info_table() {
     }
     // The start took a fan slot. The fan test needs all but one of them.
     live_fan::clear_live_fan_slot(None, gpu);
+    // It also registered the GPU for the display.
+    // SAFETY: the test registered no display callbacks and opened nothing on this GPU.
+    unsafe {
+        crate::modeset_ffi::nv_rs_modeset_unregister_gpu(gpu);
+        assert!(crate::modeset_ffi::nv_rs_modeset_retire_gpu(gpu));
+    }
     // SAFETY: under the pool lock: the test engine, the table and the handle are this test's.
     unsafe {
         (*test_engine_pool()).clear_test_engine();
