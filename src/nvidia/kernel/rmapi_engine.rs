@@ -16108,8 +16108,9 @@ impl Engine for LiveEngine {
     }
 
     fn set_compute_preempt_mode(&mut self, gpu: u32, group: u32, mode: u32) -> NvStatus {
+        // An engine that is not active yet has no image either.
         if !self.active || gpu != self.gpu_id {
-            return status::INVALID_STATE;
+            return status::NOT_SUPPORTED;
         }
         let Some(vram) = self
             .tsg_gr_ctxs
@@ -19245,7 +19246,7 @@ impl Engine for LiveEnginePool {
     fn set_compute_preempt_mode(&mut self, gpu: u32, group: u32, mode: u32) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.set_compute_preempt_mode(gpu, group, mode),
-            None => status::INVALID_STATE,
+            None => status::NOT_SUPPORTED,
         }
     }
 
@@ -24060,6 +24061,21 @@ mod tests {
             eng.set_compute_preempt_mode(0x100, 8, 2),
             status::NOT_SUPPORTED
         );
+        // A read of all ones: the card does not answer, and the image keeps its mode.
+        mock.with(|p| p.win = u32::MAX);
+        assert_eq!(
+            eng.set_compute_preempt_mode(0x100, 7, 1),
+            status::INVALID_STATE
+        );
+        mock.with(|p| {
+            assert_eq!(p.vram.get(&(vram + 0x84)).copied(), Some(2));
+        });
+        eng.active = false;
+        assert_eq!(
+            eng.set_compute_preempt_mode(0x100, 7, 1),
+            status::NOT_SUPPORTED
+        );
+        eng.active = true;
         eng.clear_and_free();
     }
 
@@ -24094,7 +24110,7 @@ mod tests {
         });
         assert_eq!(
             pool.set_compute_preempt_mode(0x101, 7, 2),
-            status::INVALID_STATE
+            status::NOT_SUPPORTED
         );
         pool.engines[0].clear_and_free();
         pool.engines[0] = LiveEngine::new();

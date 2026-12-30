@@ -1185,16 +1185,15 @@ fn a_preemption_mode_waits_for_a_retiring_channel_of_the_group() {
 
 #[test]
 fn a_failed_write_of_the_preemption_mode_is_reported() {
-    let (timeout, no_image) = (status::TIMEOUT.0, status::NOT_SUPPORTED);
-    for (failure, running, idle) in [
-        (status::TIMEOUT, timeout, timeout),
-        (no_image, 0, 0),
-        // Before the first use of the engine only the stored mode counts.
-        (status::INVALID_STATE, status::INVALID_STATE.0, 0),
+    for (failure, reply) in [
+        (status::TIMEOUT, status::TIMEOUT.0),
+        (status::INVALID_STATE, status::INVALID_STATE.0),
+        // No image yet: only the stored mode counts.
+        (status::NOT_SUPPORTED, 0),
     ] {
         let (mut world, _) = running_group_with_a_copy();
         world.engine.fail = Some(("compute-preempt", failure));
-        assert_eq!(set_cilp(&mut world, TSG), running, "{failure:?}");
+        assert_eq!(set_cilp(&mut world, TSG), reply, "{failure:?}");
         let log = world.engine.take();
         assert!(
             log.iter().any(|line| line.starts_with("enable ")),
@@ -1205,6 +1204,6 @@ fn a_failed_write_of_the_preemption_mode_is_reported() {
         world.node.gpus.props.v100_cilp = true;
         world.compute_group(TSG, SHARE);
         world.engine.fail = Some(("compute-preempt", failure));
-        assert_eq!(set_cilp(&mut world, TSG), idle, "{failure:?}");
+        assert_eq!(set_cilp(&mut world, TSG), reply, "{failure:?}");
     }
 }

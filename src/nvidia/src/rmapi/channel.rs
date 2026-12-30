@@ -783,7 +783,9 @@ pub trait Engine {
         false
     }
 
-    /// Writes the compute preemption mode into a group's GR MAIN context image.
+    /// Writes the compute preemption mode into a group's GR MAIN context image. `NOT_SUPPORTED`
+    /// says that there is nothing to write, for example no image yet; every other error is a
+    /// failed write.
     fn set_compute_preempt_mode(&mut self, _gpu: u32, _group: u32, _mode: u32) -> NvStatus {
         status::NOT_SUPPORTED
     }
@@ -5908,11 +5910,7 @@ impl<A: RmAlloc> Table<A> {
                 Self::write_compute_mode(engine, &group, mode)
             })
         } else {
-            match Self::write_compute_mode(engine, &group, mode) {
-                // An engine that is not active yet has no image either.
-                status::INVALID_STATE => status::OK,
-                written => written,
-            }
+            Self::write_compute_mode(engine, &group, mode)
         }
     }
 
