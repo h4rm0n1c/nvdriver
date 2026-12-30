@@ -100,7 +100,15 @@ static struct fixture_mmio_reg { u64 offset; u32 value; bool used; } fixture_mmi
 static unsigned fixture_mmio_write_count;
 static const uint8_t *fixture_prom_bytes;
 static size_t fixture_prom_size;
-void fixture_prom_set(const uint8_t *bytes,size_t size){fixture_prom_bytes=bytes;fixture_prom_size=size;}
+static unsigned fixture_prom_read_count;
+static size_t fixture_prom_max_read_offset;
+static size_t fixture_prom_glitch_offset;
+static u32 fixture_prom_glitch_bits;
+void fixture_prom_set(const uint8_t *bytes,size_t size){fixture_prom_bytes=bytes;fixture_prom_size=size;fixture_prom_read_count=0;fixture_prom_max_read_offset=0;fixture_prom_glitch_bits=0;}
+/* The next read of the word at `offset` returns it with `bits` inverted, once. */
+void fixture_prom_glitch_once(size_t offset,u32 bits){fixture_prom_glitch_offset=offset;fixture_prom_glitch_bits=bits;}
+unsigned fixture_prom_reads(void){return fixture_prom_read_count;}
+size_t fixture_prom_max_read(void){return fixture_prom_max_read_offset;}
 static u64 fixture_mmio_fail_read_offset;
 static u64 fixture_mmio_fail_read_again_offset;
 static u64 fixture_mmio_fail_read_nth_offset, fixture_mmio_after_reads_offset, fixture_mmio_halt_on_write_offset;
@@ -323,8 +331,8 @@ static int fixture_gp104_write(u64 offset,u32 value)
 void fixture_register_reset(void){fixture_register_calls=0;fixture_register_value=0;}
 unsigned fixture_register_accesses(void){return fixture_register_calls;}
 #include "vram_model.h"
-/* No PCI Device Serial Number capability in the fixture; pci_get_dsn() returns 0 in that case. */
-u64 nv_rs_pci_dsn(struct nv_rs_pci *p){(void)p;return 0;}
+u64 nv_rs_pci_dsn(struct nv_rs_pci *p){return p ? p->dsn : 0;}
+void fixture_pci_set_dsn(struct nv_rs_pci *p,u64 dsn){p->dsn=dsn;}
 static atomic_bool fixture_dma_revoked;
 void fixture_suspend_dma_revoke(bool revoked){atomic_store(&fixture_dma_revoked,revoked);}
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p){return p&&atomic_load(&fixture_dma_revoked);}
@@ -347,9 +355,15 @@ int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
      (fixture_mmio_fail_read_again_enabled&&offset==fixture_mmio_fail_read_again_offset))return -EIO;
   for(unsigned i=0;i<sizeof(fixture_mmio_regs)/sizeof(fixture_mmio_regs[0]);i++)
    if(fixture_mmio_regs[i].used&&fixture_mmio_regs[i].offset==offset){*value=fixture_mmio_regs[i].value;return 0;}
+  if(offset>=0x300000&&offset<0x400000){
+   size_t at=(size_t)(offset-0x300000);fixture_prom_read_count++;
+   if(at>fixture_prom_max_read_offset)fixture_prom_max_read_offset=at;
+  }
   if(fixture_prom_bytes&&offset>=0x300000&&offset-0x300000+4<=fixture_prom_size){
    size_t at=(size_t)(offset-0x300000);*value=(u32)fixture_prom_bytes[at]|(u32)fixture_prom_bytes[at+1]<<8|
-    (u32)fixture_prom_bytes[at+2]<<16|(u32)fixture_prom_bytes[at+3]<<24;return 0;
+    (u32)fixture_prom_bytes[at+2]<<16|(u32)fixture_prom_bytes[at+3]<<24;
+   if(fixture_prom_glitch_bits&&at==fixture_prom_glitch_offset){*value^=fixture_prom_glitch_bits;fixture_prom_glitch_bits=0;}
+   return 0;
   }
   *value=0;return 0;
  }

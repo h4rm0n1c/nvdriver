@@ -7722,6 +7722,45 @@ pub fn clk_nafll_devices_info_tesla(
     status::OK
 }
 
+/// `0x20809025` (`NV2080_CTRL_CMD_CLK_CLK_FREQ_CONTROLLERS_GET_INFO`, 6292 B) on Tesla P4/P40
+/// from VBIOS Frequency Controller Table 1.0 (`_nv057536rm`, `_nv000184rm`, `_nv012682rm`,
+/// `_nv060947rm`, `_nv000276rm`, `_nv020392rm`, `_nv012665rm`).
+#[inline(never)]
+pub fn clk_freq_controllers_info_tesla(
+    clocks: &VbiosTeslaClocks,
+    gpc_mask: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 6292 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let entries =
+        &clocks.freq_controllers[..usize::from(clocks.freq_ctrl_count).min(MAX_FREQ_CONTROLLERS)];
+    let active = |c: &[u8; 38]| {
+        c[0] < 32
+            && usize::from(c[1]) < TESLA_CLK_DOMAIN_MASKS.len()
+            && clk_gpc_bit(c[2], 12).is_none_or(|b| (gpc_mask >> b) & 1 != 0)
+    };
+    let mut obj_mask = 0u32;
+    for c in entries.iter().filter(|c| active(c)) {
+        obj_mask |= 1u32 << u32::from(c[0]);
+    }
+    if obj_mask == 0 {
+        // `_nv019994rm` clears `OBJCLK+0x7f1` when empty; `_nv057536rm` returns OK untouched.
+        return status::OK;
+    }
+    zero_slice(params);
+    (params[0], params[0x10], params[0x11]) = (0xff, 0, clocks.freq_ctrl_continuous);
+    put(params, 0x04, obj_mask);
+    put(params, 0x0c, u32::from(clocks.freq_ctrl_sampling_ms));
+    for c in entries.iter().filter(|c| active(c)) {
+        let at = 0x14 + usize::from(c[0]) * 0xc4;
+        (params[at], params[at + 1]) = (1, 1);
+        crate::le::idx::copy(&mut params[at + 2..at + 38], &c[2..38]);
+    }
+    status::OK
+}
+
 /// Row flags of `0x2080a0a7` / `0x2080a0a8` per domain (3 fixed, 5 or 6 a range), the same in
 /// both captures.
 const TESLA_CLOCK_FLAGS: [u32; 9] = [5, 6, 5, 6, 6, 3, 3, 5, 6];
@@ -9082,6 +9121,8 @@ pub const MAX_THERM_MONITORS: usize = 32;
 /// Pascal `XTAL4X` `UTILSCLK` frequency in kHz (`0x1a5e0`; stock divergence SD-4857: skips live
 /// `NV_PTRIM_SYS_UTILSCLK_OUT_SWITCH` `0x13718c` readout from `_nv059442rm` -> `_nv021004rm`).
 const PASCAL_UTILSCLK_KHZ: u32 = 108_000;
+/// Full stock `BOARDOBJGRP_E32` capacity for VBIOS Frequency Controller Table 1.0.
+pub const MAX_FREQ_CONTROLLERS: usize = 32;
 
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
 /// (`gpu::GpuFacts::tesla_clocks`). The nine domains are in the order of the Clock Domains table,
@@ -9101,6 +9142,8 @@ pub struct VbiosTeslaClocks {
     pub nafll_read: bool,
     /// Thermal Monitor Table 1.0 (`BIT 'P'` v2 `+0x94`) was decoded cleanly for `0x20808543`.
     pub therm_monitors_read: bool,
+    /// Frequency Controller Table 1.0 was decoded cleanly for `0x20809025`.
+    pub freq_ctrl_read: bool,
     /// P-state Table 5.0, `[P8, P0]` on Pascal or `[P2, P0]` on GV100. Each domain
     /// gives min, max and nominal MHz, or the PCIe generation for PCIEGENCLK.
     pub pstates: [[[u16; 3]; 9]; 2],
@@ -9135,6 +9178,13 @@ pub struct VbiosTeslaClocks {
     /// Active Thermal Monitor `BOARDOBJGRP_E32` mask and `[rm_type (class_id + 1), phy_inst_idx]`.
     pub therm_monitor_mask: u32,
     pub therm_monitors: [[u8; 2]; MAX_THERM_MONITORS],
+    /// VBIOS Frequency Controller Table 1.0 header + active PI 1.0 entries (`0x20809025`):
+    /// `[slot, dom_idx, ctrl_id, parts_mode, clk_dom_mask(4), gains/deltas(20), slowdown, poison,
+    /// ba_idx, 0, ba_pct(2), hw_idx, 0, hw_pct(2)]` (bytes `2..38` match reply `+0x02..+0x26`).
+    pub freq_ctrl_sampling_ms: u16,
+    pub freq_ctrl_continuous: u8,
+    pub freq_ctrl_count: u8,
+    pub freq_controllers: [[u8; 38]; MAX_FREQ_CONTROLLERS],
 }
 
 impl VbiosTeslaClocks {
@@ -9146,6 +9196,7 @@ impl VbiosTeslaClocks {
         clk_progs_read: false,
         nafll_read: false,
         therm_monitors_read: false,
+        freq_ctrl_read: false,
         pstates: [[[0; 3]; 9]; 2],
         programming: [0; 9],
         fixed_mhz: [0; 2],
@@ -9165,6 +9216,10 @@ impl VbiosTeslaClocks {
         adc_devices: [[0; 3]; MAX_ADC_DEVICES],
         therm_monitor_mask: 0,
         therm_monitors: [[0; 2]; MAX_THERM_MONITORS],
+        freq_ctrl_sampling_ms: 0,
+        freq_ctrl_continuous: 0,
+        freq_ctrl_count: 0,
+        freq_controllers: [[0; 38]; MAX_FREQ_CONTROLLERS],
     };
 
     #[inline(never)]
@@ -9207,6 +9262,16 @@ impl VbiosTeslaClocks {
         }
     }
 
+    fn clear_freq_ctrl(&mut self) {
+        self.freq_ctrl_read = false;
+        self.freq_ctrl_sampling_ms = 0;
+        self.freq_ctrl_continuous = 0;
+        self.freq_ctrl_count = 0;
+        for c in &mut self.freq_controllers {
+            crate::le::idx::zero(c);
+        }
+    }
+
     /// Clears every field in place. A bulk assignment would become a `memset`, which the
     /// kernel build cannot link; `black_box` keeps each store a scalar one.
     pub fn clear(&mut self) {
@@ -9242,6 +9307,7 @@ impl VbiosTeslaClocks {
         self.clear_nafll();
         self.clear_adc();
         self.clear_therm_monitors();
+        self.clear_freq_ctrl();
     }
 }
 
@@ -9308,6 +9374,7 @@ pub fn read_prom_vbios_tesla_clocks(
     out.clear_nafll();
     out.clear_adc();
     out.clear_therm_monitors();
+    out.clear_freq_ctrl();
     // Also a word before the BIT header may not look like an error word here.
     let image = open_clock_image(|at| clock_prom_word(try_rd32(at)), false);
     let Ok(mut image) = image else { return };
@@ -9327,6 +9394,10 @@ pub fn read_prom_vbios_tesla_clocks(
         out.clear_nafll();
     } else if tesla_adc_devices(&mut image, &clock, out).is_err() {
         out.clear_adc();
+    }
+    out.freq_ctrl_read = tesla_freq_controllers(&mut image, &clock, out).is_ok();
+    if !out.freq_ctrl_read {
+        out.clear_freq_ctrl();
     }
     out.therm_monitors_read = tesla_therm_monitors(&mut image, &perf, out).is_ok();
     if !out.therm_monitors_read {
@@ -9495,6 +9566,63 @@ fn tesla_therm_monitors(
         out.therm_monitor_mask |= 1u32 << idx;
     }
     Ok(())
+}
+
+/// Decodes VBIOS Frequency Controller Table 1.0 (`BIT 'C'` v2 `+0x18`, `_nv000184rm`)
+/// into `out.freq_controllers` for `0x20809025`.
+#[inline(never)]
+fn tesla_freq_controllers(
+    image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
+    clock: &Token,
+    out: &mut VbiosTeslaClocks,
+) -> Result<(), VbiosError> {
+    let at = image.pointer(clock, 0x18)?;
+    let sizes = |v| (v & 0xf0 == 0x10).then_some((6, 0x1a));
+    let table = image.header(at, Shape::Plain, sizes)?.whole()?;
+    out.freq_ctrl_sampling_ms = image.u16(at + 4)?;
+    if !(1..=32).contains(&table.count) || out.freq_ctrl_sampling_ms == 0 {
+        return Err(VbiosError::Version);
+    }
+    out.freq_ctrl_continuous = u8::from(table.header_size >= 7 && image.u8(at + 6)? & 1 != 0);
+    for (slot, row) in table.entries().enumerate() {
+        let kind = image.u8(row)? & 0x0f;
+        if kind == 0 {
+            continue;
+        }
+        let [dom_idx, id, mode, slowdown, poison] = image.bytes(row + 1)?;
+        let dst = out
+            .freq_controllers
+            .get_mut(usize::from(out.freq_ctrl_count));
+        let dst = dst.ok_or(VbiosError::Bounds)?;
+        let clk_domain = TESLA_CLK_DOMAIN_MASKS.get(usize::from(dom_idx));
+        let (Some(&clk_domain), 1) = (clk_domain, kind) else {
+            return Err(VbiosError::Version);
+        };
+        // The gains, then the smallest and the largest voltage delta.
+        for (to, at) in (8..28).step_by(4).zip((row + 6..).step_by(4)) {
+            put(dst, to, image.u32(at)?);
+        }
+        if crate::le::idx::u32(dst, 20) as i32 > crate::le::idx::u32(dst, 24) as i32 {
+            return Err(VbiosError::Bounds);
+        }
+        (dst[0], dst[1], dst[2], dst[3]) = (slot as u8, dom_idx, id, mode & 3);
+        put(dst, 4, clk_domain);
+        (dst[28], dst[29]) = (slowdown, poison & 1);
+        // An index and a percentage each, in the longer entries.
+        for (to, at) in [(34, 34), (30, 38)] {
+            let word = if u32::from(table.entry_size) >= at + 4 {
+                image.u32(row + at)?
+            } else {
+                0xff
+            };
+            dst[to] = word as u8;
+            crate::le::idx::put_u16(dst, to + 2, (word >> 8) as u16);
+        }
+        out.freq_ctrl_count += 1;
+    }
+    (out.freq_ctrl_count > 0)
+        .then_some(())
+        .ok_or(VbiosError::Absent)
 }
 
 /// Decodes VBIOS ADC Device Table 1.0 (`BIT 'C'` v2 `+0x14`, `_nv037435rm` -> `_nv000181rm`)
@@ -10041,22 +10169,26 @@ pub fn volt_policies_get_info_for_gpu(
     }
 }
 
-/// Decoded VBIOS Voltage Device Table 1.0 (`BIT 'P'` v2 slot `0x6c`) for `0x2080b205` (`_nv058682rm`).
+/// Decoded VBIOS Voltage Device Table 1.0 (`BIT 'P'` v2 slot `0x6c`) for `0x2080b205`
+/// (`_nv058682rm`) and `0x2080b207` (`_nv058681rm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosVoltDevices {
     pub obj_mask: u32,
     pub entries_le: [u8; 32 * 56],
+    pub switch_delay_us_le: [u8; 32 * 2],
 }
 
 impl VbiosVoltDevices {
     pub const EMPTY: Self = Self {
         obj_mask: 0,
         entries_le: [0; 32 * 56],
+        switch_delay_us_le: [0; 32 * 2],
     };
     #[inline(never)]
     pub fn reset(&mut self) {
         self.obj_mask = 0;
         crate::le::idx::zero(&mut self.entries_le);
+        crate::le::idx::zero(&mut self.switch_delay_us_le);
     }
 }
 
@@ -10160,6 +10292,7 @@ pub fn try_read_prom_vbios_volt_devices_into(
                 put(e, 24 + j * 4, w2[j]);
             }
             put(e, 20, base as u32);
+            crate::le::idx::put_u16(&mut out.switch_delay_us_le, idx * 2, (w[0] >> 16) as u16);
             out.obj_mask |= 1u32 << idx;
         }
         Some(())
@@ -10191,6 +10324,57 @@ pub fn volt_devices_get_info(devices: Option<&VbiosVoltDevices>, params: &mut [u
         }
     }
     status::OK
+}
+
+/// `0x2080b207` (`NV2080_CTRL_CMD_VOLT_VOLT_DEVICES_GET_CONTROL`, 392 B, `_nv058681rm` ->
+/// `_nv017919rm` -> `_nv016569rm` -> `_nv060672rm` / `_nv018077rm`).
+///
+/// `_nv017919rm` writes `super.type = 0xff` (`params[0]`, `_nv017926rm`) before validating the E32
+/// `objMask` (`params[4..8]`) as a subset of `d.obj_mask` (`_nv018067rm` -> `INVALID_DATA` `0x25`).
+/// For each selected device `idx`, `_nv016569rm` indexes `0x08 + idx * 12` and `_nv060672rm` (not
+/// overridden by `VOLT_DEVICE_PWM` `_nv060662rm`) writes `entry[0] = type`, `entry[1] = type`, and
+/// `entry[4..8] = switchDelayus` (`u32` LE, zero-extended from the VBIOS `u16` at entry bytes
+/// `2..4` by `_nv000275rm`), leaving all other bytes untouched.
+#[inline(never)]
+pub fn volt_devices_get_control(devices: Option<&VbiosVoltDevices>, params: &mut [u8]) -> NvStatus {
+    if params.len() < 0x188 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(d) = devices.filter(|d| d.obj_mask != 0) else {
+        return status::NOT_SUPPORTED;
+    };
+    params[0] = 0xff;
+    let caller_mask = crate::le::idx::u32(params, 4);
+    if (caller_mask & !d.obj_mask) != 0 {
+        return status::INVALID_DATA;
+    }
+    for idx in 0..32 {
+        if (caller_mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let base = 0x08 + idx * 12;
+        let dev_type = d.entries_le[idx * 56];
+        params[base] = dev_type;
+        params[base + 1] = dev_type;
+        put(
+            params,
+            base + 4,
+            u32::from(crate::le::idx::u16(&d.switch_delay_us_le, idx * 2)),
+        );
+    }
+    status::OK
+}
+
+/// `0x2080b207` dispatched from `GpuFacts::vbios_volt_devices`.
+#[inline(never)]
+pub fn volt_devices_get_control_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    match gpu.vbios_volt_devices {
+        Some(h) => h.with_table(|t| volt_devices_get_control(t, params)),
+        None => volt_devices_get_control(None, params),
+    }
 }
 
 /// Filters PRI error words before extracting clock bytes. All ones is valid ROM data.

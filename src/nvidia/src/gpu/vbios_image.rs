@@ -269,7 +269,8 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
             usize::from(min_size),
         );
         drop(rd);
-        // The entry that was not read may be the one that counts.
+        // The last usable entry counts. One that did not read may be it, so an earlier one is no
+        // answer.
         if unread {
             return Err(VbiosError::Unread);
         }
@@ -627,20 +628,7 @@ mod tests {
 
     #[test]
     fn a_failed_read_is_not_absence() {
-        let mut r = rom();
-        // A second 'P' token, the one that counts, after the first one.
-        r[0x10a] = 2;
-        r.copy_within(0x10c..0x114, 0x114);
-        r[0x118] = 0x20;
-        let sum = r[0x100..0x10b].iter().fold(0u8, |a, b| a.wrapping_add(*b));
-        r[0x10b] = 0u8.wrapping_sub(sum);
-        let mut image = opened(&r);
-        assert_eq!(image.token(BitTokenId::Perf, 2..=2, 8).unwrap().at, 0x320);
-        for word in [0x114, 0x118] {
-            let mut image = VbiosImage::open(words(&r, Some(word)), false).unwrap();
-            let token = image.token(BitTokenId::Perf, 2..=2, 8);
-            assert_eq!(token, Err(VbiosError::Unread), "{word:#x}");
-        }
+        let r = rom();
         // Before the header, and the header itself.
         for (word, opens) in [(0x40, true), (0xfc, true), (0x100, false), (0x108, false)] {
             let image = VbiosImage::open(words(&r, Some(word)), false);
@@ -658,6 +646,32 @@ mod tests {
         let unread = Err::<u8, _>(VbiosError::Unread);
         assert_eq!(if_usable(unread), Err(VbiosError::Unread));
         assert_eq!(if_present(unread), Err(VbiosError::Unread));
+    }
+
+    #[test]
+    fn a_later_token_that_does_not_read_is_no_reason_to_take_an_earlier_one() {
+        let mut r = rom();
+        // A second PERF entry, at 0x114, with its data at 0x308.
+        r[0x10a] = 2;
+        r[0x114..0x11c].copy_from_slice(&[b'P', 2, 8, 0, 0x08, 0x03, 0, 0]);
+        r[0x10b] = 0;
+        let sum = r[0x100..0x10b].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        r[0x10b] = 0u8.wrapping_sub(sum);
+        let token = |fail| {
+            VbiosImage::open(words(&r, fail), false)
+                .unwrap()
+                .token(BitTokenId::Perf, 2..=2, 8)
+                .map(|t| t.at)
+        };
+        assert_eq!(token(None), Ok(0x308));
+        for word in [0x114, 0x118] {
+            assert_eq!(token(Some(word)), Err(VbiosError::Unread), "{word:#x}");
+        }
+        // The later entry reads but is no PERF entry of version 2: the earlier one counts.
+        r[0x115] = 1;
+        let mut image = opened(&r);
+        let token = image.token(BitTokenId::Perf, 2..=2, 8);
+        assert_eq!(token.map(|t| t.at), Ok(0x300));
     }
 
     #[test]
