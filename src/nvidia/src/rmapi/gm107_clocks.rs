@@ -94,9 +94,11 @@ impl Gm107Clocks {
         self.range_count = other.range_count;
         self.step_count = other.step_count;
         for (to, from) in self.ranges.iter_mut().zip(&other.ranges) {
+            // hygiene-allow: black_box (prevent LLVM memcpy lowering for this array in kernel object)
             *to = core::hint::black_box(*from);
         }
         for (to, from) in self.steps.iter_mut().zip(&other.steps) {
+            // hygiene-allow: black_box (prevent LLVM memcpy lowering for this array in kernel object)
             *to = core::hint::black_box(*from);
         }
     }
