@@ -44,7 +44,7 @@
 //! Falcon reset branch for an engine without a configuration record
 //! (Falcon+544 clear) or without OBJMC.
 use super::{
-    clock_gating, falcon_imem,
+    clock_gating, falcon_dmem, falcon_imem,
     firmware_pack::{Pack, Record},
     firmware_signature,
     firmware_unpack::{self, Limits, Role, Workspace},
@@ -662,22 +662,14 @@ fn dmem<S: Io>(
     source: &[u8],
     bytes: u32,
 ) -> Result<NvStatus, Error> {
-    if bytes == 0 || destination & 3 != 0 {
-        return Ok(DMEM_ARGUMENT);
-    }
     let source = source.get(..bytes as usize).ok_or(Error::Layout)?;
-    wr(io, falcon, DMEMC, destination & 0xfffc | 0x0100_0000)?;
-    let (words, rest) = source.as_chunks::<4>();
-    for word in words {
-        wr(io, falcon, DMEMD, crate::le::idx::u32(word, 0))?;
-    }
-    if !rest.is_empty() {
-        let mut last = [0u8; 4];
-        crate::le::idx::put_u32(&mut last, 0, rd(io, falcon, DMEMD)?);
-        crate::le::idx::copy(&mut last[..rest.len()], rest);
-        wr(io, falcon, DMEMD, crate::le::idx::u32(&last, 0))?;
-    }
-    Ok(NvStatus::OK)
+    falcon_dmem::write(
+        io,
+        falcon_dmem::Port::plain(falcon.base),
+        destination,
+        source,
+    )
+    .map_err(Error::Provider)
 }
 
 /// The tag 0x18, 0x19 or 0x1a record: nine dwords.

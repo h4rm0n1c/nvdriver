@@ -1,6 +1,6 @@
 extern crate std;
 use super::*;
-use std::{collections::BTreeMap, format, string::String, string::ToString, vec::Vec};
+use std::{collections::BTreeMap, format, string::String, string::ToString, vec, vec::Vec};
 
 const BUFFER_ADDRESS: u64 = 0x7_fdf7_d000;
 const BUFFER_BYTES: u32 = 0x19d0;
@@ -232,6 +232,33 @@ fn traced_argument_block_layout() {
     );
     assert_eq!(instance_word(0x7_fdf7_e000), 0x407f_df7e);
     assert_eq!(dmem_bytes(0x400e_0100), 0x1_0000);
+}
+
+#[test]
+fn argument_port_status_is_returned_before_any_pmu_start_register() {
+    let mut model = Model::default();
+    model.reads.insert(DMEM_BOUNDARY, vec![1]);
+    model.reads.insert(DMEMC, vec![0x2000_0000]);
+    assert_eq!(
+        write_arguments(&mut model, 0xffd0, &[0; ARGUMENT_BYTES]),
+        Ok(NvStatus(0x3f))
+    );
+    assert_eq!(
+        model.trace,
+        [
+            "r:10a268:1",
+            "w:10a1c0:1100ffd0",
+            "w:10a1c4:0",
+            "r:10a1c0:20000000"
+        ]
+    );
+    assert!(!model.trace.iter().any(|event| {
+        event.starts_with("w:10a104:")
+            || event.starts_with("r:10a100:")
+            || event.starts_with("w:10a100:")
+            || event.starts_with("w:10a130:")
+            || event.starts_with("w:10a080:")
+    }));
 }
 
 #[test]
