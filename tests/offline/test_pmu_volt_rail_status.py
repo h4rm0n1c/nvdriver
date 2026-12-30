@@ -17,6 +17,7 @@ FUNCTIONS = [
     "pmu_power_record",
     "runtime_pmu_power_poll_status",
     "log_card_rail",
+    "cap_on_rail", "note_requested_clock", "runtime_startup_volt_raise", "runtime_startup_card_rail",
     "pmu_write_group",
     "pmu_ask_vfe_vars",
     "pmu_power_read_has_no_time",
@@ -197,6 +198,12 @@ def extract_production(bringup_path: Path) -> str:
                                 "(*parts_ptr.vbios_volt_bounds.borrow())")
         if name == "compute_startup_gpc_and_volt":
             body = body.replace("pci: *mut c_void", "pci: u32")
+        if name == "runtime_startup_card_rail":
+            body = body.replace("*field!(io, vbios_volt_bounds)", "*io.state.vbios_volt_bounds.borrow()")
+            body = body.replace("let parts_ptr: &State = io.parts;", "let parts_ptr = io.state;")
+            body, n = re.subn(r"io\.registers,(\s*)parts_ptr,", r"io,\1parts_ptr,", body)
+            assert n == 1
+            body = body.replace("cap_on_rail(io.registers,", "cap_on_rail(&mut io.registers,")
         if name == "runtime_rail_uv_for_ndiv":
             body = body.replace("crate::gpu::", "gpu::")
         if name == "runtime_startup_pmu_volt_and_pmgr":
@@ -276,8 +283,12 @@ def extract_production(bringup_path: Path) -> str:
 
     # The fan start in the start-up, through the shared failure assignment after power polling.
     start = source.index("    let fan_ok = runtime_pmu_fan_start(io);")
-    tail = source[start:source.index("    result\n}", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
+    tail = source[start:source.index("    (raised, live_volt_uv)\n}", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
     tail = tail.replace("unsafe { nv_rs_v100_power_balance() }", "nv_rs_v100_power_balance()")
+    # The second voltage step needs the whole state of the start. `runtime_startup_pmu_volt_and_pmgr` runs it.
+    tail = tail.replace("st.need.curve = log_card_rail(", "let _ = log_card_rail(")
+    tail, n = re.subn(r"    if fan_ok && runtime_result\.is_ok\(\) && pmu_fan_startup_pmu_alive\(io\) \{\s*runtime_startup_card_rail\([^;]*\);\s*\}\n", "", tail)
+    assert n == 1
     chunks.append(
         "fn startup_fan(io: &mut PmuIo<'_, '_>, has_ina3221: bool, st: &mut StartP0,\n"
         "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "    power\n}"
@@ -313,7 +324,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         # measured raise lifts the cap of the boot rail, and the ceiling of the power limit follows it.
         self.assertIn("if is_1hz_tick && !volt_raised && p0_state.pmu_volt_loaded { let ndiv = ", source)
         self.assertIn(
-            "if ndiv > boot_volt_cap && retry_startup_volt( regs, parts_ptr, (u64::from(vbios_vmin) << 32) | "
+            "if (ndiv > boot_volt_cap || cap_on_rail(regs, p0_state.need, ndiv, true, None) < ndiv) "
+            "&& retry_startup_volt( regs, parts_ptr, (u64::from(vbios_vmin) << 32) | "
             "u64::from(vbios_vmax), (u64::from(override_uv) << 32) | u64::from(ndiv), &mut p0_state, "
             "&mut tick_aux.live_volt_uv, ) { volt_raised = true; "
             "tick_aux .power_cap_gov .follow_late_raise(boot_volt_cap); } }",
