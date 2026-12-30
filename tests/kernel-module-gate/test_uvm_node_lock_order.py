@@ -2561,6 +2561,7 @@ static void wake_up(wait_queue_head_t *q) { (void)q; }
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define pr_err_ratelimited(...) do { } while (0)
+#define pr_debug(...) do { } while (0)
 static void *kvzalloc(unsigned long size, int gfp) { (void)gfp; return calloc(1, size); }
 static void mmap_read_lock(struct mm_struct *mm) { (void)mm; }
 static int mmap_read_trylock(struct mm_struct *mm) { (void)mm; return 1; }
@@ -2692,6 +2693,7 @@ static void nv_rs_hmm_migrate_finalize(struct nv_rs_hmm_migration *m) { (void)m;
 static u64 nv_rs_hmm_migrate_same_offset(const struct nv_rs_hmm_migration *m, const struct nv_rs_hmm_devmem *devmem) {
     (void)m; (void)devmem; return 0;
 }
+static void nv_rs_hmm_notifier_settle(struct nv_rs_hmm_notifier *notifier) { (void)notifier; }
 static u64 nv_rs_hmm_devmem_hmm_pfn(const struct nv_rs_hmm_devmem *devmem, u64 offset) {
     (void)devmem; (void)offset; return 0;
 }

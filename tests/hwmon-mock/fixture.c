@@ -929,6 +929,116 @@ static void test_expired_live_limits_keep_the_provider_observed(void)
     mock_set_hwmon_poll_ms(500);
 }
 
+/* Drive the default observer period even when the queue is empty, counting
+ * callbacks separately from provider calls (the final idle tick only stops). */
+static int mock_observer_tick(struct nv_rs_hwmon_slot *slot)
+{
+    mock_jiffies += 500;
+    if (!slot->observe_work.pending)
+        return 0;
+    mock_run_delayed_work(&slot->observe_work);
+    return 1;
+}
+
+static int mock_observer_wakeups(struct nv_rs_hwmon_slot *slot, int ticks)
+{
+    int wakeups = 0;
+
+    while (ticks-- > 0)
+        wakeups += mock_observer_tick(slot);
+    return wakeups;
+}
+
+static void test_observer_quiesces_and_resumes_after_limit_reads(void)
+{
+    struct nv_rs_hwmon_slot *slot;
+    int active = 0, idle, settled, calls;
+
+    reset_slot();
+    sample_live_limits();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 47) == 0, "register idle observer slot");
+    slot = slot_of(&mock_dev);
+    CHECK(mock_observer_wakeups(slot, 12) == 0 && mock_poll_calls == 0,
+          "registration without readers queues no work");
+    CHECK(read_power_cap() == 500000000, "a limits-only read starts the live observer");
+    for (int i = 0; i < 12; i++) {
+        active += mock_observer_tick(slot);
+        if (i % 2 == 1)
+            assert(read_power_cap() == 500000000);
+    }
+    CHECK(active == 12 && mock_poll_calls == active + 1,
+          "limits-only reads keep every active observer tick polling");
+
+    calls = mock_poll_calls;
+    idle = mock_observer_wakeups(slot, 12);
+    CHECK(idle == 10 && mock_poll_calls == calls + 9,
+          "at five seconds the final observer callback stops without polling");
+    settled = mock_observer_wakeups(slot, 12);
+    CHECK(settled == 0 && !slot->observe_work.pending && !slot->observing,
+          "six seconds with no reader after quiescing have zero wakeups");
+    printf("observer wakeups over 6 s windows: active=%d idle_transition=%d idle_settled=%d\n",
+           active, idle, settled);
+
+    mock_set_hwmon_poll_ms(60000);
+    calls = mock_poll_calls;
+    CHECK(read_power_cap() == -ENODATA && read_temp() == -ENODATA,
+          "rapid returning reads cannot serve expired data during throttling");
+    CHECK(mock_poll_calls == calls && slot->observe_work.pending && slot->observing,
+          "a throttled read re-arms the known live provider");
+    mock_sample.temp_mc = 47000;
+    sample_source_dated(mock_jiffies - 2500, 1000);
+    CHECK(mock_observer_tick(slot) == 1, "returning reader restarts periodic work");
+    CHECK(read_temp() == -ENODATA && read_power_cap() == -ENODATA,
+          "resumed observer cannot republish an expired source sample");
+    sample_source_dated(mock_jiffies, 3000);
+    CHECK(mock_observer_tick(slot) == 1 && read_temp() == 47000 && read_power_cap() == 500000000,
+          "next fresh acquisition restores telemetry and limits");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+static void test_observer_poll_disable_and_device_rebind(void)
+{
+    struct nv_rs_hwmon_slot *slot;
+    int calls;
+
+    reset_slot();
+    sample_live_limits();
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 48) == 0, "register passive slot");
+    slot = slot_of(&mock_dev);
+    nv_rs_hwmon_update_sample(48, &mock_sample);
+    CHECK(read_temp() == 40000 && read_power_cap() == 500000000,
+          "passive mirror and static limits are readable with polling disabled");
+    CHECK(mock_observer_wakeups(slot, 12) == 0 && mock_poll_calls == 0,
+          "passive mode never arms the observer");
+    CHECK(read_temp() == -ENODATA && read_power_cap() == 500000000,
+          "the passive reading expires while the static cap stays valid");
+
+    mock_set_hwmon_poll_ms(500);
+    CHECK(read_temp() == 40000 && slot->observe_work.pending, "a read arms polling again");
+    mock_set_hwmon_poll_ms(0);
+    calls = mock_poll_calls;
+    CHECK(mock_observer_wakeups(slot, 12) == 1 && mock_poll_calls == calls && !slot->observing,
+          "disabling polling retires already queued work without a provider call");
+
+    mock_set_hwmon_poll_ms(500);
+    CHECK(read_temp() == 40000 && slot->observe_work.pending, "the next enabled read restarts work");
+    mock_poll_rc = -ENODEV;
+    CHECK(mock_observer_wakeups(slot, 12) == 1 && !slot->observing && !slot->limits_live,
+          "a missing provider stops observation");
+    CHECK(read_power_cap() == -ENODATA, "the lost provider's cap is unavailable");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 48) == 0 && slot_of(&mock_dev) == slot,
+          "rebind the same GPU into the drained observer slot");
+    CHECK(read_temp() == -ENODATA && mock_observer_wakeups(slot, 12) == 0,
+          "rebind inherits neither a stale sample nor queued work");
+    mock_poll_rc = 0;
+    mock_sample.temp_mc = 49000;
+    CHECK(read_temp() == 49000 && slot->observe_work.pending,
+          "a read after provider recovery restarts work with the new sample");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 static void test_long_poll_interval_honors_request_and_exposes_expiry(void)
 {
     reset_slot();
@@ -1031,6 +1141,8 @@ static void drain_probe_callback(void)
     m.temp_mc = 45000;
     m.valid_mask = NV_RS_HWMON_VALID_TEMP;
     nv_rs_hwmon_update_sample(21, &m);
+    /* Dispatch queued work after removing is published, before cancel_sync. */
+    mock_observer_tick(slot_of(&mock_dev));
 }
 
 static void test_unregister_drain_skips_poll_and_keeps_gpu_id(void)
@@ -1038,8 +1150,10 @@ static void test_unregister_drain_skips_poll_and_keeps_gpu_id(void)
     const struct nv_rs_hwmon_slot *slot;
 
     reset_slot();
+    sample_live_limits();
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 21) == 0, "register drain slot");
     slot = dev_get_drvdata(&mock_dev);
+    CHECK(read_temp() == 40000 && slot->observe_work.pending, "observer queued before teardown");
     drain_read_rc = 0;
     drain_seen_gpu_id = 0;
     mock_on_unregister = drain_probe_callback;
@@ -1047,7 +1161,8 @@ static void test_unregister_drain_skips_poll_and_keeps_gpu_id(void)
     mock_on_unregister = NULL;
 
     CHECK(drain_seen_gpu_id == 21, "gpu_id stays non-zero until hwmon_device_unregister finishes");
-    CHECK(mock_poll_calls == 0, "in-flight read during unregister does not poll");
+    CHECK(mock_poll_calls == 1 && !slot->observing && !slot->observe_work.pending,
+          "the read and dispatched observer during unregister neither poll nor re-arm");
     CHECK(drain_read_rc == -ENODATA, "removing slot read returns -ENODATA without stale data");
     CHECK(slot->gpu_id == 0 && !slot->in_use, "slot released cleanly after unregister drain");
 }
@@ -1877,6 +1992,57 @@ static void test_fan_pwm_and_rpm_channels(void)
     nv_rs_hwmon_unregister_dev(&mock_dev_other);
 }
 
+static void test_incremental_mirror_poll_preserves_other_channels_and_fails_closed_on_eio(void)
+{
+    struct nv_rs_hwmon_sample m;
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 66) == 0, "incremental poll register");
+    memset(&m, 0, sizeof(m));
+    m.temp_mc = 31000;
+    m.power_uw = 28000000u;
+    m.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER;
+    nv_rs_hwmon_update_sample(66, &m);
+
+    /* Provider publishes temp incrementally via nv_rs_hwmon_update_sample and returns -ENODEV:
+     * hwmon_adapter.c must serve the refreshed temp, preserve mirrored power, and rate-limit
+     * immediate repeat reads via last_poll_jiffies/attempted. */
+    mock_poll_publishes = 1;
+    mock_poll_rc = -ENODEV;
+    mock_jiffies += 500;
+    CHECK(read_temp() == 42000, "incremental poll refreshes temp_mc");
+    CHECK(mock_poll_calls == 1, "incremental poll ran once");
+    CHECK(read_power() == 28000000, "incremental poll preserves mirrored power_uw");
+    CHECK(mock_poll_calls == 1, "immediate power read is rate-limited after -ENODEV");
+    CHECK(read_temp() == 42000, "immediate repeat temp read stays fresh");
+    CHECK(mock_poll_calls == 1, "immediate repeat temp read is rate-limited");
+
+    /* Continued incremental temp-only polls keep temp_mc fresh past the 2000 ms mirror TTL
+     * without extending power_uw's independent age bound. */
+    for (int step = 0; step < 3; step++) {
+        mock_jiffies += 600;
+        CHECK(read_temp() == 42000, "continued incremental poll refreshes temp_mc");
+    }
+    CHECK(mock_poll_calls == 4, "each interval triggered one incremental poll");
+    CHECK(read_power() == -ENODATA, "untouched power_uw expires independently despite temp refreshes");
+
+    /* Re-mirror fresh power_uw, then verify -EIO fails closed and invalidates both live channels. */
+    memset(&m, 0, sizeof(m));
+    m.power_uw = 28000000u;
+    m.valid_mask = NV_RS_HWMON_VALID_POWER;
+    nv_rs_hwmon_update_sample(66, &m);
+    CHECK(read_power() == 28000000, "re-mirrored power_uw is readable before -EIO");
+
+    mock_poll_publishes = 0;
+    mock_poll_rc = -5;
+    mock_jiffies += 500;
+    CHECK(read_temp() == -ENODATA, "eio after incremental poll invalidates temp_mc");
+    CHECK(mock_poll_calls == 5, "eio poll attempted after interval");
+    CHECK(read_power() == -ENODATA, "eio after incremental poll invalidates power_uw");
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -1910,6 +2076,8 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");
     nv_rs_hwmon_unregister(NULL);
+    CHECK(nv_rs_hwmon_poll_ms() == 0 && !mock_hwmon.registered,
+          "compiled-out hwmon has no observer or registered readers");
 }
 
 #endif /* IS_ENABLED(CONFIG_HWMON) */
@@ -1951,6 +2119,8 @@ int main(void)
     test_source_dated_values_expire_despite_a_delayed_handoff();
     test_an_expired_live_limit_keeps_the_static_cap();
     test_expired_live_limits_keep_the_provider_observed();
+    test_observer_quiesces_and_resumes_after_limit_reads();
+    test_observer_poll_disable_and_device_rebind();
     test_unregister_drain_skips_poll_and_keeps_gpu_id();
     test_removal_during_failing_poll_returns_enodata();
     test_custom_poll_callback_live_gpc_clock();
@@ -1960,6 +2130,7 @@ int main(void)
     test_reregister_does_not_reinit_sample_lock();
     test_preempted_direct_publishers_recheck_slot_under_lock();
     test_fan_pwm_and_rpm_channels();
+    test_incremental_mirror_poll_preserves_other_channels_and_fails_closed_on_eio();
 #else
     test_disabled_hwmon_stubs();
 #endif

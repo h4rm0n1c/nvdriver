@@ -16,11 +16,12 @@ use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
 use nv_rs_core::gpu::gv100_irq_service::{gv100_trapped_class, serve_gv100_sw_method};
 use nv_rs_core::gpu::gv100_irq_service::{
-    clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, is_mmu_nack, FatalFaultSink,
-    PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
-    PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT,
-    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_SET_0,
-    PPBDMA_INTR_0_DEVICE, XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
+    clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, is_mmu_nack,
+    service_pbdma_intr_with_sink, FatalFaultSink, PbdmaServiceStep, PgraphClearPhaseError,
+    PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer, PFIFO_INTR_0_PBDMA_INTR,
+    PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT, PMC_BIT_PFIFO, PMC_BIT_PGRAPH,
+    PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_SET_0, XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR,
+    XID_PBDMA_PUSHBUFFER_CRC_MISMATCH, XVE_EOI,
 };
 #[cfg(test)]
 use nv_rs_core::gpu::gv100_irq_service::PMC_BIT_HUB;
@@ -250,6 +251,11 @@ impl FatalFaultBatch {
         }
     }
 
+    #[inline]
+    const fn is_pbdma_xid(xid_code: u32) -> bool {
+        xid_code == XID_PBDMA_ERROR || xid_code == XID_PBDMA_PUSHBUFFER_CRC_MISMATCH
+    }
+
     pub(crate) fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
         self.mmu_nack_chip |= summary.mmu_nack_chip;
         let inst_ptr = summary.faulting_inst_ptr().unwrap_or(0);
@@ -258,7 +264,7 @@ impl FatalFaultBatch {
             let slot = unsafe { self.faults[i].assume_init_mut() };
             if slot.inst_ptr == inst_ptr && slot.xid_code == xid_code {
                 slot.ex_mask |= summary.exception;
-                if xid_code == XID_PBDMA_ERROR {
+                if Self::is_pbdma_xid(xid_code) {
                     slot.detail |= summary.gpc_detail;
                     slot.warp_esr |= summary.warp_esr;
                     return;
@@ -289,8 +295,8 @@ impl FatalFaultBatch {
             }
         }
         if count < MAX_FATAL_FAULTS_PER_SERVICE {
-            // The word of an Xid 32 is the bitmap of the PBDMAs, and that of PBDMA 5 is no MMU_NACK.
-            let warp_esr = if xid_code == XID_PBDMA_ERROR {
+            // The word of a PBDMA Xid (32/80) is the PBDMA bitmap, never an MMU_NACK.
+            let warp_esr = if Self::is_pbdma_xid(xid_code) {
                 summary.warp_esr
             } else {
                 summary.requested_warp_esr()
@@ -541,16 +547,36 @@ fn log_gv100_service_outcome(
     err: u32,
     pmc0: u32,
 ) {
-    if (outcome.pbdma_intr0 & !PPBDMA_INTR_0_DEVICE) != 0 || outcome.pbdma_intr1 != 0 {
-        unsafe {
-            nv_rs_gv100_irq_diag_log(
-                gpu_id,
-                2,
-                outcome.pbdma_id_mask,
-                outcome.pbdma_intr0,
-                outcome.pbdma_intr1,
-                outcome.pfifo_serviced,
-            );
+    if outcome.pbdma_fatal_xid != 0 {
+        if outcome.pbdma_fatal_from_intr1 {
+            // SAFETY: FFI diagnostic logger copies scalar fields only.
+            unsafe {
+                nv_rs_gv100_irq_diag_log(
+                    gpu_id,
+                    7,
+                    outcome.pbdma_id_mask,
+                    outcome.pbdma_intr1,
+                    outcome.pbdma_hce_dbg0,
+                    outcome.pbdma_hce_dbg1,
+                );
+            }
+        } else {
+            let kind = if outcome.pbdma_fatal_xid == XID_PBDMA_PUSHBUFFER_CRC_MISMATCH {
+                6
+            } else {
+                2
+            };
+            // SAFETY: FFI diagnostic logger copies scalar fields only.
+            unsafe {
+                nv_rs_gv100_irq_diag_log(
+                    gpu_id,
+                    kind,
+                    outcome.pbdma_id_mask,
+                    outcome.pbdma_intr0,
+                    outcome.pbdma_intr1,
+                    outcome.pfifo_serviced,
+                );
+            }
         }
     }
     let pfifo_err =
@@ -575,7 +601,7 @@ fn log_gv100_service_outcome(
     let gr_other = outcome.pgraph_serviced & !(0x10 | 0x0020_0000);
     let pgraph_fatal = outcome.fatal_xid != 0
         && outcome.fatal_xid != XID_FIFO_CTXSW_TIMEOUT
-        && outcome.fatal_xid != XID_PBDMA_ERROR;
+        && !FatalFaultBatch::is_pbdma_xid(outcome.fatal_xid);
     if gr_other != 0
         || (!pgraph_fatal
             && (outcome.pgraph_exception != 0 || outcome.pgraph_sm_global_esr != 0))
@@ -659,6 +685,7 @@ struct LiveIrqContext {
     stuck_mask: AtomicU32,
     total_serviced: AtomicU32,
     pfifo_left: AtomicU32,
+    pgraph_fifo_restore_pending: AtomicBool,
     /// SM errors of contexts that the recovery has not stopped yet.
     sm_errors: SmErrors,
 }
@@ -678,6 +705,7 @@ impl LiveIrqContext {
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
             pfifo_left: AtomicU32::new(0),
+            pgraph_fifo_restore_pending: AtomicBool::new(false),
             sm_errors: SmErrors::new(),
         }
     }
@@ -804,6 +832,8 @@ impl LiveIrqContext {
         self.total_serviced
             .store(servicer.total_serviced, Ordering::Release);
         self.pfifo_left.store(servicer.pfifo_left, Ordering::Release);
+        self.pgraph_fifo_restore_pending
+            .store(servicer.pgraph_fifo_restore_pending, Ordering::Release);
         self.pci.store(pci, Ordering::Release);
     }
 
@@ -818,6 +848,7 @@ impl LiveIrqContext {
             stuck_mask: self.stuck_mask.load(Ordering::Acquire),
             total_serviced: self.total_serviced.load(Ordering::Acquire),
             pfifo_left: self.pfifo_left.load(Ordering::Acquire),
+            pgraph_fifo_restore_pending: self.pgraph_fifo_restore_pending.load(Ordering::Acquire),
         }
     }
 
@@ -865,11 +896,13 @@ impl LiveIrqContext {
         let mut succeeded = false;
         let base_servicer = self.load_servicer();
         let mut final_servicer = base_servicer;
+        let mut fifo_restore_pending = base_servicer.pgraph_fifo_restore_pending;
         for attempt in 0..4u32 {
             if attempt > 0 {
                 unsafe { nv_rs_os_busy_us(50) };
             }
             let mut servicer = base_servicer;
+            servicer.pgraph_fifo_restore_pending = fifo_restore_pending;
             match servicer.thread_service_into_with_sink(&mut io, &mut outcome, batch) {
                 Ok(()) => {
                     final_servicer = servicer;
@@ -877,6 +910,7 @@ impl LiveIrqContext {
                     break;
                 }
                 Err(err) => {
+                    fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
                     last_err = err;
                 }
             }
@@ -907,6 +941,8 @@ impl LiveIrqContext {
                     .store(final_servicer.stuck_mask, Ordering::Release);
                 self.total_serviced
                     .store(final_servicer.total_serviced, Ordering::Release);
+                self.pgraph_fifo_restore_pending
+                    .store(final_servicer.pgraph_fifo_restore_pending, Ordering::Release);
                 if outcome.stuck_mask != 0 && final_servicer.active_mask == 0 {
                     self.armed.store(false, Ordering::SeqCst);
                 }
@@ -941,6 +977,8 @@ impl LiveIrqContext {
             let _state = self.lock_state();
             self.stuck_mask.fetch_or(failed_mask, Ordering::AcqRel);
             self.active_mask.store(0, Ordering::Release);
+            self.pgraph_fifo_restore_pending
+                .store(fifo_restore_pending, Ordering::Release);
             let _ = self.mask_stall_under_top_lock(pci, failed_mask);
             self.armed.store(false, Ordering::SeqCst);
         }
@@ -2136,6 +2174,7 @@ pub struct LiveEngine {
     #[cfg(not(nv_rs_edu_guest))]
     deferred_bar1: Option<crate::bar1_bringup::DeferredRuntimeHold>,
     runtime_bar1_reserved: bool,
+    retirement_pending: bool,
     #[cfg(not(nv_rs_edu_guest))]
     removing_pci: *mut c_void,
     uvm_lifetime: u64,
@@ -2216,6 +2255,9 @@ pub struct LiveEngine {
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
     pub irq_servicer: StormGuardedServicer,
     pub irq_armed: bool,
+    /// True when `PGRAPH_INTR` was acknowledged on the polled or disarmed IRQ path but
+    /// confirming `NV_PGRAPH_FIFO` (`0x400500`) bit 0 restored is still pending.
+    pub pgraph_fifo_restore_pending: bool,
     pub irq_handle: *mut c_void,
     pub bound_irq_handle: *mut c_void,
     pub bound_irq_gen: u64,
@@ -2266,6 +2308,8 @@ pub struct LiveEngine {
     bar1_ext_dir_end: u32,
     /// VRAM bytes the extended BAR1 identity window maps from 0 (0: only bar1_bringup's window).
     pub bar1_ext_bytes: u64,
+    /// True once `restore_bar1_extended_pde1` has replaced extended identity PDEs with `SPARSE_PTE`.
+    bar1_ext_cleared: bool,
     /// Dynamic BAR1 VA allocator & cached MMU v2 PDE0/PT64K/PT4K state (256 MiB BAR1 SKUs).
     dyn_bar1: DynamicBar1Hw,
     /// GV100 hardware replayable MMU fault buffer ring (`0x100e38..0x100e48`).
@@ -2334,6 +2378,49 @@ pub struct LiveEngine {
     /// `CaptureRefused` pre-clear (or in-flight GR reset) so the preempt-timeout path
     /// applies the same shared-GR0 capture veto as `rc_clear_engine_faults`.
     pub(crate) rc_shared_gr_capture_vetoed: bool,
+}
+
+/// Outcome of polled PFIFO/PBDMA/PGRAPH servicing so callers schedule an immediate or
+/// delayed follow-up poll when bounded passes exhaust budget or hit retryable MMIO errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PfifoPollOutcome {
+    Complete,
+    Deferred,
+    BudgetExhausted,
+    RetryableIoError,
+}
+
+impl PfifoPollOutcome {
+    #[inline]
+    pub(crate) const fn is_complete(self) -> bool {
+        matches!(self, Self::Complete)
+    }
+
+    #[inline]
+    pub(crate) const fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::RetryableIoError, _) | (_, Self::RetryableIoError) => Self::RetryableIoError,
+            (Self::BudgetExhausted, _) | (_, Self::BudgetExhausted) => Self::BudgetExhausted,
+            (Self::Deferred, _) | (_, Self::Deferred) => Self::Deferred,
+            (Self::Complete, Self::Complete) => Self::Complete,
+        }
+    }
+}
+
+/// Schedules a follow-up RC worker poll for `gpu_id` (immediate when `delay_ms` is `None`,
+/// or delayed by `delay_ms` milliseconds on retryable MMIO/PRI failures).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn request_pgraph_rc_poll(gpu_id: u32, delay_ms: Option<u32>) {
+    match delay_ms {
+        Some(ms) => {
+            // SAFETY: per-GPU delayed RC poll queue uses an internal spinlock.
+            unsafe { nv_rs_rmapi_pgraph_rc_request_poll_delayed(gpu_id, ms) };
+        }
+        None => {
+            // SAFETY: per-GPU RC poll retry queue uses an internal spinlock.
+            unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id) };
+        }
+    }
 }
 
 struct CheckedBar0Io<'a>(&'a mut LiveEngine);
@@ -2440,6 +2527,7 @@ impl LiveEngine {
             #[cfg(not(nv_rs_edu_guest))]
             deferred_bar1: None,
             runtime_bar1_reserved: false,
+            retirement_pending: false,
             #[cfg(not(nv_rs_edu_guest))]
             removing_pci: core::ptr::null_mut(),
             uvm_lifetime: 0,
@@ -2491,6 +2579,7 @@ impl LiveEngine {
             tracked_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             irq_armed: false,
+            pgraph_fifo_restore_pending: false,
             irq_handle: core::ptr::null_mut(),
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
@@ -2511,6 +2600,7 @@ impl LiveEngine {
             bar1_ext_pde1: 0,
             bar1_ext_dir_end: 0,
             bar1_ext_bytes: 0,
+            bar1_ext_cleared: false,
             dyn_bar1: DynamicBar1Hw::new(),
             fault_ring: ReplayableFaultRing::new(),
             fault_ring_phys: 0,
@@ -2662,6 +2752,7 @@ impl LiveEngine {
         self.failed_pte_restores_overflow = false;
         self.unresolved_pd_migrations.clear_and_free();
         self.external_pd_roots.clear_and_free();
+        self.bar1_ext_cleared = false;
         self.native_space_pdbs.clear_and_free();
         self.native_space_pdb_quarantine.clear_and_free();
     }
@@ -2705,40 +2796,11 @@ impl LiveEngine {
         }
     }
 
-    /// Disables the replayable MMU fault ring and frees its memory. While the hardware has not
-    /// confirmed that the ring is off, it may still write there: the engine then keeps the memory
-    /// (`has_retirement_work`), and the next teardown or start of the GPU asks again.
+    /// Clears replayable fault-ring software state and returns any backing
+    /// allocation `(dev, cpu, phys, entries)` so callers can stop polling globally before freeing.
     #[inline(never)]
-    pub fn disable_replayable_fault_buffer(&mut self) {
-        self.take_backfill_owed = false;
-        if self.fault_ring.enabled && !uvm_owns_fault_intr(self.gpu_id) {
-            serviced_fault_ring(false);
-        }
-        if self.arch_mode.is_pascal() && !self.pci.is_null() {
-            if let Ok(op) =
-                mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, false)
-            {
-                self.exec_legacy_mmio(op);
-            }
-        }
-        let noted = self.fault_ring.off_unconfirmed();
-        if self.fault_ring.enabled || noted {
-            let mut io = IrqCheckedIo(self.pci, None);
-            if self.fault_ring.disable(&mut io).is_err() {
-                if !noted {
-                    // SAFETY: the callee accepts null; otherwise `self.pci` is this engine's live token.
-                    unsafe { nv_rs_bringup_note(self.pci, NOTE_FAULT_RING_KEPT, 0) };
-                }
-                return;
-            }
-        } else {
-            self.fault_ring.clear_pending_cancel();
-        }
-        self.free_fault_ring();
-    }
-
-    /// Frees the memory of the fault ring, which the hardware must not write to any more.
-    fn free_fault_ring(&mut self) {
+    fn take_fault_ring_software(&mut self) -> Option<(*mut c_void, *mut c_void, u64, u32)> {
+        self.fault_ring.reset();
         if !self.fault_ring_cpu.is_null() || !self.fault_ring_dev.is_null() {
             let dev = self.fault_ring_dev;
             let cpu = self.fault_ring_cpu;
@@ -2748,8 +2810,65 @@ impl LiveEngine {
             self.fault_ring_cpu = core::ptr::null_mut();
             self.fault_ring_phys = 0;
             self.fault_ring_entries = 0;
+            Some((dev, cpu, phys, entries))
+        } else {
+            None
+        }
+    }
+
+    /// Frees the memory of the fault ring, which the hardware must not write to any more.
+    fn free_fault_ring(&mut self) {
+        if let Some((dev, cpu, phys, entries)) = self.take_fault_ring_software() {
             unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys, entries) };
         }
+    }
+
+    /// Disables the replayable fault buffer in hardware without freeing the coherent ring
+    /// backing. Updates the per-GPU `serviced_fault_ring` count only once `fault_ring.enabled`
+    /// clears so one GPU's teardown never stops another GPU's polling worker.
+    fn disable_replayable_fault_buffer_hw(&mut self) -> Result<bool, NvStatus> {
+        self.take_backfill_owed = false;
+        let had_fault_ring = self.fault_ring.enabled
+            || !self.fault_ring_cpu.is_null()
+            || !self.fault_ring_dev.is_null();
+        let was_serviced = self.fault_ring.enabled && !uvm_owns_fault_intr(self.gpu_id);
+        if self.arch_mode.is_pascal() && !self.pci.is_null() {
+            let op = mmu_v2_pascal::fault_intr_mmio(
+                mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
+                false,
+            )?;
+            self.exec_legacy_mmio_checked(op)?;
+        }
+        let noted = self.fault_ring.off_unconfirmed();
+        if self.fault_ring.enabled || noted {
+            let mut io = IrqCheckedIo(self.pci, None);
+            if let Err(st) = self.fault_ring.disable(&mut io) {
+                if was_serviced && !self.fault_ring.enabled {
+                    serviced_fault_ring(false);
+                }
+                if !noted {
+                    // SAFETY: the callee accepts null; otherwise `self.pci` is this engine's live token.
+                    unsafe { nv_rs_bringup_note(self.pci, NOTE_FAULT_RING_KEPT, 0) };
+                }
+                return Err(st);
+            }
+            if was_serviced {
+                serviced_fault_ring(false);
+            }
+        } else {
+            self.fault_ring.clear_pending_cancel();
+        }
+        Ok(had_fault_ring)
+    }
+
+    fn disable_replayable_fault_buffer_checked(&mut self) -> Result<(), NvStatus> {
+        let _ = self.disable_replayable_fault_buffer_hw()?;
+        self.free_fault_ring();
+        Ok(())
+    }
+
+    pub fn disable_replayable_fault_buffer(&mut self) {
+        let _ = self.disable_replayable_fault_buffer_checked();
     }
 
     /// Runs `with` on the packets of the fault ring that are not read yet, if there is a ring.
@@ -2858,6 +2977,53 @@ impl LiveEngine {
         ok
     }
 
+    /// Probes a fresh `StormGuardedServicer` while all PMC sources remain masked.
+    /// If the combined `PFIFO | PGRAPH` probe fails solely inside `PFIFO` (e.g. unreadable
+    /// PBDMA slot), retries a `PGRAPH`-only servicer with `PFIFO` quarantined so healthy
+    /// PGRAPH interrupts stay armed. Always carries `pgraph_fifo_restore_pending` across.
+    fn probe_pgraph_only_servicer(
+        &mut self,
+        follow_up: Option<&mut FatalFaultBatch>,
+    ) -> (StormGuardedServicer, ServiceOutcome, bool) {
+        self.adopt_irq_pgraph_fifo_restore_debt();
+        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
+            .leaving_pfifo(self.channel_intr_bit());
+        servicer.pgraph_fifo_restore_pending = self.pgraph_fifo_restore_pending;
+        let mut outcome = ServiceOutcome::default();
+        let run = |eng: &mut LiveEngine,
+                   srv: &mut StormGuardedServicer,
+                   out: &mut ServiceOutcome,
+                   batch: &mut Option<&mut FatalFaultBatch>|
+         -> bool {
+            if let Some(b) = batch.as_deref_mut() {
+                b.set_gpu_id(eng.gpu_id);
+                srv.thread_service_masked_into_with_sink(eng, out, b).is_ok()
+            } else {
+                let mut noop = ();
+                srv.thread_service_masked_into_with_sink(eng, out, &mut noop)
+                    .is_ok()
+            }
+        };
+        let mut batch = follow_up;
+        let mut drained = run(self, &mut servicer, &mut outcome, &mut batch);
+        if !drained && outcome.error_source_mask == PMC_BIT_PFIFO {
+            let mut pgraph_only =
+                StormGuardedServicer::new(PMC_BIT_PGRAPH).leaving_pfifo(self.channel_intr_bit());
+            pgraph_only.stuck_mask = PMC_BIT_PFIFO;
+            pgraph_only.pgraph_fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
+            let mut pgraph_out = ServiceOutcome::default();
+            if run(self, &mut pgraph_only, &mut pgraph_out, &mut batch) {
+                servicer = pgraph_only;
+                outcome = pgraph_out;
+                drained = true;
+            } else {
+                servicer.pgraph_fifo_restore_pending = pgraph_only.pgraph_fifo_restore_pending;
+            }
+        }
+        self.pgraph_fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
+        (servicer, outcome, drained)
+    }
+
     /// Variant of [`Self::arm_pgraph_irq`] that forwards any fatal PGRAPH exceptions
     /// cleared during initial servicer probing into `follow_up`. Returns `false` on
     /// transient capture/disarm/mask/bind/arm/HUB failures so callers can schedule a
@@ -2895,25 +3061,10 @@ impl LiveEngine {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-16i32) as u32) };
             return false;
         }
-        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
-            .leaving_pfifo(self.channel_intr_bit());
         if !self.mask_all_or_fail_close_cold_owner(core::ptr::null_mut()) {
             return false;
         }
-        let drained = {
-            let mut outcome = ServiceOutcome::default();
-            if let Some(batch) = follow_up {
-                batch.set_gpu_id(self.gpu_id);
-                servicer
-                    .thread_service_masked_into_with_sink(self, &mut outcome, batch)
-                    .is_ok()
-            } else {
-                let mut noop = ();
-                servicer
-                    .thread_service_masked_into_with_sink(self, &mut outcome, &mut noop)
-                    .is_ok()
-            }
-        };
+        let (servicer, _outcome, drained) = self.probe_pgraph_only_servicer(follow_up);
         self.irq_servicer = servicer;
         let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
         if raw.is_null() || r#gen == 0 {
@@ -3245,16 +3396,10 @@ impl LiveEngine {
         {
             return true;
         }
-        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
-            .leaving_pfifo(self.channel_intr_bit());
         if !self.mask_all_or_fail_close_cold_owner(self.irq_handle) {
             return false;
         }
-        batch.set_gpu_id(self.gpu_id);
-        let mut outcome = ServiceOutcome::default();
-        let drained = servicer
-            .thread_service_masked_into_with_sink(self, &mut outcome, batch)
-            .is_ok();
+        let (servicer, outcome, drained) = self.probe_pgraph_only_servicer(Some(batch));
         self.irq_servicer = servicer;
         if let Some(irq_ctx) = self.live_irq_ctx() {
             irq_ctx.sync_from_engine(
@@ -4320,7 +4465,7 @@ impl LiveEngine {
     /// so a later retry clears and retires it.
     #[inline(never)]
     fn unlink_native_space_pdb_tree(&mut self, root: u64) -> bool {
-        let mut detach = |this: &mut Self,
+        let detach = |this: &mut Self,
                           pde3_index: u8,
                           slot: u64,
                           child: u64,
@@ -7723,7 +7868,10 @@ impl LiveEngine {
     /// the bitmap read fails, stay pending for the next poll instead of being dropped unreported.
     #[inline(never)]
     fn clear_pfifo_pbdma_intrs(&self) {
-        self.clear_pfifo_pbdma_intrs_inner(self.arch_mode.is_pascal() || self.arch_mode.is_maxwell());
+        let _ = self.clear_pfifo_pbdma_intrs_outcome_inner(
+            self.arch_mode.is_pascal() || self.arch_mode.is_maxwell(),
+            None,
+        );
     }
 
     /// `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60`), or `None` when a Maxwell chip reads a
@@ -7740,34 +7888,79 @@ impl LiveEngine {
     /// where no channel is left to notify.
     #[inline(never)]
     fn clear_pfifo_pbdma_intrs_dropping_mmu_faults(&self) {
-        self.clear_pfifo_pbdma_intrs_inner(false);
+        let _ = self.clear_pfifo_pbdma_intrs_outcome_inner(false, None);
     }
 
     #[inline(never)]
-    fn clear_pfifo_pbdma_intrs_inner(&self, capture_mmu_faults: bool) {
-        if self.pci.is_null() {
-            return;
-        }
-        if nv_rs_core::fifo::init::clear_pending_pbdma_interrupts(
-            &mut &*self,
-            self.arch_mode.fixed_pbdma_count(),
-            // `rd32` gives 0 for a failed read, which here would be a count of no PBDMAs. All ones
-            // ends the walk, and the summary bits in 0x2100 then stay unacknowledged.
-            |eng, offset| eng.pci_read32_checked(u64::from(offset)).unwrap_or(u32::MAX),
-            |eng, offset, value| eng.wr32(u64::from(offset), value),
+    fn clear_pfifo_pbdma_intrs_outcome(
+        &self,
+        batch: Option<&mut FatalFaultBatch>,
+    ) -> PfifoPollOutcome {
+        self.clear_pfifo_pbdma_intrs_outcome_inner(
+            self.arch_mode.is_pascal() || self.arch_mode.is_maxwell(),
+            batch,
         )
-        .is_err()
-        {
-            return;
+    }
+
+    #[inline(never)]
+    fn clear_pfifo_pbdma_intrs_outcome_inner(
+        &self,
+        capture_mmu_faults: bool,
+        mut batch: Option<&mut FatalFaultBatch>,
+    ) -> PfifoPollOutcome {
+        if self.pci.is_null() {
+            return PfifoPollOutcome::Complete;
         }
-        let intr = self.rd32(0x2100);
-        if intr == u32::MAX {
-            return;
+        let pbdma_count = match self.arch_mode.fixed_pbdma_count() {
+            Some(n) => n,
+            None => match self.pci_read32_checked(0x2004) {
+                Ok(v) if !is_pri_fault_word(v) => (v & 0xff).min(14),
+                _ => return PfifoPollOutcome::RetryableIoError,
+            },
+        };
+        let mut io = IrqCheckedIo(self.pci, None);
+        let mut poll_outcome = PfifoPollOutcome::Complete;
+        let has_sink = batch.is_some();
+        for p in 0..pbdma_count {
+            let mut bank_outcome = ServiceOutcome::default();
+            let step = if let Some(b) = batch.as_deref_mut() {
+                b.set_gpu_id(self.gpu_id);
+                service_pbdma_intr_with_sink(&mut io, p, &mut bank_outcome, b, true)
+            } else {
+                let mut noop = ();
+                service_pbdma_intr_with_sink(&mut io, p, &mut bank_outcome, &mut noop, false)
+            };
+            if has_sink && bank_outcome.pbdma_fatal_xid != 0 {
+                log_gv100_service_outcome(self.gpu_id, &bank_outcome, 0, 0, 0);
+            }
+            match step {
+                Ok(PbdmaServiceStep::Serviced) => {}
+                Ok(PbdmaServiceStep::DeferredForSink) => {
+                    poll_outcome = poll_outcome.combine(PfifoPollOutcome::Deferred);
+                }
+                Ok(PbdmaServiceStep::DeviceIncomplete | PbdmaServiceStep::UnreadableBank)
+                | Err(_) => {
+                    poll_outcome = poll_outcome.combine(PfifoPollOutcome::RetryableIoError);
+                }
+            }
+        }
+        let Ok(intr) = self.pci_read32_checked(0x2100) else {
+            return PfifoPollOutcome::RetryableIoError;
+        };
+        if is_pri_fault_word(intr) {
+            return PfifoPollOutcome::RetryableIoError;
         }
         if capture_mmu_faults {
             self.queue_pascal_mmu_faults();
         }
-        let intr_ack = if capture_mmu_faults { intr & !(1 << 28) } else { intr } & !self.channel_intr_bit();
+        let mut intr_ack = if capture_mmu_faults {
+            intr & !(1 << 28)
+        } else {
+            intr
+        } & !self.channel_intr_bit();
+        if !poll_outcome.is_complete() {
+            intr_ack &= !PFIFO_INTR_0_PBDMA_INTR;
+        }
         if intr_ack != 0 {
             self.wr32(0x2100, intr_ack);
         }
@@ -7784,12 +7977,16 @@ impl LiveEngine {
             }
         }
         self.flush_bus();
+        poll_outcome
     }
 
     /// For both activations, with the interrupt off: `deactivate` or the caller turned it off.
     fn begin_runtime(&mut self) {
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
+        self.pgraph_fifo_restore_pending = false;
         if let Some(irq) = self.live_irq_ctx() {
+            irq.pgraph_fifo_restore_pending
+                .store(false, Ordering::Release);
             irq.sm_errors.clear();
         }
     }
@@ -7815,11 +8012,13 @@ impl LiveEngine {
     ) -> Result<(), i32> {
         if self.pt_quiescence_unconfirmed {
             self.active = false;
+        self.retirement_pending = false;
             self.pci = core::ptr::null_mut();
             return Err(-16);
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.retirement_pending = false;
         self.ptop_copy = None;
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -7899,6 +8098,7 @@ impl LiveEngine {
             0x1000
         };
         self.active = false;
+        self.retirement_pending = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
             self.pramin_zero(dummy, 0x1000);
@@ -7974,6 +8174,7 @@ impl LiveEngine {
         // and, when dynamic BAR1 mode was selected, dynamic BAR1 initialized cleanly.
         if !golden_ok {
             self.active = false;
+        self.retirement_pending = false;
             return Err(-5);
         }
         if use_dynamic_bar1 {
@@ -7983,6 +8184,7 @@ impl LiveEngine {
                 || self.init_dynamic_bar1(aperture).is_err()
             {
                 self.active = false;
+        self.retirement_pending = false;
                 return Err(-5);
             }
         }
@@ -8206,6 +8408,7 @@ impl LiveEngine {
         self.bar1_ext_pde1 = 0;
         self.bar1_ext_dir_end = 0;
         self.bar1_ext_bytes = 0;
+        self.bar1_ext_cleared = false;
         if !self.active
             || self.pci.is_null()
             || !matches!(self.arch_mode, EngineArchMode::VoltaGv100)
@@ -8313,6 +8516,7 @@ impl LiveEngine {
     #[inline(never)]
     fn restore_bar1_extended_pde1(&mut self) -> Result<(), NvStatus> {
         if self.bar1_ext_dir_end > 4 {
+            self.bar1_ext_cleared = true;
             for dir_idx in 4..self.bar1_ext_dir_end {
                 let slot = self.bar1_ext_pde1 + u64::from(dir_idx) * 8;
                 self.pramin_write64_checked(slot, nv_rs_core::mmu::bar2_setup::SPARSE_PTE)
@@ -9196,7 +9400,8 @@ impl LiveEngine {
         if self.deferred_bar1.is_some() || !self.removing_pci.is_null() {
             return true;
         }
-        !self.irq_handle.is_null()
+        self.retirement_pending
+            || !self.irq_handle.is_null()
             || self.irq_armed
             || self.pt_quiescence_unconfirmed()
             || self.has_pascal_userd_bar1()
@@ -9205,22 +9410,30 @@ impl LiveEngine {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    fn retry_retirement(&mut self, pci: *mut c_void) -> bool {
-        if self.irq_handle.is_null()
+    fn retry_retirement_inner(&mut self, pci: *mut c_void, stop_fault_poll: bool) -> (bool, bool) {
+        if !self.active
+            && self.irq_handle.is_null()
             && !self.irq_armed
             && !self.pt_quiescence_unconfirmed()
             && !self.has_pascal_userd_bar1()
             && !self.has_bar1_pinned_vram()
             && !self.fault_ring.off_unconfirmed()
         {
-            return true;
+            return (true, false);
         }
         self.pci = pci;
         self.active = true;
-        self.deactivate()
+        self.deactivate_inner(stop_fault_poll)
     }
 
     #[cfg(not(nv_rs_edu_guest))]
+    #[allow(dead_code)]
+    fn retry_retirement(&mut self, pci: *mut c_void) -> bool {
+        self.retry_retirement_inner(pci, true).0
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[allow(dead_code)]
     fn retry_deferred_retirement_with_pci(&mut self, pci: *mut c_void) -> bool {
         if let Some(mut bar1) = self.deferred_bar1.take() {
             let saved_gpu_id = self.gpu_id;
@@ -9244,6 +9457,11 @@ impl LiveEngine {
 
     #[inline(never)]
     pub fn deactivate(&mut self) -> bool {
+        self.deactivate_inner(true).0
+    }
+
+    #[inline(never)]
+    fn deactivate_inner(&mut self, stop_fault_poll: bool) -> (bool, bool) {
         if self.active {
             self.note_internal_window();
         }
@@ -9255,14 +9473,21 @@ impl LiveEngine {
         let dyn_bar1_clean = self.restore_dynamic_bar1().is_ok();
         let ext_bar1_clean = self.restore_bar1_extended_pde1().is_ok();
         let gv100_bar1_clean = dyn_bar1_clean && ext_bar1_clean;
-        self.disable_replayable_fault_buffer();
+        let (fault_ring_clean, stopped_fault_ring) = if stop_fault_poll {
+            (self.disable_replayable_fault_buffer_checked().is_ok(), false)
+        } else {
+            match self.disable_replayable_fault_buffer_hw() {
+                Ok(had) => (true, had),
+                Err(_) => (false, false),
+            }
+        };
         if !self.disarm_pgraph_irq() {
             // Quiescence failed: live IRQ callbacks still service PFIFO/PGRAPH, so defer
             // further hardware teardown and mark quiescence unconfirmed until retry.
             self.pt_quiescence_unconfirmed = true;
             self.active = false;
             self.pci = core::ptr::null_mut();
-            return false;
+            return (false, stopped_fault_ring);
         }
         let mut runlist_clean = self.used_runlists == 0 || (self.active && !self.pci.is_null());
         let mut scheduler_clean = true;
@@ -9476,7 +9701,7 @@ impl LiveEngine {
             self.pt_quiescence_unconfirmed = true;
             self.active = false;
             self.pci = core::ptr::null_mut();
-            return false;
+            return (false, stopped_fault_ring);
         }
         // Keep `bound_irq_handle` intact across deactivate/reactivate: `irq_adapter`
         // keeps `owner->context` bound to this `LiveEngine` slot and returns `-EBUSY`
@@ -9588,7 +9813,7 @@ impl LiveEngine {
             && self.unresolved_pd_migrations.is_empty()
             && self.external_pd_roots.is_empty()
             && (!self.pt_quiescence_unconfirmed || (self.active && !self.pci.is_null()));
-        let hw_clean = quiesced && gv100_bar1_clean && bar2_method_bufs_clean;
+        let hw_clean = quiesced && gv100_bar1_clean && bar2_method_bufs_clean && fault_ring_clean;
         self.pt_quiescence_unconfirmed = !pt_clean || !hw_clean;
         if self.pt_quiescence_unconfirmed {
             if !self.pci.is_null() {
@@ -9603,7 +9828,8 @@ impl LiveEngine {
                         .saturating_add(usize::from(!runlist_clean))
                         .saturating_add(usize::from(!gr_idle_clean))
                         .saturating_add(usize::from(!gv100_bar1_clean))
-                        .saturating_add(usize::from(!bar2_method_bufs_clean)) as u32;
+                        .saturating_add(usize::from(!bar2_method_bufs_clean))
+                        .saturating_add(usize::from(!fault_ring_clean)) as u32;
                 unsafe {
                     nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_UNCONFIRMED, pending);
                 }
@@ -9630,6 +9856,7 @@ impl LiveEngine {
             }
         };
         self.active = false;
+        self.retirement_pending = false;
         if gr_idle_clean {
             self.gr_ctx_vram = 0;
             self.bundle_cb_phys = 0;
@@ -9657,7 +9884,7 @@ impl LiveEngine {
         if retired {
             self.uvm_lifetime = 0;
         }
-        retired
+        (retired, stopped_fault_ring)
     }
 
     /// Clears one GV100 hardware PCIe P2P Mailbox peer slot (`_nv018452rm`
@@ -10320,11 +10547,13 @@ impl LiveEngine {
         }
         if self.pt_quiescence_unconfirmed {
             self.active = false;
+        self.retirement_pending = false;
             self.pci = core::ptr::null_mut();
             return Err(-16);
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.retirement_pending = false;
         self.ptop_copy = None;
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -10380,6 +10609,7 @@ impl LiveEngine {
         self.native_space_pdbs.clear_and_free();
         self.native_space_pdb_quarantine.clear_and_free();
         self.active = false;
+        self.retirement_pending = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
             self.pramin_zero(dummy, 0x1000);
@@ -11099,88 +11329,177 @@ impl LiveEngine {
         }
     }
 
-    /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
-    /// interrupts/SW methods (`0x400100`, `_nv032696rm` -> `_nv031677rm`:
-    /// `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`, `0x0250` `_nv033585rm`).
+    /// Adopts any pending `NV_PGRAPH_FIFO` (`0x400500`) bit-0 restore debt left by a
+    /// disarmed `LiveIrqContext` so the polled path finishes restoring FIFO access even
+    /// when `PGRAPH_INTR` already reads zero.
+    fn adopt_irq_pgraph_fifo_restore_debt(&mut self) {
+        if let Some(irq_ctx) = self.live_irq_ctx()
+            && !irq_ctx.armed.load(Ordering::Acquire)
+            && irq_ctx
+                .pgraph_fifo_restore_pending
+                .swap(false, Ordering::AcqRel)
+        {
+            self.pgraph_fifo_restore_pending = true;
+        }
+    }
+
+    fn restore_pgraph_fifo_access(&mut self) -> Result<(), NvStatus> {
+        self.pgraph_fifo_restore_pending = true;
+        let ctl = self.pci_read32_checked(0x40_0500)?;
+        if is_pri_fault_word(ctl) {
+            return Err(status::INVALID_STATE);
+        }
+        if (ctl & 1) == 0 {
+            self.pci_write32_checked(0x40_0500, ctl | 1)?;
+        }
+        self.pgraph_fifo_restore_pending = false;
+        Ok(())
+    }
+
+    /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`), PBDMA interrupts,
+    /// and PGRAPH interrupts/SW methods (`0x400100`, `_nv032696rm` -> `_nv031677rm`),
+    /// returning a [`PfifoPollOutcome`] so callers schedule follow-up polls on budget
+    /// exhaustion or retryable checked MMIO/PRI failures.
     #[inline(never)]
-    pub fn service_interrupts(&mut self) {
+    pub(crate) fn service_interrupts_outcome(
+        &mut self,
+        batch: Option<&mut FatalFaultBatch>,
+    ) -> PfifoPollOutcome {
         if !self.active || self.pci.is_null() {
-            return;
+            return PfifoPollOutcome::Complete;
         }
-        let fifo = self.rd32(0x2100);
-        if fifo == u32::MAX {
-            return;
-        }
-        if (fifo & 0x4000_0000) != 0 {
-            let rl_evt = self.rd32(0x2a00);
-            if rl_evt != 0 && rl_evt != u32::MAX {
-                self.wr32(0x2a00, rl_evt);
+        self.adopt_irq_pgraph_fifo_restore_debt();
+        let mut outcome = PfifoPollOutcome::Complete;
+        match self.pci_read32_checked(0x2100) {
+            Ok(fifo) if !is_pri_fault_word(fifo) => {
+                if (fifo & 0x4000_0000) != 0 {
+                    match self.pci_read32_checked(0x2a00) {
+                        Ok(0) => {}
+                        Ok(rl_evt) if !is_pri_fault_word(rl_evt) => {
+                            if self.pci_write32_checked(0x2a00, rl_evt).is_err() {
+                                outcome = outcome.combine(PfifoPollOutcome::RetryableIoError);
+                            }
+                        }
+                        _ => {
+                            outcome = outcome.combine(PfifoPollOutcome::RetryableIoError);
+                        }
+                    }
+                }
+                if (fifo & !0x4000_0000) != 0 {
+                    outcome = outcome.combine(self.clear_pfifo_pbdma_intrs_outcome(batch));
+                }
+            }
+            _ => {
+                outcome = outcome.combine(PfifoPollOutcome::RetryableIoError);
             }
         }
-        if (fifo & !0x4000_0000) != 0 {
-            self.clear_pfifo_pbdma_intrs();
+        if self.pgraph_fifo_restore_pending && self.restore_pgraph_fifo_access().is_err() {
+            return outcome.combine(PfifoPollOutcome::RetryableIoError);
         }
+        let mut drained_zero = false;
+        let mut pgraph_deferred = false;
+        let mut pgraph_io_err = false;
         for _ in 0..64 {
             // A successful BAR read can still return a PRI error word.
-            let Some(gr_intr) = self.read_pri_register(0x40_0100).filter(|&value| value != 0) else {
-                break;
+            let Some(gr_intr) = self.read_pri_register(0x40_0100) else {
+                return outcome.combine(PfifoPollOutcome::RetryableIoError);
             };
+            if gr_intr == 0 {
+                drained_zero = true;
+                break;
+            }
             if (gr_intr & 0x10) != 0 {
-                let trap_addr = self.rd32(0x40_0704);
-                let trap_data = self.rd32(0x40_0708);
-                let class = gv100_trapped_class(self, trap_addr);
-                let method = trap_addr & 0x3ffc;
-                let ctl = self.rd32(0x40_0500);
-                self.wr32(0x40_0500, ctl | 0x1_0000);
-                // A failed write is not noticed, as with the writes below.
-                let served = serve_gv100_sw_method(self, trap_addr, trap_data, class);
-                match method {
-                    _ if served != Ok(None) => {}
-                    // NVC3C0_SET_RESERVED_SW_METHOD07 (`_nv033593rm`, slot +0xb70)
-                    0x023c => match trap_data & 3 {
-                        1 => {
-                            let v = self.rd32(0x40_7024);
-                            self.wr32(0x40_7024, v & !0x0200_0000);
-                        }
-                        2 => {
-                            let v = self.rd32(0x40_7024);
-                            self.wr32(0x40_7024, v | 0x0200_0000);
-                        }
-                        _ => {}
-                    },
-                    // NVC3C0_SET_RESERVED_SW_METHOD06 (`_nv033606rm`, slot +0xb60)
-                    0x0238 => {
-                        let mut v = self.rd32(0x41_9bf0);
-                        if (trap_data & 2) != 0 {
-                            v |= 0x20;
-                        } else {
-                            v &= !0x20;
-                        }
-                        if (trap_data & 4) != 0 {
-                            v |= 0x400;
-                        } else {
-                            v &= !0x400;
-                        }
-                        self.wr32(0x41_9bf0, v);
+                let Ok(trap_addr) = self.pci_read32_checked(0x40_0704) else {
+                    return outcome.combine(PfifoPollOutcome::RetryableIoError);
+                };
+                let Ok(trap_data) = self.pci_read32_checked(0x40_0708) else {
+                    return outcome.combine(PfifoPollOutcome::RetryableIoError);
+                };
+                let Ok(ctl) = self.pci_read32_checked(0x40_0500) else {
+                    return outcome.combine(PfifoPollOutcome::RetryableIoError);
+                };
+                let stalled_fifo = !is_pri_fault_word(ctl);
+                if stalled_fifo {
+                    if self.pci_write32_checked(0x40_0500, ctl | 0x1_0000).is_err() {
+                        return outcome.combine(PfifoPollOutcome::RetryableIoError);
                     }
-                    // NVC3C0_SET_RESERVED_SW_METHOD12 (`_nv033585rm`, slot +0xb78)
-                    0x0250 => {
-                        let v = self.rd32(0x41_9bf0);
-                        let next = if (trap_data & 1) != 0 {
-                            v | 0x1000_0000
-                        } else {
-                            v & !0x1000_0000
-                        };
-                        self.wr32(0x41_9bf0, next);
-                    }
-                    _ => {}
+                    self.pgraph_fifo_restore_pending = true;
                 }
-                self.wr32(0x40_0100, 0x10);
+                let sw_ok = if is_pri_fault_word(trap_addr) {
+                    true
+                } else {
+                    let class = gv100_trapped_class(self, trap_addr);
+                    let method = trap_addr & 0x3ffc;
+                    match serve_gv100_sw_method(self, trap_addr, trap_data, class) {
+                        Ok(Some(_)) => true,
+                        Err(_) => false,
+                        Ok(None) => match method {
+                            // NVC3C0_SET_RESERVED_SW_METHOD07 (`_nv033593rm`, slot +0xb70)
+                            0x023c => match trap_data & 3 {
+                                1 => self
+                                    .pci_read32_checked(0x40_7024)
+                                    .and_then(|v| {
+                                        self.pci_write32_checked(0x40_7024, v & !0x0200_0000)
+                                    })
+                                    .is_ok(),
+                                2 => self
+                                    .pci_read32_checked(0x40_7024)
+                                    .and_then(|v| {
+                                        self.pci_write32_checked(0x40_7024, v | 0x0200_0000)
+                                    })
+                                    .is_ok(),
+                                _ => true,
+                            },
+                            // NVC3C0_SET_RESERVED_SW_METHOD06 (`_nv033606rm`, slot +0xb60)
+                            0x0238 => self
+                                .pci_read32_checked(0x41_9bf0)
+                                .and_then(|mut v| {
+                                    if (trap_data & 2) != 0 {
+                                        v |= 0x20;
+                                    } else {
+                                        v &= !0x20;
+                                    }
+                                    if (trap_data & 4) != 0 {
+                                        v |= 0x400;
+                                    } else {
+                                        v &= !0x400;
+                                    }
+                                    self.pci_write32_checked(0x41_9bf0, v)
+                                })
+                                .is_ok(),
+                            // NVC3C0_SET_RESERVED_SW_METHOD12 (`_nv033585rm`, slot +0xb78)
+                            0x0250 => self
+                                .pci_read32_checked(0x41_9bf0)
+                                .and_then(|v| {
+                                    let next = if (trap_data & 1) != 0 {
+                                        v | 0x1000_0000
+                                    } else {
+                                        v & !0x1000_0000
+                                    };
+                                    self.pci_write32_checked(0x41_9bf0, next)
+                                })
+                                .is_ok(),
+                            _ => true,
+                        },
+                    }
+                };
+                if !sw_ok {
+                    // Restore original `0x400500` bit 16 on checked SW-method failure without
+                    // acknowledging `PGRAPH_INTR` bit 4 so the caller retries cleanly.
+                    if stalled_fifo {
+                        let _ = self.pci_write32_checked(0x40_0500, ctl);
+                    }
+                    return outcome.combine(PfifoPollOutcome::RetryableIoError);
+                }
+                if self.pci_write32_checked(0x40_0100, 0x10).is_err() {
+                    return outcome.combine(PfifoPollOutcome::RetryableIoError);
+                }
             }
             let mut ack_mask = gr_intr & !0x10;
             if (gr_intr & 0x0020_0000) != 0 {
                 #[cfg(not(nv_rs_edu_guest))]
                 let res_epoch = if self.gpu_id != 0 {
+                    // SAFETY: reservation ring uses an internal spinlock and copies scalars.
                     unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) }
                 } else {
                     0
@@ -11191,6 +11510,8 @@ impl LiveEngine {
                 let has_capacity = true;
                 if !has_capacity {
                     ack_mask &= !0x0020_0000;
+                    pgraph_deferred = true;
+                    outcome = outcome.combine(PfifoPollOutcome::Deferred);
                 } else {
                     let mut summary = PgraphExceptionSummary::default();
                     let clear_res = clear_pgraph_exceptions_into(self, false, &mut summary);
@@ -11211,23 +11532,44 @@ impl LiveEngine {
                             );
                         }
                     } else if res_epoch != 0 {
+                        // SAFETY: matches the reservation epoch acquired above.
                         unsafe { nv_rs_rmapi_pgraph_rc_release_slots(self.gpu_id, res_epoch, 1) };
                     }
                     if clear_res.is_err() {
                         ack_mask &= !0x0020_0000;
+                        pgraph_io_err = true;
+                        outcome = outcome.combine(PfifoPollOutcome::RetryableIoError);
                     }
                 }
             }
             if ack_mask != 0 {
-                self.wr32(0x40_0100, ack_mask);
+                self.pgraph_fifo_restore_pending = true;
+                if self.pci_write32_checked(0x40_0100, ack_mask).is_err() {
+                    return outcome.combine(PfifoPollOutcome::RetryableIoError);
+                }
             } else if (gr_intr & 0x10) == 0 {
                 break;
             }
-            let ctl = self.rd32(0x40_0500);
-            if (ctl & 1) == 0 {
-                self.wr32(0x40_0500, ctl | 1);
+            if self.restore_pgraph_fifo_access().is_err() {
+                return outcome.combine(PfifoPollOutcome::RetryableIoError);
             }
         }
+        if !drained_zero && !pgraph_deferred && !pgraph_io_err {
+            match self.read_pri_register(0x40_0100) {
+                Some(0) => {}
+                Some(_) => outcome = outcome.combine(PfifoPollOutcome::BudgetExhausted),
+                None => outcome = outcome.combine(PfifoPollOutcome::RetryableIoError),
+            }
+        }
+        outcome
+    }
+
+    /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
+    /// interrupts/SW methods (`0x400100`, `_nv032696rm` -> `_nv031677rm`:
+    /// `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`, `0x0250` `_nv033585rm`).
+    #[inline(never)]
+    pub fn service_interrupts(&mut self) {
+        let _ = self.service_interrupts_outcome(None);
     }
 }
 
@@ -13323,6 +13665,14 @@ impl LiveEnginePool {
         vram_bytes: u64,
         vram_probed: bool,
     ) -> Result<(), i32> {
+        #[cfg(not(nv_rs_edu_guest))]
+        let blocked =
+            self.has_active_deferred_bar1(gpu_id) || self.has_active_retirement_pending(gpu_id);
+        #[cfg(nv_rs_edu_guest)]
+        let blocked = self.has_active_retirement_pending(gpu_id);
+        if blocked {
+            return Err(-16);
+        }
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
         }
@@ -13436,9 +13786,26 @@ impl LiveEnginePool {
         }
     }
 
+    fn finish_stopped_fault_rings(&mut self, stopped_fault_ring: bool, retired_mask: u32) {
+        if stopped_fault_ring && !self.any_fault_buffer_enabled() {
+            unsafe { nv_rs_uvm_fault_poll_stop() };
+        }
+        if retired_mask != 0 {
+            for (idx, engine) in self.engines.iter_mut().enumerate() {
+                if retired_mask & (1u32 << idx) != 0 {
+                    if let Some((dev, cpu, phys, entries)) = engine.take_fault_ring_software() {
+                        unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys, entries) };
+                    }
+                }
+            }
+        }
+    }
+
     #[inline(never)]
     pub fn deactivate_gpu(&mut self, gpu_id: u32) -> bool {
         let mut all_clean = true;
+        let mut stopped_fault_ring = false;
+        let mut retired_mask = 0u32;
         for eng in self.engines.iter_mut() {
             if eng.active && eng.gpu_id != gpu_id {
                 for link in eng.nvlink_links.iter_mut() {
@@ -13450,13 +13817,19 @@ impl LiveEnginePool {
                 }
             }
         }
-        for eng in self.engines.iter_mut() {
+        for (idx, eng) in self.engines.iter_mut().enumerate() {
             if eng.gpu_id == gpu_id && (eng.active || !eng.pci.is_null()) {
-                if !eng.deactivate() {
+                let (clean, eng_stopped) = eng.deactivate_inner(false);
+                if eng_stopped {
+                    stopped_fault_ring = true;
+                    retired_mask |= 1u32 << idx;
+                }
+                if !clean {
                     all_clean = false;
                 }
             }
         }
+        self.finish_stopped_fault_rings(stopped_fault_ring, retired_mask);
         all_clean && !self.has_retained_recovery(gpu_id)
     }
 
@@ -13490,11 +13863,60 @@ impl LiveEnginePool {
         deferred: Option<crate::bar1_bringup::DeferredRuntimeHold>,
     ) {
         let engine = &mut self.engines[slot];
-        engine.deferred_bar1 = deferred;
+        if engine.deferred_bar1.is_none() {
+            engine.deferred_bar1 = deferred;
+        }
         engine.runtime_bar1_reserved = false;
         if !engine.active && !engine.has_retirement_work() {
             engine.gpu_id = 0;
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn has_active_deferred_bar1(&self, gpu_id: u32) -> bool {
+        self.engines
+            .iter()
+            .any(|engine| engine.gpu_id == gpu_id && engine.deferred_bar1.is_some())
+    }
+
+    pub(crate) fn mark_retirement_pending(&mut self, gpu_id: u32) {
+        for engine in &mut self.engines {
+            if engine.active && engine.gpu_id == gpu_id {
+                engine.retirement_pending = true;
+            }
+        }
+    }
+
+    pub(crate) fn has_active_retirement_pending(&self, gpu_id: u32) -> bool {
+        self.engines
+            .iter()
+            .any(|engine| engine.gpu_id == gpu_id && engine.retirement_pending)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn retirement_pending_gpu_at(&self, idx: usize) -> u32 {
+        let engine = &self.engines[idx];
+        if engine.gpu_id != 0
+            && (engine.deferred_bar1.is_some()
+                || engine.retirement_pending
+                || (!engine.active && engine.has_retirement_work()))
+        {
+            engine.gpu_id
+        } else {
+            0
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn bar1_translations_torndown(&self, gpu_id: u32) -> bool {
+        self.engines.iter().any(|engine| {
+            engine.gpu_id == gpu_id
+                && (engine.bar1_ext_cleared
+                    || engine
+                        .deferred_bar1
+                        .as_ref()
+                        .is_some_and(crate::bar1_bringup::DeferredRuntimeHold::translations_torndown))
+        })
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -13523,8 +13945,12 @@ impl LiveEnginePool {
     }
 
     fn retains_recovery(engine: &LiveEngine, gpu_id: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        let has_deferred = engine.deferred_bar1.is_some();
+        #[cfg(nv_rs_edu_guest)]
+        let has_deferred = false;
         engine.gpu_id == gpu_id
-            && !engine.active
+            && (!engine.active || has_deferred || engine.retirement_pending)
             && engine.has_retirement_work()
     }
 
@@ -13539,7 +13965,9 @@ impl LiveEnginePool {
             return false;
         }
         let mut clean = true;
-        for engine in &mut self.engines {
+        let mut stopped_fault_ring = false;
+        let mut retired_mask = 0u32;
+        for (idx, engine) in self.engines.iter_mut().enumerate() {
             if !Self::retains_recovery(engine, gpu_id) {
                 continue;
             }
@@ -13547,8 +13975,31 @@ impl LiveEnginePool {
                 clean = false;
                 continue;
             }
-            clean &= engine.retry_deferred_retirement_with_pci(pci);
+            let mut eng_stopped = false;
+            if let Some(mut bar1) = engine.deferred_bar1.take() {
+                let retired = bar1.finish_deferred_runtime_hold(pci, || {
+                    let (ok, stopped) = engine.retry_retirement_inner(pci, false);
+                    eng_stopped |= stopped;
+                    ok
+                });
+                if retired.is_err() {
+                    engine.gpu_id = gpu_id;
+                    engine.deferred_bar1 = Some(bar1);
+                    clean = false;
+                } else {
+                    engine.gpu_id = 0;
+                }
+            } else {
+                let (ok, stopped) = engine.retry_retirement_inner(pci, false);
+                eng_stopped = stopped;
+                clean &= ok;
+            }
+            if eng_stopped {
+                stopped_fault_ring = true;
+                retired_mask |= 1u32 << idx;
+            }
         }
+        self.finish_stopped_fault_rings(stopped_fault_ring, retired_mask);
         clean
     }
 
@@ -13576,7 +14027,9 @@ impl LiveEnginePool {
         mut drain_dma: impl FnMut(*mut c_void) -> bool,
     ) -> bool {
         let mut drained = true;
-        for engine in &mut self.engines {
+        let mut stopped_fault_ring = false;
+        let mut retired_mask = 0u32;
+        for (idx, engine) in self.engines.iter_mut().enumerate() {
             if engine.gpu_id != gpu_id || engine.removing_pci.is_null() {
                 continue;
             }
@@ -13588,6 +14041,27 @@ impl LiveEnginePool {
                 bar1.retire_removed();
             }
             engine.clear_and_free();
+            if engine.fault_ring.enabled
+                || !engine.fault_ring_cpu.is_null()
+                || !engine.fault_ring_dev.is_null()
+            {
+                stopped_fault_ring = true;
+            }
+            engine.fault_ring.reset();
+            engine.scrub_ce.active = false;
+            engine.scrub_ce.retire_pending = false;
+            engine.scrub_ce.init_retry_pending = false;
+            engine.irq_armed = false;
+            engine.irq_handle = core::ptr::null_mut();
+            engine.bound_irq_handle = core::ptr::null_mut();
+            engine.bound_irq_gen = 0;
+            engine.bar1_identity_base = 0;
+            engine.bar1_identity_bytes = 0;
+            engine.rm_default_pdb = 0;
+            engine.gr_ctx_vram = 0;
+            engine.bundle_cb_phys = 0;
+            engine.pagepool_phys = 0;
+            engine.attrib_cb_phys = 0;
             engine.bar1_ext_pdb = 0;
             engine.bar1_ext_pde1 = 0;
             engine.bar1_ext_dir_end = 0;
@@ -13596,10 +14070,16 @@ impl LiveEnginePool {
             engine.fault_ring.device_removed();
             engine.free_fault_ring();
             engine.pt_quiescence_unconfirmed = false;
+            engine.retirement_pending = false;
+            engine.active = false;
+            debug_assert!(!engine.runtime_bar1_reserved);
             engine.uvm_lifetime = 0;
+            engine.pci = core::ptr::null_mut();
             engine.removing_pci = core::ptr::null_mut();
             engine.gpu_id = 0;
+            retired_mask |= 1u32 << idx;
         }
+        self.finish_stopped_fault_rings(stopped_fault_ring, retired_mask);
         drained
     }
 
@@ -14670,6 +15150,19 @@ impl LiveEnginePool {
     }
 
     #[inline(never)]
+    pub(crate) fn service_interrupts_for_gpu_outcome(
+        &mut self,
+        gpu_id: u32,
+        batch: &mut FatalFaultBatch,
+    ) -> PfifoPollOutcome {
+        if let Some(eng) = self.by_gpu_mut(gpu_id) {
+            eng.service_interrupts_outcome(Some(batch))
+        } else {
+            PfifoPollOutcome::Complete
+        }
+    }
+
+    #[inline(never)]
     pub fn service_interrupts_for_gpu(&mut self, gpu_id: u32) {
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
             eng.service_interrupts();
@@ -14969,18 +15462,50 @@ impl LiveEnginePool {
         F: FnMut(u64) -> Option<(*mut c_void, Option<crate::gpu::GpuLease>)>,
     {
         let mut retired = true;
-        for eng in self.engines.iter_mut() {
+        let mut stopped_fault_ring = false;
+        let mut retired_mask = 0u32;
+        for (idx, eng) in self.engines.iter_mut().enumerate() {
             if eng.active {
-                retired &= eng.deactivate();
-            } else if eng.has_retirement_work()
-                && eng.removing_pci.is_null()
-                && eng.pci_generation != 0
-                && !eng.runtime_bar1_reserved
-                && let Some((pci, _lease)) = acquire_pci(eng.pci_generation)
-                && !pci.is_null()
-                && !pci_is_removed(pci)
-            {
-                let _ = eng.retry_deferred_retirement_with_pci(pci);
+                let (clean, eng_stopped) = eng.deactivate_inner(false);
+                retired &= clean;
+                if eng_stopped {
+                    stopped_fault_ring = true;
+                    retired_mask |= 1u32 << idx;
+                }
+                } else if eng.has_retirement_work()
+                    && eng.removing_pci.is_null()
+                    && eng.pci_generation != 0
+                    && !eng.runtime_bar1_reserved
+                    && let Some((pci, _lease)) = acquire_pci(eng.pci_generation)
+                    && !pci.is_null()
+                    && !pci_is_removed(pci)
+                {
+                    let (ok, eng_stopped) = if let Some(mut bar1) = eng.deferred_bar1.take() {
+                        let saved_gpu_id = eng.gpu_id;
+                        let mut stopped_inner = false;
+                        let res = bar1.finish_deferred_runtime_hold(pci, || {
+                            let (r, st) = eng.retry_retirement_inner(pci, false);
+                            stopped_inner |= st;
+                            r
+                        });
+                        if res.is_err() {
+                            eng.gpu_id = saved_gpu_id;
+                            eng.deferred_bar1 = Some(bar1);
+                            (false, stopped_inner)
+                        } else {
+                            if !eng.has_retirement_work() {
+                                eng.gpu_id = 0;
+                            }
+                            (!eng.has_retirement_work(), stopped_inner)
+                        }
+                    } else {
+                        eng.retry_retirement_inner(pci, false)
+                    };
+                    let _ = ok;
+                    if eng_stopped {
+                        stopped_fault_ring = true;
+                        retired_mask |= 1u32 << idx;
+                    }
             }
             if eng.has_retirement_work() || eng.runtime_bar1_reserved {
                 retired = false;
@@ -14988,6 +15513,7 @@ impl LiveEnginePool {
                 eng.clear_and_free();
             }
         }
+        self.finish_stopped_fault_rings(stopped_fault_ring, retired_mask);
         retired
     }
 
@@ -16452,8 +16978,13 @@ mod tests {
     ) {
     }
 
+    thread_local! {
+        static FAULT_POLL_STOP_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_fault_poll_stop() {
+        FAULT_POLL_STOP_COUNT.with(|c| c.set(c.get() + 1));
     }
 
     #[unsafe(no_mangle)]
@@ -17583,6 +18114,63 @@ mod tests {
         assert_eq!(state(&irq), (0x100, 2));
     }
 
+    /// A stall interrupt that comes in between two reads of the top half is served, by this interrupt or the next one,
+    /// and its source stays on. The interrupt thread does not run if it has nothing to serve.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_stall_interrupt_inside_the_top_half_is_served() {
+        let irq = Gv100Irq::new(0);
+        // The first reads of `0x100` give `reads`, the later ones follow `pending`. The interrupt runs once, and again
+        // while the GPU asks for it. What is left of PFIFO, the enables, and how often the thread ran.
+        let run = |reads: &[u32], pending| {
+            irq.0.with(|m| m.read_seq.insert(0x100, reads.iter().copied().collect()));
+            irq.pfifo(|p| p.pending = pending);
+            let mut threads = 0;
+            for n in 0..4 {
+                if n > 0 && irq.pfifo(|p| p.read(0x100).unwrap() & p.enabled[0]) == 0 { break }
+                irq.0.with(|m| m.reg_writes.clear());
+                if irq.top().0 == WAKE_THREAD {
+                    // SAFETY: `new` bound the interrupt.
+                    unsafe { fixture_irq_thread() };
+                    threads += 1;
+                }
+                assert_eq!(irq.0.with(|m| m.reg_writes.last().copied()), Some((0x8_8704, 0)), "MSI re-armed");
+            }
+            irq.pfifo(|p| (p.pending, p.enabled, threads))
+        };
+        for host in [0, 0x8000_0000] {
+            for n in 0..5 {
+                let mut reads = vec![0; n];
+                assert_eq!(run(&reads, host | 1), (0, [0x1100; 2], 1), "{host:#x}: comes in after {n} reads");
+                // The interrupt thread has just served what this read still shows.
+                reads.push(0x100);
+                assert_eq!(run(&reads, host), (0, [0x1100; 2], u32::from(n == 0)), "{host:#x}: served, read {n}");
+            }
+            // The same, and another one comes in after the next read, or clears right before the mask.
+            assert_eq!(run(&[0, 0x100, 0], host | 1), (0, [0x1100; 2], 1), "{host:#x}: served and came back");
+            assert_eq!(run(&[0, 0x100, 0, 0x100], host), (0, [0x1100; 2], 0), "{host:#x}: cleared before mask");
+            for clear in [&[0][..], &[0, 0]] {
+                let reads = [&[0, 0x100, 0, 0x100][..], clear].concat();
+                assert_eq!(run(&reads, host | 1), (0, [0x1100; 2], 1), "{host:#x}: {reads:x?}");
+            }
+            // Failed reads with nothing pending, and one failed read after a late interrupt.
+            assert_eq!(run(&[0, 0xbadf_1100, 0xbadf_1100, 0xbadf_1100, 0xbadf_1100], host), (0, [0x1100; 2], 0), "{host:#x}");
+            for reads in [&[0][..], &[0, 0x100], &[0, 0x100, 0x100], &[0, 0x1000, 0, 0x100, 0x100], &[0, 0x100, 0, 0x100]] {
+                let reads = [reads, &[0xbad0_0000]].concat();
+                assert_eq!(run(&reads, host | 1), (0, [0x1100; 2], 1), "{host:#x}: {reads:x?}");
+            }
+        }
+        // A source that is not nvdriver's is masked (even if the post-mask read faults), unless it already cleared.
+        GV100_IRQ.active_mask.store(PMC_BIT_PGRAPH, Ordering::Relaxed);
+        assert_eq!(run(&[0x100; 4], 0), (0, [0x1100; 2], 0));
+        assert_eq!(run(&[], 1), (1, [0x1000, 0x1100], 0));
+        for (pending, post_mask, en) in [(0, 0, 0x1100), (1, 0x100, 0x1000), (1, 0xbad0_0000, 0x1000), (1, u32::MAX, 0x1000)] {
+            irq.pfifo(|p| (p.pending, p.enabled[0]) = (pending, 0x1100));
+            irq.0.with(|m| m.read_seq.insert(0x100, [0x100, 0x100, 0x100, 0x100, post_mask].into()));
+            assert_eq!(([irq.top().0, irq.top().0], irq.pfifo(|p| p.enabled[0])), ([crate::irq::HANDLED, NONE], en), "{post_mask:#x}");
+        }
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn gv100_temporary_rearm_preserves_nonstall_and_schedules_saved_host() {
@@ -18194,6 +18782,61 @@ mod tests {
             assert_eq!(recover(pool), Ok(true));
             assert_eq!(mock.with(|m| (m.bar2_block, m.read64(pte))), (0x200, 0));
         });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn active_engine_with_deferred_bar1_blocks_re_reserve_and_retires_via_recovery() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_live_dma() -> u32;
+        }
+
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        let mock = MockPraminGuard::install_for(pci);
+        let mut pool = LiveEnginePool::new();
+        let slot = pool.reserve_runtime_bar1(7, 1).unwrap();
+        pool.engines[slot].active = true;
+        pool.engines[slot].pci = pci;
+
+        // Simulate deactivate_runtime returning early before engine teardown:
+        // engine remains active while run_runtime_hold stores DeferredRuntimeHold.
+        let (hold, pte, root) = crate::bar1_bringup::runtime_hold_fixture();
+        pool.complete_runtime_bar1(slot, Some(hold));
+        assert!(pool.has_active_deferred_bar1(7));
+        assert!(pool.has_retained_recovery(7));
+        assert_eq!(pool.reserve_runtime_bar1(7, 1), Err(-16));
+        assert!(pool.engines[slot].deferred_bar1.is_some());
+
+        mock.with(|m| {
+            m.win = 7;
+            m.bar1_block = 0x8000_0100;
+            m.vram.insert(root, 0x8002);
+            m.vram.insert(pte, 0x0004_0001);
+        });
+        assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, 7, pci, 1), Ok(true));
+        assert!(!pool.has_active_deferred_bar1(7));
+        assert!(!pool.has_retained_recovery(7));
+        assert!(!pool.engines[slot].active);
+        assert!(pool.engines[slot].deferred_bar1.is_none());
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn inactive_engine_with_deferred_bar1_reports_pending_retirement() {
+        let mut pool = LiveEnginePool::new();
+        let slot = pool.reserve_runtime_bar1(7, 1).unwrap();
+        let (hold, _pte, _root) = crate::bar1_bringup::runtime_hold_fixture();
+        // Simulate deactivate() clearing `active` before complete_runtime_bar1() stores the hold.
+        pool.engines[slot].active = false;
+        pool.complete_runtime_bar1(slot, Some(hold));
+        assert!(pool.has_active_deferred_bar1(7));
+        assert_eq!(pool.retirement_pending_gpu_at(slot), 7);
+        assert!(pool.has_retained_recovery(7));
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -26327,7 +26970,7 @@ mod tests {
         let fixture = UvmFfiFixture::new();
         let (vas, dev, _) = fixture.create_vas_with_parents(0x2000_0000, 0x2000_1000);
         // 0xfe stays, as in stock; so does a depth kind on the GB20x, whose entries are written in the version 2 format
-        crate::rmapi_node::check_uvm_kinds(UvmFfiFixture::GPU_ID, 0xfe, Some(0x11), |client, handle| {
+        crate::rmapi_node::check_uvm_kinds(UvmFfiFixture::GPU_ID, 0xfe, Some(0x11), |client, handle, format_type| {
             let (mut duped, mut kind, mut pte) = (0, 0, 0u64);
             let (mut written, mut remaining) = (0, 0);
             // SAFETY: every pointer is null, which these functions skip, or a live local of the size they write.
@@ -26341,15 +26984,18 @@ mod tests {
                 );
                 assert_eq!(
                     nv_rs_uvm_iface_get_external_alloc_ptes(
-                        vas, duped, 0, 0x1000, 0, 0, 0, 0x1000, &mut pte, 8, &mut written, &mut remaining,
+                        vas, duped, 0, 0x1000, 0, 0, format_type, 0x1000, &mut pte, 8, &mut written, &mut remaining,
                     ),
                     status::OK.0
                 );
                 assert_eq!(nv_rs_uvm_iface_free_duped_handle(dev, duped), status::OK.0);
             }
             assert_eq!((written, pte & 1), (1, 1));
-            assert_eq!(kind, (pte >> 56) as u32, "the reply of dup_memory and the PTE");
-            Some(kind as u8)
+            let mapped_kind = (pte >> 56) as u8;
+            if format_type == 0 {
+                assert_eq!(kind, u32::from(mapped_kind), "the reply of dup_memory and the PTE");
+            }
+            Some(mapped_kind)
         });
     }
 
@@ -28993,7 +29639,7 @@ mod tests {
             eng.pci = mock.pci();
             eng.arch_mode = mode;
             for ch in CHANNELS {
-                eng.record_channel(ch);
+                assert!(eng.record_channel(ch));
             }
             mock.with(|m| m.plain_regs.insert(LAST, word));
             pool
@@ -33001,6 +33647,36 @@ mod tests {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn retire_removed_pci_makes_retirement_pending_active_slot_available() {
+        const GPU_ID: u32 = 0x51a0;
+        let mock = MockPraminGuard::install();
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let mut pool = LiveEnginePool::new();
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = GPU_ID;
+        pool.engines[0].pci = mock.pci();
+        pool.engines[0].pci_generation = 7;
+        pool.engines[0].fault_ring.enabled = true;
+
+        pool.mark_retirement_pending(GPU_ID);
+        assert!(pool.has_active_retirement_pending(GPU_ID));
+        assert!(pool.has_retained_recovery(GPU_ID));
+        assert_eq!(
+            pool.activate_legacy(GPU_ID, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            Err(-16)
+        );
+        assert!(pool.defer_pci_removal(GPU_ID, 7, mock.pci()));
+        assert!(pool.retire_removed_pci(GPU_ID, |pci| pci == mock.pci()));
+        assert!(!pool.engines[0].active);
+        assert!(!pool.engines[0].fault_ring.enabled);
+        assert!(pool.engines[0].pci.is_null());
+        assert_eq!(pool.engines[0].gpu_id, 0);
+        assert!(!pool.engines[0].retirement_pending);
+        assert!(!pool.has_retained_recovery(GPU_ID));
+        assert!(pool.engines[0].available());
+    }
+
     unsafe extern "C" {
         fn nv_rs_test_irq_alloc() -> *mut c_void;
         fn nv_rs_test_irq_free_raw(irq: *mut c_void);
@@ -33107,6 +33783,45 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
+    fn failed_retry_retirement_keeps_sibling_gpu_fault_polling() {
+        const GPU_A: u32 = 0x52a0;
+        const GPU_B: u32 = 0x52b0;
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = GPU_A;
+        pool.engines[0].pci = mock.pci();
+        pool.engines[0].pci_generation = 9;
+        pool.engines[0].fault_ring.enabled = true;
+        pool.engines[0].record_pending_unmap_invalidation(0x1000);
+        pool.mark_retirement_pending(GPU_A);
+
+        pool.engines[1].active = true;
+        pool.engines[1].gpu_id = GPU_B;
+        pool.engines[1].pci = mock.pci();
+        pool.engines[1].pci_generation = 10;
+        pool.engines[1].fault_ring.enabled = true;
+
+        // This pool's rings are enabled by hand, so they are not in the count, which another test may have left above 0.
+        let serviced = SERVICED_FAULT_RINGS.swap(0, Ordering::Relaxed);
+        FAULT_POLL_STOP_COUNT.with(|c| c.set(0));
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 9));
+        assert_eq!(FAULT_POLL_STOP_COUNT.with(Cell::get), 0);
+        assert!(!pool.engines[0].fault_ring.enabled);
+        assert!(pool.engines[1].fault_ring.enabled);
+        assert!(pool.any_fault_buffer_enabled());
+
+        assert!(pool.deactivate_gpu(GPU_B));
+        assert_eq!(FAULT_POLL_STOP_COUNT.with(Cell::get), 1);
+        assert!(!pool.any_fault_buffer_enabled());
+        pool.engines[0].clear_and_free();
+        pool.engines[1].clear_and_free();
+        SERVICED_FAULT_RINGS.store(serviced, Ordering::Relaxed);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
     fn deactivate_defers_hardware_teardown_when_irq_quiesce_fails() {
         let _guard = crate::rmapi_node::lock_test_engine_pool();
         // SAFETY: `lock_test_engine_pool` makes this test the sole user of `LIVE_ENGINES`.
@@ -33161,6 +33876,63 @@ mod tests {
         // SAFETY: test cleanup of raw mock IRQ slot.
         unsafe { nv_rs_test_irq_free_raw(owner) };
         pool.clear_test_engine();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn failed_fault_ring_disable_retains_backing_and_reports_pending_snapshot() {
+        const GPU_A: u32 = 0x53a0;
+        const GPU_B: u32 = 0x53b0;
+        const FAULT_BUFFER_SIZE: u64 = 0x0010_0e48;
+        let mock = MockPraminGuard::install();
+        let mut ring = [[0u32; 8]; 1];
+        let mut pool = LiveEnginePool::new();
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = GPU_A;
+        pool.engines[0].pci = mock.pci();
+        pool.engines[0].pci_generation = 11;
+        pool.engines[0].fault_ring.enabled = true;
+        pool.engines[0].fault_ring_cpu = ring.as_mut_ptr().cast();
+
+        pool.engines[1].active = true;
+        pool.engines[1].gpu_id = GPU_B;
+        pool.engines[1].pci = mock.pci();
+        pool.engines[1].pci_generation = 12;
+
+        let serviced = SERVICED_FAULT_RINGS.swap(0, Ordering::Relaxed);
+        FAULT_POLL_STOP_COUNT.with(|c| c.set(0));
+        mock.with(|m| m.fail_reg_writes.push(FAULT_BUFFER_SIZE));
+        assert!(!pool.deactivate_gpu(GPU_A));
+        assert!(!pool.engines[0].active);
+        assert!(!pool.engines[0].fault_ring.enabled);
+        assert!(pool.engines[0].fault_ring.off_unconfirmed());
+        assert!(!pool.engines[0].fault_ring_cpu.is_null());
+        assert_eq!(FAULT_POLL_STOP_COUNT.with(Cell::get), 0);
+        assert_eq!(pool.retirement_pending_gpu_at(0), GPU_A);
+        assert_eq!(pool.retirement_pending_gpu_at(1), 0);
+
+        mock.with(|m| m.reg_writes.clear());
+        assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 11));
+        assert!(!pool.engines[0].fault_ring.enabled);
+        assert!(pool.engines[0].fault_ring.off_unconfirmed());
+        assert!(!pool.engines[0].fault_ring_cpu.is_null());
+        assert_eq!(pool.retirement_pending_gpu_at(0), GPU_A);
+
+        mock.with(|m| {
+            m.fail_reg_writes.clear();
+            m.reg_writes.clear();
+        });
+        pool.engines[0].pci = mock.pci();
+        assert_eq!(pool.engines[0].disable_replayable_fault_buffer_hw(), Ok(true));
+        assert!(!pool.engines[0].fault_ring.enabled);
+        assert!(mock.with(|m| m.reg_writes.contains(&(FAULT_BUFFER_SIZE, 0))));
+
+        pool.engines[0].fault_ring_cpu = core::ptr::null_mut();
+        assert!(pool.retry_retained_recovery(GPU_A, mock.pci(), 11));
+        assert_eq!(pool.retirement_pending_gpu_at(0), 0);
+        pool.engines[0].clear_and_free();
+        pool.engines[1].clear_and_free();
+        SERVICED_FAULT_RINGS.store(serviced, Ordering::Relaxed);
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -34489,5 +35261,130 @@ mod tests {
         assert_eq!(SCHEDULED_RC.with(|v| v.borrow().clone()), std::vec![(i1, 62, 0, 0, 0), (i2, 62, 0, 0, 0), (i1_sib, 62, 0, 0, 0)]);
         // SAFETY: test holds pool lock with no remaining borrows of the engine pool.
         unsafe { (*rn::test_engine_pool()).clear_test_engine() };
+    }
+
+    #[test]
+    fn polled_pascal_pbdma_xid80_hce_and_fatal_batch_merge() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x1060;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+
+        // 1. PBCRC bit 19 on PBDMA 0 + HCE bit 2 on PBDMA 1 in polled service -> Xid 80 + Xid 32.
+        mock.with(|m| {
+            m.plain_regs.insert(0x0, 0x1360_00a1);
+            m.plain_regs.insert(0x2004, 3);
+            m.plain_regs.insert(0x2100, PFIFO_INTR_0_PBDMA_INTR);
+            m.plain_regs.insert(pbdma_reg(0, 0x108), 0x0008_0000);
+            m.plain_regs.insert(0x2790, 0x8000_0111);
+            m.plain_regs.insert(pbdma_reg(1, 0x148), 0x0000_0004);
+            m.plain_regs.insert(pbdma_reg(1, 0x150), 0x1234_5678);
+            m.plain_regs.insert(pbdma_reg(1, 0x154), 0x9abc_def0);
+            m.plain_regs.insert(0x2794, 0x8000_0222);
+            m.plain_regs.insert(0x40_0100, 0);
+            m.reg_writes.clear();
+        });
+        let mut batch = FatalFaultBatch::new(eng.gpu_id);
+        assert_eq!(
+            eng.service_interrupts_outcome(Some(&mut batch)),
+            PfifoPollOutcome::Complete
+        );
+        assert_eq!(batch.len(), 2);
+        let f0 = batch.get(0).unwrap();
+        let f1 = batch.get(1).unwrap();
+        assert_eq!((f0.xid_code, f0.warp_esr, f0.ex_mask), (XID_PBDMA_PUSHBUFFER_CRC_MISMATCH, 1, 0x0008_0000));
+        assert_eq!((f1.xid_code, f1.warp_esr, f1.detail), (XID_PBDMA_ERROR, 2, 4));
+
+        // 2. Xid 80 merges PBDMA masks and intr0 bits on the same instance just like Xid 32.
+        let mut merge_batch = FatalFaultBatch::new(eng.gpu_id);
+        let s1 = PgraphExceptionSummary {
+            exception: 0x0008_0000,
+            gpc_detail: 1,
+            warp_esr: 0x1,
+            current_ctx: 0x8000_0111,
+            ..PgraphExceptionSummary::default()
+        };
+        let s2 = PgraphExceptionSummary {
+            exception: 0x0008_0000,
+            gpc_detail: 2,
+            warp_esr: 0x2,
+            current_ctx: 0x8000_0111,
+            ..PgraphExceptionSummary::default()
+        };
+        merge_batch.record(s1, XID_PBDMA_PUSHBUFFER_CRC_MISMATCH);
+        merge_batch.record(s2, XID_PBDMA_PUSHBUFFER_CRC_MISMATCH);
+        assert_eq!(merge_batch.len(), 1);
+        let merged = merge_batch.get(0).unwrap();
+        assert_eq!(
+            (merged.xid_code, merged.warp_esr, merged.detail),
+            (XID_PBDMA_PUSHBUFFER_CRC_MISMATCH, 0x3, 0x3)
+        );
+
+        // 3. PFIFO Deferred (full local batch) must not hide PGRAPH BudgetExhausted.
+        let mut full_batch = FatalFaultBatch::new(eng.gpu_id);
+        for i in 0..8u64 {
+            full_batch.record(
+                PgraphExceptionSummary {
+                    exception: 1,
+                    current_ctx: 0x8000_0001 + (i as u32),
+                    ..PgraphExceptionSummary::default()
+                },
+                XID_PBDMA_ERROR,
+            );
+        }
+        assert!(full_batch.is_full());
+        mock.with(|m| {
+            m.plain_regs.insert(0x2100, PFIFO_INTR_0_PBDMA_INTR);
+            m.plain_regs.insert(pbdma_reg(0, 0x108), 0x0008_0000);
+            m.plain_regs.insert(pbdma_reg(1, 0x148), 0);
+            m.plain_regs.insert(0x40_0100, 0x200);
+            m.plain_regs.insert(0x40_0500, 1);
+        });
+        assert_eq!(
+            eng.service_interrupts_outcome(Some(&mut full_batch)),
+            PfifoPollOutcome::BudgetExhausted
+        );
+    }
+
+    #[test]
+    fn probe_pgraph_only_servicer_isolates_pfifo_error_and_adopts_fifo_debt() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x1061;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        eng.irq_ctx_slot = 0;
+
+        // Seed disarmed LiveIrqContext with pending PGRAPH FIFO restore debt.
+        if let Some(ctx) = eng.live_irq_ctx() {
+            ctx.armed.store(false, Ordering::Release);
+            ctx.pgraph_fifo_restore_pending.store(true, Ordering::Release);
+        }
+
+        // PFIFO PBDMA DEVICE hits unreadable METHOD slot (0xffffffff -> DeviceIncomplete Err),
+        // while PGRAPH is healthy with PGRAPH_FIFO bit 0 cleared.
+        mock.with(|m| {
+            m.plain_regs.insert(0x0, 0x1360_00a1);
+            m.plain_regs.insert(0x2004, 3);
+            m.plain_regs.insert(0x2100, PFIFO_INTR_0_PBDMA_INTR);
+            m.plain_regs.insert(0x25a0, 1);
+            m.plain_regs.insert(pbdma_reg(0, 0x108), 0x0080_0000);
+            m.plain_regs.insert(pbdma_reg(0, 0x0c0), u32::MAX);
+            m.plain_regs.insert(0x40_0100, 0);
+            m.plain_regs.insert(0x40_0500, 0);
+            m.plain_regs.insert(u64::from(PMC_INTR_0), 0);
+            m.plain_regs.insert(u64::from(PMC_INTR_EN_0), 0);
+            m.reg_writes.clear();
+        });
+        let (servicer, _outcome, drained) = eng.probe_pgraph_only_servicer(None);
+        assert!(drained);
+        assert_eq!(servicer.active_mask, PMC_BIT_PGRAPH);
+        assert_eq!(servicer.stuck_mask, PMC_BIT_PFIFO);
+        assert!(!servicer.pgraph_fifo_restore_pending);
+        assert!(!eng.pgraph_fifo_restore_pending);
+        assert!(mock.with(|m| m.reg_writes.contains(&(0x40_0500, 1))));
     }
 }
