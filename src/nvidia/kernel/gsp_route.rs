@@ -10827,7 +10827,9 @@ fn has_async_waiters(node: &Node) -> bool {
     if !rm_semsurf {
         FAST_SEMSURF_WAITERS_OVERFLOWED.store(false, core::sync::atomic::Ordering::Release);
     }
-    let rm_async = rm_semsurf || mem_mappers()[..mem_mappers_hi()].iter().any(MemMapper::has_work);
+    let rm_async = rm_semsurf
+        || node.classes.has_pending_semsurf_thresholds()
+        || mem_mappers()[..mem_mappers_hi()].iter().any(MemMapper::has_work);
     HAS_RM_SEMSURF_OR_MM_WAITERS.store(rm_async, core::sync::atomic::Ordering::Release);
     rm_async || FAST_SEMSURF_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
 }
@@ -13352,7 +13354,7 @@ pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn n
     // the slot first: a waiter that was taken must not find the ring filled by the fast table
     node.classes.end_semsurf_callbacks(gpu, &|| ring.try_reserve(0), &mut queue, os);
     // the callbacks, and the normal poll for those that stay
-    if queued || node.classes.has_semsurf_waiters() {
+    if queued || node.classes.has_pending_semsurf_work() {
         schedule_engine_events_now();
     }
 }
@@ -14883,16 +14885,20 @@ fn poll_semsurf_waiters_and_queue(
             }
         }
         loop {
-            let cap = crate::ga10x_events::SEMSURF_KCB.free_slots().min(8);
-            if cap == 0 {
-                break;
-            }
             let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
-            let (n, rm_wrote) = node.classes.poll_semsurf_waiters_with_writes(
-                scan_filter,
-                &mut crate::rmapi_node::memory_os::KernelOs,
-                &mut batch[..cap],
-            );
+            let mut reservations = [None, None, None, None, None, None, None, None];
+            let (n, rm_wrote) = node
+                .classes
+                .poll_ready_semsurf_waiters_with_callback_reservations(
+                    scan_filter,
+                    &mut crate::rmapi_node::memory_os::KernelOs,
+                    batch.len(),
+                    |_gpu| crate::ga10x_events::SEMSURF_KCB.reserve_slot(),
+                    |idx, fired, res| {
+                        batch[idx] = fired;
+                        reservations[idx] = res;
+                    },
+                );
             if rm_wrote {
                 // An RM waiter (including a silent value-only waiter with notify_handle == 0)
                 // wrote to backing memory that may be shared across GPUs; force another
@@ -14906,16 +14912,27 @@ fn poll_semsurf_waiters_and_queue(
             }
             fired_any = true;
             pass_fired = true;
-            for f in &batch[..n] {
+            for i in 0..n {
+                let f = batch[i];
                 if f.callback_fn != 0 {
-                    let cb = semsurf_waiter_cb(f.gpu, f.client, f.handle, (f.callback_fn, f.callback_arg), 0);
-                    let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
+                    let cb = semsurf_waiter_cb(
+                        f.gpu,
+                        f.client,
+                        f.handle,
+                        (f.callback_fn, f.callback_arg),
+                        0,
+                    );
+                    if let Some(res) = reservations[i].take() {
+                        let _ = res.commit(cb);
+                    } else {
+                        let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
+                    }
                 } else if f.os_file != 0 {
                     // SAFETY: `f.os_file` is a registered OS-event file handle owned by RM under the node lock.
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
                 }
             }
-            if n < cap {
+            if n < batch.len() {
                 break;
             }
         }
@@ -14932,7 +14949,7 @@ fn poll_semsurf_waiters_and_queue(
     fast_retry |= rearm_fast_semsurf_thresholds(scan_filter, &mut AllocLockedSemMem);
     (
         fired_any,
-        node.classes.has_semsurf_waiters()
+        node.classes.has_pending_semsurf_work()
             || fast_retry
             || mm_pending
             || loop_capped
