@@ -9747,7 +9747,8 @@ fn tesla_clock_steps(
         if domain == 5 || domain == 6 {
             continue;
         }
-        let [first, last] = out.programming[domain].to_le_bytes();
+        let steps = out.programming[domain];
+        let (first, last) = (steps as u8, (steps >> 8) as u8);
         if first > last || last >= table.count {
             return Err(VbiosError::Version);
         }
