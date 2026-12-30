@@ -3,6 +3,23 @@
 use crate::rmapi::status::TIMEOUT;
 use nv_rs_abi::NvStatus;
 
+/// Returns `true` for PCIe bus-loss (`0xffff_ffff`), indicating the GPU has
+/// fallen off the bus or BAR0 is unmapped.
+#[inline]
+pub const fn is_bus_loss_word(v: u32) -> bool {
+    v == u32::MAX
+}
+
+/// Returns `true` for an NVIDIA PRI error readback (`0xbad0_0000..=0xbadf_ffff`)
+/// without treating `0xffff_ffff` (PCIe bus-loss) as a PRI error.
+///
+/// Use this when `0xffff_ffff` is a valid register value (such as an all-open
+/// PLM register) or must be handled differently from a PRI error.
+#[inline]
+pub const fn is_pri_error_word(v: u32) -> bool {
+    (v & 0xfff0_0000) == 0xbad0_0000
+}
+
 /// Returns `true` for PCIe bus-loss (`0xffff_ffff`) or NVIDIA PRI error
 /// (`0xbad0_0000..=0xbadf_ffff`) MMIO readbacks.
 ///
@@ -10,6 +27,8 @@ use nv_rs_abi::NvStatus;
 /// `gpu::hbm_clock`.
 #[inline]
 pub const fn is_pri_fault_word(v: u32) -> bool {
+    // Spelled out, not `is_bus_loss_word(v) || is_pri_error_word(v)`: the parity
+    // ledger (tools/build_parity_ledger.py `_PRI_FAULT_HELPER`) matches this body.
     v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
 }
 
@@ -64,8 +83,11 @@ mod tests {
 
     #[test]
     fn pri_fault_word_classifies_bus_loss_and_pri_error_family() {
-        for fault in [
-            u32::MAX,
+        assert!(is_bus_loss_word(u32::MAX));
+        assert!(!is_pri_error_word(u32::MAX));
+        assert!(is_pri_fault_word(u32::MAX));
+
+        for pri_err in [
             0xbad0_0000,
             0xbad0_ffff,
             0xbad1_2345,
@@ -74,7 +96,18 @@ mod tests {
             0xbadf_5040,
             0xbadf_ffff,
         ] {
-            assert!(is_pri_fault_word(fault), "expected fault for {fault:#010x}");
+            assert!(
+                !is_bus_loss_word(pri_err),
+                "unexpected bus-loss for {pri_err:#010x}"
+            );
+            assert!(
+                is_pri_error_word(pri_err),
+                "expected PRI error for {pri_err:#010x}"
+            );
+            assert!(
+                is_pri_fault_word(pri_err),
+                "expected fault for {pri_err:#010x}"
+            );
         }
 
         for valid in [
@@ -85,6 +118,14 @@ mod tests {
             0xdead_beef,
             0xffff_fffe,
         ] {
+            assert!(
+                !is_bus_loss_word(valid),
+                "unexpected bus-loss for {valid:#010x}"
+            );
+            assert!(
+                !is_pri_error_word(valid),
+                "unexpected PRI error for {valid:#010x}"
+            );
             assert!(
                 !is_pri_fault_word(valid),
                 "expected non-fault for {valid:#010x}"
