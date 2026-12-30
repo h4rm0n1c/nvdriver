@@ -194,13 +194,7 @@ impl EngineRegisters {
         self.wait_dmatrf_idle(io)?;
         io.write32(base + falcon::BOOTVEC, 0)?;
         // `_nv028764rm` with the selected +0x1d0 `_nv028761rm`.
-        let cpu_control = io.read32(base + falcon::CPUCTL)?;
-        let start = if cpu_control & falcon::CPUCTL_ALIAS_EN == 0 {
-            falcon::CPUCTL
-        } else {
-            falcon::CPUCTL_ALIAS
-        };
-        io.write32(base + start, falcon::CPUCTL_STARTCPU)
+        super::falcon_cpu::start(io, base)
     }
 
     fn change_enable<S: ResetIo>(
