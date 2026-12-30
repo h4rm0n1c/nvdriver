@@ -1,27 +1,15 @@
-#!/usr/bin/env python3
 """Offline C-compile unit test for the AER recovery gate in nv_rs_gpu_owner_runtime_start()."""
 
 from __future__ import annotations
 
-import os
-from pathlib import Path
-import re
 import subprocess
-import tempfile
+import sys
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-
-
-def extract_function(rel_path: str, ret_type: str, name: str) -> str:
-    source = (ROOT / rel_path).read_text()
-    pattern = rf"(?m)^(?:static )?{re.escape(ret_type)} {re.escape(name)}\([\s\S]*?\)\n\{{[\s\S]*?\n\}}"
-    match = re.search(pattern, source)
-    if not match:
-        raise AssertionError(f"could not find `{ret_type} {name}` in {rel_path}")
-    return match.group()
-
+sys.path.insert(0, str(ROOT / "tests/kernel-module-gate"))
+from c_fixture import CSource, compiled_c_harness
 
 FIXTURE = r"""
 #include <assert.h>
@@ -69,6 +57,7 @@ struct nv_rs_gpu_owner {
     wait_queue_head_t runtime_bar1_restore_wq;
     atomic_t runtime_bar1_restoring;
     atomic_t runtime_starting;
+    enum nv_rs_worker_state worker_state;
     struct task_struct *runtime_task;
     bool runtime_started;
     bool runtime_parked;
@@ -114,6 +103,7 @@ static int pci_put_calls;
 static int power_get_calls;
 static int power_put_calls;
 static int kthread_create_calls;
+static bool kthread_create_fails;
 static int restore_calls;
 static int wait_restore_calls;
 static int wake_restore_calls;
@@ -135,6 +125,9 @@ static bool set_aer_on_pm_lost_verify;
 static struct nv_rs_gpu_owner *aer_hook_owner;
 
 static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+struct device;
+static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { (void)p; return NULL; }
+static void nv_rs_hwmon_worker_stop(struct device *dev) { (void)dev; }
 
 static void mutex_lock(struct mutex *m)
 {
@@ -270,6 +263,8 @@ static struct task_struct *kthread_create(int (*fn)(void *), void *data, const c
     (void)fmt;
     (void)slot;
     kthread_create_calls++;
+    if (kthread_create_fails)
+        return NULL;
     fake_task.refs = 1;
     return &fake_task;
 }
@@ -296,6 +291,7 @@ static void reset_counters(void)
     power_get_calls = 0;
     power_put_calls = 0;
     kthread_create_calls = 0;
+    kthread_create_fails = false;
     restore_calls = 0;
     userd_ready_pm_gen_calls = 0;
     test_pm_bar1_gen = 5u;
@@ -320,6 +316,9 @@ int main(void)
 {
     struct nv_rs_pci pci = { 0 };
     struct nv_rs_gpu_owner owner;
+
+    owner = (struct nv_rs_gpu_owner){ .worker_state = 99 };
+    assert(!nv_rs_gpu_owner_worker_state(&owner));
 
     /* 1. Fast path: aer_recovering already set refuses start with -EAGAIN
      *    before acquiring PCI lease or runtime-PM power reference. */
@@ -397,6 +396,7 @@ int main(void)
     assert(restore_last_seq == 7u);
     assert(!restore_saw_lock_held);
     assert(restore_saw_started);
+    assert(owner.worker_state == NV_RS_WORKER_STARTED);
     assert(owner.runtime_bar1_restoring == 0);
     assert(wake_restore_calls == 1);
 
@@ -422,6 +422,7 @@ int main(void)
     set_aer_on_runtime_ready = true;
     assert(nv_rs_gpu_owner_runtime_start(&owner) == 0);
     assert(owner.runtime_started);
+    assert(owner.worker_state == NV_RS_WORKER_STARTED && owner.aer_recovering);
     assert(!owner.runtime_lock.locked);
     assert(restore_calls == 0);
 
@@ -460,6 +461,24 @@ int main(void)
     assert(kthread_create_calls == 0);
     assert(!owner.runtime_lock.locked);
     pm_lost_latched = false;
+
+    /* Failed slot allocation and failed task creation both retire starting. */
+    struct nv_rs_gpu_owner peer = { 0 };
+    for (int create = 0; create <= 1; create++) {
+        reset_counters();
+        kthread_create_fails = create;
+        if (!create)
+            for (int i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++)
+                nv_rs_runtime_owners[i] = &peer;
+        owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
+        assert(nv_rs_gpu_owner_runtime_start(&owner) == (create ? -ENOMEM : -ENOSPC));
+        assert(owner.worker_state == NV_RS_WORKER_STOPPED);
+        assert(owner.runtime_starting == 0 && !owner.runtime_lock.locked);
+        assert(kthread_create_calls == create);
+        assert(nv_rs_runtime_owners[0] == (create ? NULL : &peer));
+        assert(pci_get_calls == 1 && pci_put_calls == 1);
+        assert(power_get_calls == 1 && power_put_calls == 1);
+    }
     return 0;
 }
 """
@@ -467,20 +486,18 @@ int main(void)
 
 class AerRuntimeStartGateTests(unittest.TestCase):
     def test_aer_recovering_blocks_runtime_start_fast_and_locked(self) -> None:
+        owner = CSource(ROOT / "kernel-open/nvidia/gpu_owner.c")
+        start = owner.text.index("enum nv_rs_worker_state {")
         src_text = "\n".join((
+            owner.text[start:owner.text.index("\n};", start) + 3],
             FIXTURE,
-            extract_function("kernel-open/nvidia/gpu_owner.c", "void", "nv_rs_gpu_owner_set_aer_recovering"),
-            extract_function("kernel-open/nvidia/gpu_owner.c", "int", "nv_rs_gpu_owner_runtime_start"),
+            owner.function("void nv_rs_gpu_owner_set_aer_recovering("),
+            owner.function("bool nv_rs_gpu_owner_aer_recovering("),
+            owner.function("int nv_rs_gpu_owner_runtime_start("),
+            owner.function("const char *nv_rs_gpu_owner_worker_state("),
             CHECKS,
         ))
-        with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "aer_runtime_start_gate.c"
-            binary = Path(tmp) / "aer_runtime_start_gate"
-            src.write_text(src_text)
-            subprocess.run(
-                [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(binary)],
-                check=True,
-            )
+        with compiled_c_harness("aer_runtime_start_gate", src_text, ("-std=c11",)) as binary:
             subprocess.run([str(binary)], check=True, timeout=5)
 
 LIFECYCLE_FIXTURE = r"""
@@ -525,7 +542,10 @@ static bool stop_result = true;
 static int first_open_calls, stop_calls, master_clear_calls, diag_skip_calls;
 static bool first_open_saw_runtime_lock, first_open_worker_lock_would_block;
 static bool set_aer_on_runtime_trylock;
-static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *, bool);
+bool nv_rs_gpu_owner_aer_recovering(const struct nv_rs_gpu_owner *);
+void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *, bool);
+static struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return &pci->pdev->dev; }
+static void nv_rs_hwmon_worker_stop(struct device *dev) { assert(dev); }
 static struct nv_rs_gpu_owner *pci_get_drvdata(struct pci_dev *pdev) { (void)pdev; return aer_owner; }
 static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = true; }
 static bool mutex_trylock(struct mutex *m)
@@ -657,34 +677,32 @@ int main(void)
 
 class GpuLifecycleAndAerTests(unittest.TestCase):
     def test_slot_reset_refuses_a_closed_lease_before_reenabling_device(self) -> None:
-        body = extract_function("kernel-open/nvidia/pci_driver.c", "pci_ers_result_t", "nv_rs_aer_slot_reset")
+        driver = CSource(ROOT / "kernel-open/nvidia/pci_driver.c")
+        body = driver.function("static pci_ers_result_t nv_rs_aer_slot_reset(")
         self.assertLess(body.index("nv_rs_aer_access_closed(owner)"), body.index("pci_enable_device_mem(pdev)"))
 
     def test_open_lifecycle_and_aer_fail_closed(self) -> None:
+        owner = CSource(ROOT / "kernel-open/nvidia/gpu_owner.c")
+        adapter = CSource(ROOT / "kernel-open/nvidia/pci_adapter.c")
+        driver = CSource(ROOT / "kernel-open/nvidia/pci_driver.c")
         src_text = "\n".join((
             LIFECYCLE_FIXTURE,
-            extract_function("kernel-open/nvidia/gpu_owner.c", "bool", "nv_rs_runtime_stop_pending"),
-            extract_function("kernel-open/nvidia/gpu_owner.c", "int", "nv_rs_open_admission"),
-            extract_function("kernel-open/nvidia/gpu_owner.c", "int", "open_gpu_locked"),
-            extract_function("kernel-open/nvidia/pci_adapter.c", "bool", "nv_rs_pci_is_removed"),
-            extract_function("kernel-open/nvidia/pci_adapter.c", "void", "nv_rs_pci_close_access"),
-            extract_function("kernel-open/nvidia/pci_adapter.c", "static int", "nv_rs_pci_access"),
-            extract_function("kernel-open/nvidia/pci_adapter.c", "int", "nv_rs_pci_write32"),
-            extract_function("kernel-open/nvidia/pci_driver.c", "static bool", "nv_rs_aer_access_closed"),
-            extract_function("kernel-open/nvidia/pci_driver.c", "static void", "nv_rs_aer_close_access"),
-            extract_function("kernel-open/nvidia/pci_driver.c", "pci_ers_result_t", "nv_rs_aer_error_detected"),
-            extract_function("kernel-open/nvidia/pci_driver.c", "void", "nv_rs_aer_resume"),
-            extract_function("kernel-open/nvidia/gpu_owner.c", "void", "nv_rs_gpu_owner_set_aer_recovering"),
+            owner.function("static bool nv_rs_runtime_stop_pending("),
+            owner.function("static int nv_rs_open_admission("),
+            owner.function("static int open_gpu_locked("),
+            adapter.function("bool nv_rs_pci_is_removed("),
+            adapter.function("void nv_rs_pci_close_access("),
+            adapter.function("static int nv_rs_pci_access("),
+            adapter.function("int nv_rs_pci_write32("),
+            driver.function("static bool nv_rs_aer_access_closed("),
+            driver.function("static void nv_rs_aer_close_access("),
+            driver.function("static pci_ers_result_t nv_rs_aer_error_detected("),
+            driver.function("static void nv_rs_aer_resume("),
+            owner.function("void nv_rs_gpu_owner_set_aer_recovering("),
+            owner.function("bool nv_rs_gpu_owner_aer_recovering("),
             LIFECYCLE_CHECKS,
         ))
-        with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "gpu_lifecycle_aer.c"
-            binary = Path(tmp) / "gpu_lifecycle_aer"
-            src.write_text(src_text)
-            subprocess.run(
-                [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(binary)],
-                check=True,
-            )
+        with compiled_c_harness("gpu_lifecycle_aer", src_text, ("-std=c11",)) as binary:
             subprocess.run([str(binary)], check=True, timeout=5)
 
 
