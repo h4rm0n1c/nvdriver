@@ -1944,6 +1944,28 @@ class LlamaBenchTest(unittest.TestCase):
             with self.assertRaisesRegex(llm.Skip, "Vulkan ICD"):
                 llm.choose_device("vulkan", gpu, "", 1100 * llm.MIB)
 
+    def test_vulkan_device_prefers_unique_full_name(self):
+        gpu = {"device_name": "NVIDIA GeForce RTX 3060"}
+        base = "Vulkan0: GeForce RTX 3060 (8192 MiB, 7200 MiB free)\n"
+        variant = "Vulkan1: NVIDIA GeForce RTX 3060 Ti (8192 MiB, 7200 MiB free)\n"
+        duplicate = "Vulkan2: NVIDIA GEFORCE RTX 3060 (8192 MiB, 7200 MiB free)\n"
+
+        def choose(listing):
+            return llm.choose_device("vulkan", gpu, listing, 1100 * llm.MIB)
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(choose(variant + base), "Vulkan0")
+            self.assertEqual(choose(duplicate + variant), "Vulkan2")
+            self.assertEqual(choose(variant), "Vulkan1")
+            with self.assertRaisesRegex(llm.Skip, "no unique Vulkan"):
+                choose(duplicate + base + variant)
+            with self.assertRaisesRegex(llm.Skip, "no unique Vulkan"):
+                choose(variant + variant.replace("Vulkan1", "Vulkan2").replace(" Ti ", " Laptop GPU "))
+            with self.assertRaisesRegex(llm.Skip, "GPU memory free"):
+                choose(variant + base.replace("7200", "300"))
+            os.environ["LLAMA_VULKAN_DEVICE"] = "Vulkan1"
+            self.assertEqual(choose(variant + base), "Vulkan1")
+
     def test_tar_rejects_escaping_paths_and_links(self):
         with tempfile.TemporaryDirectory() as tmp:
             for index, (name, link) in enumerate((("/absolute", None), ("../outside", None),
