@@ -27,6 +27,7 @@ pub fn cstep10(
 }
 
 /// The header of the BOOST table. Its rows have sub-entries, one for each slave domain.
+/// Stock also reads version 1.0 (stock divergence SD-5199).
 pub fn boost11(
     image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
     perf: &Token,
