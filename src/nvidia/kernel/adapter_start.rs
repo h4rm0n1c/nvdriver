@@ -3560,11 +3560,43 @@ fn poll_cpu_board_power(
     power
 }
 
+/// A running [`Meter`](nv_rs_core::gpu::ba_power::Meter), on the heap: the stack frame of
+/// [`boot_maxwell_pascal_pre_gsp_inner`] has no room for it.
+#[cfg(not(nv_rs_edu_guest))]
+struct BaPowerMeter(crate::nvdec_bringup::Storage);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl BaPowerMeter {
+    /// Allocates first, so that `start` writes no register when there is no memory.
+    fn new(
+        start: impl FnOnce() -> Result<nv_rs_core::gpu::ba_power::Meter, nv_rs_abi::NvStatus>,
+    ) -> Result<Self, nv_rs_abi::NvStatus> {
+        use nv_rs_core::gpu::ba_power::Meter;
+        let storage = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<Meter>())
+            .filter(|storage| storage.aligned_for::<Meter>())
+            .ok_or(nv_rs_core::rmapi::status::NO_MEMORY)?;
+        let meter = start()?;
+        // SAFETY: the storage is owned here, large enough and aligned.
+        unsafe { storage.pointer.cast::<Meter>().write(meter) };
+        Ok(Self(storage))
+    }
+
+    fn get(&self) -> &nv_rs_core::gpu::ba_power::Meter {
+        // SAFETY: `new` wrote a `Meter`, and `self` owns the storage.
+        unsafe { self.0.pointer.cast().as_ref() }
+    }
+
+    fn get_mut(&mut self) -> &mut nv_rs_core::gpu::ba_power::Meter {
+        // SAFETY: as in `get`, and `self` is borrowed for writing.
+        unsafe { self.0.pointer.cast().as_mut() }
+    }
+}
+
 /// Starts the power counter of a GM107 (`nv_rs_core::gpu::ba_power`), from the tables of its VBIOS
 /// and its leakage fuse. The note gives the result, never the fuse.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn start_ba_power(lease: &GpuLease) -> Option<nv_rs_core::gpu::ba_power::Meter> {
+fn start_ba_power(lease: &GpuLease) -> Option<BaPowerMeter> {
     use nv_rs_core::gpu::ba_power::{BaPower, Meter};
     use nv_rs_core::gpu::registers::RegisterIo;
     use nv_rs_core::rmapi::nvml_ctrl as rom;
@@ -3598,7 +3630,7 @@ fn start_ba_power(lease: &GpuLease) -> Option<nv_rs_core::gpu::ba_power::Meter> 
         let (Some(counter), Some(rail)) = (counter, rail) else {
             return Err(status::NOT_SUPPORTED);
         };
-        Meter::start(&mut registers, counter, rail)
+        BaPowerMeter::new(|| Meter::start(&mut registers, counter, rail))
     })();
     let result = started.as_ref().err().map_or(0, |error| error.0);
     // SAFETY: the lease keeps its PCI token live for the call.
@@ -3606,8 +3638,23 @@ fn start_ba_power(lease: &GpuLease) -> Option<nv_rs_core::gpu::ba_power::Meter> 
     started.ok()
 }
 
+/// Puts back what the registers of the counter held before [`start_ba_power`]. A failure is noted.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn stop_ba_power(lease: &GpuLease, meter: &nv_rs_core::gpu::ba_power::Meter) {
+    // SAFETY: as in `start_ba_power`.
+    let stopped = unsafe { lease.lock_register_io() }
+        .map_err(|errno| errno as u32)
+        .and_then(|mut registers| meter.stop(&mut registers).map_err(|error| error.0));
+    if let Err(error) = stopped {
+        // SAFETY: the lease keeps its PCI token live for the call.
+        unsafe { nv_rs_bringup_note(lease.pci_token(), NOTE_GM107_BA_POWER, error) };
+    }
+}
+
 /// One reading of the counter in mW. `None` also when it is outside the range of a board.
 #[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn poll_ba_power(lease: &GpuLease, meter: &mut nv_rs_core::gpu::ba_power::Meter) -> Option<u32> {
     // SAFETY: as in `start_ba_power`.
     let mut registers = unsafe { lease.lock_register_io() }.ok()?;
@@ -4502,9 +4549,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-3278).
                 crate::rmapi_node::reset_live_energy_mj(energy_gpu_id);
                 #[cfg(not(nv_rs_edu_guest))]
-                let mut ba_power = (legacy_ina3221.is_none() && profile.id == ChipId::Gm107)
-                    .then(|| start_ba_power(lease))
-                    .flatten();
+                let mut ba_power = if legacy_ina3221.is_none() && profile.id == ChipId::Gm107 {
+                    start_ba_power(lease)
+                } else {
+                    None
+                };
                 let init_power = match legacy_ina3221 {
                     None => {
                         nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000);
@@ -4645,7 +4694,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                         Some(None)
                                     }
                                 } else if let Some(meter) = ba_power.as_mut() {
-                                    Some(poll_ba_power(lease, meter).map(Into::into))
+                                    Some(poll_ba_power(lease, meter.get_mut()).map(Into::into))
                                 } else {
                                     Some(poll_cpu_board_power(
                                         lease,
@@ -4690,13 +4739,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some(meter) = &ba_power {
-                    // SAFETY: the runtime session of `lease` keeps BAR0 mapped until the guard drops.
-                    let stopped = unsafe { lease.lock_register_io() }
-                        .map_err(|errno| errno as u32)
-                        .and_then(|mut registers| meter.stop(&mut registers).map_err(|error| error.0));
-                    if let Err(error) = stopped {
-                        nv_rs_bringup_note(pci, NOTE_GM107_BA_POWER, error);
-                    }
+                    stop_ba_power(lease, meter.get());
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some((snap, slot_idx)) = gm107_gddr5_saved {
