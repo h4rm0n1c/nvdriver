@@ -15780,10 +15780,12 @@ unsafe fn rc_recover_fault_inner(
                     // contexts' ESRs via unconditional broadcast clears, forwarding any distinct
                     // context's pending fatal fault into `follow_up_faults` (skip PGRAPH access while
                     // the runtime kthread owns an in-flight GR0 reset).
+                    let channels = &node.classes.channels;
                     let pre_clear_vetoed = if !pre_reset_in_flight {
                         eng.rc_clear_pgraph_exceptions_into(
                             false,
                             inst_ptr,
+                            &|inst| channels.same_group_instance(gpu_id, inst, inst_ptr),
                             Some(&mut follow_up_faults),
                         ) == crate::rmapi_engine::PgraphClearStatus::CaptureRefused
                     } else {
@@ -16164,8 +16166,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
 /// Caller holds `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
-    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-    engines.service_interrupts_for_gpu(gpu_id);
+    let mut faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
+    let (outcome, runtime_gen) = {
+        // SAFETY: the caller holds `nv_rs_rmapi_lock`, which serializes `LIVE_ENGINES`; the borrow ends here.
+        let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+        let outcome = engines.service_interrupts_for_gpu_outcome(gpu_id, &mut faults);
+        (outcome, engines.by_gpu(gpu_id).map_or(0, |engine| engine.runtime_gen))
+    };
+    // SAFETY: no engine is borrowed any more, and the lock is still held.
+    unsafe { crate::rmapi_engine::schedule_pgraph_rc_batch(gpu_id, runtime_gen, &mut faults) };
+    crate::rmapi_engine::poll_for_outcome(gpu_id, outcome);
 }
 
 /// Services pending PFIFO/PGRAPH interrupts on `gpu_id` (used by the deferred PGRAPH RC
@@ -16253,23 +16263,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             eng_runtime_gen,
             &mut follow_up_faults,
         );
-        match poll_outcome {
-            crate::rmapi_engine::PfifoPollOutcome::BudgetExhausted => {
-                // Yield via a 1 ms delayed poll so a continuously reasserting PGRAPH source
-                // with `live_pci_irq=0` cannot spin the RC worker unboundedly.
-                crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, Some(1));
-            }
-            crate::rmapi_engine::PfifoPollOutcome::Deferred => {
-                // Capacity-aware follow-up: `nv_rs_pgraph_rc_work_fn` only polls when
-                // `(count + reserved) < RING_CAP`, so a full RC ring waits until capacity
-                // frees while a full local 8-entry batch resumes cleanly after flushing.
-                crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, None);
-            }
-            crate::rmapi_engine::PfifoPollOutcome::RetryableIoError => {
-                crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, Some(5));
-            }
-            crate::rmapi_engine::PfifoPollOutcome::Complete => {}
-        }
+        crate::rmapi_engine::poll_for_outcome(gpu_id, poll_outcome);
         if !refresh_ok {
             if irq_quiesced {
                 // `live_irq_mask` only masks managed PFIFO/PGRAPH bits; when refresh fails
