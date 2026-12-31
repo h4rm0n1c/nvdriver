@@ -10,8 +10,12 @@
 //! In 580.178.04 the PMU does this. The code addresses below are of its GM107 image.
 //! The arithmetic is the PMU's own, in 20.12 fixed point: the results are the same words.
 
-use crate::gpu::thermal_power::NvTemp;
-use crate::rmapi::nvml_ctrl::{VbiosPwrDevices, VbiosPwrEquations};
+use crate::gpu::gr_golden::is_pri_error;
+use crate::gpu::registers::RegisterIo;
+use crate::gpu::thermal_power::{NvTemp, NV_THERM_TEMP1_SENSOR_TSENSE_0};
+use crate::rmapi::nvml_ctrl::{VbiosPwrDevices, VbiosPwrEquations, VbiosVoltPwmV50};
+use crate::rmapi::status;
+use nv_rs_abi::NvStatus;
 
 /// Selects the counted blocks and starts the counter (`_nv059271rm`, `0x10013`).
 const CONFIG: u32 = 0x02_0154;
@@ -252,6 +256,14 @@ impl BaPower {
         Some(counter)
     }
 
+    const fn register(&self, first: u32) -> u32 {
+        if first == ENABLE {
+            first
+        } else {
+            first + self.at
+        }
+    }
+
     /// Energy per activity at this voltage, 20.12 (`0x12138`).
     fn scale(&self, uv: u32) -> u32 {
         let volts = div_round(milli(uv) << 12, 1000);
@@ -283,14 +295,14 @@ impl BaPower {
         &self,
         mut change: impl FnMut(u32, u32, u32) -> Result<(), E>,
     ) -> Result<(), E> {
-        change(CONFIG + self.at, u32::MAX, self.config)?;
-        change(FACTOR + self.at, SHIFT_MASK, self.shift << 8)?;
+        change(self.register(CONFIG), u32::MAX, self.config)?;
+        change(self.register(FACTOR), SHIFT_MASK, self.shift << 8)?;
         change(ENABLE, ENABLE_BIT, ENABLE_BIT)?;
         for register in WINDOWS {
-            change(register + self.at, u32::MAX, WINDOW)?;
+            change(self.register(register), u32::MAX, WINDOW)?;
         }
         for register in LIMITS {
-            change(register + self.at, u32::MAX, 0)?;
+            change(self.register(register), u32::MAX, 0)?;
         }
         Ok(())
     }
@@ -301,13 +313,13 @@ impl BaPower {
         levels: Levels,
         mut change: impl FnMut(u32, u32, u32) -> Result<(), E>,
     ) -> Result<(), E> {
-        change(FACTOR + self.at, FACTOR_MASK, levels.factor)?;
-        change(LEAKAGE + self.at, u32::MAX, levels.leakage)
+        change(self.register(FACTOR), FACTOR_MASK, levels.factor)?;
+        change(self.register(LEAKAGE), u32::MAX, levels.leakage)
     }
 
     /// The register of the board power, and its value in mW at this voltage (`0x1441a`, `0x13ace`).
     pub const fn power_register(&self) -> u32 {
-        POWER + self.at
+        self.register(POWER)
     }
 
     pub fn milliwatts(&self, raw: u32, uv: u32) -> u32 {
@@ -320,19 +332,125 @@ impl BaPower {
     }
 }
 
+/// The registers that [`BaPower::start`] and [`BaPower::set_levels`] change, each with its counter's
+/// offset. `ENABLE` is the one that both counters share.
+const CHANGED: [u32; 10] = [
+    CONFIG, FACTOR, ENABLE, WINDOWS[0], WINDOWS[1], LIMITS[0], LIMITS[1], LIMITS[2], LIMITS[3],
+    LEAKAGE,
+];
+
+fn read(io: &mut impl RegisterIo, register: u32) -> Result<u32, NvStatus> {
+    match io.read32(register)? {
+        raw if is_pri_error(raw) || raw == u32::MAX => Err(status::INVALID_STATE),
+        raw => Ok(raw),
+    }
+}
+
+fn change(io: &mut impl RegisterIo, register: u32, mask: u32, value: u32) -> Result<(), NvStatus> {
+    let keep = if mask == u32::MAX {
+        0
+    } else {
+        read(io, register)? & !mask
+    };
+    io.write32(register, keep | value)
+}
+
+/// A power counter that runs.
+#[derive(Clone, Copy, Debug)]
+pub struct Meter {
+    counter: BaPower,
+    rail: VbiosVoltPwmV50,
+    /// What the registers of [`CHANGED`] held before the start.
+    before: [u32; CHANGED.len()],
+    /// The voltage in uV and the words that the counter has.
+    now: Option<(u32, Levels)>,
+}
+
+impl Meter {
+    /// Starts the counter. After an error the registers are as before, if the GPU still answers.
+    pub fn start(
+        io: &mut impl RegisterIo,
+        counter: BaPower,
+        rail: VbiosVoltPwmV50,
+    ) -> Result<Self, NvStatus> {
+        let mut before = [0; CHANGED.len()];
+        for (register, value) in CHANGED.into_iter().zip(&mut before) {
+            *value = read(io, counter.register(register))?;
+        }
+        let meter = Self {
+            counter,
+            rail,
+            before,
+            now: None,
+        };
+        let started = counter
+            .start(|register, mask, value| change(io, register, mask, value))
+            .and_then(|()| read(io, counter.register(CONFIG)));
+        match started {
+            Ok(config) if config == counter.config => Ok(meter),
+            // The GPU takes no writes from the CPU here.
+            Ok(_) => {
+                let _ = meter.stop(io);
+                Err(status::NOT_SUPPORTED)
+            }
+            Err(error) => {
+                let _ = meter.stop(io);
+                Err(error)
+            }
+        }
+    }
+
+    /// The board power in mW. First gives the counter the words for the present voltage and
+    /// temperature, if they changed. `None` when the GPU does not answer, or before the first time
+    /// that both are known.
+    pub fn poll(&mut self, io: &mut impl RegisterIo) -> Option<u32> {
+        let temperature = read(io, NV_THERM_TEMP1_SENSOR_TSENSE_0)
+            .ok()
+            .and_then(|raw| NvTemp::decode_tsense_0x200f8(0, raw).ok());
+        // 0 while the voltage changes: the counter keeps its words until the next poll.
+        let uv = self
+            .rail
+            .live_volt_uv(|register| io.read32(register as u32).unwrap_or(u32::MAX))
+            .filter(|&uv| uv != 0);
+        if let (Some(uv), Some(temperature)) = (uv, temperature) {
+            let levels = self.counter.levels(uv, temperature);
+            if self.now.is_none_or(|(_, now)| now != levels) {
+                self.now = None;
+                self.counter
+                    .set_levels(levels, |register, mask, value| {
+                        change(io, register, mask, value)
+                    })
+                    .ok()?;
+            }
+            self.now = Some((uv, levels));
+        }
+        let (uv, _) = self.now?;
+        let raw = read(io, self.counter.power_register()).ok()?;
+        Some(self.counter.milliwatts(raw, uv))
+    }
+
+    /// Puts back what the registers held before the start, the last one first.
+    pub fn stop(&self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+        let mut result = Ok(());
+        for (register, &value) in CHANGED.iter().zip(&self.before).rev() {
+            result = result.and(io.write32(self.counter.register(*register), value));
+        }
+        result
+    }
+}
+
 /// `_nv015562rm`: mW per V^2 in 20.12, from the reference voltage in uV, the milliwatts per activity
-/// (20.12) and the two clocks in MHz at which they were measured.
+/// (20.12) and the two clocks in MHz at which they were measured. `None` for a table whose result
+/// does not fit.
 fn per_square_volt(v0_uv: u32, ba_to_mw: u32, gpc_mhz: u32, counter_mhz: u32) -> Option<u32> {
     if v0_uv == 0 || gpc_mhz == 0 {
         return None;
     }
-    let nearest = |a: u64, b: u32| (a + u64::from(b / 2)) / u64::from(b);
-    let power = nearest(
-        u64::from(ba_to_mw) * u64::from(counter_mhz) * 1_000_000,
-        gpc_mhz,
-    );
-    let per_volt = nearest(power, v0_uv).checked_mul(1_000_000)?;
-    u32::try_from(nearest(per_volt, v0_uv)).ok()
+    let nearest = |a: u64, b: u32| Some(a.checked_add(u64::from(b / 2))? / u64::from(b));
+    let activity = u64::from(ba_to_mw) * u64::from(counter_mhz);
+    let power = nearest(activity.checked_mul(1_000_000)?, gpc_mhz)?;
+    let per_volt = nearest(power, v0_uv)?.checked_mul(1_000_000)?;
+    u32::try_from(nearest(per_volt, v0_uv)?).ok()
 }
 
 #[cfg(test)]
@@ -340,6 +458,7 @@ mod tests {
     extern crate std;
 
     use super::*;
+    use crate::gpu::stage::GPU_IS_LOST;
     use crate::le::idx::{put_u16, put_u32};
 
     /// Reference voltage in uV, milliwatts per activity, and the two clocks in MHz.
@@ -512,5 +631,158 @@ mod tests {
         let mut second = devices;
         second.entries[0][10] = 1;
         assert_eq!(new(&second, &equations).unwrap().power_register(), 0x2_0334);
+    }
+
+    /// A VBIOS can hold any words: they give no counter or some value, never an overflow.
+    #[test]
+    fn no_table_overflows_the_arithmetic() {
+        const WORDS: [u32; 7] = [0, 1, 0xfff, 0x1001, 0x7fff_ffff, 0x8000_0000, u32::MAX];
+        let mut counters = 0;
+        for class in [0usize, 1] {
+            for case in 0..WORDS.len().pow(4) {
+                let word = |at: u32| WORDS[case / WORDS.len().pow(at) % WORDS.len()];
+                let (devices, mut equations) = tables(FIT, LEAK, case % 2 == 0);
+                let entry = usize::from(devices.entries[0][8 + class]);
+                for at in 0..4 {
+                    let offset = 8 + 4 * class + 4 * at;
+                    put_u32(&mut equations.entries[entry], offset, word(at as u32));
+                }
+                let Some(counter) = BaPower::new(&devices, &equations, u32::MAX) else {
+                    continue;
+                };
+                counters += 1;
+                for uv in [0, 600_000, 1_500_000, u32::MAX] {
+                    for temperature in [i32::MIN, -1, 0, 100 << 8, i32::MAX] {
+                        counter.levels(uv, NvTemp(temperature));
+                    }
+                    counter.milliwatts(u32::MAX, uv);
+                }
+            }
+        }
+        assert!(counters > 1000, "{counters}");
+    }
+
+    /// The registers of the GTX 750 Ti in P0, and all writes. `fixed` takes no write.
+    struct Card {
+        registers: std::collections::BTreeMap<u32, u32>,
+        writes: std::vec::Vec<(u32, u32)>,
+        fixed: Option<u32>,
+        silent: bool,
+    }
+
+    impl RegisterIo for Card {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if self.silent {
+                return Err(GPU_IS_LOST);
+            }
+            Ok(self.registers.get(&offset).copied().unwrap_or(0xbadf_5040))
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            assert!(self.registers.contains_key(&offset), "{offset:#x}");
+            self.writes.push((offset, value));
+            if self.fixed != Some(offset) {
+                self.registers.insert(offset, value);
+            }
+            Ok(())
+        }
+    }
+
+    const RAIL: VbiosVoltPwmV50 = VbiosVoltPwmV50 {
+        min_uv: 600_000,
+        max_uv: 1_200_000,
+        base_uv: 600_000,
+        offset_scale_uv: 600_000,
+    };
+
+    fn card() -> Card {
+        let registers = [
+            (0x2_0050, 0x1),
+            (0x2_00f8, 0x2000_2d90),
+            (0x2_0154, 0),
+            (0x2_0170, 0x8000_1234),
+            (0x2_0190, 0),
+            (0x2_01c0, 0),
+            (0x2_01f0, 0),
+            (0x2_0270, 0x10),
+            (0x2_02b0, 0),
+            (0x2_02e8, 0x4000_0000),
+            (0x2_02f4, 0),
+            (0x2_0330, 0),
+            (0x2_0340, 0x60),
+            (0x2_0344, 0x48),
+        ];
+        Card {
+            registers: registers.into(),
+            writes: std::vec::Vec::new(),
+            fixed: None,
+            silent: false,
+        }
+    }
+
+    #[test]
+    fn a_poll_follows_the_voltage_and_the_temperature() {
+        let mut card = card();
+        let before = card.registers.clone();
+        let mut meter = Meter::start(&mut card, counter(FIT, LEAK, false, 1500), RAIL).unwrap();
+        assert_eq!(card.registers[&0x2_0154], 0xb000_000e);
+        assert_eq!(card.registers[&0x2_0050], 0x10_0001);
+
+        // 1.05 V and 45.56 C.
+        card.registers.insert(0x2_0330, 33_330);
+        assert_eq!(meter.poll(&mut card), Some(33_330));
+        assert_eq!(card.registers[&0x2_02e8], 0x4000_0800 | 153);
+        assert_eq!(card.registers[&0x2_02f4], 903);
+        // Nothing changed: no write.
+        card.writes.clear();
+        assert_eq!(meter.poll(&mut card), Some(33_330));
+        // The rail goes to 1.2 V: the words wait until it is there.
+        card.registers.insert(0x2_0344, 0x8000_0060);
+        card.registers.insert(0x2_00f8, 0x2000_5000);
+        assert_eq!(meter.poll(&mut card), Some(33_330));
+        assert_eq!(card.writes, []);
+        card.registers.insert(0x2_0344, 0x60);
+        assert_eq!(meter.poll(&mut card), Some(33_330));
+        assert_eq!(
+            card.writes,
+            [(0x2_02e8, 0x4000_0800 | 201), (0x2_02f4, 4090)]
+        );
+
+        meter.stop(&mut card).unwrap();
+        for (register, value) in before {
+            if ![0x2_00f8, 0x2_0330, 0x2_0344].contains(&register) {
+                assert_eq!(card.registers[&register], value, "{register:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_power_is_given_without_an_answer_or_a_known_state() {
+        let counter = counter(FIT, LEAK, false, 1500);
+        // A temperature that is not valid, as at the start: no value yet.
+        let mut card = card();
+        card.registers.insert(0x2_0330, 500);
+        card.registers.insert(0x2_00f8, 0x2d90);
+        let mut meter = Meter::start(&mut card, counter, RAIL).unwrap();
+        assert_eq!(meter.poll(&mut card), None);
+        card.registers.insert(0x2_00f8, 0x2000_2d90);
+        assert_eq!(meter.poll(&mut card), Some(500));
+        card.registers.insert(0x2_0330, 0xbadf_5040);
+        assert_eq!(meter.poll(&mut card), None);
+        card.silent = true;
+        assert_eq!(meter.poll(&mut card), None);
+        assert_eq!(
+            Meter::start(&mut card, counter, RAIL).unwrap_err(),
+            GPU_IS_LOST
+        );
+    }
+
+    #[test]
+    fn a_counter_that_takes_no_write_is_left_as_it_was() {
+        let mut card = card();
+        card.fixed = Some(0x2_0154);
+        let before = card.registers.clone();
+        let started = Meter::start(&mut card, counter(FIT, LEAK, false, 1500), RAIL);
+        assert_eq!(started.unwrap_err(), status::NOT_SUPPORTED);
+        assert_eq!(card.registers, before);
     }
 }

@@ -17713,6 +17713,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// The field table with field 9 in place of field 7. The register and its value are made up.
+    #[test]
+    fn the_leakage_current_is_vbios_field_9_in_steps_of_50_ma() {
+        let mut prom = legacy_volt_prom(&GM107_MAP);
+        assert_eq!(
+            try_read_prom_iddq_ma(true, try_prom_reader(&prom), gm107_fuse),
+            None
+        );
+        // Bits 9:4 of register 1.
+        prom[0x2a3..0x2a6].copy_from_slice(&[9, 0x24, 0x05]);
+        prom[0x2d1..0x2d5].copy_from_slice(&0x2_1abcu32.to_le_bytes());
+        let read = |word| {
+            try_read_prom_iddq_ma(true, try_prom_reader(&prom), |address| {
+                assert_eq!(address, 0x2_1abc);
+                word
+            })
+        };
+        assert_eq!(read(Some(0xffff_f000 | 30 << 4 | 0xf)), Some(1500));
+        assert_eq!(read(Some(0xbadf_1100)), None);
+        assert_eq!(read(None), None);
+    }
+
     #[test]
     fn volt_legacy_block_follows_the_header_size_and_speedo_override() {
         // A non-zero word 10 replaces the fused speedo.

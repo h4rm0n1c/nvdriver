@@ -2591,6 +2591,10 @@ const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 const NOTE_LEGACY_GR_UNLOAD_FAIL: u32 = 0x4c47_000b;
 const NOTE_LEGACY_PCIE_GEN: u32 = 0x4c47_0009;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
+/// The start of the power counter of a GM107: 0, or the status that explains why it does not run. After the
+/// end of the runtime: the status with which its registers could not be put back.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_BA_POWER: u32 = 0x4c47_00bf;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_LEGACY_IRQ_FAIL: u32 = 0x4c47_0025;
 /// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
@@ -3354,6 +3358,62 @@ fn poll_cpu_board_power(
         unsafe { nv_rs_bringup_note(lease.pci_token(), NOTE_LEGACY_INA3221, hdr | result) };
     }
     mw
+}
+
+/// Starts the power counter of a GM107 (`nv_rs_core::gpu::ba_power`), from the tables of its VBIOS
+/// and its leakage fuse. The note gives the result, never the fuse.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn start_ba_power(lease: &GpuLease) -> Option<nv_rs_core::gpu::ba_power::Meter> {
+    use nv_rs_core::gpu::ba_power::{BaPower, Meter};
+    use nv_rs_core::gpu::registers::RegisterIo;
+    use nv_rs_core::rmapi::nvml_ctrl as rom;
+    use nv_rs_core::rmapi::status;
+    type Tables = (rom::VbiosPwrDevices, rom::VbiosPwrEquations);
+
+    // SAFETY: the caller holds the runtime session of `lease`, so BAR0 stays mapped until the guard
+    // drops.
+    let mut registers = unsafe { lease.lock_register_io() }.ok()?;
+    let started = (|| {
+        // 2.4 KiB, too much for the stack.
+        let mut tables = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<Tables>())
+            .filter(|storage| storage.aligned_for::<Tables>())
+            .ok_or(status::NO_MEMORY)?;
+        // SAFETY: the storage is owned here, large enough and aligned, and every field of the two
+        // tables may be 0.
+        let (devices, equations) = unsafe { tables.pointer.cast::<Tables>().as_mut() };
+        let mut read = |at: u64| registers.read32(u32::try_from(at).ok()?).ok();
+        if !rom::try_read_prom_vbios_pwr_devices_into(&mut read, true, devices)
+            || !rom::try_read_prom_vbios_pwr_equations_into(&mut read, true, equations)
+        {
+            return Err(status::OBJECT_NOT_FOUND);
+        }
+        let rail = rom::read_prom_vbios_volt_pwm_v50(|at| read(at).unwrap_or(u32::MAX));
+        // The ROM and the fuses are read in turn, never at the same time.
+        let read = core::cell::RefCell::new(read);
+        let one = |at| (read.try_borrow_mut().ok()?)(at);
+        let iddq_ma = rom::try_read_prom_iddq_ma(true, one, one);
+        let counter = iddq_ma.and_then(|iddq_ma| BaPower::new(devices, equations, iddq_ma));
+        drop(read);
+        let (Some(counter), Some(rail)) = (counter, rail) else {
+            return Err(status::NOT_SUPPORTED);
+        };
+        Meter::start(&mut registers, counter, rail)
+    })();
+    let result = started.as_ref().err().map_or(0, |error| error.0);
+    // SAFETY: the lease keeps its PCI token live for the call.
+    unsafe { nv_rs_bringup_note(lease.pci_token(), NOTE_GM107_BA_POWER, result) };
+    started.ok()
+}
+
+/// One reading of the counter in mW. `None` also when it is outside the range of a board.
+#[cfg(not(nv_rs_edu_guest))]
+fn poll_ba_power(lease: &GpuLease, meter: &mut nv_rs_core::gpu::ba_power::Meter) -> Option<u32> {
+    // SAFETY: as in `start_ba_power`.
+    let mut registers = unsafe { lease.lock_register_io() }.ok()?;
+    meter
+        .poll(&mut registers)
+        .filter(|&mw| nv_rs_core::gpu::thermal_power::is_valid_power_mw(mw))
 }
 
 /// Pre-GSP Pascal chips that run the LS PMU board-power session (`gp104_pmu_i2c`).
@@ -4203,9 +4263,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 #[cfg(not(nv_rs_edu_guest))]
                 // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-3278).
                 crate::rmapi_node::reset_live_energy_mj(energy_gpu_id);
+                #[cfg(not(nv_rs_edu_guest))]
+                let mut ba_power = (legacy_ina3221.is_none() && profile.id == ChipId::Gm107)
+                    .then(|| start_ba_power(lease))
+                    .flatten();
                 let init_power_mw = match legacy_ina3221 {
                     None => {
                         nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000);
+                        // The counter has its first value at the next poll.
                         None
                     }
                     Some(cfg) => {
@@ -4334,6 +4399,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     } else {
                                         Some(None)
                                     }
+                                } else if let Some(meter) = ba_power.as_mut() {
+                                    Some(poll_ba_power(lease, meter))
                                 } else {
                                     Some(poll_cpu_board_power(
                                         lease,
@@ -4373,6 +4440,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 break;
                             }
                         }
+                    }
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(meter) = &ba_power {
+                    // SAFETY: the runtime session of `lease` keeps BAR0 mapped until the guard drops.
+                    let stopped = unsafe { lease.lock_register_io() }
+                        .map_err(|errno| errno as u32)
+                        .and_then(|mut registers| meter.stop(&mut registers).map_err(|error| error.0));
+                    if let Err(error) = stopped {
+                        nv_rs_bringup_note(pci, NOTE_GM107_BA_POWER, error);
                     }
                 }
                 #[cfg(not(nv_rs_edu_guest))]
