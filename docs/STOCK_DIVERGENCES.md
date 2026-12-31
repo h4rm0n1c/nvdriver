@@ -23,6 +23,37 @@ Existing entries keep their original numbers.
 
 ---
 
+## PCI error recovery
+
+### SD-5185 — Bounded AER recovery for frozen or permanently failed links
+
+- **Stock:** The shipped 580.178.04 `nvidia.ko` has a null `nv_pci_driver.err_handler` (`.data+0xf10` in the
+  x86-64 module, with no relocation at that field).
+- **nvdriver:** On a frozen link, rejects BAR I/O immediately and allows 250 ms for the bounded waits in
+  `error_detected`. Reopens BAR I/O for the liveness check in `slot_reset` only after retirement, any
+  diagnostic DMA quarantine, and peer containment succeed. A permanent failure closes the PCI lease
+  before requesting worker retirement. A frozen CPU-RM engine that joined its Linux IRQ handlers can
+  retain its backing through reset and stop its DMA producers after BAR0 verification with Bus Master off.
+  CPU-RM teardown then enables Bus Master only for the remaining MMU flushes to a pinned page,
+  including on Maxwell and Pascal engines without a deferred BAR1 hold. AER admission and suspend
+  DMA revocation stay in force. Bus Master is disabled and drained before the flush page is released
+  or PCI recovery restores normal DMA. If the drain fails, the engine keeps the flush page pinned.
+  Slot reset drains deferred cold IRQ closes and verifies the PMC interrupt masks before opening
+  the flush window. Maxwell clears its three interrupt enable registers directly. Pascal and
+  GV100 use the clear aliases for the stall and non-stall banks.
+  If slot reset fails after enabling memory decoding, it closes the PCI lease and gives in-flight
+  MMIO 250 ms to drain before disabling decoding. It disconnects with decoding enabled if the drain
+  cannot be confirmed.
+  The post-reset RM lock wait is bounded. Confirmed retirement releases retained eviction
+  reservations, revokes suspended static BAR1 DMA-BUFs before resume permits access again,
+  and triggers reclamation of retired UVM backing.
+  A GSP session whose DMA teardown cannot be confirmed remains quarantined.
+- **Why:** The PCI error thread has to reach every affected device promptly while DMA and BAR1 remain contained.
+- **Stock's likely reason:** Guess: stock may rely on internal RM recovery and leave PCIe disconnect handling to the PCI core.
+- **Suspect it when:** A frozen GPU is disconnected after a short retirement or mapping-drain timeout.
+- **Code:** `kernel-open/nvidia/pci_driver.c` (`nv_rs_aer_error_detected`, stock divergence SD-5185).
+- **Status:** Open.
+
 ## PMU and FBQ
 
 ### SD-3224: a fault hold keeps GV100 scheduling paused and requeues recovery by channel group
@@ -3841,6 +3872,31 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`set_disp_channel_pushbuf`).
 - **Status:** open.
 
+### SD-5181 — PCIe P2P uses the Intel erratum device IDs and compares complete root-port addresses
+
+- **Stock** [A] — 580.178.04 `_nv049874rm+0x313..+0x3ac` compares the PCI domain and bus of root ports
+  with vendor `8086` and device IDs `0e02–0e0b`, `2f01–2f0b`, `3408–3411`, `3420–3421`,
+  `3c02–3c0b` or `6f01–6f0b`. A mismatch sets both read/write capability statuses to
+  `IOH_TOPOLOGY_NOT_SUPPORTED` (3). `_nv049075rm` obtains the root port by walking the hierarchy.
+  At `_nv049874rm+0x29a`, `_nv014011rm` returns 1 when `ForceP2P` at `pBif+0x348` differs from
+  `0xffffffff`, so the branch at `+0x2a4` bypasses the Intel topology check. `_nv019448rm` and
+  `_nv058012rm` separately check switch and chipset allowlists, GPU products and passthrough mode.
+- **nvdriver** — If either root port matches the device list, raw BAR PCIe peer access is blocked
+  with capability status 3 unless both GPUs share the same known full root-port BDF. The rule covers
+  a peer with no root-port ancestor and applies before `force_p2p` (default `0x11`). GPUs under
+  the same switch share a root port. The PCIe path remains available to eligible GeForce, Quadro
+  and VFIO passthrough GPUs.
+- **Why** — On gpumax, `00:02.0` and `00:03.0` are separate `8086:6f08` root ports on domain 0,
+  bus 0. The full comparison covers that path and applies the same protection to a mixed pair
+  with one affected root port.
+  We preserve peer access for eligible GPUs on physical and virtual switches.
+- **Stock's likely reason**: Guess: the domain and bus identify separate I/O hubs, and the allowlists
+  limit P2P to platform and product combinations NVIDIA validated.
+- **Symptom** — A PCIe peer caps query for a guarded pair returns zero caps with status 3 for reads and
+  writes. On gpumax, a cross-root-port peer DMA previously caused fatal AER Completion Timeout on
+  `0000:00:03.0`. A same-switch query can still return `0x47`.
+- **Code and status** — Active in `PciePort::blocks_cross_root_p2p` and `GpuTable::pcie_p2p_status`.
+
 ### SD-273: ThirdPartyP2P registration used to accept overlapping ranges on different handles
 - **Stock:** 580.178.04 `third_party_p2p_ctrl.c` and `third_party_p2p.c` keep registrations by memory handle and in
   a tree of their virtual address ranges per ThirdPartyP2P object. Siblings on the same device can register
@@ -3867,8 +3923,8 @@ Existing entries keep their original numbers.
 - **Stock:** `0x0080170f` disables and preempts a scheduled channel, takes it off the runlist and unbinds it. Then it
   writes the word and does all of this in reverse (`_nv027720rm`). It stores the value in its software scheduler too.
 - **nvdriver:** disables the channel and its group, preempts the group and writes only after a confirmed preempt. The
-  channel stays bound and on the runlist. A runlist that cannot confirm a preempt (video engines on Maxwell, the
-  runlists 1 to 5 on GV100) answers NOT_SUPPORTED (0x56), and nothing changes. Nothing else stores the value. After an
+  channel stays bound and on the runlist. A runlist that cannot confirm a preempt (video engines on Maxwell)
+  answers NOT_SUPPORTED (0x56), and nothing changes. Nothing else stores the value. After an
   error the channel runs again. Stock leaves it off, but its next group schedule enables every channel again
   (`_nv028267rm`); here a schedule of a group that runs does nothing.
 - **Why:** a disabled channel after a confirmed preempt is off the GPU, which is what the write needs.
@@ -6386,12 +6442,32 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a synthetic test or faulted BAR0 read returning `0xbadf_1100` on `0x0090_0974` is rejected by `training_passed` / `mclk_p0_entry_ready` / `mclk_p8_recovery_complete` instead of passing the low-nibble mask.
 - **Code:** `src/nvidia/src/gpu/gp10x_mclk_p0.rs` (`checked_sample`, `training_passed`, `mclk_p0_entry_ready`, `mclk_p8_recovery_complete`, comments `stock divergence SD-3840c`).
 - **Status:** intentional safety hardening.
-### SD-5166: Unconfirmed GSP-RM device FREE retires device mirrors for later retry
+### SD-5166: Unconfirmed GSP-RM device/root FREE retires mirrors and tracks pending roots for retry
 
-- **Stock:** 580.178.04 (`rmapiFreeWithSecInfo` / `NV_RM_RPC_FREE`) tears down RM device state synchronously on `RM_FREE` and does not maintain a separate host-side `RetiredTree` mirror table.
-- **nvdriver:** When a GSP-RM `0x80` device `FREE` has no definite firmware answer (`Err(_)` or `ST_TIMEOUT`, `leaves_retired`), `free_device` retires the device subtree (`mark_retiring`, marking VA-space entries retained and retiring channels from host RC lookups) instead of keeping it live, whereas a definite non-gone refusal (such as `ST_BUSY_RETRY`) drops the mirrors via `drop_tree(..., false, m)`.
-- **Why:** Prevents a single transient GSP-RM device `FREE` timeout from blocking handle reuse on the same client while keeping the unconfirmed subtree isolated until firmware confirms its removal.
-- **Stock's likely reason:** Stock's kernel RM shares the device resource database directly with its RPC transport and relies on synchronous GSP-RM teardown rather than a separate host mirror table.
-- **Suspect it when:** A client experiences a GSP device `FREE` timeout and retired device mirrors remain until later reconciliation or client close.
-- **Code:** `src/nvidia/kernel/gsp_route.rs` (`free_device`, `mark_retiring`, comment `Stock divergence SD-5166`).
+- **Stock:** 580.178.04 (`rmapiFreeWithSecInfo` / `NV_RM_RPC_FREE`) tears down RM client/device state synchronously on `RM_FREE` and does not maintain a separate host-side `RetiredTree` or `PendingRootTable` retry queue.
+- **nvdriver:** When a GSP-RM `0x80` device `FREE` has no definite firmware answer (`Err(_)` or `ST_TIMEOUT`, `leaves_retired`), `free_device` retires the device subtree (`mark_retiring`, marking VA-space entries retained and retiring channels from host RC lookups) instead of keeping it live, whereas a definite non-gone refusal (such as `ST_BUSY_RETRY`) drops the mirrors via `drop_tree(..., false, m)`. When a client root `FREE` is not confirmed (including `ST_BUSY_RETRY`), `free_client` records the root in `PENDING_ROOTS` (falling back to a retired `CLASS_ROOT` mirror when full) while retiring remaining live devices, allowing handle reuse and later `free_client`/`close` retries via `retry_retained_client_free`.
+- **Why:** Prevents a single transient GSP-RM `FREE` failure from permanently wedging handle reuse or stranding firmware clients across close/teardown.
+- **Stock's likely reason:** Guess: stock's kernel RM shares the client/device resource database directly with its RPC transport and relies on synchronous GSP-RM teardown rather than a separate host mirror table.
+- **Suspect it when:** A client experiences `ST_BUSY_RETRY` on repeated `FREE` after a GSP timeout or retained mirrors accumulate until client close.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`free_device`, `mark_retiring`, `free_client`, `retry_retained_client_free`, comment `Stock divergence SD-5166`).
+- **Status:** open.
+
+### SD-3845: ClockThermal zeroes extended GPU thermal device bytes where stock capture contains nonzero padding
+
+- **Stock:** In the captured 580.178.04 GP107 PMU `THERM_DEVICE` (`BOARD_OBJ_GRP` class `0x22`) payload `group_14_22_03c4b0.bin` (verified in `gp107_clock_thermal::tests::gp107_clock_thermal_matches_stock`), byte offsets `6..=8` and `0x0a..=0x17` inside the single type-1 GPU thermal device row carry nonzero bytes outside the active type-1 fields. Based on the type-1 descriptor layout, those nonzero bytes are inferred to be uninitialized storage carried over from the caller's buffer rather than populated fields.
+- **nvdriver:** `gp107_clock_thermal::ClockThermal::serialize_devices` zeroes the entire `DEVICE_GROUP_BYTES` buffer (including row offsets `6..=8` and `0x0a..=0x17`) before writing the type-1 GPU thermal device record.
+- **Why:** deterministic, zero-initialized kernel payloads avoid leaking stack/heap bytes into PMU DMEM and make offline golden comparisons reproducible.
+- **Stock's likely reason:** stock PMU firmware ignores trailing bytes beyond the type-1 device fields.
+- **Suspect it when:** a future Pascal board or PMU firmware version inspects extended bytes in a type-1 `THERM_DEVICE` entry.
+- **Code:** `src/nvidia/src/gpu/gp107_clock_thermal.rs` (`ClockThermal::serialize_devices`).
+- **Status:** open.
+
+### SD-3845b: `gp107_boost::State::control` returns `NOT_SUPPORTED` for finite 1–3600 s CUDA boost requests
+
+- **Stock:** 580.178.04 `_nv050336rm` (`NV2080_CTRL_CMD_PERF_BOOST`) accepts both permanent (`0xffffffff`) and finite (`1..=3600` seconds) `ACQUIRE_CUDA` boost requests.
+- **nvdriver:** `gp107_boost::State::control` supports permanent `ACQUIRE_CUDA` (`0xffffffff`) and `CLEAR_CUDA` (`0`), returning `NvStatus::INVALID_ARGUMENT` for durations above `3600` seconds (matching stock) and `NvStatus::NOT_SUPPORTED` for finite `1..=3600` second acquisitions.
+- **Why:** compute workloads (CUDA/Strata) use permanent boost leases held across context lifetime; finite wall-clock timer leases are deferred to avoid introducing untimed or unexercised countdown expiry paths before the runtime wiring lands.
+- **Stock's likely reason:** stock exposes finite-duration boost hints for short-lived workstation/display burst clients alongside permanent compute leases.
+- **Suspect it when:** a userspace client calls `NV2080_CTRL_CMD_PERF_BOOST` with `ACQUIRE_CUDA` and a finite `1..=3600` s duration and fails with `NV_ERR_NOT_SUPPORTED`.
+- **Code:** `src/nvidia/src/gpu/gp107_boost.rs` (`State::control`).
 - **Status:** open.

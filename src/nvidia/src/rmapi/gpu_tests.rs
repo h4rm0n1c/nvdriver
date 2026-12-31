@@ -801,9 +801,10 @@ const V1_BIG_128K: BigPageCaps = (
 /// Before this the GV100 numbers were given out on every chip, which is the wrong reply
 /// for the format: a version 1 page table holds nothing above bit 39.
 ///
-/// The big page size of a space that names none differs inside the family. GM20x keeps
-/// 64 KiB (not measured on silicon; its instance block selects the size per space,
-/// `ChipProfile::supports_per_vas_big_page`). GM10x is in
+/// The big page size of a space that names none differs inside the family. GM200/GM204 keep
+/// 64 KiB (not measured on silicon; their instance block selects the size per space,
+/// `ChipProfile::supports_per_vas_big_page`). GM206 returns 128 KiB on bare-metal stock
+/// 580.178.04 (Quadro M2200 Mobile, `10de:1436`). GM10x is in
 /// `gm10x_spaces_that_name_no_big_page_get_128k`.
 #[test]
 fn maxwell_va_spaces_are_40_bits_wide() {
@@ -812,7 +813,7 @@ fn maxwell_va_spaces_are_40_bits_wide() {
         (0x1180_00a1, 0x1340, V1_BIG_128K), // GM108
         (0x1200_00a1, 0x17c8, V1_BIG_64K),  // GM200, GTX 980 Ti
         (0x1240_00a1, 0x13c2, V1_BIG_64K),  // GM204, GTX 970
-        (0x1260_00a1, 0x1401, V1_BIG_64K),  // GM206, GTX 960
+        (0x1260_00a1, 0x1401, V1_BIG_128K), // GM206, stock 580.178.04 default is 128 KiB
     ] {
         let (big_page, pde_bits, _, tables, page_sizes) = default_big;
         assert_eq!(
@@ -1028,11 +1029,12 @@ fn default_big_page_follows_the_per_space_big_page_profile() {
         let [arch, implementation, _] = facts.arch();
         let profile = profile_for_arch_impl((arch >> 4) as u8, implementation as u8)
             .unwrap_or_else(|| panic!("no profile for {boot0:#x}"));
-        let expected = if profile.supports_per_vas_big_page {
-            0x1_0000
-        } else {
-            0x2_0000
-        };
+        let expected =
+            if profile.supports_per_vas_big_page && !matches!((arch, implementation), (0x120, 6)) {
+                0x1_0000
+            } else {
+                0x2_0000
+            };
         assert_eq!(facts.default_big_page(), expected, "boot0 {boot0:#x}");
         assert_eq!(facts.default_space().big_page, expected, "boot0 {boot0:#x}");
     }
@@ -3536,6 +3538,155 @@ fn pcie_p2p_requires_registered_endpoints() {
     table.remove(AD102).unwrap();
     table.remove(REPLACEMENT).unwrap();
     assert!(!table.pcie_p2p_allowed_pair(AD102, TU102));
+}
+
+#[test]
+fn intel_root_port_erratum_controls_pcie_p2p_caps() {
+    use crate::le::idx::put_u32 as put;
+    use crate::rmapi::client::{
+        p2p_caps_matrix, p2p_get_caps_v2, FORCE_P2P_ATOMICS_BIT, FORCE_P2P_DEFAULT,
+    };
+
+    let mut node = Box::new(Node::new());
+    let ids = [0x0400, 0x0c00, 0x0e00];
+    for (minor, id) in ids.into_iter().enumerate() {
+        let mut gpu = v100(minor as u32);
+        gpu.card.gpu_id = id;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(minor as u32).unwrap();
+    }
+    let ports = [0x10, 0x18, 0x18].map(|bdf| PciePort {
+        vendor: 0x8086,
+        device: 0x6f08,
+        bdf,
+    });
+    for (id, port) in ids.into_iter().zip(ports) {
+        node.gpus.set_pcie_root_port(id, port);
+    }
+
+    // 04:00 is under 00:02.0. 0c:00 and 0e:00 share the PLX switch under 00:03.0.
+    // Check both directions and the group returned by the RM caps controls.
+    let check = |table: &super::system::GpuTable, pair: [u32; 2], caps, rw_status| {
+        let mut v2 = [0u8; 176];
+        put(&mut v2, 0, pair[0]);
+        put(&mut v2, 4, pair[1]);
+        put(&mut v2, 0x80, 2);
+        assert_eq!(p2p_get_caps_v2(table, &mut v2), status::OK);
+        assert_eq!(word(&v2, 0x84), caps);
+        assert_eq!(&v2[0x90..0x92], &[rw_status; 2]);
+
+        let mut matrix = [0u8; 1352];
+        put(&mut matrix, 0, 2);
+        put(&mut matrix, 8, pair[0]);
+        put(&mut matrix, 12, pair[1]);
+        assert_eq!(p2p_caps_matrix(table, &mut matrix), status::OK);
+        assert_eq!(word(&matrix, 72 + 4), caps);
+        assert_eq!(word(&matrix, 72 + 8 * 4), caps);
+    };
+    assert!(!node.gpus.pcie_p2p_allowed_pair(ids[0], ids[1]));
+    assert!(!node.gpus.pcie_p2p_allowed_pair(ids[1], ids[0]));
+    check(&node.gpus, [ids[0], ids[1]], 0, 3);
+    check(&node.gpus, [ids[1], ids[2]], 0x47, 0);
+
+    // The atomics override still works within the switch, and cannot bypass the erratum.
+    node.gpus.force_p2p = FORCE_P2P_DEFAULT | FORCE_P2P_ATOMICS_BIT;
+    check(&node.gpus, [ids[0], ids[1]], 0, 3);
+    check(&node.gpus, [ids[1], ids[2]], 0x57, 0);
+
+    // A peer without a root-port ancestor still uses the other GPU's affected port.
+    node.gpus.set_pcie_root_port(ids[0], PciePort::ABSENT);
+    check(&node.gpus, [ids[0], ids[1]], 0, 3);
+    node.gpus.set_pcie_root_port(ids[0], ports[0]);
+
+    // NVLink can still carry traffic between GPUs on different PCIe root ports.
+    for (local, remote) in [(ids[0], ids[1]), (ids[1], ids[0])] {
+        let link = &mut node.gpus.facts_mut(local).unwrap().nvlink_links[0];
+        link.active = true;
+        link.remote_gpu_id = remote;
+    }
+    check(&node.gpus, [ids[0], ids[1]], 0x1b, 0);
+}
+
+#[test]
+fn pcie_root_port_erratum_covers_stock_id_ranges() {
+    let mut table = super::system::GpuTable::new();
+    const GEFORCE: u32 = 0x0500;
+    const QUADRO: u32 = 0x0600;
+    table.add(gsp_gpu(0, GEFORCE, 0x2684, 0x1920_00a1)).unwrap();
+    table.add(gsp_gpu(1, QUADRO, 0x1e30, 0x1620_00a1)).unwrap();
+
+    let safe_intel = PciePort {
+        vendor: 0x8086,
+        device: 0x2030,
+        bdf: 0x10,
+    };
+    table.set_pcie_root_port(GEFORCE, safe_intel);
+    for (first, last) in [
+        (0x0e02, 0x0e0b),
+        (0x2f01, 0x2f0b),
+        (0x3408, 0x3411),
+        (0x3420, 0x3421),
+        (0x3c02, 0x3c0b),
+        (0x6f01, 0x6f0b),
+    ] {
+        for device in first - 1..=last + 1 {
+            // Same bus and slot, with different functions.
+            let port = PciePort {
+                device,
+                bdf: 0x11,
+                ..safe_intel
+            };
+            table.set_pcie_root_port(QUADRO, port);
+            let allowed = !(first..=last).contains(&device);
+            assert_eq!(
+                table.pcie_p2p_allowed_pair(GEFORCE, QUADRO),
+                allowed,
+                "{device:04x}"
+            );
+            assert_eq!(
+                table.pcie_p2p_allowed_pair(QUADRO, GEFORCE),
+                allowed,
+                "{device:04x}"
+            );
+        }
+    }
+    // A different vendor with the same device ID is outside the Intel erratum.
+    table.set_pcie_root_port(
+        QUADRO,
+        PciePort {
+            vendor: 0x1022,
+            device: 0x6f08,
+            bdf: 0x18,
+        },
+    );
+    assert!(table.pcie_p2p_allowed_pair(GEFORCE, QUADRO));
+
+    // Two guest endpoints share QEMU's virtual switch. The stock brand and
+    // passthrough checks do not govern raw-BAR eligibility here.
+    let qemu_root = PciePort {
+        vendor: 0x1b36,
+        device: 0x000c,
+        bdf: 0x08,
+    };
+    for gpu in [GEFORCE, QUADRO] {
+        table.set_pcie_root_port(gpu, qemu_root);
+        table.facts_mut(gpu).unwrap().props.passthru = true;
+    }
+    assert!(table.pcie_p2p_allowed_pair(GEFORCE, QUADRO));
+
+    // A new probe in the same slot cannot inherit an affected root port.
+    table.set_pcie_root_port(
+        QUADRO,
+        PciePort {
+            device: 0x6f08,
+            bdf: 0x18,
+            ..safe_intel
+        },
+    );
+    assert!(!table.pcie_p2p_allowed_pair(GEFORCE, QUADRO));
+    table.remove(QUADRO).unwrap();
+    table.add(gsp_gpu(1, QUADRO, 0x1e30, 0x1620_00a1)).unwrap();
+    assert!(table.pcie_p2p_allowed_pair(GEFORCE, QUADRO));
 }
 
 #[test]
@@ -7070,22 +7221,27 @@ fn nvml_complete_parity_controls() {
 /// 88:00.0 to 8b:00.0 report 0x8600, the upstream port of the PEX 8747 of each board.
 #[test]
 fn board_id_is_the_switch_of_a_multi_gpu_board() {
-    let port = |vendor, device, id| PciePort { vendor, device, id };
+    let port = |vendor, device, bdf| PciePort {
+        vendor,
+        device,
+        bdf,
+    };
     let plx = |id| port(0x10b5, 0x8747, id);
     for (gpu, down) in [
-        (0x3900, 0x3808),
-        (0x3a00, 0x3809),
-        (0x3b00, 0x3810),
-        (0x3c00, 0x3811),
+        (0x3900, 0x3840),
+        (0x3a00, 0x3848),
+        (0x3b00, 0x3880),
+        (0x3c00, 0x3888),
     ] {
         assert_eq!(board_id(gpu, true, [plx(down), plx(0x3700)]), 0x3700);
     }
-    assert_eq!(board_id(0x8900, true, [plx(0x8709), plx(0x8600)]), 0x8600);
+    assert_eq!(board_id(0x8900, true, [plx(0x8748), plx(0x8600)]), 0x8600);
+    assert_eq!(board_id(0x8900, true, [plx(0x8748), plx(0x8613)]), 0x8602);
     // A board with one GPU keeps its GPU id, also behind the same switch.
-    assert_eq!(board_id(0x3900, false, [plx(0x3808), plx(0x3700)]), 0x3900);
+    assert_eq!(board_id(0x3900, false, [plx(0x3840), plx(0x3700)]), 0x3900);
     // Both ports must belong to a supported switch: root port, no port, other bridge.
     let root = port(0x8086, 0x2030, 0x3600);
-    assert_eq!(board_id(0x3900, true, [plx(0x3808), root]), 0x3900);
+    assert_eq!(board_id(0x3900, true, [plx(0x3840), root]), 0x3900);
     assert_eq!(board_id(0x3900, true, [root, PciePort::default()]), 0x3900);
     assert_eq!(board_id(0x3900, true, [PciePort::default(); 2]), 0x3900);
 }
@@ -7096,7 +7252,7 @@ fn supported_switches_are_those_of_stock() {
         let port = PciePort {
             vendor,
             device,
-            id: 0x0200,
+            bdf: 0x0200,
         };
         board_id(0x0400, true, [port, port]) == 0x0200
     };
@@ -51092,4 +51248,140 @@ fn gp102_ecc_status_uses_9a0470_and_reports_p40_disabled() {
     );
     assert_eq!(st_v100, 0);
     assert_eq!(word(&reply_v100, 0x00), 0x0001_0101);
+}
+
+#[test]
+fn vbios_volt_policies_control_0x2080b211_matches_stock() {
+    use crate::le::idx::{put_u16, put_u32};
+    use crate::rmapi::ctrl_ext2::CMD_VOLT_B2_B211 as CMD;
+    use crate::rmapi::nvml_ctrl::{
+        copy_vbios_volt_policies, try_read_prom_vbios_volt_policies_into as read_pol,
+        volt_policies_get_control as ctrl, VbiosTableRef, VbiosVoltPolicies,
+    };
+    fn retired_lookup(_: u32, _: u64, cb: &mut dyn FnMut(Option<&VbiosVoltPolicies>)) {
+        cb(None);
+    }
+
+    // Without decoded policies: NOT_SUPPORTED untouched (and short buffer -> INVALID_PARAM_STRUCT).
+    let mut gp104 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let mut untouched = std::vec![0x5au8; 0x208];
+    put_u32(&mut untouched, 4, 1);
+    let before = untouched.clone();
+    assert_eq!(gp104.control(CMD, &mut untouched), status::NOT_SUPPORTED.0);
+    assert_eq!(untouched, before);
+    let mut short = std::vec![0x77u8; 0x207];
+    let short_before = short.clone();
+    assert_eq!(gp104.control(CMD, &mut short), status::INVALID_ARGUMENT.0);
+    assert_eq!(
+        ctrl(Some(&VbiosVoltPolicies::EMPTY), &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(short, short_before);
+
+    // Build a VBIOS Voltage Policy Table 1.0 covering all 5 policy types (1, 2, 3, 4, 5)
+    // including distinct `interSwitchDelayus` values for types 2 (0x0190 = 400 us) and 4 (0x00c8 = 200 us).
+    let mut rom = [0u8; 0x800];
+    rom[0x1b0..0x1bb].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1]);
+    rom[0x1bb] = 0u8.wrapping_sub(rom[0x1b0..0x1bb].iter().copied().fold(0, u8::wrapping_add));
+    rom[0x1bc..0x1c2].copy_from_slice(&[b'P', 2, 0x74, 0, 0, 2]);
+    put_u32(&mut rom, 0x268, 0x300);
+    put_u32(&mut rom, 0x26c, 0x340);
+    put_u32(&mut rom, 0x270, 0x400);
+    rom[0x300..0x305].copy_from_slice(&[0x10, 5, 11, 2, 1]);
+    rom[0x340..0x345].copy_from_slice(&[0x10, 4, 0x18, 1, 2]);
+    let mut tbl = [0u8; 5 + 6 * 17];
+    tbl[..5].copy_from_slice(&[0x10, 5, 17, 6, 0]);
+    tbl[5] = 1; // idx 0: SINGLE_RAIL
+                // idx 1: type 0 (invalid/skipped)
+    tbl[5 + 2 * 17] = 2; // idx 2: SPLIT_RAIL_MULTI_STEP
+    put_u16(&mut tbl, 5 + 2 * 17 + 5, 400);
+    tbl[5 + 3 * 17] = 3; // idx 3: SPLIT_RAIL_SINGLE_STEP (Tesla P4 type)
+    tbl[5 + 4 * 17] = 4; // idx 4: SINGLE_RAIL_MULTI_STEP
+    put_u16(&mut tbl, 5 + 4 * 17 + 5, 200);
+    tbl[5 + 5 * 17] = 5; // idx 5: MULTI_RAIL
+    rom[0x400..0x400 + tbl.len()].copy_from_slice(&tbl);
+
+    let read_at = |a: u64| {
+        let off = usize::try_from(a.checked_sub(0x30_0000)?).ok()?;
+        Some(crate::le::idx::u32(rom.get(off..off + 4)?, 0))
+    };
+    let (mut decoded, mut copied) = (VbiosVoltPolicies::EMPTY, VbiosVoltPolicies::EMPTY);
+    assert!(read_pol(true, read_at, &mut decoded));
+    assert_eq!(decoded.obj_mask, 0b11_1101);
+    copy_vbios_volt_policies(&mut copied, &decoded);
+    let leaked: &'static VbiosVoltPolicies = std::boxed::Box::leak(std::boxed::Box::new(copied));
+    gp104
+        .node
+        .gpus
+        .facts_mut(gp104.gpu_id)
+        .unwrap()
+        .vbios_volt_policies = Some(VbiosTableRef::Static(leaked));
+
+    // Full mask: verify every written field and untouched padding/unselected bytes.
+    let mut buf = std::vec![0xaau8; 0x208];
+    put_u32(&mut buf, 4, 0b11_1101);
+    assert_eq!(gp104.control(CMD, &mut buf), status::OK.0);
+    assert_eq!(buf[0], 0xff);
+    assert_eq!(&buf[1..4], &[0xaa; 3]);
+    assert_eq!(word(&buf, 4), 0b11_1101);
+    // idx 0 (type 1): +0 = 1, +1 = 1, rest untouched.
+    assert_eq!(&buf[0x08..0x0a], &[1, 1]);
+    assert!(buf[0x0a..0x18].iter().all(|&b| b == 0xaa));
+    // idx 1 (unselected): completely untouched.
+    assert!(buf[0x18..0x28].iter().all(|&b| b == 0xaa));
+    // idx 2 (type 2): +0 = 2, +1..4 untouched, +4/+8 = 0, +12..14 = 400u16 LE, +14..16 untouched.
+    assert_eq!(buf[0x28], 2);
+    assert_eq!(&buf[0x29..0x2c], &[0xaa; 3]);
+    assert_eq!((word(&buf, 0x2c), word(&buf, 0x30)), (0, 0));
+    assert_eq!(crate::le::idx::u16(&buf, 0x34), 400);
+    assert_eq!(&buf[0x36..0x38], &[0xaa; 2]);
+    // idx 3 (type 3): +0 = 3, +1..4 untouched, +4/+8 = 0, +12..16 untouched.
+    assert_eq!(buf[0x38], 3);
+    assert_eq!(&buf[0x39..0x3c], &[0xaa; 3]);
+    assert_eq!((word(&buf, 0x3c), word(&buf, 0x40)), (0, 0));
+    assert_eq!(&buf[0x44..0x48], &[0xaa; 4]);
+    // idx 4 (type 4): +0 = 4, +1..6 untouched, +6..8 = 200u16 LE, +8..16 untouched.
+    assert_eq!(buf[0x48], 4);
+    assert_eq!(&buf[0x49..0x4e], &[0xaa; 5]);
+    assert_eq!(crate::le::idx::u16(&buf, 0x4e), 200);
+    assert!(buf[0x50..0x58].iter().all(|&b| b == 0xaa));
+    // idx 5 (type 5): +0 = 5, +1 = 5, rest untouched.
+    assert_eq!(&buf[0x58..0x5a], &[5, 5]);
+    assert!(buf[0x5a..0x68].iter().all(|&b| b == 0xaa));
+    // idx 6..32 untouched.
+    assert!(buf[0x68..0x208].iter().all(|&b| b == 0xaa));
+
+    // Empty mask: succeeds, writes only params[0] = 0xff.
+    let mut empty_mask = std::vec![0x33u8; 0x208];
+    put_u32(&mut empty_mask, 4, 0);
+    assert_eq!(gp104.control(CMD, &mut empty_mask), status::OK.0);
+    assert_eq!(empty_mask[0], 0xff);
+    assert_eq!(&empty_mask[1..4], &[0x33; 3]);
+    assert_eq!(word(&empty_mask, 4), 0);
+    assert!(empty_mask[8..].iter().all(|&b| b == 0x33));
+
+    // Out-of-group mask bit (bit 1): writes params[0] = 0xff then returns INVALID_DATA (0x25).
+    let mut bad_mask = std::vec![0x66u8; 0x208];
+    put_u32(&mut bad_mask, 4, 0b10);
+    assert_eq!(gp104.control(CMD, &mut bad_mask), status::INVALID_DATA.0);
+    assert_eq!(bad_mask[0], 0xff);
+    assert_eq!(&bad_mask[1..4], &[0x66; 3]);
+    assert!(bad_mask[8..].iter().all(|&b| b == 0x66));
+
+    // Retired Live handle fails closed with NOT_SUPPORTED untouched.
+    gp104
+        .node
+        .gpus
+        .facts_mut(gp104.gpu_id)
+        .unwrap()
+        .vbios_volt_policies = Some(VbiosTableRef::Live {
+        gpu_id: gp104.gpu_id,
+        generation: 1,
+        with_table: retired_lookup,
+    });
+    let mut retired = std::vec![0x99u8; 0x208];
+    put_u32(&mut retired, 4, 1);
+    let retired_before = retired.clone();
+    assert_eq!(gp104.control(CMD, &mut retired), status::NOT_SUPPORTED.0);
+    assert_eq!(retired, retired_before);
 }
