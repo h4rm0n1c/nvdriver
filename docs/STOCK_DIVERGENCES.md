@@ -785,6 +785,26 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/gp104_mclk_latch.rs` (`RollbackLog::rollback`, `substate_step`, `program_substate_timing`, comment `stock divergence SD-5070`).
 - **Status:** open (handshake-cancel and post-timeout timing-restore behavior on GP104 hardware are unverified).
 
+### SD-5211: the OBJBIF BLCG table load consults a new object's policy state, not the registry words
+
+- **Stock:** the OBJBIF BLCG table load (`_nv030976rm` regions `0x0` and `0x8b000`, registers `0x884e8` and `0x8e000`) runs `_nv030976rm` -> `_nv031034rm` -> `_nv031133`/`_nv031134rm` (`reports/gpu-gv100-register-policy.txt`). `_nv031034rm(gpu, feature, descriptor)` (`ffffffffc20e2e00`, `reports/original-live-init-pt-3/kallsyms.txt:213300`) reads the registry-derived words of the GPU object: `_nv030843rm` (`ffffffffc20e4180`, bound by `_nv005978rm`, called by the post-construct routine `_nv031028rm` before the engines are created) fills GPU+6a6c (`RMPowerFeature`, `0` when absent), GPU+6a70 (`RMPowerFeature2`, `0`), GPU+6a98 (`RMClkSlowDown`, `0`), GPU+6a78 (`RMElcg`, `0`), GPU+6a80 (`RMBlcg`, `ffffffff` when present), GPU+6a84 (`RMFspg`, `0`), GPU+6a88 (`RMSlcg`, `ffffffff`), byte GPU+6d62 (`RMDisableFeatureDisablement`, stored only when present) and GPU+6d41 (`RmWar1760398 == 1`); no other store to GPU+6d62 or GPU+6d41 exists in the object (`reports/gpu-clock-gating-providers-validation.json`, item `1_feature_state_and_record`). Field 0 returns the GPU+6e8 result — bound by `_nv005982rm` to `_nv031029rm` (`ffffffffc26d66b0`), which returns `0` on GV100 — unless byte GPU+6d62 is set; field 2 looks the (feature, descriptor) pair up in the 41-row table at `.data+0x40c00`.
+- **nvdriver:** the opt-in provider (`gv100_cg=2`, #1803) runs the translation with the state a new GPU object holds before any registry read: `policy_state()` keeps GPU+6a6c and GPU+6a80 zero, GPU+6d62 clear and the GPU+22c8 -> owner +11d8 -> child +183 gate clear, so `_nv031034rm` returns the default state `0` for both regions and both tables load as enabled — the values the traced first open shows. Reading the live registry words through `read_registry_overrides` (the `gr_bringup` path) is a follow-up.
+- **Why:** the provider is an opt-in diagnostic reproduction of the traced first open; the traced machine set none of those `NVreg_` values (checked 2026-11-19), so zero inputs reproduce the traced writes exactly. Live registry reads are not wired into this path yet.
+- **Stock's likely reason:** guess: the registry words let an administrator disable or reshape the BLCG/SLCG table writes per machine; the feature state decides which table entries are written and which are zeroed.
+- **Suspect it when:** a machine where stock's `_nv030843rm` found `RMBlcg`, `RMPowerFeature` or `RMDisableFeatureDisablement` set (the `NVreg_` values present) shows nvdriver's OBJBIF load writing both tables enabled where stock writes a different set, or a `_nv031034rm` field that should come from the registry words comes from the GPU+6e8 default instead.
+- **Code:** `src/nvidia/kernel/gv100_objbus_load.rs` (`policy_state`, header comment `stock divergence SD-5211`).
+- **Status:** open.
+
+### SD-5211b: the OBJBIF BLCG table load does not persist its GPU+6d90 policy record
+
+- **Stock:** the policy path commits the state it consulted: `_nv031134rm` (24-byte rows in the table at `.data+0x41120`, `reports/gpu-gv100-error-policy-table.json`, `source_sha256 5269a23f…`) writes thirteen words at GPU+6d90 and engine field bytes at GPU+6dc4 onward; only the diagnostic dump `_nv013522rm` reads them back (`reports/gpu-clock-gating-providers-validation.json`, item `1_feature_state_and_record`, `state_written`).
+- **nvdriver:** `load_objbif` passes a local `gpu_6d90` mirror into `register_policy::apply`; the mirror is updated and dropped when the provider returns. Nothing is persisted into the object and no dump reads it.
+- **Why:** the provider is a diagnostic BAR0 write sequence whose two physical writes are the whole oracle; persisting the object record would need the object-memory surface this BAR0-only provider does not have.
+- **Stock's likely reason:** guess: the record is a debug trace of which feature state the table load used, kept for the diagnostic dump.
+- **Suspect it when:** a `_nv013522rm`-equivalent diagnostic dump taken after nvdriver's OBJBIF load shows a stale or zero GPU+6d90 record and GPU+6dc4 bytes where stock shows the policy words of the load that ran.
+- **Code:** `src/nvidia/kernel/gv100_objbus_load.rs` (`load_objbif`, comment `stock divergence SD-5211b`).
+- **Status:** open.
+
 ---
 
 ## Memory and BAR1
@@ -3010,6 +3030,26 @@ Existing entries keep their original numbers.
   `nv_rs_pci_pm_hold_acquire` in `pci_adapter.c`.
 - **Status**: Open.
 
+### SD-5274: the last power level from the firmware is applied again when the GPU starts
+- **Stock:** an ACPI D-notifier (0xD1..0xD5) becomes `NV2080_CTRL_CMD_PERF_SET_AUX_POWER_STATE` at once
+  (`RmHandleDNotifierEvent`). When RM is not up the event is lost, and RM asks the firmware for the present level at the
+  next initialization (`RmRequestDNotifierState`, 580.178.04 `osapi.c`), and on a notebook also at each resume from
+  standby or hibernation (`dynamic-power.c`). Its comment says that the call may fail if the firmware does not implement
+  it.
+- **nvdriver:** asks too, but first queues the last level it was told, also one that arrived while the GPU was off. It
+  does not wait until that level is applied: an answer of the firmware replaces it, in the queue already when it comes
+  before the worker runs. As for every level applied, the firmware then gets the POSTPOWERSTATE callback if it wants one,
+  so it can see one at a start without having sent a notification.
+- **Why:** firmware that does not answer would leave a GPU that wakes from runtime D3 or a system sleep without the limit
+  that was set meanwhile. An MSI notebook (MS-16V5) was seen not to answer.
+- **Stock's likely reason:** guess: it rarely misses one. While RM is initialized it takes a power reference for the event
+  (`RmUnixRmApiPrologue`, `NV_DYNAMIC_PM_FINE`), which wakes a GPU in fine-grained runtime D3.
+- **Suspect it when:** a notebook GPU keeps a low power level after a start although the firmware raised it without a
+  notification.
+- **Code:** `kernel-open/nvidia/acpi_power_adapter.c` (`nv_rs_acpi_replay_dnotifier`, comment
+  `stock divergence SD-5274`).
+- **Status:** open.
+
 ### SD-5270: the wait for the GPU's own boot comes before everything else
 - **Stock:** waits for the end of the GPU's own boot (`kgspWaitForGfwBootOk_TU102`) in `kgspInitRm_IMPL` only after it has
   read the VBIOS and prepared the Booters and the GSP-RM image, and before `_kgspBootGspRm` lays out the video memory. At a
@@ -5004,24 +5044,29 @@ Existing entries keep their original numbers.
   `pmgr_pwr_policy_without_limit`), `src/nvidia/src/rmapi/gpu.rs` (`with_pwr_policies`).
 - **Status:** open.
 
-### SD-268: the power monitor measures only the board's power channel, and a Tesla P100 lists ten channels
+### SD-268: the power monitor measures only some channels, and a Tesla P100 lists ten channels
 
 - **Stock:** on a Tesla P100 PCIe 16 GB (`10de:15f8`) 580.178.04 names ten channels in `0x2080a612`: 0 to 7, 10 and 11
   (mask 0xcff), with channel 0 selected. Observed in replies to `nvidia-smi`. `0x2080a613` gives the power, current,
   voltage and energy of each channel of `0x2080a612`, and at `+8` the power of the board. On a GTX 750 Ti the power
-  channel is 2, and channels 0 and 2 had 1,317 mW.
-- **nvdriver:** legacy Maxwell/Pascal runtime activation (`runtime_engines=1`) decodes VBIOS Power Topology Table 1.0
-  or 2.0 (`BIT 'P'` v2 slot `0x3c`) into `VBIOS_PWR_TOPOLOGY` and answers `0x2080a612` from that live table
+  channel is 2, and channels 0 and 2 had 1,317 mW. On a Tesla M10 (`10de:13bd`) stock 580.196.07 makes channels 0 and 1
+  from two inputs of the INA3221, each with a slope and an offset of -460 mW, the board (channel 2) as their sum plus
+  6,000 mW, and channel 3 as 0.8 of channel 0.
+- **nvdriver:** legacy Maxwell/Pascal runtime activation (`runtime_engines=1`) decodes VBIOS Power Topology Table 1.0 or
+  2.0 (`BIT 'P'` v2 slot `0x3c`) into `VBIOS_PWR_TOPOLOGY` and answers `0x2080a612` from that live table
   (`pmgr_pwr_monitor_info_for_gpu` -> `pmgr_pwr_monitor_info_with_topology`). `0x2080a613` answers with the same
-  channels (`pmgr_pwr_monitor_status_for_gpu`): the power channel has the live power and energy, and the other channels
-  are 0, because nvdriver does not measure the rails. NVML asks for the mask of `0x2080a612` and reads the channel that
-  its byte `+0x10` names, so both replies must come from one table. A Tesla P100 PCIe 16 GB (`10de:15f8`)
-  without a live table (pre-activation, pool exhaustion, or absent/unreadable/unmodelled VBIOS table) gets
+  channels (`pmgr_pwr_monitor_status_for_gpu`): the power channel has the live power and energy. When the CPU reads the
+  INA3221, `VbiosPowerTopology::channel_power_mw` makes the power of the board and of the other channels from its
+  inputs, as stock does. It knows sensor rows and sums of them in a table 1.0, without a correction of the current. With
+  a table 2.0, or any other row in the board's channel, the power is the plain sum of the inputs, as it is when the PMU
+  reads the sensor, and a channel that it cannot make is 0. NVML asks for the mask of `0x2080a612` and reads the channel
+  that its byte `+0x10` names, so both replies must come from one table. A Tesla P100 PCIe 16 GB (`10de:15f8`) without a
+  live table (pre-activation, pool exhaustion, or absent/unreadable/unmodelled VBIOS table) gets
   `pmgr_pwr_monitor_info_gp100`: mask `0xcff` (channels 0..7, 10 and 11) and channel 0 selection, with the remaining
   offsets zero because the P100 per-channel calibration and relationship words were not recorded. The policies 3, 4, 7
   and 10 of its `0x2080a618` table name channels 3 and 4, which this mask holds. GV100 and the other, unrecorded GP100
-  boards keep the GV100 three-channel fallback (0, 1 and 7, mask `0x83`). Without a live table `0x2080a613` has the
-  same mask, with the worker's power and energy on channel 0 (SD-3278).
+  boards keep the GV100 three-channel fallback (0, 1 and 7, mask `0x83`). Without a live table `0x2080a613` has the same
+  mask, with the worker's power and energy on channel 0 (SD-3278).
 - **Why:** P100 stock's per-channel words beyond the recorded mask and channel-0 selection are not documented, and
   nvdriver does not run stock's PMU power monitor on a P100. NVML takes power limits from `0x2080a618` independently
   (`SD-163`).
@@ -5029,13 +5074,13 @@ Existing entries keep their original numbers.
   same VBIOS image; that its PMU samples every channel is a guess (no closed-driver source
   was captured for it).
 - **Suspect it when:** a tool reads P100 per-channel scaling or relationship words from `0x2080a612`, expects live
-  draw or energy of a channel that is not the power channel, an unrecorded GP100 board or unmodelled VBIOS table takes
+  draw or energy of a channel that nvdriver does not make, an unrecorded GP100 board or unmodelled VBIOS table takes
   the fallback, or pre-activation falls back before the table is published.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_monitor_info`, `pmgr_pwr_monitor_info_gp100`,
   `pmgr_pwr_monitor_info_with_topology`, `pmgr_pwr_monitor_info_for_gpu`, `pmgr_pwr_monitor_status_for_gpu`,
-  `try_read_prom_vbios_power_topology_into`),
-  `src/nvidia/src/rmapi/gpu.rs` (`is_gp100_recorded_board`),
-  `src/nvidia/kernel/rmapi_node.rs` (`VBIOS_PWR_TOPOLOGY`).
+  `try_read_prom_vbios_power_topology_into`, `VbiosPowerTopology::channel_power_mw`, `BoardPower::from_inputs`),
+  `src/nvidia/kernel/adapter_start.rs` (`poll_cpu_board_power`), `src/nvidia/src/rmapi/gpu.rs`
+  (`is_gp100_recorded_board`), `src/nvidia/kernel/rmapi_node.rs` (`VBIOS_PWR_TOPOLOGY`).
 - **Status:** partially closed — legacy Maxwell/Pascal runtime activation with a Power Topology Table 1.0 or 2.0
   publishes VBIOS channels, and the recorded Tesla P100 PCIe 16 GB fallback now lists the stock ten-channel mask
   `0xcff` with channels 3 and 4 matching its power policies (offline 0-diff vs stock `580.178.04` captures verified on
@@ -6797,7 +6842,7 @@ Existing entries keep their original numbers.
 ### SD-3840b: GP102 MCLK driver-side thermal guard policy (`ThermalGuard`)
 
 - **Stock:** 580.178.04 relies on PMU/hardware thermal slowdown controllers and RM P-state arbitration tied to VBIOS thermal limits (90 C slowdown / 91 C shutdown-adjacent threshold on GP102) rather than a standalone host-driver MCLK step-down streak counter or persistent hard latch.
-- **nvdriver:** `gp10x_mclk_p0::ThermalGuard` implements and unit-tests an explicit driver-side fail-closed MCLK policy for 1-second telemetry samples (standalone in `nv-rs-core`; runtime worker integration is tracked separately and not yet wired in this PR): 3 consecutive samples at `>= 90 C` (or an explicit lower override) request stepping DRAM back to P8 and holding a 30-sample cooldown at or below `trip_c - 6 C` (`<= 84 C` at the default `90 C` trip, e.g. `<= 80 C` with an `86 C` override); a single `>= 91 C` reading or invalid/uninitialized sensor (`None`, including `0 C` rejected by canonical `thermal_power::die_temperature_celsius`) persistently hard-latches P0 denial until reload; and any failed step-down/restore while not at baseline signals runtime retirement so teardown runs the readback-gated last resort.
+- **nvdriver:** `gp10x_mclk_p0::ThermalGuard` implements and unit-tests an explicit driver-side fail-closed MCLK policy for 1-second telemetry samples (standalone in `nv-rs-core`; runtime worker integration is tracked separately and not yet wired in this PR): 3 consecutive samples at `>= 90 C` (or an explicit lower override) request stepping DRAM back to P8 and holding a 30-sample cooldown at or below `trip_c - 6 C` (`<= 84 C` at the default `90 C` trip, e.g. `<= 80 C` with an `86 C` override); a single `>= 91 C` reading or invalid/uninitialized sensor (`None` from cleared validity bits `[30:29]`, PRI/bus fault, or outside `-40.0..=125.0 C` in canonical `thermal_power::die_temperature_celsius`; GA10x/GSP `0x2080_0513` telemetry retains its `1..=150 C` unsigned filter via `hwmon_telemetry::gsp_valid_temp_c`) persistently hard-latches P0 denial until reload; and any failed step-down/restore while not at baseline signals runtime retirement so teardown runs the readback-gated last resort.
 - **Why:** establish a tested fail-closed thermal policy ahead of runtime MCLK worker wiring while full VBIOS thermal policy arbitration is still being built.
 - **Stock's likely reason:** stock coordinates thermal throttling across PMU thermal policies and RM perf-level arbitration directly inside the full RM/PMU stack.
 - **Suspect it when:** once wired into the runtime MCLK worker, a GP102 card steps MCLK down to P8 after 3 seconds at the effective trip threshold (`90 C` default), stays at P8 for 30 seconds after cooling to `trip_c - 6 C` (`84 C` default), stays locked at P8 after a transient thermal sensor read failure (`>= 91 C` or `None`), or retires the runtime after a failed thermal restore.
@@ -6903,4 +6948,26 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** Guess: stock enables interrupts once engine state load and PGRAPH ungating are orchestrated in its unified `gpuStateLoad` sequence, whereas nvdriver runs `activate_legacy_runtime` before `gp104_pmu_i2c::Session::start`.
 - **Suspect it when:** First open on GP104 logs repeated `NOTE_IRQ_STORM (-5)` retries while PGRAPH/FECS is gated, or emits `NOTE_PGRAPH_ARM_SKIPPED` (`0x4952_0008`) leaving `PFIFO | PGRAPH` IRQs unarmed.
 - **Code:** `src/nvidia/kernel/adapter_start.rs` (`boot_maxwell_pascal_pre_gsp_inner`, comment `stock divergence SD-5255`), `src/nvidia/kernel/rmapi_node.rs` (`arm_legacy_pgraph_irq`, `NOTE_PGRAPH_ARM_SKIPPED`), `src/nvidia/kernel/rmapi_engine.rs` (`activate_legacy_inner`, `activate_legacy_with_irq_arm`).
+- **Status:** open.
+
+## SR-IOV and vGPU mediation
+
+### SD-5295: `vf_answer_license_control` reports `LICENSED` (`2`) and `OK` for `0x2081_0109` on mediated VFs
+
+- **Stock:** In 580.178.04 `_nv017853rm` (`src/nvidia/src/rmapi/control_table.rs:1983`, `src/nvidia/src/rmapi/ctrl_ext8.rs:495-503`, verified in `tools/mock_gv100_diff.py:1963-1964`), `0x2081_0109` (176-byte parameter block) clears `params[168] = 0` and returns `NV_ERR_NOT_SUPPORTED` (`0x56`).
+- **nvdriver:** When the underlying handler returns `OK` or `NOT_SUPPORTED` for `0x2081_0109` with a `>= 176`-byte parameter block, `vf_answer_license_control` zeros the buffer on `NOT_SUPPORTED`, writes `VF_LICENSE_STATE_LICENSED` (`2`) at offset `0`, and returns `NvStatus::OK`.
+- **Why:** Mediated VF guest drivers on unlicensed/consumer GPUs require a licensed state response to proceed with mediated VF bring-up rather than stopping on `NOT_SUPPORTED` or an unlicensed status.
+- **Stock's likely reason:** Guess: stock leaves `0x2081_0109` unsupported in the bare-metal handler and gates vGPU guest capabilities on licensed vGPU deployments.
+- **Suspect it when:** A mediated VF guest inspects fields beyond offset `0` of the `0x2081_0109` reply or expects `NV_ERR_NOT_SUPPORTED` / `params[168] = 0`.
+- **Code:** `src/nvidia/kernel/gsp_bringup/vf_session.rs` (`vf_answer_license_control`, comment `stock divergence SD-5295`).
+- **Status:** open.
+
+### SD-5295b: `vf_answer_license_control` sets `params[0] = 1` on `OK` `0x2081_0108` replies when `params[0] == 0`
+
+- **Stock:** In 580.178.04 `_nv017850rm -> _nv029325rm` (`src/nvidia/src/rmapi/control_table.rs:1982`, `src/nvidia/src/rmapi/gpu.rs:21960`, `analysis/closed-driver-580/rmapi-implementation-notes.md:436`), `0x2081_0108` (`CMD_BINARY_API_108` / `LICENSE_QUERY`) clears the flag byte (`params[0] = 0`), entry count (`+0x84`), and trailing byte (`+0x3d8`) and returns `NV_OK` when no license entries are present.
+- **nvdriver:** When `0x2081_0108` succeeds (`NvStatus::OK`) with a non-empty parameter buffer and `params[0] == 0`, `vf_answer_license_control` rewrites `params[0] = 1` before returning `NvStatus::OK`.
+- **Why:** Mediated VF guest drivers on unlicensed/consumer GPUs expect the license-query flag byte to report active/licensed status alongside `0x2081_0109` (`SD-5295`) during bring-up.
+- **Stock's likely reason:** Guess: stock leaves `params[0] = 0` on unlicensed/bare-metal boards where no vGPU license record is loaded.
+- **Suspect it when:** A mediated VF guest inspects `params[0]` from `0x2081_0108` expecting `0` (unlicensed) or reads accompanying license table entries inconsistent with `params[0] == 1`.
+- **Code:** `src/nvidia/kernel/gsp_bringup/vf_session.rs` (`vf_answer_license_control`, comment `stock divergence SD-5295b`).
 - **Status:** open.

@@ -2103,12 +2103,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         || (!channel.internal_userd && channel.userd == 0)
                         || (channel.internal_userd
                             && self.gpus.facts(channel.gpu).is_some_and(|gpu| {
-                                crate::gpu::legacy_hal::fifo::arch_supports_pascal_userd_bar1(
-                                    gpu.arch(),
-                                )
+                                crate::gpu::legacy_hal::fifo::arch_has_bar1_userd_pool(gpu.arch())
                             }))
                     {
-                        // Internal Pascal USERD on GP100/GP104/GP106/GP107 requires the driver-owned
+                        // Internal USERD on GM107/GP100/GP104/GP106/GP107 requires the driver-owned
                         // BAR1 pool (`pascal_bar1_userd`). Caller-owned contiguous video USERD
                         // (`!channel.internal_userd`) proceeds through object extent validation
                         // to `os.map_video_with_cookie`, which maps through BAR1 when BAR1
@@ -7880,7 +7878,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(celsius) = crate::gpu::thermal_power::die_temperature_celsius(sensor, |_| {
             values[ATTACH_TEMPERATURE]
         }) {
-            facts.temp_celsius = celsius;
+            facts.set_temp_celsius(Some(celsius));
         }
         // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS. The decoder puts a default or a fallback word in
         // place of some words, so a result replaces an earlier one only if it rests on each word of that one, and
