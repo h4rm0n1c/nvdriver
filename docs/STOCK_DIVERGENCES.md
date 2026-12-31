@@ -6250,7 +6250,7 @@ Existing entries keep their original numbers.
 
 ### SD-5199: `core_rail` gives no voltage for cases of the VBIOS that it does not know
 
-- **Stock:** 580.178.04 always has a core rail voltage for Kepler and Maxwell. A run-time gate turns the mode 2 entries
+- **Stock:** 580.178.04 calculates a core rail voltage for Maxwell in all these cases. A run-time gate turns the mode 2 entries
   of the voltage map on and off (`_nv016415rm`). The minimum of a P-state can be a number and not the name of a map
   entry (`_nv000258rm`; P-state table 4.0, bit 11 clear and bits 9:0 not 0).
 - **nvdriver:** `gpu/maxwell_rail.rs` returns an error and no voltage when the state of the mode 2 gate changes the
@@ -6260,7 +6260,8 @@ Existing entries keep their original numbers.
   (`_nv060910rm`).
   `gpu/maxwell_cstep_boost.rs` reads BOOST table 1.1 only. Stock also takes 1.0 (`_nv000243rm`).
   `gpu/vbios_vdt50.rs` refuses regulator mode 1, whose levels stock takes from voltage map entries (`_nv000251rm`),
-  a PWM period that is 0 or has more than 12 bits, and PWM limits outside 400 to 1600 mV.
+  a PWM period that is 0 or has more than 12 bits, a PWM scale of 0, and PWM limits outside 400 to 1600 mV. It does
+  not use a level of 0 V in a mode 0 entry.
 - **Why:** the VBIOS does not have the state of the mode 2 gate, and the number form is not derived. A voltage that is
   too low can hang the card, so there is no guess. In 1,160 board images, BOOST 1.0 is only in 27 Fermi images and one
   Pascal image, and regulator mode 1 is only in two Kepler images.

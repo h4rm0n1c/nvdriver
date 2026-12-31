@@ -574,10 +574,10 @@ fn regulator_levels_of_each_mode() {
     ] {
         assert_eq!(level(&rom, uv), Ok(expected), "PWM stride {uv}");
     }
-    // One entry for each VID; bit 31 marks a used one.
+    // One entry for each VID; bit 31 marks a used one. A level of 0 V is not used.
     rom.regulator(0, 0, [0; 4]);
-    rom.0[REGULATOR + 3] = 3;
-    for (i, word) in [1 << 31 | 900_000, 1 << 31 | 800_000, 700_000]
+    rom.0[REGULATOR + 3] = 4;
+    for (i, word) in [1 << 31 | 900_000, 1 << 31 | 800_000, 700_000, 1 << 31]
         .into_iter()
         .enumerate()
     {
