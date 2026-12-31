@@ -4886,19 +4886,24 @@ Existing entries keep their original numbers.
   `pmgr_pwr_policy_without_limit`), `src/nvidia/src/rmapi/gpu.rs` (`with_pwr_policies`).
 - **Status:** open.
 
-### SD-268: a Tesla P100 lists ten power channels and has no power producer
+### SD-268: the power monitor measures only the board's power channel, and a Tesla P100 lists ten channels
 
 - **Stock:** on a Tesla P100 PCIe 16 GB (`10de:15f8`) 580.178.04 names ten channels in `0x2080a612`: 0 to 7, 10 and 11
-  (mask 0xcff), with channel 0 selected. Observed in replies to `nvidia-smi`.
-- **nvdriver:** legacy Maxwell/Pascal runtime activation (`runtime_engines=1`) decodes VBIOS Power Topology Table 2.0
-  (`BIT 'P'` v2 slot `0x3c`) into `VBIOS_PWR_TOPOLOGY` and answers `0x2080a612` from that live table
-  (`pmgr_pwr_monitor_info_for_gpu` -> `pmgr_pwr_monitor_info_with_topology`). A Tesla P100 PCIe 16 GB (`10de:15f8`)
+  (mask 0xcff), with channel 0 selected. Observed in replies to `nvidia-smi`. `0x2080a613` gives the power, current,
+  voltage and energy of each channel of `0x2080a612`, and at `+8` the power of the board. On a GTX 750 Ti the power
+  channel is 2, and channels 0 and 2 had 1,317 mW.
+- **nvdriver:** legacy Maxwell/Pascal runtime activation (`runtime_engines=1`) decodes VBIOS Power Topology Table 1.0
+  or 2.0 (`BIT 'P'` v2 slot `0x3c`) into `VBIOS_PWR_TOPOLOGY` and answers `0x2080a612` from that live table
+  (`pmgr_pwr_monitor_info_for_gpu` -> `pmgr_pwr_monitor_info_with_topology`). `0x2080a613` answers with the same
+  channels (`pmgr_pwr_monitor_status_for_gpu`): the power channel has the live power and energy, and the other channels
+  are 0, because nvdriver does not measure the rails. NVML asks for the mask of `0x2080a612` and reads the channel that
+  its byte `+0x10` names, so both replies must come from one table. A Tesla P100 PCIe 16 GB (`10de:15f8`)
   without a live table (pre-activation, pool exhaustion, or absent/unreadable/unmodelled VBIOS table) gets
   `pmgr_pwr_monitor_info_gp100`: mask `0xcff` (channels 0..7, 10 and 11) and channel 0 selection, with the remaining
   offsets zero because the P100 per-channel calibration and relationship words were not recorded. The policies 3, 4, 7
   and 10 of its `0x2080a618` table name channels 3 and 4, which this mask holds. GV100 and the other, unrecorded GP100
-  boards keep the GV100 three-channel fallback (0, 1 and 7, mask `0x83`). There is still no P100 power producer:
-  `0x2080a613` keeps its generic/worker power and energy reply (SD-3278), so per-channel draw is not reported.
+  boards keep the GV100 three-channel fallback (0, 1 and 7, mask `0x83`). Without a live table `0x2080a613` has the
+  same mask, with the worker's power and energy on channel 0 (SD-3278).
 - **Why:** P100 stock's per-channel words beyond the recorded mask and channel-0 selection are not documented, and
   nvdriver does not run stock's PMU power monitor on a P100. NVML takes power limits from `0x2080a618` independently
   (`SD-163`).
@@ -4906,13 +4911,14 @@ Existing entries keep their original numbers.
   same VBIOS image; that its PMU samples every channel is a guess (no closed-driver source
   was captured for it).
 - **Suspect it when:** a tool reads P100 per-channel scaling or relationship words from `0x2080a612`, expects live
-  per-channel draw or energy on a P100, an unrecorded GP100 board or unmodelled VBIOS table takes the fallback, or
-  pre-activation falls back before the table is published.
+  draw or energy of a channel that is not the power channel, an unrecorded GP100 board or unmodelled VBIOS table takes
+  the fallback, or pre-activation falls back before the table is published.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_monitor_info`, `pmgr_pwr_monitor_info_gp100`,
-  `pmgr_pwr_monitor_info_with_topology`, `pmgr_pwr_monitor_info_for_gpu`, `try_read_prom_vbios_power_topology_into`),
+  `pmgr_pwr_monitor_info_with_topology`, `pmgr_pwr_monitor_info_for_gpu`, `pmgr_pwr_monitor_status_for_gpu`,
+  `try_read_prom_vbios_power_topology_into`),
   `src/nvidia/src/rmapi/gpu.rs` (`is_gp100_recorded_board`),
   `src/nvidia/kernel/rmapi_node.rs` (`VBIOS_PWR_TOPOLOGY`).
-- **Status:** partially closed — legacy Maxwell/Pascal runtime activation with modelled Power Topology Table 2.0
+- **Status:** partially closed — legacy Maxwell/Pascal runtime activation with a Power Topology Table 1.0 or 2.0
   publishes VBIOS channels, and the recorded Tesla P100 PCIe 16 GB fallback now lists the stock ten-channel mask
   `0xcff` with channels 3 and 4 matching its power policies (offline 0-diff vs stock `580.178.04` captures verified on
   Tesla P4 GP104 and Tesla P40 GP102). Tesla P100 `10de:15f8` live hardware check, P100 per-channel words, and the

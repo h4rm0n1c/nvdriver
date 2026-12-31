@@ -50158,8 +50158,9 @@ fn vbios_power_topology_matches_stock_tesla_p4_0x2080a612() {
     }
     let mut topo = nvml::VbiosPowerTopology::EMPTY;
     let decode = |p: &[u8], t: &mut _| {
-        nvml::read_prom_vbios_power_topology_into(
-            |a| crate::le::u32(p, (a - 0x30_0000) as usize),
+        nvml::try_read_prom_vbios_power_topology_into(
+            false,
+            |a| Some(crate::le::u32(p, (a - 0x30_0000) as usize)),
             t,
         )
     };
