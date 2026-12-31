@@ -896,6 +896,11 @@ mod tests {
         const ROM: &[u8] = include_bytes!("../../tests/fixtures/tu106-aorus-2060s.rom");
         const DCB_OFFSET: u32 = 0x52f6;
 
+        // checked_outputs rewrites the legacy DCB pointer, so the real ROM must already hold it.
+        assert_eq!(
+            usize::from(u16::from_le_bytes([ROM[0x36], ROM[0x37]])),
+            DCB_OFFSET as usize
+        );
         let board = checked_outputs(ROM, DCB_OFFSET as usize).expect("valid TU106 DCB");
         assert!(!board.is_headless());
         assert_eq!(board.output_count(), 8);
