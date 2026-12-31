@@ -21935,10 +21935,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             // (no running engine) it gives 0xffffffff and 0.
             ctrl_ext7::CMD_SUBDEV_1108 if gpu.maxwell_pascal_chip().is_some() || gpu.is_gv100() => {
                 let kernel = self.engine.kernel_ids(entry.gpu_id);
-                let in_use = self
-                    .classes
-                    .channels
-                    .group_ids_in_use(entry.gpu_id, &kernel);
+                let in_use =
+                    self.classes
+                        .channels
+                        .group_ids_in_use(entry.gpu_id, &kernel, &*self.engine);
                 put(
                     params,
                     0,
@@ -22386,6 +22386,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             // `_nv058689rm` (`0x2080b209`, 524 B): VOLT 3.x Voltage Policy Table 1.0 info.
             ctrl_ext2::CMD_VOLT_B2_B209 => {
                 crate::rmapi::nvml_ctrl::volt_policies_get_info_for_gpu(gpu, params)
+            }
+            // `_nv058687rm` (`0x2080b211`, 520 B): VOLT 3.x Voltage Policy Table 1.0 control.
+            ctrl_ext2::CMD_VOLT_B2_B211 => {
+                crate::rmapi::nvml_ctrl::volt_policies_get_control_for_gpu(gpu, params)
             }
             // `_nv058691rm` (`0x2080b213`, 1036 B): VOLT 3.x Voltage Rail Table 1.0 control.
             ctrl_ext2::CMD_VOLT_B2_B213 => {

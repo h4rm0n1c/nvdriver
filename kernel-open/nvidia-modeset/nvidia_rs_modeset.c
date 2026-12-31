@@ -4745,14 +4745,23 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		cd.display_id = dpy_id;
 		if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 				   NV0073_CMD_SPECIFIC_GET_CONNECTOR,
-				   &cd, sizeof(cd)) == 0 && cd.count > 0) {
-			nv_conn_type = cd.data[0].type;
-			c->physical_index = cd.data[0].index;
-			c->physical_location = cd.data[0].location;
+				   &cd, sizeof(cd)) == 0) {
+			c->ddc_partners = cd.ddc_partners;
+			if (cd.count > 0) {
+				nv_conn_type = cd.data[0].type;
+				c->physical_index = cd.data[0].index;
+				c->physical_location = cd.data[0].location;
+			}
 		}
 		c->type = kms_map_nv0073_connector_type(nv_conn_type,
 							tp.display_type,
 							&c->internal);
+		static_assert(NVDISP_SOR_PROTO_SINGLE_TMDS_A == NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_A);
+		static_assert(NVDISP_SOR_PROTO_SINGLE_TMDS_B == NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_B);
+		static_assert(NVDISP_SOR_PROTO_DUAL_TMDS == NV_RS_KMS_SOR_PROTO_DUAL_TMDS);
+		static_assert(NVDISP_SOR_PROTO_DP_A == NV_RS_KMS_SOR_PROTO_DP_A);
+		static_assert(NVDISP_SOR_PROTO_DP_B == NV_RS_KMS_SOR_PROTO_DP_B);
+		static_assert(NV_RS_OR_TYPE_SOR == NV_RS_KMS_OR_TYPE_SOR);
 		kms_query_connector_or_info(dev, c);
 		if (kms_connector_is_dp_signal(c)) {
 			dp_mask |= dpy_id;
