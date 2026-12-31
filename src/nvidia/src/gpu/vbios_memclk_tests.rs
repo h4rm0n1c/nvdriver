@@ -1,5 +1,5 @@
 //! Expected words are what stock 580.178.04 wrote (`memprog-captures.json` of vbios-lab 0.10.3, values only) and
-//! what one card held. The images are made here: the timing dwords are the recorded register values, and the other
+//! what two cards held. The images are made here: the timing dwords are the recorded register values, and the other
 //! table bytes are those that give the recorded words. Every byte that no rule reads holds a filler.
 
 extern crate std;
@@ -306,6 +306,48 @@ const K2200: Board = Board {
     }],
 };
 
+/// forkymcforkface, nvdriver #5106 (comment 8247725506): the registers of a Tesla P4 (10de:1bb3, VBIOS
+/// 86.04.55.00.01) under stock 580.178.04 in P0 and P8. From the card: the words and the strap. Made here: the
+/// clock table rows, the strap group, byte 3 of the information entry, the spread amounts and the PLL limits.
+#[rustfmt::skip]
+const P4: Board = Board {
+    chip: 0x134,
+    strap: 0,
+    kind: 3,
+    info3: 3,
+    limit: 0,
+    pll: &PASCAL,
+    scripts: &[
+        Script {
+            name: "Tesla P4 P0",
+            mhz: 3003,
+            khz: 2999700,
+            amount: 40,
+            words: &[
+                (0x9a0248, 0x943055a5), (0x9a0290, 0x1a6cae50), (0x9a0294, 0x2126c297), (0x9a0298, 0x881a0a00),
+                (0x9a029c, 0x220050ec), (0x9a02a0, 0xd5850032), (0x9a02a4, 0xa6b270e2), (0x9a02a8, 0x0200860f),
+                (0x9a02ac, 0x0034bc00), (0x9a02cc, 0x15123900), (0x9a02e8, 0x00000006), (0x9a0300, 0x00000615),
+                (0x9a0330, 0x00100014), (0x9a0338, 0x00300103), (0x9a0344, 0x00600118), (0x9a0354, 0x00800003),
+                (0x9a0d40, 0x0001e020), (0x132004, 0x00010b01), (0x132024, 0x00053201), (0x132030, 0x00000004),
+                (0x132034, 0xf98a0000),
+            ],
+        },
+        Script {
+            name: "Tesla P4 P8",
+            mhz: 405,
+            khz: 405000,
+            amount: 50,
+            words: &[
+                (0x9a0248, 0x041455a6), (0x9a0290, 0x0410190c), (0x9a0294, 0x24310289), (0x9a0298, 0x88050411),
+                (0x9a029c, 0x220018ec), (0x9a02a0, 0xd3618032), (0x9a02a4, 0xa6b270e2), (0x9a02a8, 0x0200860b),
+                (0x9a02ac, 0x0034bc00), (0x9a02cc, 0x0a023900), (0x9a02e8, 0x00000006), (0x9a0300, 0x00000125),
+                (0x9a0330, 0x00100030), (0x9a0338, 0x00300023), (0x9a0344, 0x00600008), (0x9a0354, 0x00800000),
+                (0x9a0d40, 0x0001e000), (0x132024, 0x00043b01), (0x132030, 0x10000006), (0x132034, 0x06671000),
+            ],
+        },
+    ],
+};
+
 /// Where the parts of a made image are: rows of the clock table, one per clock, in the order given.
 struct Rom {
     bytes: Vec<u8>,
@@ -564,6 +606,11 @@ fn words_read_from_a_k2200() {
         }
     };
     assert_eq!(compare(&K2200, known), 20);
+}
+
+#[test]
+fn words_read_from_a_tesla_p4() {
+    assert_eq!(compare(&P4, |_| u32::MAX), 41);
 }
 
 const P40: &Board = &RECORDED[0];
