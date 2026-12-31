@@ -11799,6 +11799,27 @@ fn decode_volt_legacy_block(
     Some(block)
 }
 
+/// The leakage current that NVIDIA measured on this chip, in mA: VBIOS field 9 in steps of 50 mA
+/// (`_nv051667rm`, GM107 to GM206). It is a value of one chip: do not log it.
+#[inline(never)]
+pub fn try_read_prom_iddq_ma(
+    pri: bool,
+    mut rd32: impl FnMut(u64) -> Option<u32>,
+    mut fuse: impl FnMut(u64) -> Option<u32>,
+) -> Option<u32> {
+    const FIELD_IDDQ: u8 = 9;
+    let mut status = PromReadStatus::default();
+    let header = status.find_bit(&mut rd32, pri, true)?;
+    let mut rd = status.pri(pri, rd32);
+    let value = (|| {
+        let (token, _) = prom_token_in_header(&mut rd, header, (BitTokenId::Virtual, 1), 6)?;
+        let tables = [0, 2].map(|at| u32::from(prom_u16(&mut rd, token + at)));
+        prom_vfield_fuse(&mut rd, tables.into(), FIELD_IDDQ, &mut fuse)?.checked_mul(50)
+    })();
+    drop(rd);
+    status.finish(value)
+}
+
 /// VBIOS field `id`, as `_nv000354rm` reads it: the field-table entries (`1b1w`: id, then bits
 /// 4:0 low bit, 9:5 high bit, 15:10 register index) with that id, in table order, each appended
 /// below the previous one. Both tables have a three-byte header: version, entry size, count.
