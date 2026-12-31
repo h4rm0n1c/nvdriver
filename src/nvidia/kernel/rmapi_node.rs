@@ -4412,11 +4412,24 @@ pub(crate) unsafe fn lookup_channel(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
+        // The 0x20801210 control may have arrived before this first bind: its
+        // compute mode is on the group and is written into the new MAIN image here,
+        // before the group can run. Later lookups return the image and write nothing.
+        let compute_preempt_mode = if node.gpus.props.v100_cilp {
+            node.classes
+                .channels
+                .group(client, info.group)
+                .map_or(0, |group| group.compute_preemption as u32)
+        } else {
+            0
+        };
         let (ctx_vram, ctx_size) = if info.runlist == 0 {
             match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                Some(eng) => {
-                    eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
-                }
+                Some(eng) => eng.gr_context_buffer_for_group(
+                    info.group_id,
+                    &node.classes.channels,
+                    compute_preempt_mode,
+                )?,
                 None => (0, 0),
             }
         } else {
@@ -4735,7 +4748,7 @@ pub(crate) fn stop_live_channel(
     let eng = engines.by_gpu_mut(info.gpu).filter(|eng| eng.active)?;
     // `mark_stopped` keeps the channel itself off. A sibling that could not be enabled again does
     // not change that this channel is stopped: the table owes that enable and tries it again.
-    let (stopped, _) = channels.with_group_disabled(eng, client, group, |eng| {
+    let (stopped, _) = channels.with_group_disabled(eng, client, group, |eng, _| {
         eng.evict_ctx_checked(info.gpu, info.group_id, info.id, info.instance)
     });
     Some(stopped)
@@ -6406,6 +6419,13 @@ unsafe fn populate_live_inforom(
     unsafe { populate_live_inforom_located(gpu_id, pci, 0, None, false, props) };
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn facts_gp100_inforom_is_none(node: &Node, gpu_id: u32) -> bool {
+    node.gpus
+        .facts(gpu_id)
+        .is_some_and(|facts| facts.gp100_inforom.is_none())
+}
+
 /// Applies any InfoROM `PBL` retired physical VRAM pages captured by the most recent
 /// `populate_live_inforom` scan (or, with `try_gp100_block_fs`, by the flash file system read) to
 /// `node.classes.memory` for `gpu_id` (#1683), unless a list with pages is already in force.
@@ -6426,6 +6446,7 @@ unsafe fn apply_live_inforom_retired_pages(
     let flat_prom_no_rom_dir = scratch.flat_prom_no_rom_dir;
     scratch.flat_prom_no_rom_dir = false;
     let mut block_fs_clean_absent = !try_gp100_block_fs;
+    let mut block_fs_confirmed_no_pbl = false;
     if scratch.pbl.count == 0 && try_gp100_block_fs {
         let mut regs = PciPromRegs { pci };
         let rd32 = |addr: u64| {
@@ -6457,24 +6478,32 @@ unsafe fn apply_live_inforom_retired_pages(
                 BlockFsPblRead::NotPresent => {
                     block_fs_clean_absent = true;
                 }
+                BlockFsPblRead::AbsentInArea => {
+                    block_fs_confirmed_no_pbl = true;
+                }
                 BlockFsPblRead::Failed => {}
             }
         }
     }
-    // Only mark PBL confirmed absent for VRAM carving when all three independent checks agree
-    // and the GPU's live `NV_PMC_BOOT_0` still matches probe identity after both raw scans:
-    // 1) stock's VBIOS PCI Expansion ROM / ISBN RI locate walk positively proved no RI partition,
-    // 2) the flat PROM scan completed on a live 0x55 0xaa ROM with zero ROM/RFR/ROX signatures,
-    // 3) the block-FS reader (when applicable) completed on a live ROM with zero JFFS magic
-    // (#3753).
-    if vbios_inforom_absent
+    // Only mark PBL confirmed absent for VRAM carving when either:
+    // - all three independent checks agree no InfoROM partition exists (no VBIOS RI partition, no
+    //   flat PROM ROM dir, no JFFS area, #3753), or
+    // - a live JFFS block-FS area passed a full block-checksum audit, holds zero current `PBL`
+    //   blocks, and has an intact `ROM` directory omitting `PBL` (e.g. Quadro P4000 `10de:1bb1`),
+    // and in both cases `NV_PMC_BOOT_0` still matches probe identity after the raw scans.
+    // The `gp100_inforom.is_none()` guard applies only to the no-partition branch. The JFFS branch
+    // does not apply it, because the audit above already reads the same area and this branch must
+    // accept the populated `gp100_inforom` from that read (stock divergence SD-5111). The
+    // `!scratch.info.valid` guard applies to both branches.
+    let no_inforom_partition = vbios_inforom_absent
         && flat_prom_no_rom_dir
         && block_fs_clean_absent
+        && facts_gp100_inforom_is_none(node, gpu_id);
+    if (no_inforom_partition || block_fs_confirmed_no_pbl)
+        && !scratch.info.valid
         && scratch.pbl.status == nv_rs_core::gpu::vbios_devinit::PblEntries::NOT_READ
         && scratch.pbl.count == 0
-        && !scratch.info.valid
         && let Some(facts) = node.gpus.facts(gpu_id)
-        && facts.gp100_inforom.is_none()
         && facts.boot0 != 0
         && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(facts.boot0)
     {
@@ -8707,7 +8736,14 @@ mod recovery_tests {
             // The earlier session's stop is not confirmed, so the pool refuses the next one.
             assert!(!deactivate_runtime_gpu(GPU, engines));
             let error = engines
-                .activate_legacy(GPU, core::ptr::null_mut(), profile, 0, 8 << 30, false)
+                .activate_legacy(
+                    GPU,
+                    core::ptr::null_mut(),
+                    profile,
+                    0,
+                    nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 8 << 30),
+                    false,
+                )
                 .unwrap_err();
             assert_eq!(
                 LegacyActivationFailure::from_engines(error, engines, GPU),
@@ -12482,6 +12518,141 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
     }
 }
 
+/// Quadro P4000 (`GP104`, `10de:1bb1`) uses a JFFS block-FS InfoROM whose intact `ROM` directory
+/// omits `PBL` (non-ECC board). A clean full-area audit with zero current `PBL` blocks must verify
+/// carve eligibility (`pbl_carve_verified == true`), while a `ROM` directory that lists `PBL`
+/// without intact `PBL` blocks stays fail-closed.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn legacy_pmu_i2c_carve_constraints_gp104_jffs_without_pbl() {
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let boot0 = 0x1340_00a1u32;
+    let vram_8g = 8u64 << 30;
+    let area = 0x3_a600usize;
+
+    let build_jffs_rom = |tags: &[&[u8; 3]]| -> std::vec::Vec<u8> {
+        let mut img = std::vec![0xffu8; area + 0x2000];
+        img[0..2].copy_from_slice(&[0x55, 0xaa]);
+        img[area..area + 4].copy_from_slice(b"JFFS");
+        img[area + 4..area + 8].copy_from_slice(&2u32.to_le_bytes());
+        img[area + 8..area + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+        let mut rom = [0u8; 0x40];
+        rom[0..3].copy_from_slice(b"ROM");
+        rom[3] = 1;
+        rom[4] = 1;
+        rom[5..7].copy_from_slice(&0x40u16.to_le_bytes());
+        for (i, tag) in tags.iter().enumerate() {
+            let off = 14 + i * 5;
+            rom[off..off + 3].copy_from_slice(*tag);
+            rom[off + 3..off + 5].copy_from_slice(&0x0040u16.to_le_bytes());
+        }
+        let at = area + 0x80;
+        img[at..at + 0x80].fill(0);
+        img[at] = 0x02;
+        img[at + 1..at + 4].copy_from_slice(b"ROM");
+        img[at + 6] = 0x40;
+        img[at + 16..at + 16 + 0x40].copy_from_slice(&rom);
+        let sum = img[at..at + 0x80]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        img[at + 8] = 0u8.wrapping_sub(sum);
+        img
+    };
+
+    let no_pbl_img = build_jffs_rom(&[b"IMG", b"OBD", b"OEM", b"BBX", b"PPO", b"OCT"]);
+    let missing_pbl_img = build_jffs_rom(&[b"IMG", b"OBD", b"OEM", b"PBL"]);
+
+    // SAFETY: `test_node` exclusively owns `Node`, `_pool` serializes `INFOROM_SCAN_SCRATCH`
+    // and the global MMIO/PROM fixtures, and ROM images outlive `fixture_prom_set`.
+    unsafe {
+        let node = &mut *test_node.node;
+        let gpu_ok = add_test_gpu(test_node.node, 0x65, 0x1bb1, boot0);
+        let gpu_bad = add_test_gpu(test_node.node, 0x66, 0x1bb1, boot0);
+        for gpu in [gpu_ok, gpu_bad] {
+            let (_, _, video_last) = nv_rs_core::mmu::vram::legacy_vram_window(
+                nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104,
+                vram_8g,
+            );
+            node.gpus.facts_mut(gpu).unwrap().video =
+                Some(nv_rs_core::rmapi::memory::VideoRegion {
+                    base: 0,
+                    last: video_last,
+                });
+        }
+        let pci = fixture_pci_create();
+        fixture_mmio_enable();
+        fixture_mmio_set(0x0, boot0);
+
+        fixture_prom_set(no_pbl_img.as_ptr(), no_pbl_img.len());
+        populate_live_inforom(gpu_ok, pci, &mut node.gpus.facts_mut(gpu_ok).unwrap().props);
+        assert!(!(*ptr::addr_of!(INFOROM_SCAN_SCRATCH)).info.valid);
+        // Simulate a populated `gp100_inforom` snapshot from activation (SD-5111).
+        static DUMMY_INFOROM: nv_rs_core::gpu::gp100_inforom::Gp100InfoRom =
+            nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY;
+        node.gpus.facts_mut(gpu_ok).unwrap().gp100_inforom = Some(&DUMMY_INFOROM);
+        assert!(node.gpus.facts(gpu_ok).unwrap().gp100_inforom.is_some());
+        // A live flat-PROM `info.valid` still fails closed on the JFFS branch.
+        (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).info.valid = true;
+        assert_eq!(
+            apply_live_inforom_retired_pages(node, gpu_ok, Some(false), pci, true),
+            Ok(())
+        );
+        assert!(!node.gpus.pbl_carve_verified(gpu_ok));
+        (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).info.valid = false;
+        assert_eq!(
+            apply_live_inforom_retired_pages(node, gpu_ok, Some(false), pci, true),
+            Ok(())
+        );
+        assert!(node.gpus.pbl_carve_verified(gpu_ok));
+        assert_eq!(
+            node.gpus.pbl_status(gpu_ok),
+            nv_rs_core::gpu::vbios_devinit::PblEntries::NOT_READ
+        );
+        let mut retired = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        let mut reserved = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        assert!(collect_legacy_pmu_i2c_carve_constraints(
+            node,
+            gpu_ok,
+            &mut retired.0,
+            &mut reserved.0
+        ));
+        assert!(
+            nv_rs_core::gpu::pmu_i2c::CarveLayout::from_vram(
+                Some(vram_8g),
+                vram_8g,
+                retired.0.as_slice(),
+                reserved.0.as_slice(),
+            )
+            .is_some()
+        );
+
+        fixture_prom_set(missing_pbl_img.as_ptr(), missing_pbl_img.len());
+        populate_live_inforom(
+            gpu_bad,
+            pci,
+            &mut node.gpus.facts_mut(gpu_bad).unwrap().props,
+        );
+        assert_eq!(
+            apply_live_inforom_retired_pages(node, gpu_bad, Some(false), pci, true),
+            Ok(())
+        );
+        assert!(!node.gpus.pbl_carve_verified(gpu_bad));
+        let mut retired2 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        let mut reserved2 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        assert!(!collect_legacy_pmu_i2c_carve_constraints(
+            node,
+            gpu_bad,
+            &mut retired2.0,
+            &mut reserved2.0
+        ));
+
+        fixture_prom_set(ptr::null(), 0);
+        fixture_mmio_disable();
+        fixture_pci_close(pci);
+    }
+}
+
 /// Whole Maxwell `RI` InfoROM activation: BV absence skips whole-window scans, RI mounts its
 /// record-selected area, and a broken image chain keeps the historical fallback scan.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -12890,6 +13061,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
     vram_bytes: u64,
+    window: (u64, u64, u64),
     vram_probed: bool,
     gp104_fb: Option<crate::devinit_bringup::Gp104FramebufferFacts>,
 ) -> Result<(), LegacyActivationFailure> {
@@ -12919,7 +13091,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             pci,
             profile,
             main_ctx_size,
-            total_vram,
+            window,
             vram_probed,
         ) {
             return Err(LegacyActivationFailure::from_engines(error, engines, gpu_id));
@@ -12927,8 +13099,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let pes_masks = engines
             .by_gpu_mut(gpu_id)
             .and_then(|engine| engine.gp100_pes_masks());
-        let (_legacy_cursor, legacy_floor, legacy_video_last) =
-            nv_rs_core::mmu::vram::legacy_vram_window(profile.id, total_vram);
+        let (_legacy_cursor, legacy_floor, legacy_video_last) = window;
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
         let (legacy_video_last, legacy_pma_base, legacy_pma_limit) =
             nv_rs_core::mmu::vram::uvm_pma_layout(
@@ -15928,10 +16099,12 @@ unsafe fn rc_recover_fault_inner(
                     // contexts' ESRs via unconditional broadcast clears, forwarding any distinct
                     // context's pending fatal fault into `follow_up_faults` (skip PGRAPH access while
                     // the runtime kthread owns an in-flight GR0 reset).
+                    let channels = &node.classes.channels;
                     let pre_clear_vetoed = if !pre_reset_in_flight {
                         eng.rc_clear_pgraph_exceptions_into(
                             false,
                             inst_ptr,
+                            &|inst| channels.same_group_instance(gpu_id, inst, inst_ptr),
                             Some(&mut follow_up_faults),
                         ) == crate::rmapi_engine::PgraphClearStatus::CaptureRefused
                     } else {
@@ -16312,8 +16485,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
 /// Caller holds `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
-    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-    engines.service_interrupts_for_gpu(gpu_id);
+    let mut faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
+    let (outcome, runtime_gen) = {
+        // SAFETY: the caller holds `nv_rs_rmapi_lock`, which serializes `LIVE_ENGINES`; the borrow ends here.
+        let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+        let outcome = engines.service_interrupts_for_gpu_outcome(gpu_id, &mut faults);
+        (outcome, engines.by_gpu(gpu_id).map_or(0, |engine| engine.runtime_gen))
+    };
+    // SAFETY: no engine is borrowed any more, and the lock is still held.
+    unsafe { crate::rmapi_engine::schedule_pgraph_rc_batch(gpu_id, runtime_gen, &mut faults) };
+    crate::rmapi_engine::poll_for_outcome(gpu_id, outcome);
 }
 
 /// Services pending PFIFO/PGRAPH interrupts on `gpu_id` (used by the deferred PGRAPH RC
@@ -16401,23 +16582,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             eng_runtime_gen,
             &mut follow_up_faults,
         );
-        match poll_outcome {
-            crate::rmapi_engine::PfifoPollOutcome::BudgetExhausted => {
-                // Yield via a 1 ms delayed poll so a continuously reasserting PGRAPH source
-                // with `live_pci_irq=0` cannot spin the RC worker unboundedly.
-                crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, Some(1));
-            }
-            crate::rmapi_engine::PfifoPollOutcome::Deferred => {
-                // Capacity-aware follow-up: `nv_rs_pgraph_rc_work_fn` only polls when
-                // `(count + reserved) < RING_CAP`, so a full RC ring waits until capacity
-                // frees while a full local 8-entry batch resumes cleanly after flushing.
-                crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, None);
-            }
-            crate::rmapi_engine::PfifoPollOutcome::RetryableIoError => {
-                crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, Some(5));
-            }
-            crate::rmapi_engine::PfifoPollOutcome::Complete => {}
-        }
+        crate::rmapi_engine::poll_for_outcome(gpu_id, poll_outcome);
         if !refresh_ok {
             if irq_quiesced {
                 // `live_irq_mask` only masks managed PFIFO/PGRAPH bits; when refresh fails
@@ -23724,6 +23889,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
     }
 }
 
+/// Publishes the `v100_cilp` module parameter to the RM core (SystemProps).
+///
+/// # Safety
+/// `node` was initialized; the caller holds the node mutex or is in `nv_rs_rmapi_node_init`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_set_v100_cilp(node: *mut Node, enabled: u32) -> i32 {
+    // SAFETY: `valid` checks that `node` is a non-null pointer to an initialized Node before
+    // the write, and the caller holds the node mutex or is in `nv_rs_rmapi_node_init`.
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        (&mut *node).gpus.props.v100_cilp = enabled != 0;
+        0
+    }
+}
+
 #[inline(always)]
 fn current_gsp_abi_for_version() -> nv_rs_core::gpu::gsp_rpc::GspAbiVersion {
     #[cfg(not(nv_rs_edu_guest))]
@@ -23858,6 +24040,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: u
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) use build_versions::current_tgid;
+
+#[cfg(not(nv_rs_edu_guest))]
 mod build_versions {
     use core::{ffi::c_void, num::NonZeroU32, ptr};
     use nv_rs_core::rmapi::build_versions::BuildVersions;
@@ -23882,8 +24067,14 @@ mod build_versions {
     static mut VERSIONS: BuildVersions<TgidRef, super::kernel_alloc::KernelAlloc> =
         BuildVersions::new();
 
+    /// The calling process's borrowed `struct pid`, for identity comparisons during this call.
+    pub(crate) fn current_tgid() -> *mut c_void {
+        // SAFETY: current holds the reference and false takes no extra one.
+        unsafe { nv_rs_rmapi_current_tgid(false) }
+    }
+
     pub(super) unsafe fn lookup() -> Option<u32> {
-        let tgid = unsafe { nv_rs_rmapi_current_tgid(false) };
+        let tgid = current_tgid();
         unsafe { (&*ptr::addr_of!(VERSIONS)).lookup(|process| process.0 == tgid) }
     }
 

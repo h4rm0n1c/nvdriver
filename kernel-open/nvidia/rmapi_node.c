@@ -179,6 +179,7 @@ struct nv_rs_rmapi_cpu_info {
 extern int nv_rs_rmapi_set_cpu_info(void *node, const struct nv_rs_rmapi_cpu_info *info);
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
+extern int nv_rs_rmapi_set_v100_cilp(void *node, u32 enabled);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
@@ -13437,6 +13438,15 @@ static bool nv_rs_rmapi_rm_op_status(u32 command, const u8 *top, u32 size, u32 *
     return false;
 }
 
+static u64 nv_rs_rmapi_alloc_size(u32 class_id, const u8 *params, size_t length)
+{
+    u64 size = 0;
+
+    if ((class_id == 0x3e || class_id == 0x40) && length >= 72)
+        memcpy(&size, params + 64, sizeof(size));
+    return size;
+}
+
 static int nv_rs_rmapi_get_event_data(struct nv_rs_rmapi_file *context, u8 *top, u32 size)
 {
     struct nv_rs_rmapi_event_node *ev_node = NULL;
@@ -13923,8 +13933,21 @@ copy_top:
     if (result == 0) {
         u32 id, st;
 
-        if (nv_rs_rmapi_rm_op_status(request.command, top, request.size, &id, &st) && st != 0)
-            nv_rs_trace_rm_op(*(u32 *)top, request.command, id, st);
+        if (nv_rs_rmapi_rm_op_status(request.command, top, request.size, &id, &st)) {
+            if (st != 0)
+                nv_rs_trace_rm_op(*(u32 *)top, request.command, id, st);
+            if (request.command == 0x2b) {
+                u32 client, object;
+
+                memcpy(&client, top, sizeof(client));
+                memcpy(&object, top + 8, sizeof(object));
+                /* A successful root allocation returns the client in hObjectNew. */
+                if (!st && !client && id == 0x41)
+                    client = object;
+                nv_rs_trace_rm_alloc(client, object, id, st,
+                                     nv_rs_rmapi_alloc_size(id, params, length));
+            }
+        }
     }
     /* As nvidia_ioctl: the block goes back whatever the result is. A dma-buf fd it carries is
      * installed only if it arrived. */
@@ -18869,6 +18892,7 @@ int nv_rs_rmapi_node_init(void)
         }
         nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
+        nv_rs_rmapi_set_v100_cilp(state, nv_rs_v100_cilp());
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);
