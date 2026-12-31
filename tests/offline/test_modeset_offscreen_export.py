@@ -28,6 +28,9 @@ MODESET_FUNCS = (
     "static int kms_export_dmabuf_sgt_fd(",
 )
 DRM_FUNCS = (
+    "static inline bool nv_rs_drm_modeset_ready(",
+    "static inline int nv_rs_drm_enter_modeset_err(",
+    "static inline int nv_rs_drm_enter_modeset(",
     "static void nv_rs_drm_nvkms_sgt_release(",
     "static int nv_rs_export_nvkms_sysmem_pages(",
     "static int nv_rs_ioctl_gem_export_nvkms_memory(",
@@ -121,7 +124,8 @@ static struct module this_module;
 
 /* Faults to inject. */
 static int fail_register_pages, fail_register_sgt, needs_sync;
-static u32 fail_export, fail_free;
+static u32 fail_export, fail_free, quarantined_gpu;
+static bool nv_rs_modeset_gpu_quarantined(u32 gpu_id) { return gpu_id == quarantined_gpu; }
 /* Mock RM: one page-list memory object, and what the last export asked for. */
 static struct { u32 handle; int refs; void (*release)(void *); void *priv; struct module *owner;
                 struct page *const *pages; } ext;
@@ -274,6 +278,7 @@ static bool nv_rs_rmapi_sgt_needs_sync(struct pci_dev *p, const struct sg_table 
 static bool try_module_get(struct module *m) { m->refs++; return true; }
 static void module_put(struct module *m) { m->refs--; }
 
+static bool modeset = true;
 static struct nv_rs_gem_object gem;
 static struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) { return d->nv; }
 static struct nv_rs_gem_object *to_nv_gem(struct drm_gem_object *o) { return (void *)o; }
@@ -402,6 +407,15 @@ int main(void)
     CHECK(export_to(46) == -EOPNOTSUPP && export.calls == 0);
     check_released(0);
     needs_sync = 0;
+
+    /* The GPU ended without a confirmed stop: a program could never free what it imports. No new buffer, and one
+     * from before is not exported and keeps no reference. */
+    new_offscreen_buffer();
+    quarantined_gpu = kms.gpu_id;
+    CHECK(!kms_alloc_memory(&kms, 4096, 0, 0, 1U));
+    CHECK(export_to(48) == -ENODEV && export.calls == 0);
+    check_released(0);
+    quarantined_gpu = 0;
 
     /* RM did not confirm the free: the handle may still be live, so its slot is not reused. */
     new_offscreen_buffer();
