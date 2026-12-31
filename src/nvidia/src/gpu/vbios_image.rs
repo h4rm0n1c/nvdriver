@@ -335,12 +335,13 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         })
     }
 
-    /// Visits the tokens with this ID and one of these versions in directory order, until `visit`
-    /// gives false. The size and the pointer of other tokens are not read.
+    /// Visits the tokens with this ID, one of these versions and at least `min_size` bytes in
+    /// directory order, until `visit` gives false. The pointer of other tokens is not read.
     pub fn each_token(
         &mut self,
         id: u8,
         versions: RangeInclusive<u8>,
+        min_size: u16,
         mut visit: impl FnMut(&mut Self, IdentityToken) -> Result<bool, VbiosError>,
     ) -> Result<(), VbiosError> {
         let bit = self.bit;
@@ -355,6 +356,9 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
                 continue;
             }
             let size = self.u16(entry + 2)?;
+            if size < min_size {
+                continue;
+            }
             let low = u32::from(self.u16(entry + 4)?);
             let at = if bit.token_size >= 8 {
                 low | (u32::from(self.u16(entry + 6)?) << 16)

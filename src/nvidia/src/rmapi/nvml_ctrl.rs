@@ -245,8 +245,8 @@ pub fn read_prom_nvenc_flags(mut rd32: impl FnMut(u64) -> Option<u32>) -> Option
     let mut image = image.complete().ok()?;
     let mut flags = None;
     image
-        .each_token(b'B', 2..=2, |image, token| {
-            if token.size < 16 || token.at == 0 || token.at > PROM_BYTES - 16 {
+        .each_token(b'B', 2..=2, 16, |image, token| {
+            if token.at == 0 || token.at > PROM_BYTES - 16 {
                 return Ok(true);
             }
             let word = image.u32(token.at + 12)?;
@@ -269,7 +269,7 @@ pub fn read_prom_bios_version(mut rd32: impl FnMut(u64) -> u32) -> Option<(u32, 
     let mut image = open_prom_vbios_identity_image(|at| Some(rd32(at)), false).ok()?;
     let mut found = None;
     image
-        .each_token(b'B', 0..=u8::MAX, |image, token| {
+        .each_token(b'B', 0..=u8::MAX, 0, |image, token| {
             if token.at >= 0x10000 {
                 return Ok(true);
             }
@@ -601,7 +601,7 @@ fn prom_last_bit_info_image<R: FnMut(u32) -> Option<u32>>(
     image: &mut VbiosImage<R>,
 ) -> Result<Option<(u32, u32)>, VbiosError> {
     let mut last = None;
-    image.each_token(b'i', 0..=2, |_, token| {
+    image.each_token(b'i', 0..=2, 0, |_, token| {
         let size = if token.version == 2 {
             u32::from(token.size)
         } else {
@@ -9586,7 +9586,6 @@ fn board_listed_fields(
     boards: &[(&[u8], u32)],
     mut read: impl FnMut(u32) -> Option<u8>,
 ) -> Option<bool> {
-    let mut listed = false;
     for &(name, too_new) in boards {
         if build >= too_new {
             continue;
@@ -9604,9 +9603,11 @@ fn board_listed_fields(
                 break;
             }
         }
-        listed |= same;
+        if same {
+            return Some(true);
+        }
     }
-    Some(listed)
+    Some(false)
 }
 
 /// Puts the maximum clocks into the P0 block at `gpc_base` of an answered `0x2080a0a7` or
@@ -13525,6 +13526,33 @@ pub(crate) mod tests {
             let flags = read_prom_nvenc_flags(|at| Some(prom_reader(&rom)(at)));
             assert_eq!(flags, None, "{word:#x}");
         }
+    }
+
+    /// The pointer of a `B` token that is too short is not used, so its failed read changes nothing.
+    #[test]
+    fn nvenc_flags_do_not_need_the_pointer_of_a_short_token() {
+        let mut rom = identity_rom([12, 8, 2], &[]);
+        rom[12..20].copy_from_slice(&[b'B', 2, 16, 0, 0, 1, 0, 0]);
+        rom[20..28].copy_from_slice(&[b'B', 2, 0, 0, 0, 1, 0, 0]);
+        let flags =
+            read_prom_nvenc_flags(|at| (at != PROM_BASE + 24).then(|| prom_reader(&rom)(at)));
+        assert_eq!(flags, Some(Some(0x110)));
+    }
+
+    /// A failed read for a later board does not change a match.
+    #[test]
+    fn a_listed_board_stays_listed_when_a_later_read_fails() {
+        let mut rom = identity_rom([12, 6, 1], &[]);
+        rom[12..18].copy_from_slice(&[b'i', 2, 0x60, 0, 0, 2]);
+        rom[0x234..0x23c].copy_from_slice(b"G5000200");
+        let listed = |boards: &[(&[u8], u32)]| {
+            let read = |at| (at != PROM_BASE + 0x230).then(|| prom_reader(&rom)(at));
+            let mut image = open_prom_vbios_identity_image(read, false).unwrap();
+            prom_board_listed_image(&mut image, boards)
+        };
+        let [short, long]: [(&[u8], u32); 2] = [(b"G5000200", 1), (b"G5000200890", 1)];
+        assert_eq!(listed(&[short, long]), Ok(Some(true)));
+        assert_eq!(listed(&[long, short]), Ok(None));
     }
 
     /// One read gives the ECC gate and the word that its caller checks, so a read that fails once
