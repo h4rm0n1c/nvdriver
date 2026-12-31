@@ -62,7 +62,7 @@ struct Levels {
     range: RangeInclusive<i64>,
 }
 
-/// The levels of modes 1 to 3.
+/// The levels of modes 1 to 3. It refuses a PWM that stock would take (stock divergence SD-5199).
 #[inline(never)]
 fn linear_levels(
     image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,

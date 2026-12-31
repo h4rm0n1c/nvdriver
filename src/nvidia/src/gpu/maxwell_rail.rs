@@ -216,7 +216,7 @@ fn asked(
 /// An error for a table that is missing, cut off or unknown, and for a P-state without clock
 /// steps. [`VbiosError::Version`] also for a minimum in the number form (bit 11 clear, bits 9:0
 /// not 0), and when the state of the mode 2 entries, which stock switches at run time, changes the
-/// result.
+/// result (stock divergence SD-5199).
 #[inline(never)]
 pub fn core_rail(
     image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
