@@ -412,10 +412,10 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         let version = self.u8(at)?;
         let (min_header, min_entry) = sizes(version).ok_or(VbiosError::Version)?;
         let [header_size, entry_size, third] = self.bytes(at + 1)?;
-        let (count, sub_size, sub_count) = match (shape, third) {
-            (Shape::Plain, count) => (count, 0, 0),
-            (Shape::CountFirst, count) => (count, self.u8(at + 4)?, self.u8(at + 5)?),
-            (Shape::CountLast, size) => (self.u8(at + 5)?, size, self.u8(at + 4)?),
+        // Header bytes 4 and 5 are only read of a header that has them.
+        let min_header = match shape {
+            Shape::Plain => min_header,
+            Shape::CountFirst | Shape::CountLast => min_header.max(6),
         };
         if header_size < min_header || entry_size < min_entry {
             return Err(VbiosError::Version);
@@ -423,6 +423,11 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         if at + u32::from(header_size) > IMAGE_BYTES {
             return Err(VbiosError::Bounds);
         }
+        let (count, sub_size, sub_count) = match (shape, third) {
+            (Shape::Plain, count) => (count, 0, 0),
+            (Shape::CountFirst, count) => (count, self.u8(at + 4)?, self.u8(at + 5)?),
+            (Shape::CountLast, size) => (self.u8(at + 5)?, size, self.u8(at + 4)?),
+        };
         Ok(Table {
             at,
             version,
@@ -699,6 +704,34 @@ mod tests {
             let refused = image.header(0x400, Shape::Plain, sizes);
             assert_eq!(refused, Err(VbiosError::Version));
         }
+    }
+
+    #[test]
+    fn a_header_that_is_too_short_is_refused_before_its_later_bytes_are_read() {
+        let mut r = rom();
+        r.resize(0x10_0000, 0xff);
+        for shape in [Shape::CountFirst, Shape::CountLast] {
+            // The word with header bytes 4 to 7 does not read.
+            let mut read = |header: [u8; 4], sizes| {
+                r[0x400..0x404].copy_from_slice(&header);
+                VbiosImage::open(words(&r, Some(0x404)), false)
+                    .unwrap()
+                    .header(0x400, shape, sizes)
+            };
+            let sizes: fn(u8) -> Option<(u8, u8)> = |_| Some((8, 3));
+            assert_eq!(read([0x50, 7, 3, 2], sizes), Err(VbiosError::Version));
+            assert_eq!(read([0x50, 8, 2, 2], sizes), Err(VbiosError::Version));
+            assert_eq!(read([0x50, 8, 3, 2], sizes), Err(VbiosError::Unread));
+            // A caller that asks for less than the bytes of this shape.
+            assert_eq!(
+                read([0x50, 5, 3, 2], |_| Some((4, 3))),
+                Err(VbiosError::Version)
+            );
+        }
+        // At the end of the image.
+        r[0xf_fffc..].copy_from_slice(&[0x50, 8, 3, 2]);
+        let cut = opened(&r).header(0xf_fffc, Shape::CountFirst, |_| Some((8, 3)));
+        assert_eq!(cut, Err(VbiosError::Bounds));
     }
 
     #[test]
