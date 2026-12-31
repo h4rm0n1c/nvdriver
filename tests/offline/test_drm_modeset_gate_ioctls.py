@@ -221,6 +221,19 @@ struct drm_connector_list_iter { int pos; };
 #define to_nv_crtc(c) ((struct nv_rs_drm_crtc *)(c))
 #define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))
 
+static void nv_rs_conn_get_route_info(struct nv_rs_drm_connector *nv_conn,
+                                      bool prefer_pending,
+                                      struct nv_rs_kms_connector_info *out)
+{
+    (void)prefer_pending;
+    *out = nv_conn->info;
+}
+
+static bool nv_rs_conn_matches_dpy(struct nv_rs_drm_connector *nv_conn, u32 dpy_id)
+{
+    return dpy_id != 0U && nv_conn->info.dpy_id == dpy_id;
+}
+
 static bool modeset = true;
 static const struct drm_gem_object_funcs nv_rs_gem_object_funcs;
 static struct nv_rs_kms_device mock_kms;

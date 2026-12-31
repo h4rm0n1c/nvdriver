@@ -1922,10 +1922,49 @@ struct nv_rs_kms_gpu_caps {
 struct nv_rs_kms_connector_info {
     u32 dpy_id, type, sor_index;
 };
+struct nv_rs_conn_eld_state {
+    bool valid;
+    u32 dpy_id;
+};
+struct nv_rs_drm_crtc_state {
+    struct drm_crtc_state base;
+    bool has_route_snapshot;
+    bool promote_pending_route;
+    u32 route_conn_idx;
+    struct nv_rs_kms_connector_info route_info;
+    struct nv_rs_conn_eld_state route_eld;
+};
+static inline struct nv_rs_drm_crtc_state *to_nv_crtc_state(struct drm_crtc_state *s) {
+    return (struct nv_rs_drm_crtc_state *)((char *)s - offsetof(struct nv_rs_drm_crtc_state, base));
+}
 struct nv_rs_drm_connector {
     struct drm_connector base;
     struct nv_rs_kms_connector_info info;
 };
+static void nv_rs_conn_snapshot_route(struct nv_rs_drm_connector *nv_conn,
+                                      bool prefer_pending,
+                                      struct nv_rs_kms_connector_info *out,
+                                      struct nv_rs_conn_eld_state *out_eld,
+                                      bool *used_pending) {
+    (void)prefer_pending;
+    *out = nv_conn->info;
+    if (out_eld)
+        memset(out_eld, 0, sizeof(*out_eld));
+    if (used_pending)
+        *used_pending = false;
+}
+static void nv_rs_conn_refresh_eld(struct nv_rs_drm_connector *nv_conn,
+                                   u32 dpy_id,
+                                   struct nv_rs_conn_eld_state *out_eld) {
+    (void)nv_conn;
+    (void)dpy_id;
+    (void)out_eld;
+}
+static void nv_rs_conn_get_route_info(struct nv_rs_drm_connector *nv_conn,
+                                      bool prefer_pending,
+                                      struct nv_rs_kms_connector_info *out) {
+    nv_rs_conn_snapshot_route(nv_conn, prefer_pending, out, NULL, NULL);
+}
 struct nv_rs_drm_device {
     struct nv_rs_kms_gpu_caps caps;
     struct nv_rs_kms_device *kms_dev;
@@ -2007,11 +2046,14 @@ DRM_CLOCK_TEST_MAIN = r"""
 int main(void) {
     struct drm_device ddev = {0};
     struct drm_crtc crtc = { .dev = &ddev };
-    struct drm_crtc_state st = {
-        .enable = true,
-        .active = true,
-        .adjusted_mode = { .hdisplay = 3840, .vdisplay = 2160, .clock = 2331750 },
+    struct nv_rs_drm_crtc_state nv_st = {
+        .base = {
+            .enable = true,
+            .active = true,
+            .adjusted_mode = { .hdisplay = 3840, .vdisplay = 2160, .clock = 2331750 },
+        },
     };
+    #define st nv_st.base
 
     /* Ada (C77D < C97D): 2,331,750 kHz exceeds 31-bit single-head limit -> -EINVAL. */
     mock_nv_dev.caps.display_present = 1;
@@ -3294,12 +3336,16 @@ int main(void) {{
 
     def test_disconnect_probe_generation_guards_new_dsc_cleanup(self):
         source = MODESET_SOURCE.read_text()
+        abi = MODESET_SOURCE.with_name("nv_rs_kms_abi.h").read_text()
         nv0073_macros = "\n".join(
             line
-            for line in source.splitlines()
+            for line in (source + abi).splitlines()
             if line.startswith("#define NV0073_CMD_SYSTEM_GET_")
             or line.startswith("#define NV0073_CMD_SPECIFIC_GET_")
             or line.startswith("#define NV_KMS_H_DISP_COMMON ")
+            or line.startswith("#define NVDISP_SOR_PROTO_")
+            or line.startswith("#define NV_RS_KMS_SOR_PROTO_")
+            or line.startswith("#define NV_RS_KMS_OR_TYPE_SOR ")
         )
         bump_fn = extract_function(
             source, "static u32 kms_dp_sink_bump_obs_locked("
@@ -3341,8 +3387,6 @@ typedef uint64_t u64;
 #define NV_RS_KMS_CONN_HDMI                 2U
 #define NV_RS_KMS_CONN_EDP                  3U
 #define NV_RS_OR_TYPE_SOR                   2U
-#define NVDISP_SOR_PROTO_DP_A               0x8U
-#define NVDISP_SOR_PROTO_DP_B               0x9U
 
 struct nv0073_get_supported_params {{ u32 sub_device_instance, display_mask, display_mask_ddc; }};
 struct nv0073_get_connect_state_params {{ u32 sub_device_instance, flags, display_mask, retry_time_ms; }};
@@ -3357,6 +3401,7 @@ struct nv_rs_kms_connector_info {{
     u32 dpy_id, physical_index, sor_index, possible_heads, type;
     u8 display_type, connected, internal;
     u32 physical_location, or_type, or_protocol, or_location;
+    u32 ddc_partners;
 }};
 #define WRITE_ONCE(x, v) ((x) = (v))
 struct nv_rs_kms_device {{
