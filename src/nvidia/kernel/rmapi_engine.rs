@@ -1194,8 +1194,9 @@ impl LiveIrqContext {
             if final_servicer.hub_paused_for_capacity {
                 batch.mark_hub_paused();
             }
-            // The error is cleared, so no interrupt comes back for a front end that is still off. The
-            // poll turns it on. If the storm breaker turned PGRAPH off, the next recovery does it.
+            // The last attempt left the front end off, because its register could not be read. No interrupt
+            // comes back for that, so the RC worker polls. If the storm breaker turned PGRAPH off, the next
+            // recovery turns the front end on, and a poll would only meet the same error again.
             #[cfg(not(nv_rs_edu_guest))]
             if final_servicer.pgraph_fifo_restore_pending
                 && (final_servicer.active_mask & PMC_BIT_PGRAPH) != 0
@@ -25077,6 +25078,32 @@ mod tests {
         assert!(NOTES.take().contains(&(NOTE_PGRAPH_UNREAD, 0x40_9b00)));
     }
 
+    /// The front end is off when the last attempt of the interrupt thread can't read `PGRAPH_FIFO`. The
+    /// attempt still succeeds, and the RC worker is asked for one poll after 5 ms, which turns it on. The
+    /// mark stays set until then.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn an_unread_front_end_at_the_last_attempt_asks_for_a_poll() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.plain_regs.extend([(0x40_0100, 0), (0x40_0500, 0xbadf_1300), (u64::from(PMC_INTR_0), 0)]);
+            m.reg_writes.clear();
+        });
+        let irq = LiveIrqContext::new(0);
+        irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(PMC_BIT_PGRAPH));
+        irq.pgraph_fifo_restore_pending.store(true, Ordering::Release);
+        irq.armed.store(true, Ordering::Release);
+        NOTES.take();
+        DELAYED_POLL_CALLS.take();
+        let mut batch = FatalFaultBatch::new(0x100);
+        irq.thread_service(&mut batch);
+        assert_eq!(DELAYED_POLL_CALLS.take(), [(0x100, 5)]);
+        assert!(irq.pgraph_fifo_restore_pending.load(Ordering::Acquire));
+        assert!(mock_writes_to(0x40_0500).is_empty());
+        assert_eq!(irq.active_mask.load(Ordering::Acquire), PMC_BIT_PGRAPH);
+        assert!(NOTES.take().contains(&(NOTE_PGRAPH_UNREAD, 0x40_0500)));
+    }
+
     fn faults_of(batch: &FatalFaultBatch) -> Vec<(u64, u32)> {
         let fault = |index| batch.get(index).map(|fault| (fault.inst_ptr >> 12, fault.xid_code));
         (0..batch.len()).filter_map(fault).collect()
@@ -25183,6 +25210,28 @@ mod tests {
             assert_eq!(mock_writes_to(0x40_0500), [1], "{unread}");
             assert!(!irq.pgraph_fifo_restore_pending.load(Ordering::Acquire), "{unread}");
         }
+    }
+
+    /// If the storm breaker turned PGRAPH off, a poll would only meet the same error again. The mark stays
+    /// for the next recovery.
+    #[test]
+    fn a_front_end_that_is_off_gets_no_poll_if_pgraph_is_off() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.plain_regs.extend([(0x40_0100, 0), (0x40_0500, 0xbadf_1300)]);
+            m.plain_regs.insert(u64::from(PMC_INTR_0), PMC_BIT_PGRAPH);
+        });
+        let irq = LiveIrqContext::new(0);
+        let both = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+        irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(both));
+        irq.pgraph_fifo_restore_pending.store(true, Ordering::Release);
+        irq.armed.store(true, Ordering::Release);
+        DELAYED_POLL_CALLS.take();
+        irq.thread_service(&mut FatalFaultBatch::new(0x100));
+        assert_eq!(irq.stuck_mask.load(Ordering::Acquire), PMC_BIT_PGRAPH);
+        assert!(irq.armed.load(Ordering::Acquire));
+        assert!(irq.pgraph_fifo_restore_pending.load(Ordering::Acquire));
+        assert!(DELAYED_POLL_CALLS.take().is_empty());
     }
 
     /// The worker's poll and the sweep of a recovery log a register only if their last attempt can't

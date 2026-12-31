@@ -2179,8 +2179,8 @@ impl StormGuardedServicer {
 
     /// Turns the access of the front end to the FIFO on, if it is off. An unread word is not written
     /// back. The last attempt then only names the register for the log, because a failure there would
-    /// turn the interrupt of the whole GPU off. The interrupt thread then asks for a poll, which tries
-    /// again.
+    /// turn the interrupt of the whole GPU off. The next service pass tries again; after the interrupt
+    /// thread's last attempt the RC worker is asked for that pass.
     fn restore_pgraph_fifo(
         &mut self,
         io: &mut impl RegisterIo,
