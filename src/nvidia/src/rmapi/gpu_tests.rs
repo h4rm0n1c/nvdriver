@@ -23831,6 +23831,7 @@ mod pr10_tests {
         fail_match_offset: bool,
         fail_add_context: bool,
         ctl_fds: Vec<(i32, u64)>,
+        canceled_events: Vec<(u32, u32, u32)>,
         caps_enabled: bool,
         cap_fds: Vec<(i32, u32)>,
         acquired_caps: Vec<(u32, i32, u64)>,
@@ -24026,6 +24027,9 @@ mod pr10_tests {
                 .iter()
                 .find(|&&(f, _)| f == fd)
                 .map(|&(_, owner)| owner)
+        }
+        fn cancel_kernel_event(&mut self, gpu: u32, client: u32, handle: u32) {
+            self.canceled_events.push((gpu, client, handle));
         }
         fn acquire_cap(&mut self, minor: u32, fd: i32) -> Result<u64, nv_rs_abi::NvStatus> {
             if !matches!(
@@ -39597,6 +39601,151 @@ mod pr10_tests {
             status::INVALID_ARGUMENT
         );
     }
+
+    #[test]
+    fn semsurf_alias_dup_export_import_and_lifecycle() {
+        use crate::le::idx::{put_u32 as p32, put_u64 as p64};
+        use escape::{RM_ALLOC as AL, RM_CONTROL as CT, RM_FREE as FR};
+        const SS: u32 = CLASS_SEMAPHORE_SURFACE;
+        struct Rig(Box<Node>, TestOs, NoEngine, UserWrites);
+        impl Rig {
+            fn call(&mut self, c: Caller, cmd: u32, ws: &[u32], p: &mut [u8]) -> u32 {
+                let mut buf = [0u8; 48];
+                let (len, st) = match cmd {
+                    AL => (48, 40),
+                    CT => (32, 28),
+                    _ => (16, 12),
+                };
+                let top = &mut buf[..len];
+                for (i, &v) in ws.iter().enumerate() {
+                    p32(top, i * 4, v);
+                }
+                if (cmd == AL && !p.is_empty()) || cmd == CT {
+                    p64(top, 16, 1);
+                    p32(top, if cmd == AL { 32 } else { 24 }, p.len() as u32);
+                }
+                let req = Call {
+                    escape: cmd,
+                    caller: c,
+                    control_node: true,
+                };
+                let r = self.0.execute_full(
+                    &mut self.1,
+                    &mut self.2,
+                    &req,
+                    top,
+                    p,
+                    &mut [],
+                    &mut self.3,
+                );
+                assert_eq!(r, 0);
+                word(top, st)
+            }
+            fn ok(&mut self, c: Caller, cmd: u32, ws: &[u32], p: &mut [u8]) {
+                assert_eq!(self.call(c, cmd, ws, p), 0);
+            }
+        }
+        let mut node = Box::new(Node::new());
+        node.gpus
+            .add(gsp_gpu(0, 0x0100, 0x2208, 0x1720_00a1))
+            .unwrap();
+        node.gpu_open(0).unwrap();
+        let os = TestOs {
+            ctl_fds: vec![(7, 0x700)],
+            ..Default::default()
+        };
+        let mut r = Rig(node, os, NoEngine, UserWrites::default());
+        let c1 = caller(10, true, 1);
+        let cl1 = root(&mut r.0, &c1);
+        let (mut d1, mut d2) = (device_block(cl1), [0u8; 4]);
+        r.ok(c1, AL, &[cl1, cl1, 0x101, CLASS_DEVICE], &mut d1);
+        r.ok(c1, AL, &[cl1, 0x101, 0x102, CLASS_SUBDEVICE], &mut d2);
+        let mut sys = [0u8; memory::PARAMS];
+        p32(&mut sys, 0, 1);
+        p32(&mut sys, 24, (1 << 25) | (1 << 27));
+        p64(&mut sys, 64, 0x1000);
+        r.ok(c1, AL, &[cl1, 0x101, 0x103, memory::CLASS_SYSTEM], &mut sys);
+        let mut ss = [0u8; 16];
+        p32(&mut ss, 0, 0x103);
+        p32(&mut ss, 4, 0x103);
+        r.ok(c1, AL, &[cl1, 0x102, 0x104, SS], &mut ss);
+        r.ok(c1, AL, &[cl1, 0x102, 0x105, SS], &mut [0; 16]);
+        let alias = *r.0.classes.sem_surf(cl1, 0x104).expect("alias");
+        let ins = |n: &mut Node, h| n.classes.insert_sem_surf_copy_for(cl1, h, &alias);
+        assert_eq!(ins(&mut r.0, 0x104), status::INSERT_DUPLICATE_NAME);
+        assert_eq!(ins(&mut r.0, 0x101), status::OBJECT_NOT_FOUND);
+        let sid = r.0.classes.find(cl1, 0x104).unwrap().instance;
+        r.0.classes
+            .add_semsurf_waiter(SemSurfWaiter {
+                semsurf_id: sid,
+                gpu: 0x0100,
+                client: cl1,
+                handle: 0x104,
+                index: 0,
+                wait_val: 10,
+                new_val: 0,
+                notify_handle: 0,
+                callback_fn: 0x1234,
+                callback_arg: 0x104,
+                os_record: 0,
+                order: 0,
+                threshold_pending: false,
+            })
+            .unwrap();
+        r.ok(c1, FR, &[cl1, 0x102, 0x104], &mut []);
+        assert!(r.0.classes.sem_surf(cl1, 0x104).is_none() && !r.0.classes.has_semsurf_waiters());
+        assert!(r
+            .1
+            .canceled_events
+            .iter()
+            .any(|&(_, cl, h)| cl == cl1 && h == 0x104));
+        r.ok(c1, FR, &[cl1, cl1, cl1], &mut []);
+        assert_eq!(r.1.freed_pages.len(), 1);
+
+        // Distinct sem/max backings + GPU teardown with export ref cleans up orphaned
+        // alias and non-callback waiter and releases each backing once on final export release.
+        r.1.freed_pages.clear();
+        let cl3 = root(&mut r.0, &c1);
+        let mut d3 = device_block(cl3);
+        r.ok(c1, AL, &[cl3, cl3, 0x301, CLASS_DEVICE], &mut d3);
+        r.ok(c1, AL, &[cl3, 0x301, 0x302, CLASS_SUBDEVICE], &mut d2);
+        r.ok(c1, AL, &[cl3, 0x301, 0x303, memory::CLASS_SYSTEM], &mut sys);
+        r.ok(c1, AL, &[cl3, 0x301, 0x304, memory::CLASS_SYSTEM], &mut sys);
+        let mut ss2 = [0u8; 16];
+        p32(&mut ss2, 0, 0x303);
+        p32(&mut ss2, 4, 0x304);
+        r.ok(c1, AL, &[cl3, 0x302, 0x305, SS], &mut ss2);
+        r.ok(c1, FR, &[cl3, 0x301, 0x303], &mut []);
+        r.ok(c1, FR, &[cl3, 0x301, 0x304], &mut []);
+        let sid2 = r.0.classes.find(cl3, 0x305).unwrap().instance;
+        r.0.classes.add_semsurf_export_ref(sid2);
+        r.0.classes
+            .add_semsurf_waiter(SemSurfWaiter {
+                semsurf_id: sid2,
+                gpu: 0x0100,
+                client: cl3,
+                handle: 0x305,
+                index: 0,
+                wait_val: 9,
+                new_val: 0,
+                notify_handle: 0,
+                callback_fn: 0,
+                callback_arg: 0,
+                os_record: 0,
+                order: 0,
+                threshold_pending: false,
+            })
+            .unwrap();
+        r.0.classes.remove_gpu_except(0x0100, |_| false);
+        r.0.classes.reap_semsurfs(&mut r.1, &mut r.2);
+        assert!(r.0.classes.sem_surf(cl3, 0x305).is_none() && !r.0.classes.has_semsurf_waiters());
+        assert_eq!(r.0.classes.find_semsurf(sid2).unwrap().refcount, 1);
+        assert!(r.1.freed_pages.is_empty());
+        r.0.classes
+            .release_semsurf_export_ref(sid2, &mut r.1, &mut r.2);
+        assert!(r.0.classes.find_semsurf(sid2).is_none());
+        assert_eq!(r.1.freed_pages.len(), 2);
+    }
 }
 
 /// GPC and MCLK answers of `0x2080a026` for the virtual P-states in `vps`, on a board with
@@ -51258,4 +51407,140 @@ fn gp102_ecc_status_uses_9a0470_and_reports_p40_disabled() {
     );
     assert_eq!(st_v100, 0);
     assert_eq!(word(&reply_v100, 0x00), 0x0001_0101);
+}
+
+#[test]
+fn vbios_volt_policies_control_0x2080b211_matches_stock() {
+    use crate::le::idx::{put_u16, put_u32};
+    use crate::rmapi::ctrl_ext2::CMD_VOLT_B2_B211 as CMD;
+    use crate::rmapi::nvml_ctrl::{
+        copy_vbios_volt_policies, try_read_prom_vbios_volt_policies_into as read_pol,
+        volt_policies_get_control as ctrl, VbiosTableRef, VbiosVoltPolicies,
+    };
+    fn retired_lookup(_: u32, _: u64, cb: &mut dyn FnMut(Option<&VbiosVoltPolicies>)) {
+        cb(None);
+    }
+
+    // Without decoded policies: NOT_SUPPORTED untouched (and short buffer -> INVALID_PARAM_STRUCT).
+    let mut gp104 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let mut untouched = std::vec![0x5au8; 0x208];
+    put_u32(&mut untouched, 4, 1);
+    let before = untouched.clone();
+    assert_eq!(gp104.control(CMD, &mut untouched), status::NOT_SUPPORTED.0);
+    assert_eq!(untouched, before);
+    let mut short = std::vec![0x77u8; 0x207];
+    let short_before = short.clone();
+    assert_eq!(gp104.control(CMD, &mut short), status::INVALID_ARGUMENT.0);
+    assert_eq!(
+        ctrl(Some(&VbiosVoltPolicies::EMPTY), &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(short, short_before);
+
+    // Build a VBIOS Voltage Policy Table 1.0 covering all 5 policy types (1, 2, 3, 4, 5)
+    // including distinct `interSwitchDelayus` values for types 2 (0x0190 = 400 us) and 4 (0x00c8 = 200 us).
+    let mut rom = [0u8; 0x800];
+    rom[0x1b0..0x1bb].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1]);
+    rom[0x1bb] = 0u8.wrapping_sub(rom[0x1b0..0x1bb].iter().copied().fold(0, u8::wrapping_add));
+    rom[0x1bc..0x1c2].copy_from_slice(&[b'P', 2, 0x74, 0, 0, 2]);
+    put_u32(&mut rom, 0x268, 0x300);
+    put_u32(&mut rom, 0x26c, 0x340);
+    put_u32(&mut rom, 0x270, 0x400);
+    rom[0x300..0x305].copy_from_slice(&[0x10, 5, 11, 2, 1]);
+    rom[0x340..0x345].copy_from_slice(&[0x10, 4, 0x18, 1, 2]);
+    let mut tbl = [0u8; 5 + 6 * 17];
+    tbl[..5].copy_from_slice(&[0x10, 5, 17, 6, 0]);
+    tbl[5] = 1; // idx 0: SINGLE_RAIL
+                // idx 1: type 0 (invalid/skipped)
+    tbl[5 + 2 * 17] = 2; // idx 2: SPLIT_RAIL_MULTI_STEP
+    put_u16(&mut tbl, 5 + 2 * 17 + 5, 400);
+    tbl[5 + 3 * 17] = 3; // idx 3: SPLIT_RAIL_SINGLE_STEP (Tesla P4 type)
+    tbl[5 + 4 * 17] = 4; // idx 4: SINGLE_RAIL_MULTI_STEP
+    put_u16(&mut tbl, 5 + 4 * 17 + 5, 200);
+    tbl[5 + 5 * 17] = 5; // idx 5: MULTI_RAIL
+    rom[0x400..0x400 + tbl.len()].copy_from_slice(&tbl);
+
+    let read_at = |a: u64| {
+        let off = usize::try_from(a.checked_sub(0x30_0000)?).ok()?;
+        Some(crate::le::idx::u32(rom.get(off..off + 4)?, 0))
+    };
+    let (mut decoded, mut copied) = (VbiosVoltPolicies::EMPTY, VbiosVoltPolicies::EMPTY);
+    assert!(read_pol(true, read_at, &mut decoded));
+    assert_eq!(decoded.obj_mask, 0b11_1101);
+    copy_vbios_volt_policies(&mut copied, &decoded);
+    let leaked: &'static VbiosVoltPolicies = std::boxed::Box::leak(std::boxed::Box::new(copied));
+    gp104
+        .node
+        .gpus
+        .facts_mut(gp104.gpu_id)
+        .unwrap()
+        .vbios_volt_policies = Some(VbiosTableRef::Static(leaked));
+
+    // Full mask: verify every written field and untouched padding/unselected bytes.
+    let mut buf = std::vec![0xaau8; 0x208];
+    put_u32(&mut buf, 4, 0b11_1101);
+    assert_eq!(gp104.control(CMD, &mut buf), status::OK.0);
+    assert_eq!(buf[0], 0xff);
+    assert_eq!(&buf[1..4], &[0xaa; 3]);
+    assert_eq!(word(&buf, 4), 0b11_1101);
+    // idx 0 (type 1): +0 = 1, +1 = 1, rest untouched.
+    assert_eq!(&buf[0x08..0x0a], &[1, 1]);
+    assert!(buf[0x0a..0x18].iter().all(|&b| b == 0xaa));
+    // idx 1 (unselected): completely untouched.
+    assert!(buf[0x18..0x28].iter().all(|&b| b == 0xaa));
+    // idx 2 (type 2): +0 = 2, +1..4 untouched, +4/+8 = 0, +12..14 = 400u16 LE, +14..16 untouched.
+    assert_eq!(buf[0x28], 2);
+    assert_eq!(&buf[0x29..0x2c], &[0xaa; 3]);
+    assert_eq!((word(&buf, 0x2c), word(&buf, 0x30)), (0, 0));
+    assert_eq!(crate::le::idx::u16(&buf, 0x34), 400);
+    assert_eq!(&buf[0x36..0x38], &[0xaa; 2]);
+    // idx 3 (type 3): +0 = 3, +1..4 untouched, +4/+8 = 0, +12..16 untouched.
+    assert_eq!(buf[0x38], 3);
+    assert_eq!(&buf[0x39..0x3c], &[0xaa; 3]);
+    assert_eq!((word(&buf, 0x3c), word(&buf, 0x40)), (0, 0));
+    assert_eq!(&buf[0x44..0x48], &[0xaa; 4]);
+    // idx 4 (type 4): +0 = 4, +1..6 untouched, +6..8 = 200u16 LE, +8..16 untouched.
+    assert_eq!(buf[0x48], 4);
+    assert_eq!(&buf[0x49..0x4e], &[0xaa; 5]);
+    assert_eq!(crate::le::idx::u16(&buf, 0x4e), 200);
+    assert!(buf[0x50..0x58].iter().all(|&b| b == 0xaa));
+    // idx 5 (type 5): +0 = 5, +1 = 5, rest untouched.
+    assert_eq!(&buf[0x58..0x5a], &[5, 5]);
+    assert!(buf[0x5a..0x68].iter().all(|&b| b == 0xaa));
+    // idx 6..32 untouched.
+    assert!(buf[0x68..0x208].iter().all(|&b| b == 0xaa));
+
+    // Empty mask: succeeds, writes only params[0] = 0xff.
+    let mut empty_mask = std::vec![0x33u8; 0x208];
+    put_u32(&mut empty_mask, 4, 0);
+    assert_eq!(gp104.control(CMD, &mut empty_mask), status::OK.0);
+    assert_eq!(empty_mask[0], 0xff);
+    assert_eq!(&empty_mask[1..4], &[0x33; 3]);
+    assert_eq!(word(&empty_mask, 4), 0);
+    assert!(empty_mask[8..].iter().all(|&b| b == 0x33));
+
+    // Out-of-group mask bit (bit 1): writes params[0] = 0xff then returns INVALID_DATA (0x25).
+    let mut bad_mask = std::vec![0x66u8; 0x208];
+    put_u32(&mut bad_mask, 4, 0b10);
+    assert_eq!(gp104.control(CMD, &mut bad_mask), status::INVALID_DATA.0);
+    assert_eq!(bad_mask[0], 0xff);
+    assert_eq!(&bad_mask[1..4], &[0x66; 3]);
+    assert!(bad_mask[8..].iter().all(|&b| b == 0x66));
+
+    // Retired Live handle fails closed with NOT_SUPPORTED untouched.
+    gp104
+        .node
+        .gpus
+        .facts_mut(gp104.gpu_id)
+        .unwrap()
+        .vbios_volt_policies = Some(VbiosTableRef::Live {
+        gpu_id: gp104.gpu_id,
+        generation: 1,
+        with_table: retired_lookup,
+    });
+    let mut retired = std::vec![0x99u8; 0x208];
+    put_u32(&mut retired, 4, 1);
+    let retired_before = retired.clone();
+    assert_eq!(gp104.control(CMD, &mut retired), status::NOT_SUPPORTED.0);
+    assert_eq!(retired, retired_before);
 }
