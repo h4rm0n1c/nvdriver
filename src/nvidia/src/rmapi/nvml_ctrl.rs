@@ -15739,7 +15739,7 @@ pub(crate) mod tests {
                     rom[off + 3..off + 5].copy_from_slice(&dmin.to_le_bytes());
                     rom[off + 5..off + 7].copy_from_slice(&dmax.to_le_bytes());
                 }
-                // Raw pointer 0x2000 (>= image0_end 0x1000) -> actual PROM offset 0x2800.
+                // Raw pointer 0x2000 (>= ImageChain first image end 0x1000) -> actual PROM offset 0x2800.
                 rom[0x220 + 0x98..0x220 + 0x9c].copy_from_slice(&0x2000u32.to_le_bytes());
                 rom[0x2800..0x2800 + oc_bytes.len()].copy_from_slice(oc_bytes);
             };
@@ -19909,7 +19909,7 @@ pub(crate) mod tests {
     #[test]
     fn vbios_thermal_device_table_decodes_p4_and_multi_device_and_rejects_bad() {
         // Construct a synthetic expansion-ROM image resembling Tesla P4:
-        // image 0 = 0x2000, image 1 = 0x1000 (`expansion_delta = 0x1000`), BIT 'P' v2 with
+        // image 0 = 0x2000, image 1 = 0x1000 (`ImageChain` expansion = 0x1000), BIT 'P' v2 with
         // +0x14 pointing into image 1 (`raw = 0x2200 -> adj = 0x3200`).
         let mut prom = [0u8; 0x4000];
         prom[0..2].copy_from_slice(&[0x55, 0xaa]);
@@ -20104,7 +20104,7 @@ pub(crate) mod tests {
         rom[0..2].copy_from_slice(&[0x55, 0xaa]);
         rom[0x18..0x1a].copy_from_slice(&0x100u16.to_le_bytes());
         rom[0x100..0x104].copy_from_slice(b"PCIR");
-        rom[0x110..0x112].copy_from_slice(&8u16.to_le_bytes()); // image0_end = 0x1000
+        rom[0x110..0x112].copy_from_slice(&8u16.to_le_bytes()); // ImageChain first image end = 0x1000
         rom[0x1000..0x1002].copy_from_slice(&[0x55, 0xaa]);
         rom[0x1018..0x101a].copy_from_slice(&0x20u16.to_le_bytes());
         rom[0x1020..0x1024].copy_from_slice(b"PCIR");
