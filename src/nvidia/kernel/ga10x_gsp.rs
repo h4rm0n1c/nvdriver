@@ -889,6 +889,12 @@ impl Regs {
         v
     }
 
+    /// Checked read, named to pair with `wr_checked`. It delegates to `try_rd`, which existing callers keep using.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn rd_checked(&self, a: u32) -> Result<u32, i32> {
+        self.try_rd(a)
+    }
+
     pub fn try_rd(&self, a: u32) -> Result<u32, i32> {
         let mut v = u32::MAX;
         let rc = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut v) };
@@ -896,7 +902,12 @@ impl Regs {
     }
 
     pub fn wr(&self, a: u32, v: u32) {
-        unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
+        let _ = self.wr_checked(a, v);
+    }
+
+    /// Checked write, named to pair with `rd_checked`. It delegates to `try_wr`, which existing callers keep using.
+    pub fn wr_checked(&self, a: u32, v: u32) -> Result<(), i32> {
+        self.try_wr(a, v)
     }
 
     pub fn try_wr(&self, a: u32, v: u32) -> Result<(), i32> {
@@ -1504,6 +1515,15 @@ pub(crate) struct Ga10xGsp {
     /// (function, sequence) of requests whose replies were not waited for or timed out: dropped when they come.
     stale: [(u32, u32); fw::RPC_STALE_SLOTS],
     stale_next: usize,
+    /// Requests a caller keeps waiting on after the transport gave up on their reply: `(function, sequence)`.
+    /// Unlike the stale ring, an entry stays recognized when its reply arrives even if later stale records wrap.
+    watched: [(u32, u32); LATE_REPLY_WATCHES],
+    watched_len: usize,
+    /// `(function, seq)` of the most recent failed synchronous RPC (`0` = none), preserved across `flush_async`.
+    last_failed: (u32, u32),
+    /// The latest sequence GSP-RM has answered. It answers its command queue in order, so every request up to it
+    /// has been processed.
+    answered: Option<u32>,
     parked: fw::Parked,
     /// The parked request's reply; allocated by the first one.
     park_buf: Option<Bytes>,
@@ -3482,9 +3502,105 @@ impl Ga10xGsp {
         Ok(MsgRead::Dropped)
     }
 
-    fn mark_stale(&mut self, function: u32, seq: u32) {
+    fn finish_staged_failed(
+        &mut self,
+        function: u32,
+        first_seq: u32,
+        r: &Result<(u32, usize), (i32, bool)>,
+    ) {
+        self.last_failed = if matches!(r, Err((_, true))) {
+            self.failed_record(function, first_seq)
+        } else {
+            (0, 0)
+        };
+    }
+
+    fn mark_stale_async(&mut self, function: u32, seq: u32) {
         self.stale[self.stale_next % self.stale.len()] = (function, seq);
         self.stale_next = self.stale_next.wrapping_add(1);
+    }
+
+    fn mark_stale(&mut self, function: u32, seq: u32) {
+        self.mark_stale_async(function, seq);
+        self.last_failed = self.failed_record(function, seq);
+    }
+
+    /// `(function, seq)` when it is a reply to a request this transport sent, else `(0, 0)` for no record.
+    fn failed_record(&self, function: u32, seq: u32) -> (u32, u32) {
+        if self.issued_reply(function, seq) {
+            (function, seq)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// The record of the latest failed RPC, preserved across deferred `flush_async` sends.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn watch_last_request(&mut self) -> Option<StaleMark> {
+        let (function, seq) = self.last_failed;
+        if function == 0 {
+            return None;
+        }
+        let len = self.watched_len.min(self.watched.len());
+        if self.watched[..len].iter().any(|&w| w == (function, seq)) {
+            return Some(StaleMark { function, seq });
+        }
+        let slot = if len < self.watched.len() {
+            self.watched_len = len + 1;
+            len
+        } else {
+            for i in 1..self.watched.len() {
+                self.watched[i - 1] = core::hint::black_box(self.watched[i]);
+            }
+            self.watched.len() - 1
+        };
+        self.watched[slot] = (function, seq);
+        Some(StaleMark { function, seq })
+    }
+
+    /// Whether `mark`'s reply has yet to come. GSP-RM answers its command queue in order, so a request is settled once
+    /// GSP-RM has answered it or any later request, whether its reply was dropped or its watch and stale record are
+    /// still held or not.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn awaits_late_reply(&self, mark: StaleMark) -> bool {
+        !self.answered_since(mark.seq)
+    }
+
+    /// The caller no longer waits on `mark`, compacting active watches to preserve oldest-first order.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn release_late_reply(&mut self, mark: StaleMark) {
+        let len = self.watched_len.min(self.watched.len());
+        if let Some(pos) = self.watched[..len]
+            .iter()
+            .position(|w| w.0 == mark.function && w.1 == mark.seq)
+        {
+            for i in pos + 1..len {
+                self.watched[i - 1] = core::hint::black_box(self.watched[i]);
+            }
+            self.watched_len = len - 1;
+            self.watched[len - 1] = (0, 0);
+        }
+    }
+
+    /// Whether `(function, seq)` is a reply to a request this transport sent, recorded or not.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn issued_reply(&self, function: u32, seq: u32) -> bool {
+        let issued = self.rpc_seq.wrapping_sub(seq).wrapping_sub(1) < 1 << 31;
+        function != 0 && function < nv_rs_core::gpu::gsp_rpc::event::FIRST_EVENT && issued
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn note_answered(&mut self, seq: u32) {
+        if !self.answered_since(seq) {
+            self.answered = Some(seq);
+        }
+    }
+
+    /// Whether GSP-RM has answered `seq` or a later request.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn answered_since(&self, seq: u32) -> bool {
+        self.answered
+            .is_some_and(|answered| answered.wrapping_sub(seq) < 1 << 31)
     }
 
     fn take_stale(&mut self, function: u32, seq: u32) -> bool {
@@ -3605,6 +3721,17 @@ impl Ga10xGsp {
     }
 }
 
+/// Requests whose late reply callers can wait on at once; beyond that the oldest falls back to the stale ring.
+const LATE_REPLY_WATCHES: usize = 4;
+
+/// A request whose reply the transport gave up on.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StaleMark {
+    function: u32,
+    seq: u32,
+}
+
 /// A header that does not parse is no post: `recv` drops the message.
 fn head_is_post(head: &[u8]) -> bool {
     fw::parse_reply_abi(head, RPC_ABI).is_ok_and(|r| r.function == function::EVENT_POST_EVENT)
@@ -3636,7 +3763,7 @@ impl fw::LargeRpcIo for Ga10xGsp {
     }
 
     fn mark_stale_record(&mut self, function: u32, seq: u32) {
-        Ga10xGsp::mark_stale(self, function, seq);
+        Ga10xGsp::mark_stale_async(self, function, seq);
     }
 
     fn note_early_end(&mut self, function: u32, joined: usize, tx_len: usize) {
@@ -3694,7 +3821,7 @@ impl fw::LargeRpcIo for GmcLargeRpcIo<'_> {
     }
 
     fn mark_stale_record(&mut self, function: u32, seq: u32) {
-        self.gsp.mark_stale(function, seq);
+        self.gsp.mark_stale_async(function, seq);
     }
 
     fn note_early_end(&mut self, function: u32, joined: usize, tx_len: usize) {
@@ -4301,7 +4428,7 @@ impl Ga10xGsp {
         } else {
             self.push_with(function, tx, seq, no_wait).map_err(|e| (e, false))?;
         }
-        self.mark_stale(function, seq);
+        self.mark_stale_async(function, seq);
         Ok(())
     }
 
@@ -5529,6 +5656,7 @@ impl Ga10xGsp {
     /// One RPC: the request, then its reply (`(rpc_result, reply payload bytes)`; up to `rx.len()` copied).
     #[inline(never)]
     pub fn rpc(&mut self, function: u32, tx: &[u8], rx: &mut [u8]) -> Result<(u32, usize), i32> {
+        self.last_failed = (0, 0);
         if self.rpc_refused() {
             return Err(ENODEV);
         }
@@ -5571,12 +5699,14 @@ impl Ga10xGsp {
         buf: &mut [u8],
         tx_len: usize,
     ) -> Result<(u32, usize), (i32, bool)> {
+        self.last_failed = (0, 0);
         if self.rpc_refused() {
             return Err((ENODEV, false));
         }
+        let mut first_seq = self.rpc_seq;
         let tx_len = tx_len.min(buf.len());
         let r = if self.gmc {
-            self.rpc_gmc(function, buf, tx_len)
+            self.rpc_gmc(function, buf, tx_len, &mut first_seq)
         } else if tx_len > fw::max_rpc_payload(RPC_ABI) {
             self.rpc_large(function, buf, tx_len)
         } else {
@@ -5589,6 +5719,7 @@ impl Ga10xGsp {
                     .map_err(|e| (e, true)),
             }
         };
+        self.finish_staged_failed(function, first_seq, &r);
         self.note_rpc_outcome(r.as_ref().err().map(|e| e.0));
         if Self::bar2_guard() && matches!(r, Err((_, false))) {
             return r; // not published: the flush would wait for room once more
@@ -5791,6 +5922,7 @@ impl Ga10xGsp {
         function: u32,
         buf: &mut [u8],
         tx_len: usize,
+        first_seq: &mut u32,
     ) -> Result<(u32, usize), (i32, bool)> {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
         let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
@@ -5808,6 +5940,7 @@ impl Ga10xGsp {
         if self.rpc_refused() {
             return Err((ENODEV, false));
         }
+        *first_seq = self.rpc_seq;
         if tx_len > max_payload {
             return self.rpc_gmc_large(function, buf, tx_len, max, max_payload);
         }
@@ -5831,7 +5964,7 @@ impl Ga10xGsp {
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         self.push(function, tx, seq)?;
-        self.mark_stale(function, seq);
+        self.mark_stale_async(function, seq);
         Ok(())
     }
 
@@ -9081,8 +9214,9 @@ pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
         return None;
     }
     // SAFETY: `p` is a zeroed allocation of the state's size. All-zero is valid for its fields (integers, bools, raw
-    // pointers, `LinuxDma` = no context, an empty `AutoKernelVec`) but these three, written before any reference exists.
+    // pointers, `LinuxDma` = no context, an empty `AutoKernelVec`) but these four, written before any reference exists.
     unsafe {
+        ptr::addr_of_mut!((*p).answered).write(None);
         ptr::addr_of_mut!((*p).parked).write(fw::Parked::Free);
         ptr::addr_of_mut!((*p).park_buf).write(None);
         ptr::addr_of_mut!((*p).owed_ctrl).write(OwedReply::None);
@@ -9525,6 +9659,8 @@ fn rpc_wait_leaves_a_post_queued_when_the_full_ring_has_no_overflow_slot() {
 #[cfg(test)]
 unsafe extern "C" {
     fn fixture_gsp_regs(on: bool);
+    fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
+    fn fixture_gsp_regs_of(pci: *mut c_void);
     fn fixture_clock_advance(ns: u64);
     fn fixture_ga10x_errors() -> core::ffi::c_ulong;
     fn fixture_access_reset();
@@ -9709,7 +9845,6 @@ pub(crate) fn with_test_gmc_pci<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mu
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
-        fn fixture_gsp_regs_of(pci: *mut c_void);
     }
     struct RegsOff;
     impl Drop for RegsOff {
@@ -12752,6 +12887,154 @@ mod tests {
                 assert_owed_ctrl_failed_stale(gsp, 0);
             });
         }
+    }
+
+    #[test]
+    fn regs_rd_checked_and_wr_checked_propagate_values_and_errors() {
+        use super::{
+            fixture_gsp_read_fails_once, fixture_gsp_regs, fixture_gsp_regs_of, test_pci_remove,
+            with_test_pci, Regs, EIO, ENODEV,
+        };
+        struct RegsReset;
+        impl Drop for RegsReset {
+            fn drop(&mut self) {
+                // SAFETY: resets single-threaded kernel-unit register fixture state on exit/unwind.
+                unsafe {
+                    fixture_gsp_read_fails_once(0, 0);
+                    fixture_gsp_regs_of(core::ptr::null_mut());
+                    fixture_gsp_regs(false);
+                }
+            }
+        }
+        // SAFETY: enables the single-threaded kernel-unit register fixture; reset by `_guard`.
+        unsafe { fixture_gsp_regs(true) };
+        let _guard = RegsReset;
+        let regs = Regs(core::ptr::null_mut());
+        assert_eq!(regs.wr_checked(0x0010_0400, 0xdead_beef), Ok(()));
+        assert_eq!(regs.rd_checked(0x0010_0400), Ok(0xdead_beef));
+        regs.wr(0x0010_0404, 0xcafe_babe);
+        assert_eq!(regs.rd_checked(0x0010_0404), Ok(0xcafe_babe));
+        // SAFETY: arms a one-shot EIO injection in the single-threaded register fixture.
+        unsafe { fixture_gsp_read_fails_once(0x0010_0400, EIO) };
+        assert_eq!(
+            (regs.rd_checked(0x0010_0400), regs.rd_checked(0x0010_0400)),
+            (Err(EIO), Ok(0xdead_beef))
+        );
+        with_test_pci(|pci| {
+            // SAFETY: binds the register fixture to `pci` for the lifetime of this closure.
+            unsafe { fixture_gsp_regs_of(pci) };
+            let pci_regs = Regs(pci);
+            assert_eq!(
+                (pci_regs.wr_checked(0x0010_0408, 0x1234_5678), pci_regs.rd_checked(0x0010_0408)),
+                (Ok(()), Ok(0x1234_5678))
+            );
+            test_pci_remove(pci);
+            assert_eq!(
+                (pci_regs.rd_checked(0x0010_0408), pci_regs.wr_checked(0x0010_0408, 1)),
+                (Err(ENODEV), Err(ENODEV))
+            );
+            // SAFETY: detaches `pci` from the register fixture before `with_test_pci` closes it.
+            unsafe { fixture_gsp_regs_of(core::ptr::null_mut()) };
+        });
+    }
+
+    #[test]
+    fn late_reply_watch_lifecycle_wraparound_and_large_rpc_guards() {
+        use super::{
+            alloc_state, fw, with_test_gmc_pci, StaleMark, ENOMEM, ETIMEDOUT,
+            GMC_RX_STALL_RETRIES, LATE_REPLY_WATCHES,
+        };
+        use nv_rs_core::gpu::gsp_rpc as rpc;
+        let mut state = alloc_state().unwrap();
+        let gsp = state.get();
+        let (f, af, cf) = (0x4c, rpc::func::ALLOC_MEMORY, rpc::func::CONTINUATION_RECORD);
+
+        assert_eq!(gsp.watch_last_request(), None);
+        (gsp.rpc_seq = 1, gsp.mark_stale(0, 0));
+        assert_eq!(gsp.watch_last_request(), None);
+        (gsp.rpc_seq = 3, gsp.mark_stale(f, 3));
+        assert_eq!(gsp.watch_last_request(), None);
+        (gsp.rpc_seq = 5, gsp.mark_stale_async(0x10, 4), gsp.mark_stale(f, 3));
+        let m3 = StaleMark { function: f, seq: 3 };
+        assert_eq!(gsp.watch_last_request(), Some(m3));
+        gsp.release_late_reply(m3);
+
+        let m6 = StaleMark { function: af, seq: 6 };
+        (gsp.rpc_seq = 8, gsp.mark_stale(af, 6));
+        fw::LargeRpcIo::mark_stale_record(gsp, cf, 7);
+        gsp.finish_staged_failed(af, 6, &Err((ETIMEDOUT, true)));
+        assert_eq!(gsp.watch_last_request(), Some(m6));
+        gsp.release_late_reply(m6);
+        fw::LargeRpcIo::mark_stale_record(gsp, cf, 7);
+        gsp.finish_staged_failed(af, 6, &Ok((0, 0)));
+        assert_eq!(gsp.watch_last_request(), None);
+        gsp.finish_staged_failed(af, 6, &Err((ENOMEM, false)));
+        assert_eq!(gsp.watch_last_request(), None);
+        gsp.finish_staged_failed(af, 6, &Err((ETIMEDOUT, true)));
+        assert_eq!(gsp.watch_last_request(), Some(m6));
+        gsp.release_late_reply(m6);
+
+        let mut marks = std::vec::Vec::new();
+        for i in 0..LATE_REPLY_WATCHES as u32 {
+            (gsp.rpc_seq = 11 + i, gsp.mark_stale(f, 10 + i));
+            let m = gsp.watch_last_request().unwrap();
+            assert!(gsp.watch_last_request() == Some(m) && gsp.awaits_late_reply(m));
+            marks.push(m);
+        }
+        gsp.release_late_reply(marks[1]);
+        assert!(gsp.awaits_late_reply(marks[1]) && gsp.watched_len == LATE_REPLY_WATCHES - 1);
+        (gsp.rpc_seq = 21, gsp.mark_stale(f, 20));
+        let reused = gsp.watch_last_request().unwrap();
+        assert_eq!(gsp.watched[LATE_REPLY_WATCHES - 1], (f, 20));
+        (gsp.rpc_seq = 22, gsp.mark_stale(f, 21), gsp.rpc_seq = 23);
+        let evicted = gsp.watch_last_request().unwrap();
+        assert!(
+            gsp.watched[LATE_REPLY_WATCHES - 1] == (f, 21)
+                && !gsp.watched.contains(&(f, 10))
+                && gsp.watched.contains(&(f, 12))
+        );
+        gsp.note_answered(12);
+        assert!(
+            !gsp.awaits_late_reply(marks[0])
+                && !gsp.awaits_late_reply(marks[2])
+                && gsp.awaits_late_reply(marks[3])
+        );
+        (gsp.note_answered(10), gsp.note_answered(21));
+        assert!(
+            gsp.answered == Some(21)
+                && !gsp.awaits_late_reply(reused)
+                && !gsp.awaits_late_reply(evicted)
+        );
+
+        let mut s2 = alloc_state().unwrap();
+        let g2 = s2.get();
+        (g2.rpc_seq = 0, g2.mark_stale(f, u32::MAX));
+        let max_m = g2.watch_last_request().unwrap();
+        assert!(
+            g2.issued_reply(f, u32::MAX)
+                && !g2.issued_reply(f, 0)
+                && !g2.issued_reply(0, u32::MAX)
+                && !g2.issued_reply(0x1000, u32::MAX)
+        );
+        (g2.rpc_seq = 2, g2.mark_stale(f, 1));
+        let wrap_m = g2.watch_last_request().unwrap();
+        assert!(g2.issued_reply(f, 0) && g2.issued_reply(f, 1) && !g2.issued_reply(f, 2));
+        (g2.note_answered(0), g2.note_answered(u32::MAX));
+        assert!(
+            g2.answered == Some(0) && !g2.awaits_late_reply(max_m) && g2.awaits_late_reply(wrap_m)
+        );
+        g2.note_answered(1);
+        assert!(!g2.awaits_late_reply(wrap_m));
+
+        let mut ev = [0u8; rpc::RPC_HEADER_BYTES];
+        rpc::RpcHeader::request(0x1002, 0, 0, 0).encode(&mut ev).unwrap();
+        with_test_gmc_pci(&[(rpc::NVDM_TYPE_RM_RPC, &ev)], |g| {
+            while g.take_posted_event().is_some() {}
+            (g.gmc_rx_stalls, g.ecc_acks_owed, g.rpc_seq) = (GMC_RX_STALL_RETRIES, 1, 7);
+            let mut buf = [0u8; 16];
+            assert_eq!(g.rpc_inplace_staged(f, &mut buf, 16), Err((ETIMEDOUT, true)));
+            assert_eq!(g.watch_last_request(), Some(StaleMark { function: f, seq: 8 }));
+        });
     }
 }
 
