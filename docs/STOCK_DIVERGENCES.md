@@ -6255,13 +6255,19 @@ Existing entries keep their original numbers.
   entry (`_nv000258rm`; P-state table 4.0, bit 11 clear and bits 9:0 not 0).
 - **nvdriver:** `gpu/maxwell_rail.rs` returns an error and no voltage when the state of the mode 2 gate changes the
   result, for a minimum in the number form, for a clock step or a minimum that names no entry of the map, and for
-  a range of clock steps that leaves its table, where stock reads other memory.
-  `gpu/vbios_vdt50.rs` refuses a PWM period that is 0 or has more than 12 bits, and a negative PWM scale.
+  a range of clock steps that leaves its table, where stock reads other memory. It also returns an error when a board
+  correction has no map entry to correct. Stock fails too for GM107 (`_nv060909rm`), but does not check for GM200
+  (`_nv060910rm`).
+  `gpu/maxwell_cstep_boost.rs` reads BOOST table 1.1 only. Stock also takes 1.0 (`_nv000243rm`).
+  `gpu/vbios_vdt50.rs` refuses regulator mode 1, whose levels stock takes from voltage map entries (`_nv000251rm`),
+  a PWM period that is 0 or has more than 12 bits, and PWM limits outside 400 to 1600 mV.
 - **Why:** the VBIOS does not have the state of the mode 2 gate, and the number form is not derived. A voltage that is
-  too low can hang the card, so there is no guess.
+  too low can hang the card, so there is no guess. In 1,160 board images, BOOST 1.0 is only in 27 Fermi images and one
+  Pascal image, and regulator mode 1 is only in two Kepler images.
 - **Stock's likely reason:** the gate is part of its run-time state (`volt+0x6ca`, `+0x6cb` and `+0x153`). What sets
   it is not traced.
 - **Suspect it when:** a Kepler or Maxwell board, for example a GTX Titan Black, keeps its boot clocks in some
   P-states although its VBIOS has clock steps for them. Nothing calls `core_rail` yet.
-- **Code:** `src/nvidia/src/gpu/maxwell_rail.rs` (`core_rail`), `src/nvidia/src/gpu/vbios_vdt50.rs` (`linear_levels`).
+- **Code:** `src/nvidia/src/gpu/maxwell_rail.rs` (`core_rail`), `src/nvidia/src/gpu/vbios_vdt50.rs` (`vdt50_round_up`),
+  `src/nvidia/src/gpu/maxwell_cstep_boost.rs` (`boost11`).
 - **Status:** open.

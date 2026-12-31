@@ -168,6 +168,11 @@ fn board_rows() -> [Row; 7] {
     ]
 }
 
+/// A signed voltage of 22 bits, as the regulator table has it.
+fn volt22(uv: i32) -> u32 {
+    uv as u32 & 0x3f_ffff
+}
+
 fn board_rom(rows: &[Row], word10: u16) -> Rom {
     let mut rom = Rom::new();
     rom.pstates(&[(15, 0x0806), (0xff, 0)]);
@@ -176,8 +181,7 @@ fn board_rom(rows: &[Row], word10: u16) -> Rom {
         &[(1000, 3), (1500, 4), (2000, 5)],
     );
     // Mode 2: 1212.5 mV and 63 steps of 12.5 mV below it.
-    rom.regulator(2, 0x3f, [425_000, 1_212_500, 1_212_500, 0]);
-    rom.put16(REGULATOR + 22, -12_500i16 as u16);
+    rom.regulator(2, 0x3f, [425_000, 1_212_500, 1_212_500, volt22(-12_500)]);
     rom.map([0, 1, 2], word10, rows);
     rom
 }
@@ -274,6 +278,51 @@ fn a_mode_2_entry_that_changes_the_result_gives_none() {
     // Off it asks its lower limit, 800 mV, on it asks 816 mV.
     assert_eq!(p0(&rom, 1_500_000), Err(VbiosError::Version));
     assert_eq!(p0(&rom, 2_000_000).map(|r| r.rail_uv), Ok(1_012_500));
+    // Off 814 mV, on 816 mV: both are 825 mV after the rounding.
+    rows[4] = row(2, 0xff, [814_000, 950_000], &[8_060_000, 100]);
+    let rail_uv = p0(&board_rom(&rows, 0), 1_500_000).map(|r| r.rail_uv);
+    assert_eq!(rail_uv, Ok(825_000));
+    // The rail stays, but a limit changes: entry 0, 1000 mV off and 1100 mV on.
+    let mut rows = board_rows();
+    rows[0] = row(2, 0xff, [1_000_000, 1_300_000], &[11_000_000, 0]);
+    assert_eq!(
+        p0(&board_rom(&rows, 0), 1_500_000),
+        Err(VbiosError::Version)
+    );
+}
+
+/// `_nv060909rm` returns an error when one of its two entries does not exist, and `_nv060910rm`
+/// writes to the entries 1 and 2 without a check.
+#[test]
+fn a_corrected_board_without_the_entries_is_refused() {
+    let rows = board_rows();
+    for (name, named, count, good) in [
+        (b"20100050", [0, 1, 2], 7, true),
+        (b"20100050", [7, 1, 2], 7, false),
+        (b"20100050", [0, 1, 7], 7, false),
+        (b"20100050", [0xff, 1, 7], 7, true),
+        (b"20100050", [7, 1, 0xff], 7, true),
+        (b"20100052", [7, 1, 7], 7, true),
+        (b"G6000000", [0, 1, 2], 7, true),
+        (b"G6000000", [0, 1, 1], 2, false),
+    ] {
+        let mut rom = board_rom(&rows, 0);
+        rom.map(named, 0, &rows[..count]);
+        if count == 2 {
+            rom.cstep(&[(15 << 5, 0, 0)], &[(1500, 1)]);
+            rom.pstates(&[(15, 0)]);
+        }
+        rom.project(name);
+        let expected = if good {
+            Ok(())
+        } else {
+            Err(VbiosError::Bounds)
+        };
+        assert_eq!(p0(&rom, 1_500_000).map(|_| ()), expected, "{named:?}");
+        // On another board the same map has a voltage.
+        rom.project(b"20100500");
+        assert!(p0(&rom, 1_500_000).is_ok(), "{named:?}");
+    }
 }
 
 #[test]
@@ -341,17 +390,18 @@ fn tables_that_are_missing_or_unknown_give_an_error() {
         ("regulator mode", VbiosError::Version, &|r| {
             r.0[REGULATOR + 4] = 5
         }),
+        ("regulator mode 1", VbiosError::Version, &|r| {
+            r.0[REGULATOR + 4] = 1
+        }),
         ("no level", VbiosError::Absent, &|r| {
-            r.put32(REGULATOR + 14, 0)
+            // 600 mV and 96 steps of 6.25 mV: none between 601 and 602 mV.
+            r.regulator(3, 1_125_000, [601_000, 602_000, 600_000, 600_000])
         }),
         ("no PWM frequency", VbiosError::Bounds, &|r| {
             r.regulator(3, 0, [600_000, 1_200_000, 600_000, 600_000])
         }),
         ("PWM period above 12 bits", VbiosError::Bounds, &|r| {
             r.regulator(3, 1000, [600_000, 1_200_000, 600_000, 600_000])
-        }),
-        ("PWM falls", VbiosError::Version, &|r| {
-            r.regulator(3, 1_125_000, [600_000, 1_200_000, 1_200_000, 0x3f_ff00])
         }),
     ];
     for (name, error, change) in cases {
@@ -508,10 +558,21 @@ fn regulator_levels_of_each_mode() {
     ] {
         assert_eq!(level(&rom, uv), Ok(expected), "PWM {uv}");
     }
-    // VID range 65 to 135 of 306.25 mV plus 6.25 mV.
-    rom.regulator(1, 0, [712_500, 1_150_000, 306_250, 6_250]);
-    for (uv, expected) in [(0, 712_500), (1_143_751, 1_150_000), (u32::MAX, 1_150_000)] {
-        assert_eq!(level(&rom, uv), Ok(expected), "range {uv}");
+    // A PWM that falls: 1200 mV at 0 of 96, 600 mV at 96.
+    let falls = [600_000, 1_200_000, 1_200_000, volt22(-600_000)];
+    rom.regulator(3, 1_125_000, falls);
+    for (uv, expected) in [(0, 600_000), (956_251, 962_500), (u32::MAX, 1_200_000)] {
+        assert_eq!(level(&rom, uv), Ok(expected), "falling PWM {uv}");
+    }
+    // Each 10th duty, and the full one: 0, 10, ... 90 and 96.
+    rom.pwm_regulator();
+    rom.0[REGULATOR + 21] = 10;
+    for (uv, expected) in [
+        (600_001, 662_500),
+        (1_162_500, 1_162_500),
+        (1_162_501, 1_200_000),
+    ] {
+        assert_eq!(level(&rom, uv), Ok(expected), "PWM stride {uv}");
     }
     // One entry for each VID; bit 31 marks a used one.
     rom.regulator(0, 0, [0; 4]);
@@ -527,6 +588,63 @@ fn regulator_levels_of_each_mode() {
     }
     rom.0[REGULATOR + 3] = 0;
     assert_eq!(level(&rom, 0), Err(VbiosError::Absent));
+}
+
+/// Mode 2 as `_nv000251rm` builds it.
+#[test]
+fn gpio_regulator_levels() {
+    let level = |word6: u32, dwords, uv| {
+        let mut rom = Rom::new();
+        rom.regulator(2, word6, dwords);
+        let mut image = rom.image();
+        let perf = image.token(BitTokenId::Perf, 2..=2, 4).unwrap();
+        let table = vdt50(&mut image, &perf)?;
+        vdt50_round_up(&mut image, table, uv)
+    };
+    // Five GPIOs, 825 to 1212.5 mV: VID 31 to 0 of 1212.5 mV minus 12.5 mV.
+    let falls = [825_000, 1_212_500, 1_212_500, volt22(-12_500)];
+    for (uv, expected) in [(0, 825_000), (825_001, 837_500), (u32::MAX, 1_212_500)] {
+        assert_eq!(level(0x1f, falls, uv), Ok(expected), "falls {uv}");
+    }
+    // Limits inside the range of the VIDs: 1500 mV minus 30 to 55 steps.
+    let inside = [812_500, 1_125_000, 1_500_000, volt22(-12_500)];
+    for (uv, expected) in [(0, 812_500), (u32::MAX, 1_125_000)] {
+        assert_eq!(level(0x3f, inside, uv), Ok(expected), "inside {uv}");
+    }
+    // Bit 0 is always set, the GPIOs set bits 1 and 2: VID 1, 3, 5 and 7.
+    let odd = [612_500, 687_500, 600_000, 12_500];
+    for (uv, expected) in [
+        (0, 612_500),
+        (612_501, 637_500),
+        (637_501, 662_500),
+        (662_501, 687_500),
+    ] {
+        assert_eq!(level(0x0106, odd, uv), Ok(expected), "odd {uv}");
+    }
+    for (name, word6, dwords) in [
+        ("no mask", 0x00, falls),
+        ("mask with a gap", 0x1b, falls),
+        ("a mask bit that is always set", 0x011f, falls),
+        ("no step", 0x1f, [825_000, 1_212_500, 1_212_500, 0]),
+        (
+            "a limit without the set bit",
+            0x0106,
+            [600_000, 687_500, 600_000, 12_500],
+        ),
+        ("a limit outside the mask", 0x0f, falls),
+        (
+            "a negative level",
+            0xff,
+            [0, 100_000, 100_000, volt22(-12_500 * 4)],
+        ),
+    ] {
+        let expected = if name == "a negative level" {
+            Ok(0)
+        } else {
+            Err(VbiosError::Bounds)
+        };
+        assert_eq!(level(word6, dwords, 0), expected, "{name}");
+    }
 }
 
 /// `test_board_corrections` of the reference.

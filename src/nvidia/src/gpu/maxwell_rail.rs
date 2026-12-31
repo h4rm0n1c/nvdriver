@@ -64,7 +64,17 @@ enum Board {
     Gm200,
 }
 
-/// The entry as stock uses it on this board.
+/// Whether the map has the entries that stock corrects on this board. Stock fails to load the map
+/// when `_nv060909rm` does not find one of its two.
+fn has_corrected(board: Board, header: &VoltageMapHeader) -> bool {
+    match (board, header.byte7, header.byte12.unwrap_or(0xff)) {
+        (Board::Other, ..) | (Board::Gm107, 0xff, _) | (Board::Gm107, _, 0xff) => true,
+        (Board::Gm107, first, last) => first.max(last) < header.entry_count,
+        (Board::Gm200, ..) => header.entry_count > 2,
+    }
+}
+
+/// The entry as stock uses it on this board. For a map that [`has_corrected`].
 fn correct(
     board: Board,
     header: &VoltageMapHeader,
@@ -86,7 +96,7 @@ fn correct(
             }
         }
         // `_nv060910rm`: entries 1 and 2.
-        Board::Gm200 if header.entry_count > 2 => {
+        Board::Gm200 => {
             let values = match index {
                 1 => Some((0x11_3113, 0x11_ebc6, 0x0146_1525)),
                 2 => Some((0x12_29cd, 0x12_eb1e, 0x0157_d4b8)),
@@ -102,7 +112,7 @@ fn correct(
                 }
             }
         }
-        _ => {}
+        Board::Other => {}
     }
     entry
 }
@@ -230,6 +240,9 @@ pub fn core_rail(
     } else {
         VbiosError::Version
     })?;
+    if !has_corrected(board, &header) {
+        return Err(VbiosError::Bounds);
+    }
     let (step_mhz, step) = clock_step(image, &perf, request, header.entry_count)?;
     let floor = pstate_minimum(image, &perf, request.pstate)?;
     if floor.is_some_and(|floor| floor >= header.entry_count) {
