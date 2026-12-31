@@ -395,9 +395,12 @@ struct Setting {
 /// Stock `_nv019859rm`: the reference PLL with sigma-delta for `t` kHz. `first_fit` (ahead of the DRAM PLL) takes
 /// the first result within `t / 218`, else the best one counts.
 fn reference_search(t: u64, r: &Limits, first_fit: bool) -> Option<Setting> {
+    // Without this check the range below would name a P outside the limits.
+    if r.p.is_empty() {
+        return None;
+    }
     let above = t + t / 50;
     let top = (*r.vco.end()).max(above).max(2 * r.vco.start());
-    // Not `clamp`, which panics on limits in the wrong order.
     let clamp = |p: u64| p.min(*r.p.end()).max(*r.p.start());
     let mut best: Option<(u64, Setting)> = None;
     for p in (clamp(r.vco.start() / above).max(1)..=clamp(top.div_ceil(above))).rev() {

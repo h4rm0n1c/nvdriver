@@ -832,6 +832,8 @@ fn what_the_tables_do_not_allow_is_refused() {
         (|r| r.put(0x1940 + 10, &[255, 8]), 3615, NoDramSetting),
         (|r| r.put(0x1920 + 10, &[255, 8]), 405, NoReferenceSetting),
         (|r| r.put(0x1920 + 12, &[63, 1]), 405, NoReferenceSetting),
+        // P from 2 to 1: P = 2 would give 405 MHz.
+        (|r| r.put(0x1920 + 12, &[2, 1]), 405, NoReferenceSetting),
         // P from 64 up, with a VCO high enough for it.
         (
             |r| {
