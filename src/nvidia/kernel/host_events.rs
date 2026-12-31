@@ -503,11 +503,14 @@ impl HostEvents {
     }
 
     /// Enabled stall interrupts still pending (`NV_PMC_INTR(0)` & `NV_PMC_INTR_EN(0)`); 0 if a read fails.
-    fn stall_left(&self) -> u32 {
+    fn stall_left(&self, status: Option<u32>) -> u32 {
         let pci = self.pci.load(Ordering::Relaxed);
-        let raw = rd(pci, 0x100);
+        let raw = status.unwrap_or_else(|| rd(pci, 0x100));
+        if raw == 0 || is_pri_fault_word(raw) {
+            return 0;
+        }
         let en = rd(pci, 0x140);
-        if is_pri_fault_word(raw) || is_pri_fault_word(en) {
+        if is_pri_fault_word(en) {
             0
         } else {
             raw & en
@@ -626,14 +629,22 @@ unsafe extern "C" fn top(ctx: *mut c_void, vector: u32) -> u32 {
             wr(e.pci.load(Ordering::Relaxed), MSI_REARM, 0);
             return if e.pending.load(Ordering::Acquire) != 0 { WAKE_THREAD } else { HANDLED };
         };
-        let look = || (inner.top)(e.inner_ctx, vector);
-        let mut a = look();
+        let look = || {
+            if e.inner_is_live_irq {
+                crate::rmapi_engine::live_irq_top_status(e.inner_ctx)
+            } else {
+                ((inner.top)(e.inner_ctx, vector), None)
+            }
+        };
+        let (mut a, mut status) = look();
         let ours = e.top();
         let pci = e.pci.load(Ordering::Relaxed);
-        let mut left = if a == WAKE_THREAD { 0 } else { e.stall_left() };
+        // Re-arm delivers an MSI for any stall arriving after this status sample.
+        // A nonzero sample can include enabled stall sources outside the inner mask.
+        let mut left = if a == WAKE_THREAD { 0 } else { e.stall_left(status) };
         if left != 0 {
-            a = look();
-            left = if a == WAKE_THREAD { 0 } else { left & e.stall_left() };
+            (a, status) = look();
+            left = if a == WAKE_THREAD { 0 } else { left & e.stall_left(status) };
         }
         if left != 0 {
             wr(pci, 0x180, left);
@@ -642,7 +653,7 @@ unsafe extern "C" fn top(ctx: *mut c_void, vector: u32) -> u32 {
             if clear != 0 {
                 wr(pci, 0x160, clear);
             }
-            a = look();
+            a = look().0;
         }
         let pending = e.pending.load(Ordering::Acquire) != 0;
         if a == WAKE_THREAD {
