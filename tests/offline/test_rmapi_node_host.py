@@ -1435,6 +1435,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/proc_fs.h": '#include "mock_rmapi_state.h"\n',
     "linux/ratelimit.h": '#include "mock_rmapi_state.h"\n',
     "linux/rcupdate.h": '#include "mock_rmapi_state.h"\n',
+    "linux/refcount.h": '#include "mock_rmapi_state.h"\n',
     "linux/scatterlist.h": '#include "mock_rmapi_state.h"\n',
     "linux/sched.h": '#include "mock_rmapi_state.h"\n',
     "linux/sched/signal.h": '#include "mock_rmapi_state.h"\n',
@@ -2288,6 +2289,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void nv_rs_gpu_owner_put(struct nv_rs_gpu_owner *o) { if (o && o->refs > 0) o->refs--; }
     int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o) { if (o) o->starts++; return 0; }
     int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o) { if (o) o->stops++; return 0; }
+    int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *o, bool *s) { if (s) *s = false; return nv_rs_gpu_owner_runtime_stop(o); }
     int nv_rs_gpu_owner_read_client_vram(const struct nv_rs_gpu_owner *owner,
                                         struct nv_rs_client_vram_snapshot *out) {
         (void)owner;

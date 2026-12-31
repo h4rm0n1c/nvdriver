@@ -2612,13 +2612,7 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
     );
     let _ = RegisterIo::write32(io.registers, base + 0x114, 0);
     let _ = RegisterIo::write32(io.registers, base + 0x11c, 0);
-    let cpuctl = RegisterIo::read32(io.registers, base + flcn::CPUCTL).unwrap_or(0);
-    let start_reg = if cpuctl & flcn::CPUCTL_ALIAS_EN != 0 {
-        flcn::CPUCTL_ALIAS
-    } else {
-        flcn::CPUCTL
-    };
-    let _ = RegisterIo::write32(io.registers, base + start_reg, flcn::CPUCTL_STARTCPU);
+    let _ = nv_rs_core::gpu::falcon_cpu::start(io.registers, base);
     if let Ok(itfen) = RegisterIo::read32(io.registers, base + flcn::ITFEN) {
         let _ = RegisterIo::write32(io.registers, base + flcn::ITFEN, itfen | 3);
     }
@@ -2711,13 +2705,7 @@ fn runtime_nvenc_boot_one(
     let _ = RegisterIo::write32(regs, base + ls::IRQMSET, 0xfff2);
     let _ = RegisterIo::write32(regs, base + ls::IRQDEST, 0xfff2);
     let _ = RegisterIo::write32(regs, base + 0x104, 0); // BOOTVEC = 0
-    let cpuctl = RegisterIo::read32(regs, base + flcn::CPUCTL).unwrap_or(0);
-    let start_reg = if cpuctl & flcn::CPUCTL_ALIAS_EN != 0 {
-        flcn::CPUCTL_ALIAS
-    } else {
-        flcn::CPUCTL
-    };
-    let _ = RegisterIo::write32(regs, base + start_reg, flcn::CPUCTL_STARTCPU);
+    let _ = nv_rs_core::gpu::falcon_cpu::start(regs, base);
     if let Ok(itfen) = RegisterIo::read32(regs, base + flcn::ITFEN) {
         let _ = RegisterIo::write32(regs, base + flcn::ITFEN, itfen | 3);
     }

@@ -801,9 +801,10 @@ const V1_BIG_128K: BigPageCaps = (
 /// Before this the GV100 numbers were given out on every chip, which is the wrong reply
 /// for the format: a version 1 page table holds nothing above bit 39.
 ///
-/// The big page size of a space that names none differs inside the family. GM20x keeps
-/// 64 KiB (not measured on silicon; its instance block selects the size per space,
-/// `ChipProfile::supports_per_vas_big_page`). GM10x is in
+/// The big page size of a space that names none differs inside the family. GM200/GM204 keep
+/// 64 KiB (not measured on silicon; their instance block selects the size per space,
+/// `ChipProfile::supports_per_vas_big_page`). GM206 returns 128 KiB on bare-metal stock
+/// 580.178.04 (Quadro M2200 Mobile, `10de:1436`). GM10x is in
 /// `gm10x_spaces_that_name_no_big_page_get_128k`.
 #[test]
 fn maxwell_va_spaces_are_40_bits_wide() {
@@ -812,7 +813,7 @@ fn maxwell_va_spaces_are_40_bits_wide() {
         (0x1180_00a1, 0x1340, V1_BIG_128K), // GM108
         (0x1200_00a1, 0x17c8, V1_BIG_64K),  // GM200, GTX 980 Ti
         (0x1240_00a1, 0x13c2, V1_BIG_64K),  // GM204, GTX 970
-        (0x1260_00a1, 0x1401, V1_BIG_64K),  // GM206, GTX 960
+        (0x1260_00a1, 0x1401, V1_BIG_128K), // GM206, stock 580.178.04 default is 128 KiB
     ] {
         let (big_page, pde_bits, _, tables, page_sizes) = default_big;
         assert_eq!(
@@ -1028,11 +1029,12 @@ fn default_big_page_follows_the_per_space_big_page_profile() {
         let [arch, implementation, _] = facts.arch();
         let profile = profile_for_arch_impl((arch >> 4) as u8, implementation as u8)
             .unwrap_or_else(|| panic!("no profile for {boot0:#x}"));
-        let expected = if profile.supports_per_vas_big_page {
-            0x1_0000
-        } else {
-            0x2_0000
-        };
+        let expected =
+            if profile.supports_per_vas_big_page && !matches!((arch, implementation), (0x120, 6)) {
+                0x1_0000
+            } else {
+                0x2_0000
+            };
         assert_eq!(facts.default_big_page(), expected, "boot0 {boot0:#x}");
         assert_eq!(facts.default_space().big_page, expected, "boot0 {boot0:#x}");
     }

@@ -3937,14 +3937,15 @@ impl GpuFacts {
             .map_or(MmuFormat::Ver2, ArchFamily::mmu_format)
     }
     /// Big page size of a space that names none on this chip (`vaspace::default_big_page`).
-    /// GM10x (arch 0x11: GM107, GM108) is the family whose instance block has no
-    /// per-space big page bit (`ChipProfile::supports_per_vas_big_page`).
+    /// GM10x (arch 0x11: GM107, GM108) has no per-space big page bit
+    /// (`ChipProfile::supports_per_vas_big_page`). On GM206 (`0x126`), bare-metal stock
+    /// 580.178.04 `0x801806` also returns 128 KiB by default (device default and `bigPageSize` 0)
+    /// while accepting explicit 64 KiB requests.
     pub fn default_big_page(&self) -> u32 {
         let family = ArchFamily::from_boot42_arch(self.arch()[0] >> 4);
-        vaspace::default_big_page(
-            self.mmu_format(),
-            !matches!(family, Some(ArchFamily::Maxwell1)),
-        )
+        let use_64k_default =
+            !matches!(family, Some(ArchFamily::Maxwell1)) && !matches!(self.arch(), [0x120, 6, _]);
+        vaspace::default_big_page(self.mmu_format(), use_64k_default)
     }
     /// Total usable framebuffer size, including the driver's existing 512 MiB fallback
     /// above the managed video region when the explicit total is not known.
@@ -3997,7 +3998,8 @@ impl GpuFacts {
     /// `memmgrAllocDetermineAlignment_GM107`, `kgmmuIsHugePageSupported`).
     ///
     /// MMU version 1 chips (Kepler/Maxwell) have no 2 MiB huge pages and use the chip's
-    /// big page size ([`Self::default_big_page`]: 128 KiB on GM10x, 64 KiB on GM20x).
+    /// big page size ([`Self::default_big_page`]: 128 KiB on GM10x and GM206, 64 KiB on
+    /// GM200/GM204).
     /// MMU version 2/3 chips (Pascal+) use 64 KiB big pages and 2 MiB huge pages.
     pub fn page_geometry(&self) -> memory::PageGeometry {
         if self.mmu_format() == MmuFormat::Ver1 {
@@ -4110,11 +4112,13 @@ impl GpuFacts {
     }
     /// The framebuffer region that `0x20801320` reports: the client heap, whose size `HEAP_SIZE` of
     /// `0x20801303` also gives, and the number of L2 partitions. `None` while no engine runs, or if
-    /// the framebuffer registers were not readable. Also `None` on GM108 and GM200 to GP100: their
-    /// answer in stock was not executed.
+    /// the framebuffer registers were not readable. Also `None` on GM108, GM200, GM204, and GP100:
+    /// their answer in stock was not executed. GM206 (`0x126`) was verified on bare-metal stock
+    /// 580.178.04 (`numFBRegions=1`, `base=0`, `performance=ltc_count=4`, `supportCompressed=1`,
+    /// `supportISO=1`, `bProtected=0`, `regionTag=0`).
     fn fb_region(&self) -> Option<(VideoRegion, u32)> {
         match self.arch() {
-            [0x110, 7, _] | [0x130, 2 | 4 | 6 | 7 | 8, _] | [0x140, 0, _] => {
+            [0x110, 7, _] | [0x120, 6, _] | [0x130, 2 | 4 | 6 | 7 | 8, _] | [0x140, 0, _] => {
                 Some((self.video?, self.fb_geo?.ltc_count))
             }
             _ => None,
