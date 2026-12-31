@@ -2366,6 +2366,8 @@ pub struct Channel {
     /// A recovery wrote Xid 48 to the notifier, and the channel did not start again since. Each later
     /// error of the stopped channel writes 48 again (stock divergence SD-2825d).
     ecc_error: bool,
+    /// The channel was switched on at least once, or a try to do so was made: it can have run.
+    started: bool,
     /// A recovery turned the channel off and confirmed that its whole group left the hardware, and
     /// the channel did not start again since. `enabled` alone does not say that: a recovery clears
     /// it first.
@@ -2484,6 +2486,7 @@ impl Channel {
         if self.stop_confirmed {
             self.restart = RESTARTS.fetch_add(1, Ordering::AcqRel) + 1;
         }
+        self.started = true;
         self.ecc_error = false;
         self.stop_confirmed = false;
         self.stopped_by_mmu_fault = false;
@@ -4091,6 +4094,7 @@ impl<A: RmAlloc> Table<A> {
             notifier,
             pending_xid: None,
             ecc_error: false,
+            started: false,
             stop_confirmed: false,
             stopped_by_mmu_fault: false,
             restart: 0,
@@ -6869,8 +6873,13 @@ impl<A: RmAlloc> Table<A> {
             .flatten()
             .find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.stop_confirmed)
             .map(|ch| (ch.client, ch.group, ch.id, ch.runlist))?;
-        // Another channel of the group can have started again without this one.
-        if !self.members(client, group).all(|ch| ch.stop_confirmed) {
+        // Another channel of the group can have started again without this one. One that never started, as a
+        // channel allocated after the stop, has nothing to stop: a recovery for it would only hold this channel
+        // off longer.
+        if !self
+            .members(client, group)
+            .all(|ch| ch.stop_confirmed || !ch.started)
+        {
             return None;
         }
         let group_id = self.group(client, group)?.id;
@@ -8535,6 +8544,7 @@ mod unit_tests {
                 notifier: None,
                 pending_xid: None,
                 ecc_error: false,
+                started: false,
                 stop_confirmed: false,
                 stopped_by_mmu_fault: false,
                 restart: 0,
@@ -8949,6 +8959,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             ecc_error: false,
+            started: false,
             stop_confirmed: false,
             stopped_by_mmu_fault: false,
             restart: 0,
@@ -9260,6 +9271,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             ecc_error: false,
+            started: false,
             stop_confirmed: false,
             stopped_by_mmu_fault: false,
             restart: 0,
@@ -9509,6 +9521,7 @@ mod unit_tests {
                 notifier: None,
                 pending_xid: None,
                 ecc_error: false,
+                started: false,
                 stop_confirmed: false,
                 stopped_by_mmu_fault: false,
                 restart: 0,
@@ -9770,6 +9783,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             ecc_error: false,
+            started: false,
             stop_confirmed: false,
             stopped_by_mmu_fault: false,
             restart: 0,
@@ -9859,6 +9873,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             ecc_error: false,
+            started: false,
             stop_confirmed: false,
             stopped_by_mmu_fault: false,
             restart: 0,
@@ -10224,6 +10239,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             ecc_error: false,
+            started: false,
             stop_confirmed: false,
             stopped_by_mmu_fault: false,
             restart: 0,
@@ -10278,6 +10294,7 @@ mod unit_tests {
             notifier: None,
             pending_xid: None,
             ecc_error: false,
+            started: false,
             stop_confirmed: false,
             stopped_by_mmu_fault: false,
             restart: 0,
@@ -10415,6 +10432,7 @@ mod unit_tests {
                     notifier: None,
                     pending_xid: None,
                     ecc_error: false,
+                    started: false,
                     stop_confirmed: false,
                     stopped_by_mmu_fault: false,
                     restart: 0,

@@ -2768,7 +2768,7 @@ Existing entries keep their original numbers.
 - **Why:** the ECC error is the one that a program must not run on after. A shader error that follows it can be its result.
 - **Stock's likely reason:** guess: a stopped channel seldom has a second error, so no rule was made for it.
 - **Suspect it when:** the error notifier of a channel says 48 and the last Xid of that channel in the log is another one.
-- **Code:** `src/nvidia/src/rmapi/channel.rs` (`notify_xid`, comment `Stock divergence SD-2825d`).
+- **Code:** `src/nvidia/src/rmapi/channel.rs` (`notify_rc_group`, comment `Stock divergence SD-2825d`).
 - **Status:** open.
 
 ## Timer

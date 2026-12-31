@@ -59,6 +59,11 @@ class MmuFaultLine(unittest.TestCase):
                 "NVRM: Xid (PCI:0000:0a:00.0): 13, no channel to stop, ExDetail 0xdeadbe0000 warp_esr=0xe",
                 "recover xid=48 info=0x20",
                 "NVRM: Xid (PCI:0000:0a:00.0): 48, no channel to stop, ExDetail 0xdeadbe0000 warp_esr=0x20",
+                # An Xid 32 and an Xid 80 hold the PBDMA registers.
+                "recover xid=32 info=0x4",
+                "NVRM: Xid (PCI:0000:0a:00.0): 32, no channel to stop, pbdma_mask=0x4 intr0=0xde intr1=0xadbe0000",
+                "recover xid=80 info=0x4",
+                "NVRM: Xid (PCI:0000:0a:00.0): 80, no channel to stop, pbdma_mask=0x4 intr0=0xde intr1=0xadbe0000",
                 "recover xid=31 info=0x10100",
                 f"NVRM: Xid (PCI:0000:0a:00.0): 31, {TEXT} (info=0x10100 inst=0x12345000) "
                 "stops no channel: its channel is gone or started again since",
@@ -150,6 +155,8 @@ int main(void)
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0, 0xdeadbe0000ull, 13, 0x20, 5, &retry, NULL) == 0);
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 13, 0xe, 5, &retry, NULL) == 0);
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 48, 0x20, 5, &retry, NULL) == 0);
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 32, 0x4, 5, &retry, NULL) == 0);
+    assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 80, 0x4, 5, &retry, NULL) == 0);
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 31, 0x10100, 5, &retry, NULL) == 0);
     second = true;
     assert(nv_rs_rmapi_handle_rc_fault_ex(0xa00, true, 7, 0x12345000, 0xdeadbe0000ull, 31, 0x10100, 5, &retry, NULL) == 0);

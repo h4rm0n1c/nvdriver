@@ -4752,6 +4752,28 @@ fn a_stopped_channel_gets_no_mere_report_while_another_of_its_group_runs() {
     assert!(!channels.stop_confirmed(new.gpu, new.instance.address));
 }
 
+/// A channel that was allocated after the stop and never started does not hold up the report. A second
+/// recovery in its place would keep the stopped channel off at the next schedule of the group.
+#[test]
+fn a_channel_that_never_started_does_not_hold_up_a_report() {
+    const NEW: u32 = CH1 + 0x100;
+    let (mut world, _) = notifier_world();
+    recover_ch0(&mut world, 13);
+    let params = ChannelParams::workload(2, 0, SHARE);
+    assert_eq!(world.channel(TSG, NEW, &params).0, 0);
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(world.client, NEW, true));
+    let ch = channels.channel(world.client, CH0).unwrap();
+    let (gpu, inst) = (ch.gpu, ch.instance.address);
+    let (engine, os) = (&mut world.engine, &mut world.os);
+    let reported = channels.report_stopped_instance(engine, os, gpu, inst, 48, 1);
+    assert!(reported.is_some());
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let channels = &world.node.classes.channels;
+    let enabled = [CH0, NEW].map(|h| channels.channel(world.client, h).unwrap().enabled);
+    assert_eq!(enabled, [true; 2]);
+}
+
 /// A channel whose disable failed can be loaded again after the preempt. The recovery does not
 /// confirm the stop of its group: nothing is unbound, and a later recovery completes it.
 #[test]

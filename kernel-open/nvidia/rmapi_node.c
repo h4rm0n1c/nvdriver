@@ -17837,7 +17837,7 @@ static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u64
     }
 
     /* What the request holds for each Xid: see nv_rs_pgraph_rc_merge_slot. */
-    if (xid_code == 32u)
+    if (xid_code == 32u || xid_code == 80u)
         snprintf(fault, sizeof(fault), "pbdma_mask=0x%x intr0=0x%x intr1=0x%x", warp_esr,
                  (u32)(fault_info >> 32), (u32)fault_info);
     else
