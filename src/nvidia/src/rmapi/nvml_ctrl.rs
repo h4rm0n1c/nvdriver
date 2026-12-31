@@ -6341,6 +6341,19 @@ impl<'a> PwrPolicies<'a> {
             .or_else(|| self.policy(3))
     }
 
+    /// The limit in force of the board policy: `limit_mw`, or the rated limit when that is 0. Without
+    /// limits of this board, `limit_mw` is another board's: then the rated limit of the table.
+    pub fn limit_in_force(&self, limit_mw: u32) -> Option<u32> {
+        let limit = match self.limits {
+            Some(limits) => resolved_limit_mw(limit_mw, limits.default_mw),
+            None => {
+                let (slot, _) = self.board()?;
+                get(&self.table()?.reply, pwr_policy_at(slot) + 0x0c)
+            }
+        };
+        (limit != 0).then_some(limit)
+    }
+
     /// Minimum, rated and maximum of the board policy at `record` are those the driver reports.
     fn put_limits(&self, record: &mut [u8]) {
         if let Some(limits) = self.limits {
@@ -6466,25 +6479,20 @@ pub fn pmgr_pwr_policy_idx_info(policies: PwrPolicies<'_>, params: &mut [u8]) ->
 #[inline(never)]
 pub fn pmgr_pwr_policy_control(
     policies: PwrPolicies<'_>,
-    default_mw: u32,
     limit_mw: u32,
     params: &mut [u8],
 ) -> NvStatus {
-    let Some((index, kind)) = policies.board() else {
+    let board = policies.board().zip(policies.limit_in_force(limit_mw));
+    let Some(((index, kind), limit_mw)) = board else {
         let none = crate::rmapi::gpu::CMD_PMGR_PWR_POLICY_GET_CONTROL;
         return pmgr_pwr_policy_without_limit(none, params);
     };
-    pwr_policy_control((index, u32::from(kind)), default_mw, limit_mw, params)
+    pwr_policy_control((index, u32::from(kind)), limit_mw, params)
 }
 
 /// The reply to `0x2080a61a`: the limit in force of one policy, given as (index, type word). A request
 /// without a mask gets the mask of that policy. With any other mask the other policies stay 0.
-fn pwr_policy_control(
-    (index, kind): (usize, u32),
-    default_mw: u32,
-    limit_mw: u32,
-    params: &mut [u8],
-) -> NvStatus {
+fn pwr_policy_control((index, kind): (usize, u32), limit_mw: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 4432 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -6494,7 +6502,7 @@ fn pwr_policy_control(
     put(params, 0x10, if mask != 0 { mask } else { 1 << index });
     let at = 0x14 + index * 0x7c;
     put(params, at, kind);
-    put(params, at + 4, resolved_limit_mw(limit_mw, default_mw));
+    put(params, at + 4, limit_mw);
     status::OK
 }
 
@@ -6709,25 +6717,19 @@ fn resolved_limit_mw(limit_mw: u32, default_mw: u32) -> u32 {
     }
 }
 
-/// Architecture-aware `0x2080a61d` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET`).
-#[inline(never)]
-pub fn pmgr_pwr_policy_limit_arb_input_get_for_limits(
-    limits: PwrLimits,
-    limit_mw: u32,
-    params: &mut [u8],
-) -> NvStatus {
-    if params.len() < 12 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    put(params, 4, resolved_limit_mw(limit_mw, limits.default_mw));
-    status::OK
-}
-
 /// 0x2080a61d `_nv058596rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET`,
 /// 12 bytes): returns the active arbitrated input limit in mW.
 #[inline(never)]
 pub fn pmgr_pwr_policy_limit_arb_input_get_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
-    pmgr_pwr_policy_limit_arb_input_get_for_limits(GV100_PWR_LIMITS, limit_mw, params)
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    put(
+        params,
+        4,
+        resolved_limit_mw(limit_mw, PMGR_PWR_LIMIT_DEFAULT_MW),
+    );
+    status::OK
 }
 
 /// 0x2080a61d with default 300,000 mW limit.
@@ -6769,25 +6771,19 @@ pub fn pmgr_pwr_policy_idx_tgp_limit_arb_output_get(
     }
 }
 
-/// Architecture-aware `0x2080a61f` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`).
-#[inline(never)]
-pub fn pmgr_pwr_policy_limit_get_for_limits(
-    limits: PwrLimits,
-    limit_mw: u32,
-    params: &mut [u8],
-) -> NvStatus {
-    if params.len() < 8 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    put(params, 4, resolved_limit_mw(limit_mw, limits.default_mw));
-    status::OK
-}
-
 /// 0x2080a61f `_nv058598rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`,
 /// 8 bytes): returns the active power policy limit in mW.
 #[inline(never)]
 pub fn pmgr_pwr_policy_limit_get_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
-    pmgr_pwr_policy_limit_get_for_limits(GV100_PWR_LIMITS, limit_mw, params)
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    put(
+        params,
+        4,
+        resolved_limit_mw(limit_mw, PMGR_PWR_LIMIT_DEFAULT_MW),
+    );
+    status::OK
 }
 
 /// 0x2080a61f with default 300,000 mW limit.
@@ -12982,6 +12978,15 @@ fn decode_pwr_policy_table(
     } else {
         [h.u8(7)?, h.u8(8)?, 0, 0]
     };
+    let [relation_size, relation_count, violation_size, violation_count] = relations.map(u32::from);
+    let end = base
+        + header_size
+        + entry_size * u32::from(count)
+        + relation_size * relation_count
+        + violation_size * violation_count;
+    if end > PROM_BYTES {
+        return Err(VbiosError::Bounds.into());
+    }
 
     let mut at = base + header_size;
     // A 3.x word that only an entry with a mode sets.
@@ -21909,6 +21914,23 @@ pub(crate) mod tests {
             cp.copy_from(&tbl);
             assert!(parse(&rom, &mut cp).is_err() && cp == VbiosPwrPolicyTable::EMPTY);
         }
+        // One class 4 row at the end of the PROM. Its last 6 bytes, which this row does not use, are
+        // inside with the first base only.
+        let mut one = std::vec![0u8; 31 + 41];
+        copy(
+            &mut one[..15],
+            &[0x20, 31, 41, 1, 0, 0, 0, 0, 0, 0, 0xff, 0, 0, 0xff, 0xff],
+        );
+        one[31] = 4;
+        for (base, fits) in [(PROM_BYTES - 72, true), (PROM_BYTES - 66, false)] {
+            let mut rom = mk(&[]);
+            rom.resize(PROM_BYTES as usize + 8, 0);
+            put_u32(&mut rom, 0xac, base);
+            copy(&mut rom[base as usize..][..72], &one);
+            cp.copy_from(&tbl);
+            assert_eq!((parse(&rom, &mut cp).is_ok(), cp.is_valid()), (fits, fits));
+            assert!(fits || cp == VbiosPwrPolicyTable::EMPTY);
+        }
         cp.copy_from(&tbl);
         let read_fn = try_read_prom_vbios_pwr_policy_table_into;
         assert!(read_fn(|_| None, false, &mut cp).is_err() && cp == VbiosPwrPolicyTable::EMPTY);
@@ -22044,6 +22066,22 @@ pub(crate) mod tests {
             .filter(|&(_, got, want)| got != want)
             .collect();
         assert_eq!(differ, [], "(offset, got, expected)");
+    }
+
+    /// A 3.0 table whose policy of index 1 has no class, with a board limit at index 3.
+    pub(crate) fn pwr_index_3_rom() -> std::vec::Vec<u8> {
+        let limits = [50_000, 75_000, 100_000];
+        let entries: [PwrEntry<'_>; 1] = [(3, 0x04, 0, limits, &[(PWR_ARB, 1)])];
+        let mut header = pwr_header_v3(4, 0, [1, 0xff, 0xff]);
+        header[13] = 3;
+        let board = PwrBoard {
+            chip: 0x8604,
+            project: b"0000",
+            sku: b"0000",
+            build: 0,
+            bios: (0, 0),
+        };
+        pwr_prom(&header, &entries, &[0; 13], &[0], &board)
     }
 
     /// The words of the policy at `index` of the reply.

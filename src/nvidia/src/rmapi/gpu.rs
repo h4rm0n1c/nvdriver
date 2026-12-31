@@ -4536,6 +4536,9 @@ impl GpuFacts {
             }),
         }
     }
+    fn pwr_limit_in_force(&self) -> Option<u32> {
+        self.with_pwr_policies(|policies| policies.limit_in_force(self.power_limit_mw))
+    }
     /// Applies VBIOS `PWR_POLICY` limits discovered during bring-up. With no explicit
     /// operator request (`power_limit_request_mw == 0`) the effective cap follows
     /// `limits.default_mw`; otherwise the preserved request is clamped into
@@ -20394,27 +20397,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PMGR_PWR_POLICY_GET_CONTROL => gpu.with_pwr_policies(|policies| {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control(
                     policies,
-                    gpu.pwr_limits().default_mw,
                     gpu.power_limit_mw,
                     params,
                 )
             }),
-            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT => {
-                let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get_for_limits(
-                    limits,
-                    gpu.power_limit_mw,
-                    params,
-                )
-            }
-            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => {
-                let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get_for_limits(
-                    limits,
-                    gpu.power_limit_mw,
-                    params,
-                )
-            }
+            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT => match gpu.pwr_limit_in_force() {
+                Some(limit) => {
+                    crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get_mw(limit, params)
+                }
+                None => status::NOT_SUPPORTED,
+            },
+            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => match gpu.pwr_limit_in_force() {
+                Some(limit) => crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get_mw(limit, params),
+                None => status::NOT_SUPPORTED,
+            },
             CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET => gpu.with_pwr_policies(|policies| {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_input_get(
                     policies, params,

@@ -4794,7 +4794,8 @@ Existing entries keep their original numbers.
   - Without limits of its own as well (the common fallback is a V100's), it gets stock's reply without a table.
   - A board whose VBIOS names no limit gets that reply too: type 0, mask 0, every index 0xff. Byte 0x0c of
     `0x2080a61a` is 0xff; stock has 0 there without a table. With a version 0x1x table stock sets byte 1 of the first.
-  - `0x2080a61d` and `0x2080a61f` answer every index with the limit in force, as before the table was decoded.
+  - `0x2080a61d` and `0x2080a61f` answer every index with the limit in force, as before the table was decoded. When
+    only the table has limits, that is the rated limit of its board policy; without both the answer is 0x56.
 - **Why:** NVML reads the indices and the limits of the board policy, so one value has one source. A reply from an
   unchecked form, or with another board's words, would be a guess.
 - **Stock's likely reason:** not known. The one policy of a table without an index holds 5001 W, which other images use

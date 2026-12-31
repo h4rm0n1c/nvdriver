@@ -17278,6 +17278,44 @@ fn gp100_power_policies_match_stock() {
     assert_eq!(control(&mut p100, 0x4)[2], (0x110, 200_000));
 }
 
+/// The driver has no limits of this board, only its policy table: all replies have the limits of the
+/// table, and none has the 300 W of a V100. Without the table there is no limit.
+#[test]
+fn a_power_limit_from_the_policy_table_only_is_the_same_in_all_replies() {
+    let mut sub = Gp100Subdevice::with_chip(0x1300_00a1, 0x15f9_10de);
+    let in_force = |sub: &mut Gp100Subdevice| {
+        [
+            (CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET, 8),
+            (CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT, 12),
+        ]
+        .map(|(cmd, len)| {
+            let mut params = std::vec![0u8; len];
+            params[0] = 3;
+            (sub.control(cmd, &mut params), word(&params, 4))
+        })
+    };
+    assert_eq!(in_force(&mut sub), [(0x56, 0); 2]);
+    read_pwr_policy_table(&mut sub, &crate::rmapi::nvml_ctrl::tests::pwr_index_3_rom());
+    assert_eq!(in_force(&mut sub), [(0, 75_000); 2]);
+    let mut info = std::vec![0u8; 8620];
+    assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut info), 0);
+    let policy = 0x58 + 3 * 0xe4;
+    assert_eq!(
+        [4, 8, 0x0c, 0x10].map(|at| word(&info, policy + at)),
+        [3, 50_000, 75_000, 100_000]
+    );
+    let mut control = std::vec![0u8; 4432];
+    assert_eq!(
+        sub.control(CMD_PMGR_PWR_POLICY_GET_CONTROL, &mut control),
+        0
+    );
+    let policy = 0x14 + 3 * 0x7c;
+    assert_eq!(
+        [0x10, policy, policy + 4].map(|at| word(&control, at)),
+        [8, 3, 75_000]
+    );
+}
+
 /// Tesla P100 PCIe 16 GB `0x2080a612`: stock 580.178.04 names ten channels, 0 to 7, 10 and 11
 /// (mask `0xcff`), with channel 0 selected [O] (SD-268). The per-channel words were not recorded,
 /// so only the validated header fields are emitted; GV100 and other GP100 boards keep GV100's
@@ -17537,6 +17575,15 @@ fn control_privilege_prologue_through_the_node() {
     ] {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
         sub.facts().gv100_gr_static_info_loaded = true;
+        if pci == 0x1380_10de {
+            // As its VBIOS was read. For the other two the driver has limits of its own.
+            sub.facts()
+                .set_vbios_pwr_limits(crate::rmapi::nvml_ctrl::PwrLimits {
+                    min_mw: 30_000,
+                    default_mw: 38_500,
+                    max_mw: 38_500,
+                });
+        }
         let before = sub.facts().power_limit_mw;
         let target = before - 10_000;
         // PRIVILEGED (0x2080e61e, flags 0x44): refused to a user, the limit unchanged.
