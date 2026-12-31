@@ -424,9 +424,14 @@ fn decode_pll_mnp(coeff: u32) -> Option<(u64, u64, u64)> {
 }
 
 pub fn refmpll_khz(coeff: u32, sdm: u32) -> Option<u32> {
+    refpll_khz(27_000, coeff, sdm)
+}
+
+/// [`refmpll_khz`] for any reference clock, as the PLL Info Table gives one.
+pub fn refpll_khz(input_khz: u32, coeff: u32, sdm: u32) -> Option<u32> {
     let (m, n, pl) = decode_pll_mnp(coeff)?;
     let fn_raw = (sdm & 0xffff) as i16 as i64;
-    let num = 27_000i64.checked_mul((n as i64) * 8192 + 4096 + fn_raw)?;
+    let num = i64::from(input_khz).checked_mul((n as i64) * 8192 + 4096 + fn_raw)?;
     let den = (m * pl * 8192) as i64;
     if num <= 0 || den <= 0 {
         return None;
