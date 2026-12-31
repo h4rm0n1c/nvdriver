@@ -12734,10 +12734,13 @@ fn pwr_board_id<R: FnMut(u32) -> Option<u32>>(
         _ => return Ok(None),
     };
     Ok(Some(PwrBoardId {
-        chip: u16::from_be_bytes([image.u8(info + 3)?, image.u8(info + 2)?]),
-        build: image.u32(info + 7)?,
-        project: image.bytes(info + 0x34)?,
-        sku: image.bytes(info + 0x38)?,
+        chip: u16::from_be_bytes([
+            image.u8(vbios_image_add(info, 3)?)?,
+            image.u8(vbios_image_add(info, 2)?)?,
+        ]),
+        build: image.u32(vbios_image_add(info, 7)?)?,
+        project: image.bytes(vbios_image_add(info, 0x34)?)?,
+        sku: image.bytes(vbios_image_add(info, 0x38)?)?,
     }))
 }
 
@@ -22587,6 +22590,37 @@ pub(crate) mod tests {
                 [8, 0x0c, 0x10].map(|at| crate::le::idx::u32(&table.reply, record + at)),
                 [limits.min_mw, limits.default_mw, limits.max_mw]
             );
+        }
+    }
+
+    /// A BIT with 8-byte tokens has 32-bit pointers. One that ends the address space at each field of the
+    /// identity table is refused by the table and names no board for the limits.
+    #[test]
+    fn vbios_pwr_policy_identity_pointer_past_the_address_space_is_refused() {
+        use crate::le::idx::{copy, put_u32};
+        for at in [
+            0xffff_fffe,
+            0xffff_fffb,
+            0xffff_ffd0,
+            0xffff_ffc9,
+            0xffff_ffc6,
+        ] {
+            let mut rom = pwr_g503_rom(0x0100_0000);
+            rom[0x40..0x100].fill(0);
+            bit_header_at(&mut rom, 0x40, 12, 8, 2, true);
+            for (i, (id, size, data)) in [(b'P', 0x40, 0x100), (b'i', 0x44, at)]
+                .into_iter()
+                .enumerate()
+            {
+                copy(&mut rom[0x4c + 8 * i..][..4], &[id, 2, size, 0]);
+                put_u32(&mut rom, 0x4c + 8 * i + 4, data);
+            }
+            let limits = read_prom_vbios_pwr_limits(prom_reader(&rom));
+            assert_eq!(limits.map(|l| l.min_mw), Some(10_000), "{at:#x}");
+            let mut table = std::boxed::Box::new(VbiosPwrPolicyTable::EMPTY);
+            let read =
+                try_read_prom_vbios_pwr_policy_table_into(try_prom_reader(&rom), false, &mut table);
+            assert!(read.is_err() && !table.is_valid(), "{at:#x}");
         }
     }
 
