@@ -14534,6 +14534,9 @@ impl LiveEngine {
                     // The pass before could not read the source, and the exception is back.
                     return outcome.combine(PfifoPollOutcome::RetryableIoError);
                 }
+                // The sweep can clear the error and then have no room, so that the next poll finds no
+                // interrupt.
+                self.pgraph_fifo_restore_pending = true;
                 let (swept, unread) = self.sweep_pgraph_exceptions(false, &|_| false, faults);
                 left_unread = unread != 0;
                 // A poll that comes back every few milliseconds must not fill the log.
@@ -25210,6 +25213,36 @@ mod tests {
             assert_eq!(mock_writes_to(0x40_0500), [1], "{unread}");
             assert!(!irq.pgraph_fifo_restore_pending.load(Ordering::Acquire), "{unread}");
         }
+    }
+
+    /// The first attempt of a poll clears an error and takes the last place in the batch, and a register
+    /// is unread, so the next attempt has no room. The interrupt is gone at the next poll. That one
+    /// turns the front end on.
+    #[test]
+    fn a_poll_without_room_after_a_cleared_error_leaves_the_front_end_to_the_next_poll() {
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2100, 0)]);
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        graphics_error_and_hub_fault(&mock, &[]);
+        mock.with(|m| {
+            m.read_seq.insert(0x40_0100, [0x0020_0000].into());
+            m.plain_regs.extend([(0x40_0108, 0x0100_0001), (0x40_0118, 0xbadf_1300), (0x40_0500, 0)]);
+            m.plain_regs.insert(0x10_0e60, 0);
+            m.read_seq.remove(&0x10_0e60);
+        });
+        let mut batch = FatalFaultBatch::new(0x100);
+        for context in 1..MAX_FATAL_FAULTS_PER_SERVICE as u32 {
+            let current_ctx = 0x8000_0400 + context;
+            batch.record(PgraphExceptionSummary { current_ctx, ..Default::default() }, 13);
+        }
+        let outcome = eng.service_interrupts_outcome(&mut batch);
+        assert_eq!(outcome, PfifoPollOutcome::Deferred);
+        assert!(batch.is_full());
+        assert_eq!(mock_writes_to(0x40_4000).len(), 1);
+        assert!(mock_writes_to(0x40_0100).is_empty() && mock_writes_to(0x40_0500).is_empty());
+        let outcome = eng.service_interrupts_outcome(&mut FatalFaultBatch::new(0x100));
+        assert_eq!(outcome, PfifoPollOutcome::Complete);
+        assert_eq!(mock_writes_to(0x40_0500), [1]);
     }
 
     /// If the storm breaker turned PGRAPH off, a poll would only meet the same error again. The mark stays

@@ -101,7 +101,7 @@ const TPC_SM_ECC_UNCORRECTED_BIT: u32 = 1 << 5;
 /// `base + 0x650`): bit 2 (`MULTIPLE_WARP_ERRORS`), bit 5 (`BPT_PAUSE`) and bit 8 (`ERROR_IN_TRAP`).
 /// A shader `trap` raises only bit 5, with a zero warp ESR, and the kernel never ends unless someone
 /// acts. With stock libcuda asks for a reset of the channel (Xid 43, CUDA 719); here the interrupt
-/// stops it with Xid 13, stock divergence SD-2825c. Excludes the debugger bits 4 (`BPT_INT`) and 6
+/// stops it with Xid 13, stock divergence SD-5265c. Excludes the debugger bits 4 (`BPT_INT`) and 6
 /// (`SINGLE_STEP_COMPLETE`).
 pub const SM_HWW_GLOBAL_ESR_FATAL_MASK: u32 = (1 << 2) | (1 << 5) | (1 << 8);
 /// Another warp of the SM had an error too. The warp ESR has only the first one.
@@ -208,7 +208,7 @@ const TPC_EX_SM: u32 = 1 << 1;
 const TPC_EX_PE: u32 = 1 << 2;
 const TPC_EX_MPC: u32 = 1 << 4;
 /// The TPC units (`TPC + 0x508`) that `_nv032471rm` treats the same: PE (bit 2) and MPC (4).
-/// TEX (0) and bit 3, which it reports on Maxwell and Pascal only, are stock divergence SD-2825.
+/// TEX (0) and bit 3, which it reports on Maxwell and Pascal only, are stock divergence SD-5265.
 const TPC_EX_UNITS: u32 = TPC_EX_PE | TPC_EX_MPC;
 const PMC_BOOT_0: u32 = 0;
 const PMC_BOOT_42: u32 = 0x0a00;
@@ -527,7 +527,7 @@ enum HwwUnit {
 /// before that, also if the word that names the unit could not be read: no error is cleared
 /// without a record. An error is each bit that the start-up value `start` does not have.
 ///
-/// Stock divergence SD-2825b: an unread register is not written back. It gets `start` if `restart`
+/// Stock divergence SD-5265b: an unread register is not written back. It gets `start` if `restart`
 /// says so: in any attempt if a word that was read names the unit, whose error is in `out` then, and
 /// without that word in the last attempt if the unit is known to exist.
 fn reset_hww(
@@ -813,7 +813,7 @@ pub fn clear_pgraph_exceptions_capturing(
             rem &= !(1u32 << gpc);
             let gpc_reg = 0x0050_0000 + gpc * 0x8000 + GPC_EXCEPTION;
             // Without this word the units of the GPC are not known, but the TPCs are read all the
-            // same. Stock divergence SD-2825b: stock takes each bit of the word for an error.
+            // same. Stock divergence SD-5265b: stock takes each bit of the word for an error.
             let gpc_word = read_word(io, gpc_reg);
             if let Err(status) = gpc_word {
                 lost.gpcs |= 1 << gpc;
@@ -839,7 +839,14 @@ pub fn clear_pgraph_exceptions_capturing(
                     lost.note(base + 0x508, status);
                 }
                 let tpc_ex = tpc_word.unwrap_or(0);
-                let unit = (tpc_ex & TPC_EX_UNITS) != 0;
+                // Without the chip the MPC ESR is not written, so its error is left like that of an SM:
+                // each pass would report it again, for the context of its own time.
+                let units = if chip_known {
+                    TPC_EX_UNITS
+                } else {
+                    TPC_EX_UNITS & !TPC_EX_MPC
+                };
+                let unit = (tpc_ex & units) != 0;
                 // The SM registers count only if the TPC names its SM, or if its word is unread. Without
                 // the chip they are not read: each has others.
                 let named = chip_known && (tpc_ex & TPC_EX_SM) != 0;
@@ -1108,7 +1115,7 @@ pub fn clear_pgraph_exceptions_capturing(
 
         // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU). Maxwell and
         // Pascal have other SM registers at these offsets, so without the chip id no SM register is
-        // written: its errors stay for the next interrupt (stock divergence SD-2825b).
+        // written: its errors stay for the next interrupt (stock divergence SD-5265b).
         if chip_known && !gp10x {
             clear_sm_regs(io, sm_regs, 0..SM_ECC_REGS, &lost, read, all).map_err(failed)?;
         }
@@ -4503,6 +4510,30 @@ mod tests {
                     // What is left is still there for the next read.
                     assert_eq!(gpu.errors.contains_key(&warp), !known, "{case:x?}");
                 }
+            }
+        }
+    }
+
+    /// An MPC error with a chip id that never answers: no write clears it, so it is not reported and
+    /// stops no channel. It stays, and the storm breaker turns PGRAPH off. A PE error next to it is
+    /// reported once. If the id is right at the next interrupt, that one reports the MPC error once.
+    #[test]
+    fn an_mpc_error_of_an_unknown_chip_is_reported_only_when_it_is_cleared() {
+        let (mpc, pe) = (HERE + 0x430, HERE + 0x84);
+        for answer in ANSWERS {
+            for (errors, first) in [
+                (&[(mpc, 1)][..], &[][..]),
+                (&[(mpc, 1), (pe, 1)], &[(13, ErrorGpu::CONTEXT)]),
+            ] {
+                let unread = [(PMC_BOOT_0, u32::MAX), (PMC_BOOT_42, u32::MAX)];
+                let mut gpu = error_gpu(errors, &unread, answer);
+                let (faults, on, outcome) = serve(&mut gpu);
+                assert_eq!(faults, first, "{answer:x?}");
+                assert_eq!((on, outcome.pgraph_unread), (false, PMC_BOOT_42));
+                assert!(gpu.errors.keys().eq([&mpc]), "{answer:x?}");
+                gpu.unread.clear();
+                assert_eq!(serve(&mut gpu).0, [(13, ErrorGpu::CONTEXT)], "{answer:x?}");
+                assert!(gpu.errors.is_empty(), "{answer:x?}");
             }
         }
     }

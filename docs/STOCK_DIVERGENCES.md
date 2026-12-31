@@ -6453,7 +6453,7 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/gpu/gv100_irq_service.rs` (`GV100_HUB_NON_REPLAYABLE_INTR_MASK`, `StormGuardedServicer::thread_service_into_with_sink`), `src/nvidia/kernel/rmapi_engine.rs` (`queue_gv100_non_replayable_mmu_fault`, `rearm_replayable_fault_irq`, comment `stock divergence SD-2209`).
 - **Status**: Open for non-replayable queue 0. NVD-1088 closes the GV100 queue 1 idle polling divergence while HUB IRQ delivery is available.
 
-### SD-2825: a TEX exception of Maxwell and Pascal is not reported, and its error register is not reset
+### SD-5265: a TEX exception of Maxwell and Pascal is not reported, and its error register is not reset
 
 - **Stock:** 580.178.04 stops the channel with Xid 13 for bit 0 (TEX, `_nv032540rm`) and bit 3 (`_nv032522rm`) of
   `TPC+0x508` on Maxwell and Pascal. It sets bit 30 of `TPC+0x224` (for each of two pipes, chosen with `TPC+0x2c4`) or
@@ -6465,10 +6465,10 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** a Maxwell or Pascal program waits for ever and the exception detail names a TPC without a warp ESR, or
   graphics interrupts are masked as stuck after such an exception.
-- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`TPC_EX_UNITS`, comment `stock divergence SD-2825`).
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`TPC_EX_UNITS`, comment `stock divergence SD-5265`).
 - **Status:** open.
 
-### SD-2825b: a graphics error register that can't be read is no error, is read again and is not written back
+### SD-5265b: a graphics error register that can't be read is no error, is read again and is not written back
 
 - **Stock:** 580.178.04 reads a graphics error register once and takes the word as it is, without a test for a fault
   word: each set bit is an error, and the word goes back with bit 30 set (`_nv032471rm` and its handlers).
@@ -6484,8 +6484,8 @@ Existing entries keep their original numbers.
     "multiple warp errors"), the attempt reports nothing of the two and clears neither. The last attempt reports and
     clears what it has. Else the read one is reported and cleared at once. If the chip id is still unread then, no SM register
     and no MPC error register (`TPC+0x430`, `0x419c30`) is written, as each chip has others or another start-up value.
-    Their errors keep the exception up, and the same interrupt sweeps again, up to 64 times, with a new read of the chip
-    id. If the id does not answer in that time (a few milliseconds), the storm breaker turns the PGRAPH interrupt off
+    Their errors are not reported then, because each pass would report them again. They keep the exception up, and the
+    same interrupt sweeps again, up to 64 times, with a new read of the chip id. If the id does not answer in that time (a few milliseconds), the storm breaker turns the PGRAPH interrupt off
     until the next recovery of a channel or start of the GPU. The MSI thread of a GP102 (`gp102_events.rs`) serves the
     error eight times and then leaves PGRAPH off until a check, every 200 ms, finds the error gone. The forced sweep of
     a recovery writes none of them either. That recovery does not reset the graphics
@@ -6525,10 +6525,10 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a graphics exception comes back at once and its error register could not be read before, or a
   program waits for ever after note `0x49520008`.
 - **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`read_word`, `reset_hww` and
-  `clear_pgraph_exceptions_capturing`, comments `Stock divergence SD-2825b`).
+  `clear_pgraph_exceptions_capturing`, comments `Stock divergence SD-5265b`).
 - **Status:** open.
 
-### SD-2825c: a shader trap stops the channel with Xid 13, not Xid 43
+### SD-5265c: a shader trap stops the channel with Xid 13, not Xid 43
 
 - **Stock:** for the global ESR bit 5 (`BPT_PAUSE`) alone, the SM handler of 580.178.04 (`_nv032533rm`, `_nv032714rm`)
   logs nothing and stops nothing. It tells the debugger session of the program. libcuda has one and asks for a reset of
@@ -6541,7 +6541,7 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** guess: a debugger must be able to look at the SM and let it run on.
 - **Suspect it when:** a tool that reads the Xid or the error notifier expects 43, or a debugger waits for a trap event.
 - **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`SM_HWW_GLOBAL_ESR_FATAL_MASK`, comment
-  `stock divergence SD-2825c`).
+  `stock divergence SD-5265c`).
 - **Status:** open.
 
 ### SD-239: Tesla P4 (GP104) subdevice non-stall events accept OS events only
