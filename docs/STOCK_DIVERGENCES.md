@@ -1413,6 +1413,40 @@ Existing entries keep their original numbers.
   `stock divergence SD-177`.
 - **Status:** open.
 
+### SD-1964: KMS memory gets BAR1 on first CPU use and keeps it until free
+- **Stock:** nvidia-drm maps dumb buffers up front at creation (`nv_drm_dumb_create`: "Always map dumb buffer
+  memory up front", 580.178.04 `nvidia-drm-gem-nvkms-memory.c:373-381`); other NVKMS memory is CPU-mapped through `mapMemory`
+  when a mapping is requested and unmapped with it.
+- **nvdriver:** a userspace dumb buffer comes from the static BAR1 window (`NV_RS_KMS_ALLOC_STATIC_BAR1`). If that has
+  no room, or the GPU has none, it is any video memory, mapped through the dynamic window at creation, and system
+  memory when that fails. If RM has no video memory left, creation can still succeed with system memory that display
+  cannot show before C97E: the commit fails with -EINVAL if the buffer has no ContextDma, and passes if it has one,
+  but then display refuses the window update (SD-1964d). For in-kernel clients see SD-241. Other memory takes no dynamic BAR1 in `kms_alloc_memory` or at import:
+  `kms_map_bar1` (ops `map_bar1`) maps on the first drm mmap, prime fence context, or
+  mmap or attach of the exported dma-buf (the export itself takes none). Every mapping stays until the
+  memory is freed, except that a suspend or a runtime teardown revokes the dynamic ones for good.
+  Between that and the restore a first mapping fails with -ENODEV, or with a static address stays suspended. A lost
+  GPU revokes all video memory, mapped or not.
+- **Why:** scanout reads VRAM through the ContextDma and needs no BAR1; mapping everything up front used up the
+  arena with the greeter's buffers. A static mapping survives a suspend.
+- **Stock's likely reason (guess):** an up-front dumb-buffer map turns mmap failure into creation failure, which
+  userspace handles better than a failing mmap.
+- **Suspect it when:** an mmap of a DRM buffer fails with -ENOMEM (`kms_map_bar1: ... no BAR1 mapping`);
+  arena use grows with buffers that were once CPU-mapped; a program gets SIGBUS on a mapped buffer after a resume.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_map_bar1`), `kernel-open/nvidia-drm/nvidia_rs_drm.c`
+  (`nv_rs_kms_mem_bar1`, `nv_rs_gem_create_user_dumb`).
+- **Status:** open; planned: unmap with the last CPU mapping.
+
+### SD-1964b: block-linear KMS memory carries a kind hint
+- **Stock:** `nvKmsKapiAllocateVideoMemory` (`nvkms-kapi.c:761-837`) sends no PTE kind; RM picks it from the attr bits.
+- **nvdriver:** passes `caps.generic_page_kind` for block-linear allocations. That kind is not compressible, so a
+  request for compression is not passed on either, and the reply says `compressible` 0 (#2772).
+- **Why:** kept from before the request was aligned with stock; not re-derived.
+- **Stock's likely reason:** guess: RM knows the chip's kinds and picks one that fits the attr bits, compression too.
+- **Suspect it when:** block-linear or compressed surfaces show corruption or fail to allocate.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_alloc_memory`, `req_pte_kind`).
+- **Status:** open, to be checked against REA.
+
 ### SD-2320 — Fixed 16 MiB BAR2 window on Turing with GSP-RM, instead of mappings on demand
 
 - **Stock**: 620.85.02 `kbusMapBar2ApertureCached_VBAR2` (`kern_bus_vbar2.c:529`) maps memory into the CPU driver's part of BAR2 when it is needed, keeps a list of cached mappings and evicts the oldest. The driver uses the lower 16 MiB (`BUS_BAR2_RM_APERTURE_MB`). Its tables sit in the CPU-RM reserved memory, and it passes their root entry to GSP-RM in `UPDATE_BAR_PDE` (`kbusPatchBar2Pdb_GSPCLIENT`, `kern_bus.c:839-903`).
@@ -3251,8 +3285,9 @@ Existing entries keep their original numbers.
   objects (#1525). Only the DRM device's registered `drm_fbdev_ttm` `drm_fb_helper` client (`nv_rs_is_fbdev_ttm_client`,
   whose damage worker copies from a `vzalloc` shadow buffer via transient `vmap_local`/`vunmap_local` pairs) is tagged
   `is_fbdev_client`: it refuses PRIME export (`-EOPNOTSUPP`), tracks `fbdev_vmap_active` so BAR1 revocation waits for
-  in-flight blits to drain before `iounmap`, and retries `NV_RS_KMS_ALLOC_FORCE_SYSMEM` when the initial allocation
-  returns `-ENOMEM`, lands behind a dynamic BAR1 window (`bar1_cookie != 0`), or returns unscannable system memory.
+  in-flight blits to drain before `iounmap`, asks for memory in the static BAR1 window only
+  (`NV_RS_KMS_ALLOC_STATIC_BAR1`), and retries `NV_RS_KMS_ALLOC_FORCE_SYSMEM` when that allocation
+  returns `-ENOMEM` (no static window, or it is full) or unscannable system memory.
   Non-`fbdev_ttm` in-kernel DRM clients (such as `drm_log`, or `drm_fbdev_generic` on older kernels) allocate directly
   with `NV_RS_KMS_ALLOC_FORCE_SYSMEM` and `is_fbdev_client = false` so persistent kernel `vmap`s stay on page-backed
   system memory. On `C97E+` display GPUs, forced-sysmem scanout fails closed before GEM initialization if a
@@ -3265,7 +3300,7 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a non-`fbdev_ttm` kernel DRM client (e.g. `drm_log`) or a `C97E+` forced-sysmem fallback fails
   `-ENOMEM` above single-segment DMA / `MAX_PAGE_ORDER` contiguous system-memory limits, an importer of a userspace dumb
   buffer receives `-EOPNOTSUPP` on kernel `vmap`, or `drm_fbdev_ttm` falls back to system memory on a small-BAR1 GPU
-  (`bar1_cookie != 0`).
+  (no room in the static window).
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_has_c97e_window`, `nv_rs_free_fbdev_sgt`,
   `nv_rs_gem_create_nvkms_ext`, `nv_rs_fbdev_unmap_bar1`, `nv_rs_gem_vmap_locked`, `nv_rs_gem_prime_export`,
   `nv_rs_is_fbdev_ttm_client`, `nv_rs_fbdev_mem_needs_sysmem`, `nv_rs_dumb_create`).
@@ -3493,6 +3528,35 @@ Existing entries keep their original numbers.
 - **Suspect it when:** dmesg has `disable commit failed (-110)`, or `flip commit failed (-110)` for a new mode (a window
   channel that does not drain gives the same number). The monitor may already be off while the head counts as on.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_head_core`, `kms_core_update_sync`).
+- **Status:** open.
+
+### SD-1964c: OR pixel depth follows the surface at modeset time
+- **Stock:** derives the output depth from the dpy colour attributes (`nvkms-modeset.c:1570`, `:2986`), independent of the framebuffer format.
+- **nvdriver:** uses the surface depth at modeset; a later format-only flip keeps it, and the dither control with it. Stock
+  changes dither at a modeset or a dpy attribute change only (`nvkms-modeset.c:2914`, `nvkms-attributes.c:242`), never for a flip.
+- **Why:** a shortcut: the commit path does not use the dpy colour attributes, so it takes the depth from the surface.
+- **Stock's likely reason:** guess: the depth belongs to the link and the monitor, not to what is shown.
+- **Suspect it when:** colour banding or wrong depth after switching between 8- and 10-bit surfaces.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (commit path, "OR depth stays what the last modeset chose"); `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_crtc_atomic_check_kms` validates the new format only on a modeset).
+- **Status:** open.
+
+### SD-1964d: a console buffer in system memory is still shown before window class C97E
+- **Stock:** `nv_drm_framebuffer_init` (`nvidia-drm-fb.c:167,236`, 620.85.02) creates no NVKMS surface
+  (`pSurface = NULL`) when a plane's memory is not vidmem and the device has video memory. ADDFB2 still
+  succeeds; the plane check (`nvidia-drm-crtc.c:1241`, cursor `:317`) returns -EINVAL on commit.
+- **nvdriver:** the same for a client's system memory (`no_scanout`). But system memory that got a ContextDma when
+  the driver allocated it passes the plane check: our forced-sysmem fbdev buffer, and a dumb buffer that fell back to
+  system memory and is contiguous for the GPU. On an RTX 2080 (TU104, C57E) that ContextDma binds, and the display
+  then refuses every window update that shows such a buffer (Xid 56, `CMDre 1 0x200 1 5 0x1d`): the console stays
+  black, on master as well.
+- **Why:** kept for the fbdev console fallback (SD-241), which needs another way on such cards.
+- **Stock's likely reason (guess):** a pre-C9 ContextDma is base plus limit, so display cannot reach
+  non-contiguous sysmem; stock does not try.
+- **Suspect it when:** dmesg shows Xid 56 as above. `fb N memory cannot be scanned out` is not this entry: a client that
+  rendered without a modifier (e.g. `kmscube -A` without `-m`; NVIDIA GBM places linear surfaces in PCI memory) fails on
+  stock too.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_attach_sysmem_rm_handle`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_plane_atomic_check`).
 - **Status:** open.
 
 ### SD-2334: a head that is set again is turned off first on every output
@@ -5518,6 +5582,16 @@ Existing entries keep their original numbers.
   `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`),
   `src/nvidia/src/rmapi/nvml_ctrl.rs` (`gp100_inforom_image_version`, `gp100_oem_board_info`),
   `src/nvidia/src/rmapi/gpu.rs` (`CMD_ECC_GET_REPAIR_STATUS`).
+- **Status:** open.
+
+### SD-5111: JFFS InfoROM areas verified to omit `PBL` confirm PBL absence even with populated `gp100_inforom`
+
+- **Stock:** unverified in stock `580.178.04` internal RM code; observed on bare-metal Quadro P4000 (`10de:1bb1`, `580.178.04`) that a board with a valid JFFS InfoROM omitting `PBL` operates with zero retired pages.
+- **nvdriver:** `apply_live_inforom_retired_pages` keeps the `!scratch.info.valid && facts.gp100_inforom.is_none()` guards on the no-partition branch (`#3753`), and keeps `!scratch.info.valid` on the JFFS branch (`5f28528f`), skipping only `facts.gp100_inforom.is_none()` when `block_fs_confirmed_no_pbl` confirms `BlockFsPblRead::AbsentInArea`.
+- **Why:** two separate reads run: activation populates `facts.gp100_inforom` (`src/nvidia/kernel/rmapi_inforom.rs:295-341`), while the JFFS PBL audit (`src/nvidia/src/gpu/gp100_inforom.rs:825-857`) only returns a `BlockFsPblRead` classification proving zero current `PBL` blocks, no overlapping current `ROM` copies, and an intact `ROM` directory of supported size `0x40` (10 entries) or `0x70` (19 entries) omitting `PBL`, plus matching post-scan `NV_PMC_BOOT_0`. Applying the no-partition `gp100_inforom.is_none()` guard there would reject valid non-ECC JFFS boards.
+- **Stock's likely reason:** Guess: stock checks the parsed InfoROM `PBL` object presence directly instead of gating on whether another activation read populated an InfoROM snapshot.
+- **Suspect it when:** a GP104/GP10x board with a clean JFFS InfoROM unexpectedly skips VRAM carving (audit failed closed), or carves without retired pages on a board that actually carries retired pages in a `PBL` object.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`, comment `stock divergence SD-5111`), `src/nvidia/kernel/rmapi_inforom.rs`, `src/nvidia/src/gpu/gp100_inforom.rs` (`jffs_area_confirmed_without_pbl`).
 - **Status:** open.
 
 ### SD-4959: Maxwell's `RI` locator skips the image checksums that stock reads
