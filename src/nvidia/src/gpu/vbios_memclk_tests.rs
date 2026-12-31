@@ -864,6 +864,34 @@ fn what_the_tables_do_not_allow_is_refused() {
     }
 }
 
+/// Stock 580.178.04, executed offline with the P40's VBIOS and each of these P limits of the DRAM PLL in it, takes
+/// M 1, N 13 and P 1 for 3615 MHz each time. The word of the reference PLL is that of the recording (`P40 UP`).
+#[test]
+fn the_p_limits_of_the_dram_pll_do_not_count() {
+    let mut rom = Rom::board(P40);
+    let expected = rom.run(0x132, 0, 3615).unwrap();
+    assert_eq!(value(&expected, 0x13_2004), Some(0x0001_0d01));
+    assert_eq!(value(&expected, 0x13_2024), Some(0x0005_3301));
+    for limits in [[1, 2], [2, 3], [3, 1]] {
+        rom.put(0x1940 + 12, &limits);
+        assert_eq!(rom.run(0x132, 0, 3615).as_ref(), Ok(&expected));
+    }
+}
+
+#[test]
+fn a_refusal_leaves_the_words_as_they_were() {
+    let mut rom = Rom::board(P40);
+    let before = rom.run(0x132, 0, 405).unwrap();
+    // The last thing that is computed: the PLL.
+    rom.put(0x1940 + 10, &[255, 8]);
+    let bytes = rom.bytes;
+    let mut image = VbiosImage::open(|at| le::get::u32(&bytes, at as usize), false).unwrap();
+    let chip = BootId::from_pmc_boot(0, 0x132 << 20);
+    let mut words = before;
+    let result = memory_clock_words(&mut image, chip, 0, 3615, &mut words);
+    assert_eq!((result, &words), (Err(Refusal::NoDramSetting), &before));
+}
+
 #[test]
 fn cut_and_changed_images_do_not_panic() {
     let board = Rom::board(P40);

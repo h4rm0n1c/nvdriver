@@ -16,7 +16,7 @@ pub const MAX_WORDS: usize = 21;
 
 /// Values of N and of the DRAM PLL's M after which the DRAM PLL search gives up. The work is bounded by this plus
 /// the at most 255 * 255 pairs of P and M in each of the two searches. Over the local Maxwell and Pascal images,
-/// at every MHz up to 20000, the search took at most 14,718 steps.
+/// at every MHz up to 20000, the search took at most 14,718 steps. Stock has no such end (stock divergence SD-5226).
 pub const SEARCH_LIMIT: u32 = 1 << 20;
 
 /// The FBPA registers of timing dwords 0 to 10.
@@ -342,7 +342,8 @@ fn pll_limits<R: FnMut(u32) -> Option<u32>>(
 
 /// Stock `_nv019852rm`: the reference PLL (`r`) and the DRAM PLL (`d`) for `t` kHz. Gives the reference PLL's
 /// output, then the DRAM PLL's M and N. The first smallest error wins; P goes from high to low, the others from
-/// low to high.
+/// low to high. The DRAM PLL's P is 1: for GDDR5 and GDDR5X (`MemorySystem+0x4384` = 8, 0x10) stock sets both its P
+/// limits to 1 and does not use those of the VBIOS.
 fn dram_search(t: u64, r: &Limits, d: &Limits) -> Result<(u64, u64, u64), Refusal> {
     let top = (*d.vco.end()).max(t + t / 50);
     let mut best: Option<(u64, (u64, u64, u64))> = None;

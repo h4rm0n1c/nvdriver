@@ -3084,6 +3084,10 @@ mod tests {
         );
         assert_eq!(mclk_khz(0, 0x0004_3b01, 0x0667_1000, 0x0001_1401), None);
         assert_eq!(refmpll_khz(0, 0), None);
+        // M 2, N 53, P 1 without a fraction (0x1000 + 0xf000 is 0 in 16 bits): 53 / 2 of the reference.
+        for (reference, khz) in [(27_000, 715_500), (25_000, 662_500), (100_000, 2_650_000)] {
+            assert_eq!(refpll_khz(reference, 0x0001_3502, 0xf000), Some(khz));
+        }
         assert_eq!(drampll_khz(275_400, 0), None);
     }
 
