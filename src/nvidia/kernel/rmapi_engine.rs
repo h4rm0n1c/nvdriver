@@ -9894,9 +9894,10 @@ impl LiveEngine {
     /// image is not active yet, so the group cannot run with it. The 0x20801210 control
     /// that stored the mode already returned OK and cannot see this failure: the image
     /// then runs the default mode. The creation path runs once per image, so the note
-    /// is not repeated for later lookups.
+    /// is not repeated for later lookups. Only a GV100 stores a mode for this write
+    /// (`v100_cilp`); other chips keep the image untouched, as with the parameter off.
     fn apply_stored_compute_preempt(&mut self, vram: u64, mode: u32) {
-        if mode == 0 {
+        if mode == 0 || self.arch_mode != EngineArchMode::VoltaGv100 {
             return;
         }
         let st = self.write_main_compute_preempt(vram, mode);
@@ -24238,6 +24239,22 @@ mod tests {
             reused
         );
         mock.with(|p| assert_eq!(p.vram.get(&(reused + 0x84)).copied(), Some(1)));
+        eng.clear_and_free();
+    }
+
+    /// A group stored with a mode on a non-GV100 chip (`gp100_cilp`) gets no MAIN+0x84 write at
+    /// image creation: the compute mode write belongs to the GV100 `v100_cilp` option only.
+    #[test]
+    fn a_stored_compute_mode_is_not_written_on_a_non_gv100_chip() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.gpu_id = 0x100;
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        let vram = 0x2_0000u64;
+        eng.apply_stored_compute_preempt(vram, 2);
+        mock.with(|p| assert_eq!(p.vram.get(&(vram + 0x84)), None));
         eng.clear_and_free();
     }
 

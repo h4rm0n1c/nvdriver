@@ -6121,6 +6121,9 @@ impl<A: RmAlloc> Table<A> {
             Err(status::NOT_SUPPORTED) => false,
             Err(refused) => return refused,
         };
+        // Stored before the write, as stock does (SD-2373). If the write below fails, the group
+        // keeps the new mode while MAIN+0x84 keeps the old one, until a later 0x20801210 request
+        // on this group writes it again.
         if let Some(slot) = self.group_mut(client, group.handle) {
             slot.compute_preemption = mode;
         }
