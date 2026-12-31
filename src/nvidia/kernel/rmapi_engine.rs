@@ -22,7 +22,7 @@ use nv_rs_core::gpu::gv100_irq_service::{
     ServiceOutcome, StormGuardedServicer, GV100_HUB_NON_REPLAYABLE_INTR_MASK, GV100_LIVE_IRQ_MASK,
     PFB_NISO_INTR, PFB_NISO_INTR_EN_CLEAR, PFB_NISO_INTR_EN_SET, PFIFO_INTR_0_PBDMA_INTR,
     PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT, PMC_BIT_HUB, PMC_BIT_PFIFO,
-    PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_CLEAR_0, PMC_INTR_EN_SET_0,
+    PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_1, PMC_INTR_EN_CLEAR_0, PMC_INTR_EN_SET_0,
     XID_FIFO_CTXSW_TIMEOUT, XID_MMU_FAULT, XID_PBDMA_ERROR, XID_PBDMA_PUSHBUFFER_CRC_MISMATCH,
     XVE_EOI,
 };
@@ -805,6 +805,16 @@ pub(crate) fn pci_is_removed(pci: *mut c_void) -> bool {
     {
         false
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pci_aer_mmio_blocked(pci: *mut c_void) -> bool {
+    #[cfg(test)]
+    if let Some(blocked) = tests::mock_pci_aer_mmio_blocked(pci) {
+        return blocked;
+    }
+    // SAFETY: the caller holds the PCI lease and the adapter accepts null.
+    unsafe { crate::pci::nv_rs_pci_is_aer_mmio_blocked(pci) }
 }
 /// Atomic per-`LiveEngine` IRQ callback context kept completely separate from
 /// `LiveEngine` so `irq_adapter.c` callbacks (`mask`, `unmask`, `top`, `thread`)
@@ -2666,8 +2676,14 @@ pub struct LiveEngine {
     pci_generation: u64,
     #[cfg(not(nv_rs_edu_guest))]
     deferred_bar1: Option<crate::bar1_bringup::DeferredRuntimeHold>,
+    #[cfg(not(nv_rs_edu_guest))]
+    aer_flush: Option<crate::bar1_bringup::RuntimeFlush>,
     runtime_bar1_reserved: bool,
     retirement_pending: bool,
+    #[cfg(not(nv_rs_edu_guest))]
+    aer_retirement_deferred: bool,
+    /// All-bank PMC masking still needs verification even after the Linux IRQ owner closes.
+    aer_irq_mask_pending: bool,
     #[cfg(not(nv_rs_edu_guest))]
     removing_pci: *mut c_void,
     uvm_lifetime: u64,
@@ -3044,8 +3060,13 @@ impl LiveEngine {
             pci_generation: 0,
             #[cfg(not(nv_rs_edu_guest))]
             deferred_bar1: None,
+            #[cfg(not(nv_rs_edu_guest))]
+            aer_flush: None,
             runtime_bar1_reserved: false,
             retirement_pending: false,
+            #[cfg(not(nv_rs_edu_guest))]
+            aer_retirement_deferred: false,
+            aer_irq_mask_pending: false,
             #[cfg(not(nv_rs_edu_guest))]
             removing_pci: core::ptr::null_mut(),
             uvm_lifetime: 0,
@@ -3379,6 +3400,19 @@ impl LiveEngine {
         }
     }
 
+    fn fault_ring_serviced(&self) -> bool {
+        self.fault_ring.enabled && !uvm_owns_fault_intr(self.gpu_id)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn defer_fault_ring_disable(&mut self) {
+        let was_serviced = self.fault_ring_serviced();
+        self.fault_ring.defer_disable();
+        if was_serviced {
+            serviced_fault_ring(false);
+        }
+    }
+
     /// Disables the replayable fault buffer in hardware without freeing the coherent ring
     /// backing. Updates the per-GPU `serviced_fault_ring` count only once `fault_ring.enabled`
     /// clears so one GPU's teardown never stops another GPU's polling worker.
@@ -3387,7 +3421,7 @@ impl LiveEngine {
         let had_fault_ring = self.fault_ring.enabled
             || !self.fault_ring_cpu.is_null()
             || !self.fault_ring_dev.is_null();
-        let was_serviced = self.fault_ring.enabled && !uvm_owns_fault_intr(self.gpu_id);
+        let was_serviced = self.fault_ring_serviced();
         if self.arch_mode.is_pascal() && !self.pci.is_null() {
             let op = mmu_v2_pascal::fault_intr_mmio(
                 mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
@@ -3931,8 +3965,26 @@ impl LiveEngine {
         self.disarm_pgraph_irq_inner(true)
     }
 
+    fn mask_pmc_for_disarm(&mut self) -> Result<(), NvStatus> {
+        if !matches!(self.arch_mode, EngineArchMode::Maxwell(_)) {
+            return StormGuardedServicer::mask_all(self);
+        }
+        // Maxwell has three writable NV_PMC_INTR_EN registers. Pascal introduced
+        // the clear aliases and moved Maxwell's read-only NV_PMC_INTR_FBPA at 0x180.
+        const MAXWELL_INTR_ENABLE: [u32; 3] = [PMC_INTR_EN_0, PMC_INTR_EN_1, 0x148];
+        for reg in MAXWELL_INTR_ENABLE {
+            self.write32(reg, 0)?;
+        }
+        for reg in MAXWELL_INTR_ENABLE {
+            if self.read32(reg)? != 0 {
+                return Err(status::INVALID_STATE);
+            }
+        }
+        Ok(())
+    }
+
     /// If `handle` has an uncleared all-bank PMC fail-closed latch on a live GPU,
-    /// re-verifies all PMC banks are masked via `StormGuardedServicer::mask_all`,
+    /// re-verifies all PMC banks are masked
     /// and clears `all_bank_fail_closed` only once masking is confirmed (leaving
     /// `handle` fail-closed and returning `false` otherwise).
     pub(crate) fn recover_all_bank_fail_closed(&mut self, handle: *mut c_void) -> bool {
@@ -3941,7 +3993,7 @@ impl LiveEngine {
         if !latched || self.pci.is_null() || pci_is_removed(self.pci) {
             return true;
         }
-        if StormGuardedServicer::mask_all(self).is_err() && !pci_is_removed(self.pci) {
+        if self.mask_pmc_for_disarm().is_err() && !pci_is_removed(self.pci) {
             self.fail_closed_cold_owner_if_present(handle);
             return false;
         }
@@ -3951,6 +4003,9 @@ impl LiveEngine {
 
     #[inline(never)]
     fn disarm_pgraph_irq_inner(&mut self, clear_deferred: bool) -> bool {
+        if self.aer_irq_mask_pending && self.pci.is_null() {
+            return false;
+        }
         let handle = self.irq_handle;
         // If a prior all-bank mask failure fail-closed `handle`, re-verify all PMC
         // banks and clear `all_bank_fail_closed` BEFORE calling `nv_rs_irq_quiesce`
@@ -3999,10 +4054,10 @@ impl LiveEngine {
         // inhibit) and retain `self.irq_handle` / `self.irq_armed` so
         // `deactivate()` and `retry_deferred_retirement_with_pci` never skip
         // deferred teardown while any PMC bank may remain enabled.
-        if was_armed
+        if (was_armed || self.aer_irq_mask_pending)
             && !self.pci.is_null()
             && !pci_is_removed(self.pci)
-            && StormGuardedServicer::mask_all(self).is_err()
+            && self.mask_pmc_for_disarm().is_err()
             && !pci_is_removed(self.pci)
         {
             self.fail_closed_cold_owner_if_present(handle);
@@ -4023,6 +4078,7 @@ impl LiveEngine {
             clear_gr_reset_deferred(self.gpu_id);
         }
         self.irq_armed = false;
+        self.aer_irq_mask_pending = false;
         true
     }
 
@@ -4177,17 +4233,7 @@ impl LiveEngine {
     }
 
     fn rd32(&self, offset: u64) -> u32 {
-        #[cfg(test)]
-        if let Some(res) = tests::mock_pci_read32(self.pci, offset) {
-            return res.unwrap_or(u32::MAX);
-        }
-        let mut val = 0u32;
-        if !self.pci.is_null() {
-            unsafe {
-                let _ = nv_rs_pci_read32(self.pci, offset, &mut val);
-            }
-        }
-        val
+        self.pci_read32_checked(offset).unwrap_or(u32::MAX)
     }
 
     fn wr32(&self, offset: u64, val: u32) {
@@ -8902,6 +8948,7 @@ impl LiveEngine {
         self.ptop_copy = None;
         #[cfg(not(nv_rs_edu_guest))]
         {
+            self.aer_retirement_deferred = false;
             self.pci_generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
         }
         self.arch_mode = EngineArchMode::VoltaGv100;
@@ -9413,6 +9460,12 @@ impl LiveEngine {
         self.bar1_ext_dir_end = 0;
         self.bar1_ext_bytes = 0;
         Ok(())
+    }
+
+    fn restore_gv100_runtime_bar1(&mut self) -> bool {
+        let dynamic_clean = self.restore_dynamic_bar1().is_ok();
+        let extended_clean = self.restore_bar1_extended_pde1().is_ok();
+        dynamic_clean && extended_clean
     }
 
     /// Initializes the internal GV100 Copy Engine (`0xC3B5`) channel on CE3 (`SCRUB_RUNLIST = 7`,
@@ -11602,14 +11655,17 @@ impl LiveEngine {
         !self.active && !self.runtime_bar1_reserved && !self.has_retirement_work()
     }
 
+    fn irq_retirement_pending(&self) -> bool {
+        !self.irq_handle.is_null() || self.irq_armed || self.aer_irq_mask_pending
+    }
+
     fn has_retirement_work(&self) -> bool {
         #[cfg(not(nv_rs_edu_guest))]
-        if self.deferred_bar1.is_some() || !self.removing_pci.is_null() {
+        if self.deferred_bar1.is_some() || self.aer_flush.is_some() || !self.removing_pci.is_null() {
             return true;
         }
         self.retirement_pending
-            || !self.irq_handle.is_null()
-            || self.irq_armed
+            || self.irq_retirement_pending()
             || self.pt_quiescence_unconfirmed()
             || self.has_pascal_userd_bar1()
             || self.has_bar1_pinned_vram()
@@ -11618,9 +11674,49 @@ impl LiveEngine {
 
     #[cfg(not(nv_rs_edu_guest))]
     fn retry_retirement_inner(&mut self, pci: *mut c_void, stop_fault_poll: bool) -> (bool, bool) {
-        if !self.active
-            && self.irq_handle.is_null()
-            && !self.irq_armed
+        if self.aer_flush.is_some() {
+            if crate::bar1_bringup::RuntimeFlush::retire_pending(&mut self.aer_flush, pci).is_err() {
+                return (false, false);
+            }
+            if self.available() {
+                self.gpu_id = 0;
+            }
+        }
+        self.retry_retirement_with_flush(pci, stop_fault_poll, None)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn retry_retirement_after_aer_reset(&mut self, pci: *mut c_void) -> (bool, bool) {
+        use crate::bar1_bringup::RuntimeFlush;
+
+        if RuntimeFlush::retire_pending(&mut self.aer_flush, pci).is_err() {
+            return (false, false);
+        }
+        let Ok(mut flush) = RuntimeFlush::new(pci, true) else {
+            return (false, false);
+        };
+        let gpu_id = self.gpu_id;
+        let mut enable_aer_flush = || flush.program(pci, true);
+        let (retired, stopped) = self.retry_retirement_with_flush(pci, false, Some(&mut enable_aer_flush));
+        self.aer_flush = Some(flush);
+        if RuntimeFlush::retire_pending(&mut self.aer_flush, pci).is_err() {
+            self.gpu_id = gpu_id;
+            return (false, stopped);
+        }
+        (retired, stopped)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn retry_retirement_with_flush(
+        &mut self,
+        pci: *mut c_void,
+        stop_fault_poll: bool,
+        enable_aer_flush: Option<&mut dyn FnMut() -> Result<(), i32>>,
+    ) -> (bool, bool) {
+        if enable_aer_flush.is_none()
+            && !self.active
+            && !self.irq_retirement_pending()
             && !self.pt_quiescence_unconfirmed()
             && !self.has_pascal_userd_bar1()
             && !self.has_bar1_pinned_vram()
@@ -11630,7 +11726,7 @@ impl LiveEngine {
         }
         self.pci = pci;
         self.active = true;
-        self.deactivate_inner(stop_fault_poll)
+        self.deactivate_with_flush(stop_fault_poll, enable_aer_flush)
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -11645,7 +11741,7 @@ impl LiveEngine {
         if let Some(mut bar1) = self.deferred_bar1.take() {
             let saved_gpu_id = self.gpu_id;
             if bar1
-                .finish_deferred_runtime_hold(pci, || self.retry_retirement(pci))
+                .finish_deferred_runtime_hold(pci, false, |_| self.retry_retirement(pci))
                 .is_err()
             {
                 self.gpu_id = saved_gpu_id;
@@ -11667,8 +11763,42 @@ impl LiveEngine {
         self.deactivate_inner(true).0
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    fn defer_frozen_retirement(&mut self) -> bool {
+        self.aer_retirement_deferred = false;
+        if self.pci.is_null() || pci_is_removed(self.pci) || !pci_aer_mmio_blocked(self.pci) {
+            return false;
+        }
+        self.aer_irq_mask_pending |= self.irq_retirement_pending() || !self.bound_irq_handle.is_null();
+        self.aer_retirement_deferred = if self.irq_handle.is_null() {
+            !self.irq_armed
+        } else {
+            // SAFETY: the engine owns this live IRQ binding. EAGAIN here means
+            // the adapter joined the Linux handlers but still owes GPU masking.
+            unsafe { nv_rs_irq_quiesce(self.irq_handle) == -11 }
+        };
+        self.defer_fault_ring_disable();
+        self.pt_quiescence_unconfirmed = true;
+        self.active = false;
+        self.pci = core::ptr::null_mut();
+        true
+    }
+
     #[inline(never)]
     fn deactivate_inner(&mut self, stop_fault_poll: bool) -> (bool, bool) {
+        self.deactivate_with_flush(stop_fault_poll, None)
+    }
+
+    #[inline(never)]
+    fn deactivate_with_flush(
+        &mut self,
+        stop_fault_poll: bool,
+        enable_aer_flush: Option<&mut dyn FnMut() -> Result<(), i32>>,
+    ) -> (bool, bool) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.defer_frozen_retirement() {
+            return (false, false);
+        }
         if self.active {
             self.note_internal_window();
         }
@@ -11677,9 +11807,9 @@ impl LiveEngine {
         self.scrub_ce.retire_pending = false;
         self.scrub_ce.init_retry_pending = false;
         self.scrub_ce.timeout_reported = false;
-        let dyn_bar1_clean = self.restore_dynamic_bar1().is_ok();
-        let ext_bar1_clean = self.restore_bar1_extended_pde1().is_ok();
-        let gv100_bar1_clean = dyn_bar1_clean && ext_bar1_clean;
+        let after_aer_reset = enable_aer_flush.is_some();
+        self.aer_irq_mask_pending |= after_aer_reset;
+        let mut gv100_bar1_clean = after_aer_reset || self.restore_gv100_runtime_bar1();
         let (fault_ring_clean, stopped_fault_ring) = if stop_fault_poll {
             (self.disable_replayable_fault_buffer_checked().is_ok(), false)
         } else {
@@ -11721,7 +11851,7 @@ impl LiveEngine {
                 for _ in 0..50_000 {
                     let v = self.rd32(TSG_PREEMPT_REG);
                     if v == u32::MAX || v & (1 << 20) == 0 {
-                        pending = false;
+                        pending = v == u32::MAX;
                         break;
                     }
                     unsafe { nv_rs_os_busy_us(1) };
@@ -11829,7 +11959,10 @@ impl LiveEngine {
                 self.wr32(0x10_0cb8, 0);
                 self.wr32(0x10_0cec, 0);
                 // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
-                self.wr32(0x10_0cbc, 0x8000_00e3);
+                // AER still has Bus Master off here. Cancel locally so GR can drain.
+                const SYS_MEMBAR: u32 = 1 << 6;
+                let cancel = 0x8000_00e3;
+                self.wr32(0x10_0cbc, if after_aer_reset { cancel & !SYS_MEMBAR } else { cancel });
                 for _ in 0..10_000 {
                     let v = self.rd32(0x10_0c80);
                     if v == u32::MAX || (v & 0x8000) != 0 {
@@ -11906,6 +12039,17 @@ impl LiveEngine {
         }
         runlist_clean &= scheduler_clean && channels_clean;
         let quiesced = runlist_clean && gr_idle_clean;
+        if let Some(enable) = enable_aer_flush {
+            // Engine DMA is contained before any SYS_MEMBAR can use the pinned flush page.
+            // Retain all outstanding backing if stop or window setup cannot be confirmed.
+            if !quiesced || !fault_ring_clean || !self.tracked_channels_read_unbound() || enable().is_err() {
+                self.pt_quiescence_unconfirmed = true;
+                self.active = false;
+                self.pci = core::ptr::null_mut();
+                return (false, stopped_fault_ring);
+            }
+            gv100_bar1_clean = self.restore_gv100_runtime_bar1();
+        }
         // Keep hidden-BAR2 method-buffer mappings and plan intact while channel/runlist
         // retirement or GR idle remains unconfirmed so hardware retains its fault buffers
         // across recovery; unmap only once quiescence is confirmed.
@@ -12853,6 +12997,7 @@ impl LiveEngine {
         self.ptop_copy = None;
         #[cfg(not(nv_rs_edu_guest))]
         {
+            self.aer_retirement_deferred = false;
             self.pci_generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
         }
         self.arch_mode = if profile.id.is_maxwell() {
@@ -16533,6 +16678,7 @@ pub(crate) fn pci_read32_checked(pci: *mut c_void, offset: u64) -> Result<u32, N
         return res;
     }
     let mut val = 0u32;
+    // SAFETY: the caller holds a live PCI handle; val is a writable local for the C call.
     if unsafe { nv_rs_pci_read32(pci, offset, &mut val) } != 0 {
         return Err(status::INVALID_STATE);
     }
@@ -16688,11 +16834,11 @@ impl LiveEnginePool {
     pub fn any_fault_buffer_enabled(&self) -> bool {
         self.engines
             .iter()
-            .any(|e| e.active && e.fault_ring.enabled && !uvm_owns_fault_intr(e.gpu_id))
+            .any(|e| e.active && e.fault_ring_serviced())
     }
 
     pub fn gpu_fault_buffer_enabled(&self, gpu_id: u32) -> bool {
-        self.by_gpu(gpu_id).is_some_and(|e| e.fault_ring.enabled) && !uvm_owns_fault_intr(gpu_id)
+        self.by_gpu(gpu_id).is_some_and(LiveEngine::fault_ring_serviced)
     }
 
     /// Everything a take of `gpu_id`'s replayable fault interrupt can be refused for: no ownership slot is free, or the
@@ -17131,6 +17277,7 @@ impl LiveEnginePool {
         let engine = &mut self.engines[slot];
         engine.gpu_id = gpu_id;
         engine.pci_generation = generation;
+        engine.aer_retirement_deferred = false;
         engine.runtime_bar1_reserved = true;
         Ok(slot)
     }
@@ -17187,6 +17334,12 @@ impl LiveEnginePool {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn aer_retirement_deferred_at(&self, idx: usize) -> bool {
+        let engine = &self.engines[idx];
+        !engine.active && engine.aer_retirement_deferred
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn bar1_translations_torndown(&self, gpu_id: u32) -> bool {
         self.engines.iter().any(|engine| {
             engine.gpu_id == gpu_id
@@ -17239,7 +17392,13 @@ impl LiveEnginePool {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
-    pub(crate) fn retry_retained_recovery(&mut self, gpu_id: u32, pci: *mut c_void, generation: u64) -> bool {
+    pub(crate) fn retry_retained_recovery(
+        &mut self,
+        gpu_id: u32,
+        pci: *mut c_void,
+        generation: u64,
+        after_aer_reset: bool,
+    ) -> bool {
         if pci.is_null() || generation == 0 || pci_is_removed(pci) {
             return false;
         }
@@ -17256,8 +17415,8 @@ impl LiveEnginePool {
             }
             let mut eng_stopped = false;
             if let Some(mut bar1) = engine.deferred_bar1.take() {
-                let retired = bar1.finish_deferred_runtime_hold(pci, || {
-                    let (ok, stopped) = engine.retry_retirement_inner(pci, false);
+                let retired = bar1.finish_deferred_runtime_hold(pci, after_aer_reset, |enable_aer_flush| {
+                    let (ok, stopped) = engine.retry_retirement_with_flush(pci, false, enable_aer_flush);
                     eng_stopped |= stopped;
                     ok
                 });
@@ -17269,7 +17428,11 @@ impl LiveEnginePool {
                     engine.gpu_id = 0;
                 }
             } else {
-                let (ok, stopped) = engine.retry_retirement_inner(pci, false);
+                let (ok, stopped) = if after_aer_reset {
+                    engine.retry_retirement_after_aer_reset(pci)
+                } else {
+                    engine.retry_retirement_inner(pci, false)
+                };
                 eng_stopped = stopped;
                 clean &= ok;
             }
@@ -17329,11 +17492,16 @@ impl LiveEnginePool {
         if let Some(mut bar1) = engine.deferred_bar1.take() {
             bar1.retire_removed();
         }
+        if let Some(mut flush) = engine.aer_flush.take() {
+            // SAFETY: The caller has drained DMA on the removed PCI owner.
+            unsafe { flush.retire_removed() };
+        }
         engine.clear_and_free();
         let stopped_fault_ring = engine.fault_ring.enabled
             || !engine.fault_ring_cpu.is_null()
             || !engine.fault_ring_dev.is_null();
-        if engine.fault_ring.enabled && !uvm_owns_fault_intr(gpu_id) {
+        // The removed device can do no DMA, so the ring is reset rather than deferred.
+        if engine.fault_ring_serviced() {
             serviced_fault_ring(false);
         }
         engine.fault_ring.reset();
@@ -17341,6 +17509,8 @@ impl LiveEnginePool {
         engine.scrub_ce.retire_pending = false;
         engine.scrub_ce.init_retry_pending = false;
         engine.irq_armed = false;
+        engine.aer_irq_mask_pending = false;
+        engine.aer_retirement_deferred = false;
         engine.irq_handle = core::ptr::null_mut();
         engine.bound_irq_handle = core::ptr::null_mut();
         engine.bound_irq_gen = 0;
@@ -18778,7 +18948,7 @@ impl LiveEnginePool {
                     let (ok, eng_stopped) = if let Some(mut bar1) = eng.deferred_bar1.take() {
                         let saved_gpu_id = eng.gpu_id;
                         let mut stopped_inner = false;
-                        let res = bar1.finish_deferred_runtime_hold(pci, || {
+                        let res = bar1.finish_deferred_runtime_hold(pci, false, |_| {
                             let (r, st) = eng.retry_retirement_inner(pci, false);
                             stopped_inner |= st;
                             r
@@ -20567,6 +20737,7 @@ mod tests {
     struct MockPramin {
         win: u32,
         removed: bool,
+        aer_mmio_blocked: bool,
         vram: BTreeMap<u64, u32>,
         /// Plain registers a test sets (read before any modelled register) and every write seen.
         plain_regs: BTreeMap<u64, u32>,
@@ -20656,6 +20827,7 @@ mod tests {
         gr_busy_forever: bool,
         fail_gr_cur_ctx_read: bool,
         forward_pci_command: bool,
+        aer_bus_master_trace: Option<Vec<(u64, bool)>>,
         forward_gsp_irq_regs: bool,
         fail_sysmem_flush_write_val: Option<u32>,
     }
@@ -20665,6 +20837,7 @@ mod tests {
             Self {
                 win: 0,
                 removed: false,
+                aer_mmio_blocked: false,
                 vram: BTreeMap::new(),
                 plain_regs: BTreeMap::new(),
                 read_seq: BTreeMap::new(),
@@ -20746,6 +20919,7 @@ mod tests {
                 gr_busy_forever: false,
                 fail_gr_cur_ctx_read: false,
                 forward_pci_command: false,
+                aer_bus_master_trace: None,
                 forward_gsp_irq_regs: false,
                 fail_sysmem_flush_write_val: None,
             }
@@ -21076,7 +21250,7 @@ mod tests {
                     self.fail_tlb_remaining -= 1;
                     return Err(status::INVALID_STATE);
                 }
-                let fail = (self.require_sysmem_flush && val & 0x40 != 0 && self.sysmem_flush_addr == 0x1234)
+                let fail = (self.require_sysmem_flush && val & 0x40 != 0 && matches!(self.sysmem_flush_addr, 0 | 0x1234))
                     || self.fail_tlb_flush
                     || self.fail_tlb_after.is_some_and(|n| self.tlb_flushes >= n);
                 if fail {
@@ -21129,10 +21303,20 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     pub(super) fn mock_pci_removed(pci: *mut c_void) -> Option<bool> {
+        mock_pci_flag(pci, |p| p.removed)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(super) fn mock_pci_aer_mmio_blocked(pci: *mut c_void) -> Option<bool> {
+        mock_pci_flag(pci, |p| p.aer_mmio_blocked)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn mock_pci_flag(pci: *mut c_void, flag: impl FnOnce(&MockPramin) -> bool) -> Option<bool> {
         if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
             return None;
         }
-        MOCK_PRAMIN.with(|m| m.borrow().as_ref().map(|p| p.removed))
+        MOCK_PRAMIN.with(|m| m.borrow().as_ref().map(flag))
     }
 
     pub(super) fn mock_pci_bar1_map_ok(pci: *mut c_void) -> bool {
@@ -21180,22 +21364,31 @@ mod tests {
         if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
             return None;
         }
-        let forward_irq = MOCK_PRAMIN.with(|m| {
-            m.borrow().as_ref().is_some_and(|p| {
-                p.forward_gsp_irq_regs
-                    && (matches!(offset, 0x100..=0x188) || offset == u64::from(XVE_EOI))
-            })
-        });
-        if forward_irq {
-            // SAFETY: `pci` is registered with `fixture_gsp_regs_of(pci)` by the calling test.
-            let rc = unsafe { nv_rs_pci_write32_irq(pci, offset, val) };
-            return Some(if rc == 0 {
-                Ok(())
-            } else {
-                Err(status::INVALID_STATE)
-            });
-        }
-        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().map(|p| p.pci_write32(offset, val)))
+        MOCK_PRAMIN.with(|m| {
+            let mut state = m.borrow_mut();
+            let p = state.as_mut()?;
+            if let Some(trace) = p.aer_bus_master_trace.as_mut()
+                && matches!(
+                    offset,
+                    RUNLIST_PREEMPT_REG | MMU_INVALIDATE_REG | 0x140 | 0x144 | 0x148 | 0x180 | 0x184 | 0x100e48
+                )
+            {
+                let mut command = 0;
+                // SAFETY: The mock token belongs to a live test PCI lease and command is a u32 out-value.
+                assert_eq!(unsafe { nv_rs_pci_read32(pci, 0x88004, &mut command) }, 0);
+                let master = command & 4 != 0;
+                trace.push((offset, master));
+                if p.require_sysmem_flush && offset == MMU_INVALIDATE_REG && val & 0x40 != 0 && !master {
+                    return Some(Err(status::INVALID_STATE));
+                }
+            }
+            if p.forward_gsp_irq_regs && (matches!(offset, 0x100..=0x188) || offset == u64::from(XVE_EOI)) {
+                // SAFETY: `pci` is registered with `fixture_gsp_regs_of(pci)` by the calling test.
+                let rc = unsafe { nv_rs_pci_write32_irq(pci, offset, val) };
+                return Some(if rc == 0 { Ok(()) } else { Err(status::INVALID_STATE) });
+            }
+            Some(p.pci_write32(offset, val))
+        })
     }
 
     /// PFIFO's interrupt word and the PMC trees above it. Bit 31 goes to the non-stall tree (`0x2528` = `0x80000000`),
@@ -22206,6 +22399,311 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
+    fn frozen_aer_retries_active_engine_and_bar1_retirement_after_reset() {
+        with_deferred_bar1(|mock, pool, slot, pte, _| {
+            let engine = &mut pool.engines[slot];
+            engine.active = true;
+            engine.pci = mock.pci();
+            engine.arch_mode = EngineArchMode::VoltaGv100;
+            engine.used_runlists = 1 << SCRUB_RUNLIST;
+            mock.with(|m| m.aer_mmio_blocked = true);
+            assert!(!pool.deactivate_gpu(7));
+            assert_eq!(pool.retirement_pending_gpu_at(slot), 7);
+            assert!(pool.aer_retirement_deferred_at(slot));
+            assert_eq!(mock.with(|m| m.read64(pte)), 0x0004_0001);
+
+            // SAFETY: The mock owns this live PCI fixture during the test.
+            unsafe { fixture_pci_set_aer_recovering(mock.pci(), true) };
+            mock.with(|m| {
+                m.aer_mmio_blocked = false;
+                m.fail_runlist_preempt_write = true;
+                m.sysmem_flush_addr = 0x1234;
+            });
+            assert!(!pool.retry_retained_recovery(7, mock.pci(), 1, true));
+            assert_eq!(pci_read32_checked(mock.pci(), 0x88004), Ok(0));
+            assert_eq!(mock.with(|m| m.sysmem_flush_addr), 0x1234);
+            assert_eq!(mock.with(|m| m.read64(pte)), 0x0004_0001);
+            assert!(pool.has_retained_recovery(7));
+
+            mock.with(|m| m.fail_runlist_preempt_write = false);
+            assert!(pool.retry_retained_recovery(7, mock.pci(), 1, true));
+            assert_eq!(pci_read32_checked(mock.pci(), 0x88004), Ok(0));
+            assert_eq!(pool.retirement_pending_gpu_at(slot), 0);
+            assert!(!pool.aer_retirement_deferred_at(slot));
+            assert_eq!(mock.with(|m| m.read64(pte)), 0);
+        });
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    #[test]
+    fn frozen_aer_maxwell_retains_flush_page_until_removed_dma_drains() {
+        crate::gpu_registry::with_test_published_gpu(|pci, generation| {
+            let mock = MockPraminGuard::install_for(pci);
+            let mut pool = LiveEnginePool::new();
+            let gpu = 7;
+            let engine = &mut pool.engines[0];
+            engine.gpu_id = gpu;
+            engine.pci_generation = generation;
+            engine.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+            engine.pci = pci;
+            engine.active = true;
+            engine.pending_unmap_invalidation = true;
+            engine.pending_unmap_invalidation_pdb = 0x50_0000;
+            mock.with(|m| m.aer_mmio_blocked = true);
+            assert!(!pool.deactivate_gpu(gpu));
+            assert!(pool.aer_retirement_deferred_at(0));
+
+            // SAFETY: The mock owns a live PCI token and models slot reset with Bus Master off.
+            unsafe { fixture_pci_set_aer_recovering(pci, true) };
+            mock.with(|m| {
+                m.aer_mmio_blocked = false;
+                m.require_sysmem_flush = true;
+                m.aer_bus_master_trace = Some(Vec::new());
+                m.plain_regs.extend([(0x140, 1), (0x144, 2), (0x148, 3)]);
+                m.latching_regs.extend([0x140, 0x144]);
+            });
+            // Bank 2 still reads enabled after the write, so keep the flush window closed.
+            assert!(!pool.retry_retained_recovery(gpu, pci, generation, true));
+            assert!(pool.engines[0].aer_flush.is_none());
+            assert_eq!(pci_read32_checked(pci, 0x88004), Ok(0));
+            mock.with(|m| {
+                let trace = m.aer_bus_master_trace.as_ref().unwrap();
+                assert!(!trace.iter().any(|&(_, master)| master));
+                assert!(m.tlb_commands.is_empty());
+                assert_eq!(m.sysmem_flush_addr, 0);
+                assert_eq!(m.plain_regs[&0x148], 3);
+                m.latching_regs.push(0x148);
+            });
+            crate::bar1_bringup::set_fail_bus_master_disable_after_clear_for_test(true);
+            assert!(!pool.retry_retained_recovery(gpu, pci, generation, true));
+            assert_eq!(pci_read32_checked(pci, 0x88004), Ok(0));
+            mock.with(|m| {
+                assert_ne!(m.sysmem_flush_addr, 0);
+                assert!(m.tlb_flushes > 0);
+                let trace = m.aer_bus_master_trace.as_ref().unwrap();
+                let first_flush = trace.iter().position(|op| *op == (MMU_INVALIDATE_REG, true)).unwrap();
+                for reg in [0x140, 0x144, 0x148] {
+                    let last_write = trace.iter().rposition(|&(offset, _)| offset == reg).unwrap();
+                    assert_eq!(trace[last_write], (reg, false));
+                    assert!(last_write < first_flush);
+                    assert_eq!(m.plain_regs[&reg], 0);
+                }
+                assert!(!trace.iter().any(|&(offset, _)| matches!(offset, 0x180 | 0x184)));
+            });
+            assert!(pool.engines[0].aer_flush.is_some());
+            assert_eq!(pool.retirement_pending_gpu_at(0), gpu);
+
+            assert!(pool.defer_pci_removal(gpu, generation, pci));
+            assert!(!pool.retire_removed_pci(gpu, |_| false));
+            assert!(pool.engines[0].aer_flush.is_some());
+            assert!(pool.retire_removed_pci(gpu, |removed| removed == pci));
+            assert!(pool.engines[0].aer_flush.is_none());
+            assert!(pool.engines[0].available());
+        });
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    #[test]
+    fn frozen_aer_slot_reset_drains_rm_locks_and_releases_stopped_scrub_eviction() {
+        use crate::rmapi_node as rn;
+        use nv_rs_core::rmapi::memory;
+
+        // SAFETY: These host-fixture calls set thread-local values or read and clear a counter.
+        unsafe extern "C" {
+            safe fn fixture_set_gtt_page(page: u64);
+            safe fn fixture_take_static_revoke_gpu() -> u32;
+            fn nv_rs_test_page_dma_batch(on: bool);
+            fn fixture_pci_set_suspend_dma_revoked(pci: *mut c_void, revoked: bool);
+        }
+        const OWNER: u64 = 1;
+        let _pool = rn::lock_test_engine_pool();
+        let _time = HostTimeStopped::new();
+        let node = rn::test_rmapi_node();
+        let gpu = rn::add_test_gpu(node.node, 0x7c, 0x1db5, 0x1400_00a1);
+        crate::gpu_registry::with_test_published_gpu(|pci, generation| {
+            let mock = MockPraminGuard::install_for(pci);
+            // SAFETY: The fixture owns the node and the test holds exclusive access to the engine pool.
+            // The DMA batch switch applies only to this test thread.
+            unsafe {
+                let pool = &mut *rn::test_engine_pool();
+                let engine = &mut pool.engines[0];
+                assert!(engine.available());
+                engine.gpu_id = gpu;
+                engine.active = true;
+                engine.pci = pci;
+                engine.pci_generation = generation;
+                engine.arch_mode = EngineArchMode::VoltaGv100;
+                (*node.node).gpus.facts_mut(gpu).unwrap().video =
+                    Some(memory::VideoRegion { base: 0x10_0000, last: 0x1f_ffff });
+                let client = rn::test_client(node.node, 0, OWNER, 0, 0x1000);
+                let mut params = [0; memory::PARAMS];
+                nv_rs_core::le::idx::put_u32(&mut params, 0, 1);
+                nv_rs_core::le::idx::put_u64(&mut params, 64, 0x1000);
+                rn::fixture_gtt_evict(true);
+                rn::test_alloc_with_engine(
+                    node.node,
+                    OWNER,
+                    &[(0, client), (4, client ^ 0x80_0000), (8, 0x2000), (12, memory::CLASS_VIDEO)],
+                    &mut params,
+                    pool,
+                );
+                rn::fixture_gtt_evict(false);
+
+                let engine = &mut pool.engines[0];
+                engine.scrub_ce.active = true;
+                engine.scrub_ce.pb_vram = 0x1_0000;
+                engine.scrub_ce.gpfifo_vram = 0x2_0000;
+                engine.scrub_ce.userd_vram = 0x3_0000;
+                engine.scrub_ce.sem_vram = 0x4_0000;
+                engine.used_runlists = 1 << SCRUB_RUNLIST;
+                assert!(engine.record_channel(u32::from(SCRUB_CHID)));
+                // The copy submits, then both the fence wait and the channel stop fail.
+                mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
+                fixture_set_gtt_page(0x1000_0000);
+                nv_rs_test_page_dma_batch(true);
+                let eviction = (*node.node).classes.evict_one(&mut rn::memory_os::KernelOs, pool, gpu);
+                nv_rs_test_page_dma_batch(false);
+                fixture_set_gtt_page(0);
+                assert_eq!(eviction, Err(nv_rs_core::rmapi::status::BUSY_RETRY));
+                assert!(pool.engines[0].scrub_ce.retire_pending);
+                pool.engines[0].fault_ring.enabled = true;
+                serviced_fault_ring(true);
+            }
+            let before = freed_pages();
+            assert_eq!(fixture_take_static_revoke_gpu(), u32::MAX);
+            rn::nv_rs_test_pci_gpu_id_set(gpu);
+            mock.with(|m| m.aer_mmio_blocked = true);
+            // SAFETY: The PCI lease is live and this task holds the fixture RM API guard.
+            unsafe {
+                let _api = crate::adapter_start::ApiGuard::try_acquire().unwrap();
+                assert_eq!(rn::deactivate_runtime(pci), Err(-5));
+            }
+            rn::nv_rs_test_pci_gpu_id_set(u32::MAX);
+            assert!(rn::nv_rs_rmapi_runtime_retirement_pending(gpu, false));
+            assert!(!rn::nv_rs_rmapi_runtime_retirement_pending(gpu, true));
+            assert_eq!(freed_pages(), before);
+
+            let (hold, pte, root) = crate::bar1_bringup::runtime_hold_fixture();
+            // SAFETY: The test still holds the engine-pool lock, and the PCI token remains live.
+            unsafe {
+                (*rn::test_engine_pool()).complete_runtime_bar1(0, Some(hold));
+                fixture_pci_set_aer_recovering(pci, true);
+                fixture_pci_set_suspend_dma_revoked(pci, true);
+            }
+            mock.with(|m| {
+                m.aer_mmio_blocked = false;
+                m.fail_runlist_write = None;
+                m.bar1_block = 0x8000_0100;
+                m.vram.insert(root, 0x8002);
+                m.vram.insert(pte, 0x0004_0001);
+                m.sysmem_flush_addr = 0x1234;
+                m.require_sysmem_flush = true;
+                m.aer_bus_master_trace = Some(Vec::new());
+            });
+            rn::test_locks::TRYLOCK_BUSY_COUNT.set(20);
+            // SAFETY: The fixture models readable BAR0 with no Bus Master enabled.
+            assert!(!unsafe { rn::nv_rs_rmapi_aer_finish_retirement(pci, gpu, 2) });
+            assert!(rn::test_locks::TRYLOCK_BUSY_COUNT.get() > 0);
+            assert!(rn::nv_rs_rmapi_runtime_retirement_pending(gpu, false));
+            assert_eq!(fixture_take_static_revoke_gpu(), u32::MAX);
+            assert_eq!(freed_pages(), before);
+            assert_eq!(pci_read32_checked(pci, 0x88004), Ok(0));
+            assert_eq!(mock.with(|m| m.read64(pte)), 0x0004_0001);
+
+            crate::uvm_interface_ffi::test_reclaim_frozen_root(gpu, || {
+                rn::test_locks::TRYLOCK_BUSY_COUNT.set(2);
+                crate::uvm_interface_ffi::test_locks::API_TRYLOCK_BUSY_COUNT.set(2);
+                // SAFETY: Same live PCI lease and reset state as above, with transient contention.
+                assert!(unsafe { rn::nv_rs_rmapi_aer_finish_retirement(pci, gpu, 100) });
+            });
+            assert_eq!(rn::test_locks::TRYLOCK_BUSY_COUNT.get(), 0);
+            assert!(!rn::nv_rs_rmapi_runtime_retirement_pending(gpu, false));
+            assert_eq!(fixture_take_static_revoke_gpu(), gpu);
+            assert_eq!(freed_pages(), before + 1);
+            assert_eq!(pci_read32_checked(pci, 0x88004), Ok(0));
+            mock.with(|m| {
+                let trace = m.aer_bus_master_trace.as_ref().unwrap();
+                let drained = trace.iter().position(|op| *op == (RUNLIST_PREEMPT_REG, false)).unwrap();
+                let irq_masked = trace.iter().position(|op| *op == (0x184, false)).unwrap();
+                let fault_ring_stopped = trace.iter().position(|op| *op == (0x100e48, false)).unwrap();
+                let first_flush = trace.iter().position(|op| *op == (MMU_INVALIDATE_REG, true)).unwrap();
+                assert!(drained < first_flush && irq_masked < first_flush && fault_ring_stopped < first_flush);
+                assert_eq!(m.read64(pte), 0);
+                assert_eq!(m.sysmem_flush_addr, 0x1234);
+            });
+            // SAFETY: The test still exclusively owns the pool and the slot's retirement completed.
+            unsafe { (*rn::test_engine_pool()).clear_test_engine() };
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn frozen_aer_fault_ring_debits_once_even_if_slot_reset_disconnects() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let previous = SERVICED_FAULT_RINGS.swap(0, Ordering::Relaxed);
+        for (slot, gpu) in [0xa387, 0xa388].into_iter().enumerate() {
+            let engine = &mut pool.engines[slot];
+            engine.gpu_id = gpu;
+            engine.active = true;
+            engine.pci = mock.pci();
+            engine.pci_generation = 1;
+            engine.fault_ring.enabled = true;
+            serviced_fault_ring(true);
+        }
+        mock.with(|m| m.aer_mmio_blocked = true);
+        assert!(!pool.deactivate_gpu(0xa387));
+        assert!(!pool.engines[0].fault_ring.enabled);
+        assert!(pool.engines[0].fault_ring.off_unconfirmed());
+        assert_eq!(SERVICED_FAULT_RINGS.load(Ordering::Relaxed), 1);
+        assert!(pool.defer_pci_removal(0xa387, 1, mock.pci()));
+        assert!(pool.retire_removed_pci(0xa387, |_| true));
+        assert!(!pool.aer_retirement_deferred_at(0));
+        let reused = pool.reserve_runtime_bar1(0xa389, 2).unwrap();
+        assert_eq!(reused, 0);
+        assert!(!pool.aer_retirement_deferred_at(reused));
+        pool.engines[reused].active = true;
+        pool.engines[reused].aer_retirement_deferred = true;
+        pool.mark_retirement_pending(0xa389);
+        assert_eq!(pool.retirement_pending_gpu_at(reused), 0xa389);
+        assert!(!pool.aer_retirement_deferred_at(reused));
+        assert_eq!(SERVICED_FAULT_RINGS.load(Ordering::Relaxed), 1);
+        assert!(pool.engines[1].fault_ring.enabled);
+
+        // Forced PCI retirement must also debit an enabled ring that never ran frozen deferral.
+        pool.mark_retirement_pending(0xa388);
+        assert!(pool.defer_pci_removal(0xa388, 1, mock.pci()));
+        assert!(pool.retire_removed_pci(0xa388, |_| true));
+        assert_eq!(SERVICED_FAULT_RINGS.swap(previous, Ordering::Relaxed), 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn frozen_aer_aborts_ga10x_waits_and_unchecked_live_engine_reads() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+        }
+        // SAFETY: the fixture constructs a new host-only lease.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        let mut engine = LiveEngine::new();
+        engine.pci = pci;
+        // SAFETY: the fixture lease remains live throughout these calls and is closed once.
+        unsafe {
+            assert!(!crate::ga10x_mem::pci_gone(pci));
+            fixture_pci_set_aer_mmio_blocked(pci, true);
+            assert!(crate::ga10x_mem::pci_gone(pci));
+            assert!(!pci_is_removed(pci));
+            assert_eq!(engine.rd32(TSG_PREEMPT_REG), u32::MAX);
+            fixture_pci_set_aer_mmio_blocked(pci, false);
+            assert!(!crate::ga10x_mem::pci_gone(pci));
+            assert_eq!(fixture_pci_close(pci), 0);
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
     fn deferred_bar1_waits_for_bar2_disable_after_slots_are_retired() {
         with_deferred_bar1(|mock, pool, slot, pte, _| {
             pool.engines[slot].deferred_bar1.as_mut().unwrap().require_bar2_disable_for_test();
@@ -22497,7 +22995,7 @@ mod tests {
             mock.with(|m| m.latching_regs.clear());
             assert!(!pool.deactivate_gpu(TSG_GPU));
             assert_eq!(start_again(&mut pool, &mock, gp100), Err(-16));
-            assert!(!pool.retry_retained_recovery(TSG_GPU, mock.pci(), 1));
+            assert!(!pool.retry_retained_recovery(TSG_GPU, mock.pci(), 1, false));
             assert_eq!(start_again(&mut pool, &mock, gp100), Err(-16));
             assert_eq!(RINGS_HELD.get(), 1);
             let mut notes = NOTES.take();
@@ -22505,7 +23003,7 @@ mod tests {
             assert_eq!(notes, [(NOTE_FAULT_RING_KEPT, 0)]);
 
             mock.with(|m| m.latching_regs.push(switch));
-            assert!(pool.retry_retained_recovery(TSG_GPU, mock.pci(), 1));
+            assert!(pool.retry_retained_recovery(TSG_GPU, mock.pci(), 1, false));
             assert_eq!(RINGS_HELD.get(), 0);
             assert!(!pool.has_retained_recovery(TSG_GPU));
             assert_eq!(start_again(&mut pool, &mock, gp100), Ok(()));
@@ -24084,7 +24582,7 @@ mod tests {
             // The GPU comes back at the same address.
             set_reg(GR_ENGINE_STATUS, 0);
             assert_eq!(
-                crate::rmapi_node::prepare_runtime_start(Some(&mut node), &mut NoOs, &mut pool, TSG_GPU, mock.pci(), 1),
+                crate::rmapi_node::prepare_runtime_start(Some(&mut node), &mut NoOs, &mut pool, TSG_GPU, mock.pci(), 1, false),
                 Ok(false)
             );
             activate_gv100(&mut pool, &mock, &node.classes.channels);
@@ -35023,13 +35521,13 @@ mod tests {
             ),
             Err(-16)
         );
-        assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 1));
+        assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 1, false));
 
         // 3. Releasing `cookie1` while parked drops refcount 2 -> 1; retirement is still blocked.
         pool.bar1_unmap_dynamic(GPU_A, cookie1);
         assert_eq!(pool.engines[0].dyn_bar1.alloc.active_span_count(), 1);
         assert!(pool.engines[0].dyn_bar1.pending_unmap_ops.is_empty());
-        assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 1));
+        assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 1, false));
 
         // 4. Releasing `cookie2` while parked consumes the last cookie and quarantines the span in
         //    `pending_unmap_ops` so VRAM stays pinned until hardware PTEs are cleared + flushed.
@@ -35042,7 +35540,7 @@ mod tests {
         // 5. While hardware TLB invalidation fails, retirement retry keeps `pending_unmap_ops`
         //    and VRAM pinned.
         mock.with(|m| m.fail_tlb_flush = true);
-        assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 1));
+        assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 1, false));
         assert_eq!(pool.engines[0].dyn_bar1.pending_unmap_ops.len(), 1);
         assert!(Engine::has_bar1_pinned_vram(&pool, GPU_A));
         assert!(pool.has_retained_recovery(GPU_A));
@@ -35050,7 +35548,7 @@ mod tests {
         // 6. Once hardware recovers, retirement retry clears the quarantined PTE, restores PDE0 to
         //    SPARSE, releases VRAM + slot 0, and permits clean reactivation.
         mock.with(|m| m.fail_tlb_flush = false);
-        assert!(pool.retry_retained_recovery(GPU_A, mock.pci(), 1));
+        assert!(pool.retry_retained_recovery(GPU_A, mock.pci(), 1, false));
         assert_eq!(
             mock.with(|m| m.read64(pde0 + slot_in_dir * 16)),
             BAR1_SPARSE_ENTRY
@@ -41214,6 +41712,8 @@ mod tests {
         fn fixture_access_count() -> u32;
         fn fixture_access(i: u32, kind: *mut u32, offset: *mut u64, value: *mut u32) -> bool;
         fn fixture_cold_irq_set(enabled: bool, register_error: i32);
+        fn fixture_pci_set_aer_mmio_blocked(pci: *mut c_void, blocked: bool);
+        fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
         fn fixture_mmio_enable();
         fn fixture_mmio_disable();
     }
@@ -41329,7 +41829,7 @@ mod tests {
         let serviced = SERVICED_FAULT_RINGS.swap(0, Ordering::Relaxed);
         FAULT_POLL_STOP_COUNT.with(|c| c.set(0));
         mock.with(|m| m.fail_tlb_flush = true);
-        assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 9));
+        assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 9, false));
         assert_eq!(FAULT_POLL_STOP_COUNT.with(Cell::get), 0);
         assert!(!pool.engines[0].fault_ring.enabled);
         assert!(pool.engines[1].fault_ring.enabled);
@@ -41435,7 +41935,7 @@ mod tests {
         assert_eq!(pool.retirement_pending_gpu_at(1), 0);
 
         mock.with(|m| m.reg_writes.clear());
-        assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 11));
+        assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 11, false));
         assert!(!pool.engines[0].fault_ring.enabled);
         assert!(pool.engines[0].fault_ring.off_unconfirmed());
         assert!(!pool.engines[0].fault_ring_cpu.is_null());
@@ -41451,7 +41951,7 @@ mod tests {
         assert!(mock.with(|m| m.reg_writes.contains(&(FAULT_BUFFER_SIZE, 0))));
 
         pool.engines[0].fault_ring_cpu = core::ptr::null_mut();
-        assert!(pool.retry_retained_recovery(GPU_A, mock.pci(), 11));
+        assert!(pool.retry_retained_recovery(GPU_A, mock.pci(), 11, false));
         assert_eq!(pool.retirement_pending_gpu_at(0), 0);
         pool.engines[0].clear_and_free();
         pool.engines[1].clear_and_free();
@@ -42141,6 +42641,110 @@ mod tests {
             drop(lease);
             // SAFETY: releases the test-prepared `KernelGpu` after dropping `lease`.
             unsafe { nv_rs_gpu_release_driver(gpu) };
+        });
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    #[test]
+    fn frozen_aer_slot_reset_closes_cold_irq_and_masks_both_pmc_banks() {
+        use crate::{irq, rmapi_node as rn};
+
+        let _pool = rn::lock_test_engine_pool();
+        let _time = HostTimeStopped::new();
+        let _live_irq = LivePciIrqGuard::enable();
+        let node = rn::test_rmapi_node();
+        let gpu = rn::add_test_gpu(node.node, 0x7c, 0x1c20, 0x1360_00a1);
+        crate::gpu_registry::with_test_published_gpu(|pci, generation| {
+            let mock = MockPraminGuard::install_for(pci);
+            mock.with(|m| m.forward_gsp_irq_regs = true);
+            // SAFETY: The fixture owns this published PCI lease and the shared IRQ model.
+            let cold = unsafe {
+                fixture_gsp_regs(true);
+                fixture_gsp_regs_of(pci);
+                fixture_mmio_enable();
+                fixture_cold_irq_set(true, 0);
+                let lease = crate::gpu_registry::acquire_by_generation(generation).unwrap();
+                let mut regs = lease.lock_register_io().unwrap();
+                irq::ColdRegistration::register(&mut regs).unwrap()
+            };
+            set_cold_irq_handle(pci, cold.raw_ptr());
+            // SAFETY: The test exclusively holds the engine pool, and cold owns the live IRQ.
+            unsafe {
+                let engine = &mut (*rn::test_engine_pool()).engines[0];
+                assert!(engine.available());
+                engine.irq_ctx_slot = 0;
+                engine.gpu_id = gpu;
+                engine.pci = pci;
+                engine.pci_generation = generation;
+                engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+                engine.active = true;
+                engine.used_runlists = 1;
+                assert!(engine.external_pd_roots.push(ExternalPdRoot {
+                    va_space: u64::MAX,
+                    root: UvmPageDirectoryRoot { phys: 0x50_0000, vidmem: true },
+                    abandoned: false,
+                }).is_some());
+                assert!(engine.arm_pgraph_irq());
+                assert_eq!(engine.irq_handle, cold.raw_ptr());
+                // Unmanaged sources in both banks survive the cold owner's partial mask.
+                assert_eq!(nv_rs_pci_write32_irq(pci, 0x160, PMC_BIT_HUB), 0);
+                assert_eq!(nv_rs_pci_write32_irq(pci, 0x164, 1), 0);
+            }
+            rn::nv_rs_test_pci_gpu_id_set(gpu);
+            mock.with(|m| m.aer_mmio_blocked = true);
+            // SAFETY: The live PCI fixture is frozen and this task holds the RM API guard.
+            unsafe {
+                fixture_pci_set_aer_mmio_blocked(pci, true);
+                let _api = crate::adapter_start::ApiGuard::try_acquire().unwrap();
+                assert_eq!(rn::deactivate_runtime(pci), Err(-5));
+            }
+            rn::nv_rs_test_pci_gpu_id_set(u32::MAX);
+            set_cold_irq_handle(pci, core::ptr::null_mut());
+            drop(cold);
+            assert!(irq::has_deferred_cold_irq_closes_for_pci(pci));
+            assert!(!rn::nv_rs_rmapi_runtime_retirement_pending(gpu, true));
+
+            mock.with(|m| {
+                m.aer_mmio_blocked = false;
+                m.require_sysmem_flush = true;
+                m.aer_bus_master_trace = Some(Vec::new());
+            });
+            // SAFETY: The live fixture models readable BAR0 and cleared Bus Master.
+            // Keep the close stub busy first, then allow it to complete under the same reset state.
+            unsafe {
+                assert!(!rn::nv_rs_rmapi_aer_finish_retirement(pci, gpu, 2));
+                assert!(irq::has_deferred_cold_irq_closes_for_pci(pci));
+                assert!(rn::nv_rs_rmapi_runtime_retirement_pending(gpu, false));
+                fixture_pci_set_aer_mmio_blocked(pci, false);
+                fixture_pci_set_aer_recovering(pci, true);
+            }
+            crate::uvm_interface_ffi::test_reclaim_frozen_root(gpu, || {
+                // SAFETY: The fixture owns the live PCI lease with Bus Master off.
+                assert!(unsafe { rn::nv_rs_rmapi_aer_finish_retirement(pci, gpu, 100) });
+            });
+            assert_eq!(pci_read32_checked(pci, 0x88004), Ok(0));
+            mock.with(|m| {
+                let trace = m.aer_bus_master_trace.as_ref().unwrap();
+                let first_flush = trace.iter().position(|op| *op == (MMU_INVALIDATE_REG, true)).unwrap();
+                for register in [0x180, 0x184, RUNLIST_PREEMPT_REG] {
+                    assert!(trace[..first_flush].contains(&(register, false)));
+                }
+                assert_eq!(m.sysmem_flush_addr, 0);
+            });
+            // SAFETY: The live fixture still owns the IRQ model and the test holds the pool lock.
+            unsafe {
+                let mut enabled = u32::MAX;
+                assert_eq!(nv_rs_pci_read32_irq(pci, u64::from(PMC_INTR_EN_0), &mut enabled), 0);
+                assert_eq!(enabled, 0);
+                assert_eq!(nv_rs_pci_read32_irq(pci, u64::from(PMC_INTR_EN_1), &mut enabled), 0);
+                assert_eq!(enabled, 0);
+                (*rn::test_engine_pool()).clear_test_engine();
+                fixture_cold_irq_set(false, 0);
+                fixture_mmio_disable();
+                fixture_gsp_regs(false);
+            }
+            assert!(!irq::has_deferred_cold_irq_closes_for_pci(pci));
+            assert!(!rn::nv_rs_rmapi_runtime_retirement_pending(gpu, false));
         });
     }
 
