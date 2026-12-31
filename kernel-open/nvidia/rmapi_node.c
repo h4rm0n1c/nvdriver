@@ -90,7 +90,6 @@
 #include "registry_adapter.h"
 #include "rmapi_node.h"
 #include "nv_rs_trace_emit.h"
-#include "nv_rs_pci_id.h"
 #include "uvm_node.h"
 #ifdef CONFIG_PROC_FS
 #ifdef __has_include
@@ -113,19 +112,6 @@
 #define NV_RS_RHEL_RELEASE_GE(major, minor) 0
 #endif
 
-struct nv_rs_rmapi_gpu {
-    u32 domain;
-    u8 bus, slot, function, reserved;
-    u16 vendor, device;
-    u32 irq;
-    u64 bar0, bar0_size, bar1, bar1_size, bar2, bar2_size;
-    u16 subsystem_vendor, subsystem;
-    u8 revision;
-    u32 boot0;
-    u32 pci_class;
-    u32 reserved_minors;
-    struct nv_rs_pcie_port ports[2];
-};
 struct nv_rs_rmapi_write { u64 address; const u8 *data; size_t length; u8 inline_data[64]; bool use_inline; };
 struct nv_rs_os_desc_pin {
     u64 address;
@@ -17028,6 +17014,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         .revision = desc->revision, .boot0 = desc->boot0,
         .pci_class = desc->pci_class,
         .ports = { desc->ports[0], desc->ports[1] },
+        .root_port = desc->root_port,
     };
     gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
     nv_rs_rmapi_lock_acquire();
@@ -17102,9 +17089,10 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         atomic_set(&node->tensor_fp32_rate, 0);
         atomic_set(&node->gcx_support, 0);
         atomic_set(&node->rtd3_enabled, 0);
-        /* GP100/GP104/GP107 use a dedicated BAR1 root in the opt-in legacy runtime. */
+        /* GP100/GP104/GP106/GP107 use a dedicated BAR1 root in the opt-in legacy runtime. */
         node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x134 ||
+                                (desc->boot0 >> 20 & 0x1ff) == 0x136 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x137;
         added_gsp_gpu = nv_rs_wb_ho_track_gpu_node_locked(node, desc->boot0);
         node->userd_runtime_live = false;
@@ -17314,14 +17302,14 @@ void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled)
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
-static struct nv_rs_pcie_port nv_rs_rmapi_pcie_port(const struct pci_dev *port)
+static struct nv_rs_pcie_port nv_rs_rmapi_pcie_port(struct pci_dev *port)
 {
     if (!port)
         return (struct nv_rs_pcie_port){ 0 };
     return (struct nv_rs_pcie_port){
         .vendor = port->vendor,
         .device = port->device,
-        .id = nv_rs_pci_dev_id32(port),
+        .bdf = ((u32)pci_domain_nr(port->bus) << 16) | pci_dev_id(port),
     };
 }
 
@@ -17353,6 +17341,7 @@ int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs
             nv_rs_rmapi_pcie_port(port),
             nv_rs_rmapi_pcie_port(port ? pci_upstream_bridge(port) : NULL),
         },
+        .root_port = nv_rs_rmapi_pcie_port(pcie_find_root_port(port)),
         .owner = owner,
     };
     return nv_rs_rmapi_node_gpu_add_desc(&desc);
@@ -17491,6 +17480,7 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
         nv_rs_rmapi_gpu_nodes[minor].bar1_sample_ticket = 0;
         dropped_wb_ho = nv_rs_wb_ho_take_gpu_node_locked(&nv_rs_rmapi_gpu_nodes[minor],
                                                          &dropped_gsp_gpu);
+        nv_rs_rmapi_gpu_nodes[minor].userd_runtime_live = false;
         nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_runtime_live = false;
         nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_configured = false;
         nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_static_end = 0;
