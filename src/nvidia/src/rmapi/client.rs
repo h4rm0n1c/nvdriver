@@ -35,6 +35,15 @@ pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
 /// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED` (bit 4).
 pub const P2P_CAPS_ATOMICS_SUPPORTED: u32 = 1 << 4;
 
+/// PCIe read/write capability status (NV0000_P2P_CAPS_STATUS_*).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PcieP2pStatus {
+    Allowed = 0,
+    RootPortErratum = 3,
+    Unsupported = 5,
+}
+
 pub const CMD_BUILD_VERSION: u32 = 0x101;
 pub const CMD_SYSTEM_CPU_INFO: u32 = 0x102;
 pub const CMD_P2P_GET_CAPS_V2: u32 = 0x127;
@@ -71,6 +80,8 @@ pub const CMD_GET_ACCOUNTING_STATE: u32 = 0xb02;
 pub const CMD_GET_ACCOUNTING_PIDS: u32 = 0xb04;
 /// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO` (48 bytes).
 pub const CMD_GET_PROC_ACCOUNTING_INFO: u32 = 0x0b03;
+/// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2` (64 bytes, 615/620 interfaces).
+pub const CMD_GET_PROC_ACCOUNTING_INFO_V2: u32 = 0x0b06;
 pub const CMD_SET_INHERITED_SHARE_POLICY: u32 = 0xd04;
 /// `NV0000_CTRL_CMD_SYSTEM_GET_CLASSLIST` (132 bytes).
 pub const CMD_SYSTEM_CLASSLIST: u32 = 0x108;
@@ -783,14 +794,23 @@ pub trait SystemView {
     fn force_p2p(&self) -> u32 {
         FORCE_P2P_DEFAULT
     }
+    /// Whether the stock RM in this GPU table's place is the open kernel module's: every probed GPU is one it
+    /// drives (Turing and later; it refuses the pre-GSP families, which only the closed driver runs). A table without
+    /// facts for a GPU, or without GPUs, does not count as one.
+    fn open_kernel_rm(&self) -> bool {
+        false
+    }
     /// Whether the GPU's chip has no PCIe P2P mailbox; a GPU whose chip is not known has one.
     fn lacks_p2p_mailbox(&self, _gpu_id: u32) -> bool {
         false
     }
-    /// Whether raw-BAR PCIe P2P is permitted between `gpu_a` and `gpu_b` (`force_p2p` enabled
-    /// and neither peer sits behind a translating IOMMU).
-    fn pcie_p2p_allowed(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
-        (self.force_p2p() & FORCE_P2P_DEFAULT) != 0
+    /// Read/write availability of raw-BAR PCIe P2P between the two GPUs.
+    fn pcie_p2p_status(&self, _gpu_a: u32, _gpu_b: u32) -> PcieP2pStatus {
+        if (self.force_p2p() & FORCE_P2P_DEFAULT) != 0 {
+            PcieP2pStatus::Allowed
+        } else {
+            PcieP2pStatus::Unsupported
+        }
     }
     /// Whether `gpu_a` and `gpu_b` have active NVLink links in both directions.
     fn has_reciprocal_nvlink(&self, gpu_a: u32, gpu_b: u32) -> bool {
@@ -801,6 +821,12 @@ pub trait SystemView {
     /// 6-bit mask of active NVLink links from `local_gpu` to `remote_gpu` (0 if PCIe-only).
     fn nvlink_link_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> u8 {
         0
+    }
+    /// The local GV100's optimal copy-engine mask for this peer. Zero means the
+    /// GPU has no usable assignment. None selects the existing fixed policy,
+    /// which also applies while the GV100 CE map is not loaded.
+    fn nvlink_optimal_ce_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> Option<u32> {
+        None
     }
     /// Whether the GPU's chip has peer ids for extended GPU memory (GH100 and later).
     fn has_egm_peer_ids(&self, _gpu_id: u32) -> bool {
@@ -1000,11 +1026,11 @@ pub fn imex_channel_count_gmc() -> u32 {
 /// 0x1f0 `NV0000_CTRL_CMD_SYSTEM_GET_FEATURES` (4 bytes). Bit 0 is always set by the closed 580
 /// handler; bit 3 needs IMEX channels; bit 4 the test-only-code property.
 ///
-/// Under 615 the open-kernel `cliresCtrlCmdSystemGetFeatures_IMPL` (client_resource.c) starts from 0
-/// (no SLI bit) and sets bit 3 when `osImexChannelIsSupported()` (always true in the open kernel
-/// interface, os-interface.c) and `osImexChannelCount()` (= `NVreg_ImexChannelCount`, default 2048)
-/// is not 0; the stock reply on the RTX 4090 is 8 [O]. nvidia_rs has no `ImexChannelCount` parameter,
-/// so the default applies.
+/// The open-kernel `cliresCtrlCmdSystemGetFeatures_IMPL` starts from 0 (no SLI bit: 580.178.04 and 620.85.02
+/// `client_resource.c:806-835`) and sets bit 3 when `osImexChannelIsSupported()` (always true in the open kernel
+/// interface, os-interface.c) and `osImexChannelCount()` is not 0. Under 615 (`NVreg_ImexChannelCount`, default 2048,
+/// as nvidia_rs has no `ImexChannelCount` parameter) the stock reply on the RTX 4090 is 8 [O]; under 580 with the
+/// open module in place ([`SystemView::open_kernel_rm`]) stock 620.85.02 answers 8 on the RTX 3090 [O].
 pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
@@ -1015,7 +1041,11 @@ pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     } else {
         system.imex_channel_count()
     };
-    let mut mask = if r615 { 0 } else { 1 };
+    let mut mask = if r615 || system.open_kernel_rm() {
+        0
+    } else {
+        1
+    };
     if imex != 0 {
         mask |= 8;
     }
@@ -1110,7 +1140,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
         crate::le::idx::copy(&mut params[0x90..0x9c], &SINGLE_STATUS);
     } else {
         let mut all_nvlink = true;
-        let mut all_p2p_allowed = true;
+        let mut pcie_status = PcieP2pStatus::Allowed;
         for a in 0..raw_count {
             let id_a = get(params, 4 * a);
             for b in 0..raw_count {
@@ -1119,8 +1149,11 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                     let nvl = system.has_reciprocal_nvlink(id_a, id_b);
                     if !nvl {
                         all_nvlink = false;
-                        if !system.pcie_p2p_allowed(id_a, id_b) {
-                            all_p2p_allowed = false;
+                        let pair_status = system.pcie_p2p_status(id_a, id_b);
+                        if pcie_status == PcieP2pStatus::Allowed
+                            || pair_status == PcieP2pStatus::RootPortErratum
+                        {
+                            pcie_status = pair_status;
                         }
                     }
                 }
@@ -1129,12 +1162,21 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
         if all_nvlink {
             // Active GV100 NVLink 2.0 P2P: READ (0x01) | WRITE (0x02) | NVLINK (0x08) | ATOMICS (0x10).
             put(params, 0x84, 0x1b);
-            // Optimal 2-PCE NVLink P2P LCEs on GV100 (`LCE 4` = PCE 2+3, `LCE 5` = PCE 4+5).
-            put(params, 0x88, 0x30); // p2pOptimalReadCEs
-            put(params, 0x8c, 0x30); // p2pOptimalWriteCEs
+            // _nv000117rm calls the NVLink CE HAL on the first GPU only for
+            // queries of two GPUs. A larger group has no pairwise hints and
+            // keeps the fixed 2-PCE mask.
+            let ce_mask = if gpu_count == 2 {
+                system
+                    .nvlink_optimal_ce_mask(get(params, 0), get(params, 4))
+                    .unwrap_or(0x30)
+            } else {
+                0x30
+            };
+            put(params, 0x88, ce_mask); // p2pOptimalReadCEs
+            put(params, 0x8c, ce_mask); // p2pOptimalWriteCEs
             const NVLINK_STATUS: [u8; 12] = [0, 0, 0, 0, 0, 5, 0, 5, 5, 0, 0, 0];
             crate::le::idx::copy(&mut params[0x90..0x9c], &NVLINK_STATUS);
-        } else if all_p2p_allowed {
+        } else if pcie_status == PcieP2pStatus::Allowed {
             // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
             // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
             // Opt-in `force_p2p=0x211` also sets ATOMICS_SUPPORTED (0x10 -> 0x57).
@@ -1149,12 +1191,12 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             const PEER_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0];
             crate::le::idx::copy(&mut params[0x90..0x9c], &PEER_STATUS);
         } else {
-            // PCIe P2P disabled (`force_p2p=0`) or blocked by a translating IOMMU where
-            // raw physical BAR0/BAR1 peer DMA would fault: report P2P unsupported so CUDA
-            // cleanly falls back to host-staged transfers.
+            // Report the reason in read/write status, as _nv000117rm does.
             put(params, 0x84, 0);
             const NO_P2P_STATUS: [u8; 12] = [5; 12];
             crate::le::idx::copy(&mut params[0x90..0x9c], &NO_P2P_STATUS);
+            params[0x90] = pcie_status as u8;
+            params[0x91] = pcie_status as u8;
         }
     }
     status::OK
@@ -1565,10 +1607,30 @@ pub fn nvd_timestamp(params: &mut [u8], mut cpu_clock: impl FnMut(u8) -> Option<
     }
 }
 
+fn optimal_nvlink_ce_mask(system: &dyn SystemView, local: u32, remote: u32) -> u32 {
+    system
+        .nvlink_optimal_ce_mask(local, remote)
+        .unwrap_or_else(|| {
+            if system.nvlink_link_mask(local, remote).count_ones() >= 6 {
+                0x10
+            } else {
+                0x30
+            }
+        })
+}
+
+fn put_p2p_matrix_cell(params: &mut [u8], row: usize, col: usize, caps: u32, a2b: u32, b2a: u32) {
+    let offset = 4 * (row * 8 + col);
+    for (base, value) in [(72, caps), (328, a2b), (584, a2b), (840, b2a), (1096, b2a)] {
+        put(params, base + offset, value);
+    }
+}
+
 /// 0x13a `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX` (`_nv019705rm`, 1352 bytes):
 /// `grpACount` (+0), `grpBCount` (+4), `gpuIdGrpA[8]` (+8), `gpuIdGrpB[8]` (+40),
-/// `p2pCaps[8][8]` (+72), `p2pOptimalReadCEs[8][8]` (+328), `p2pOptimalWriteCEs[8][8]` (+584),
-/// `p2pCapsStatus[8][8]` (+840). Self-entries report loopback caps (`0x67` on GV100), and 0 on a
+/// Five `u32[8][8]` arrays hold `p2pCaps` (+72), `a2bOptimalReadCes` (+328),
+/// `a2bOptimalWriteCes` (+584), `b2aOptimalReadCes` (+840), and `b2aOptimalWriteCes` (+1096).
+/// Self-entries report loopback caps (`0x67` on GV100), and 0 on a
 /// chip without the P2P mailbox: there stock's KernelBif turns P2P reads and writes off
 /// (`_nv005789rm`), and `_nv049874rm` then gives no caps.
 pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
@@ -1598,50 +1660,39 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
         }
     }
     crate::le::idx::zero(&mut params[72..1352]);
-    let effective_b = if count_b == 0 { count_a } else { count_b };
+    let symmetric = count_b == 0;
     for a in 0..count_a {
         let id_a = get(params, 8 + 4 * a);
-        for b in 0..effective_b {
-            let id_b = if count_b == 0 {
-                get(params, 8 + 4 * b)
-            } else {
-                get(params, 40 + 4 * b)
-            };
-            let idx = a * 8 + b;
-            if id_a == id_b {
+        for b in 0..if symmetric { a + 1 } else { count_b } {
+            let id_b = get(params, (if symmetric { 8 } else { 40 }) + 4 * b);
+            let (caps, a2b, b2a) = if id_a == id_b {
                 let loopback = if system.lacks_p2p_mailbox(id_a) {
                     0
                 } else {
                     0x67
                 };
-                put(params, 72 + 4 * idx, loopback);
-            } else {
-                let nvl_mask = if system.has_reciprocal_nvlink(id_a, id_b) {
-                    system.nvlink_link_mask(id_a, id_b)
+                (loopback, 0, 0)
+            } else if system.has_reciprocal_nvlink(id_a, id_b)
+                && system.nvlink_link_mask(id_a, id_b) != 0
+            {
+                (
+                    0x1b, // READ | WRITE | NVLINK | ATOMICS
+                    optimal_nvlink_ce_mask(system, id_a, id_b),
+                    optimal_nvlink_ce_mask(system, id_b, id_a),
+                )
+            } else if system.pcie_p2p_status(id_a, id_b) == PcieP2pStatus::Allowed {
+                let atomics = if system.force_p2p() & FORCE_P2P_ATOMICS_BIT != 0 {
+                    P2P_CAPS_ATOMICS_SUPPORTED
                 } else {
                     0
                 };
-                if nvl_mask != 0 {
-                    // Active GV100 NVLink 2.0 peer: READ | WRITE | NVLINK | ATOMICS (0x1b).
-                    // Dual-V100 NV6 (6 links to 1 peer, #165): LCE 4 has 5 PCEs (`0x10`).
-                    // Multi-peer SXM2 mesh (2 links/peer): LCE 4 + LCE 5 (`0x30`).
-                    let ce_mask = if nvl_mask.count_ones() >= 6 {
-                        0x10
-                    } else {
-                        0x30
-                    };
-                    put(params, 72 + 4 * idx, 0x1b);
-                    put(params, 328 + 4 * idx, ce_mask); // p2pOptimalReadCEs
-                    put(params, 584 + 4 * idx, ce_mask); // p2pOptimalWriteCEs
-                } else if system.pcie_p2p_allowed(id_a, id_b) {
-                    let peer_caps = 0x47
-                        | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
-                            P2P_CAPS_ATOMICS_SUPPORTED
-                        } else {
-                            0
-                        };
-                    put(params, 72 + 4 * idx, peer_caps);
-                }
+                (0x47 | atomics, 0, 0)
+            } else {
+                continue;
+            };
+            put_p2p_matrix_cell(params, a, b, caps, a2b, b2a);
+            if symmetric && a != b {
+                put_p2p_matrix_cell(params, b, a, caps, b2a, a2b);
             }
         }
     }
@@ -1670,6 +1721,26 @@ pub fn get_accounting_state(system: &dyn SystemView, params: &mut [u8]) -> NvSta
 /// 580.178.04 answers on a Quadro RTX 6000 with accounting disabled [O].
 pub fn get_proc_accounting_info(system: &dyn SystemView, params: &[u8]) -> NvStatus {
     if params.len() != 48 {
+        return status::INVALID_ARGUMENT;
+    }
+    let gpu_id = get(params, 0);
+    let attached = (0..MAX_GPUS)
+        .filter_map(|i| system.attached(i))
+        .any(|g| g.gpu_id == gpu_id);
+    if !attached {
+        return status::INVALID_ARGUMENT;
+    }
+    status::OBJECT_NOT_FOUND
+}
+
+/// 0x0b06 (`NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2`, 64 bytes, 615/620 interfaces): `gpuId` (+0),
+/// `pid` (+4), `subPid` (+8), then the V1 fields with `sampleCount`, `sumGpuUtil` and `sumFbUtil` added.
+/// `cliresCtrlCmdGpuAcctGetProcAccountingInfo_v2_IMPL` and `_gpuacctGetProcAcctInfo` (620.85.02 open RM
+/// `client_resource.c`, `gpu_acct.c:1239-`) answer an unknown `gpuId` with INVALID_ARGUMENT and a process without an
+/// entry with OBJECT_NOT_FOUND. Accounting is always disabled here, so no process has one: OBJECT_NOT_FOUND,
+/// parameters untouched, as stock 620.85.02 answers on an RTX 3090 with accounting disabled [O].
+pub fn get_proc_accounting_info_v2(system: &dyn SystemView, params: &[u8]) -> NvStatus {
+    if params.len() != 64 {
         return status::INVALID_ARGUMENT;
     }
     let gpu_id = get(params, 0);
@@ -2258,6 +2329,31 @@ pub(crate) mod tests {
         assert_eq!(mask, [1, 0, 0, 0]);
     }
     #[test]
+    fn features_of_the_580_open_kernel_rm() {
+        // stock 620.85.02 (open kernel module) on the RTX 3090 answers 8: no SLI bit, IMEX channels [O]
+        struct Open;
+        impl SystemView for Open {
+            fn probed(&self, index: usize) -> Option<ProbedGpu> {
+                ONE.probed(index)
+            }
+            fn attached(&self, index: usize) -> Option<AttachedGpu> {
+                ONE.attached(index)
+            }
+            fn imex_channel_count(&self) -> u32 {
+                2048
+            }
+            fn open_kernel_rm(&self) -> bool {
+                true
+            }
+        }
+        crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R580));
+        let mut mask = [0xa5u8; 4];
+        let st = features(&Open, &mut mask);
+        crate::rmapi::abi::set_thread_override(None);
+        assert_eq!(st, status::OK);
+        assert_eq!(mask, [8, 0, 0, 0]);
+    }
+    #[test]
     fn features_of_the_615_open_kernel_rm() {
         // stock 615.71.09 on the RTX 4090 answers 8: no SLI bit, IMEX channels at the default count [O]
         crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
@@ -2612,6 +2708,47 @@ pub(crate) mod tests {
         assert_eq!(get(&mat, 72 + 4), 0x47); // (0,1) PCIe BAR1 P2P
         assert_eq!(get(&mat, 72 + 4 * 8), 0x47); // (1,0) PCIe BAR1 P2P
         assert_eq!(get(&mat, 72 + 4 * 9), 0x67); // (1,1) loopback
+    }
+
+    #[test]
+    fn p2p_get_caps_v2_three_gpu_nvlink_ce_mask_stays_fixed() {
+        struct ThreeGpus;
+        impl SystemView for ThreeGpus {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                (i < 3).then(|| AttachedGpu {
+                    gpu_id: 0x0100 + 0x100 * i as u32,
+                    gpu_instance: i as u32,
+                    device_instance: i as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn nvlink_link_mask(&self, local: u32, remote: u32) -> u8 {
+                if local != remote {
+                    2
+                } else {
+                    0
+                }
+            }
+        }
+        let mut buf = [0u8; 176];
+        put(&mut buf, 0, 0x0100);
+        put(&mut buf, 4, 0x0200);
+        put(&mut buf, 8, 0x0300);
+        put(&mut buf, 0x80, 3);
+        assert_eq!(p2p_get_caps_v2(&ThreeGpus, &mut buf), status::OK);
+        assert_eq!(get(&buf, 0x84), 0x1b);
+        assert_eq!(get(&buf, 0x88), 0x30);
+        assert_eq!(get(&buf, 0x8c), 0x30);
     }
 
     #[test]

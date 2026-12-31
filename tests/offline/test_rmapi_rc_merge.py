@@ -1,10 +1,10 @@
 """The deferred RC ring's merge of requests for one instance, its insert, its retry of a request and
 its worker with a request that waits (kernel-open/nvidia/rmapi_node.c).
 
-An Xid 31 request is one Pascal MMU fault record (VA_HI:VA_LO in ex_mask:detail, INFO in
-warp_esr), so merging keeps the first record whole: OR-ing the address words of two faults would
-report an address neither had. Xid 13 and 48 of one instance are one request, Xid 48. The other
-Xids keep their merge rules.
+An Xid 31 request is one non-replayable / Pascal MMU fault record (VA_HI:VA_LO in ex_mask:detail,
+INFO in warp_esr), so only matching fault VAs coalesce (keeping the first record whole), while
+distinct fault VAs remain separate instead of combining address words of different faults. Xid 13
+and 48 of one instance are one request, Xid 48. The other Xids keep their merge rules.
 """
 
 from pathlib import Path
@@ -29,7 +29,11 @@ HARNESS = r"""
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#define max(a, b) ((a) > (b) ? (a) : (b))
 /* REQ */
+/* Whether the GPU of each slot has MMU_NACK. */
+static bool gv100 = true;
+static bool nv_rs_gpu_has_mmu_nack(u32 gpu_id) { (void)gpu_id; return gv100; }
 /* MERGE */
 static int check(const char *what, struct nv_rs_pgraph_rc_req s, u32 ex, u32 det, u32 esr)
 {
@@ -40,14 +44,32 @@ static int check(const char *what, struct nv_rs_pgraph_rc_req s, u32 ex, u32 det
 }
 static bool merge(struct nv_rs_pgraph_rc_req *slot, u32 xid, u32 ex, u32 det, u32 esr)
 {
-    return nv_rs_pgraph_rc_merge_slot(slot, slot->runtime_gen, slot->inst_ptr, xid, ex, det, esr);
+    return nv_rs_pgraph_rc_merge_slot(slot, slot->runtime_gen, slot->inst_ptr, xid, ex, det, esr, 0);
 }
 int main(void)
 {
     int bad = 0;
-    struct nv_rs_pgraph_rc_req mmu = { .xid_code = 31, .ex_mask = 1, .detail = 0x4000, .warp_esr = 0x80 };
-    bad |= !merge(&mmu, 31, 2, 0x8000, 0x10100);
-    bad |= check("xid31 keeps the first fault", mmu, 1, 0x4000, 0x80);
+    /* Channel Xid 31: matching VA coalesces and keeps the first fault whole; distinct VAs and
+     * later channel starts stay separate. */
+    struct nv_rs_pgraph_rc_req mmu = { .inst_ptr = 0x1000, .xid_code = 31, .ex_mask = 1, .detail = 0x4000, .warp_esr = 0x80 };
+    bad |= !merge(&mmu, 31, 1, 0x4000, 0x10100);
+    bad |= check("xid31 matching VA keeps the first fault", mmu, 1, 0x4000, 0x80);
+    bad |= merge(&mmu, 31, 2, 0x8000, 0x10100);
+    bad |= merge(&mmu, 31, 1, 0x8000, 0x10100);
+    bad |= merge(&mmu, 31, 2, 0x4000, 0x10100);
+    bad |= check("xid31 distinct VA does not merge", mmu, 1, 0x4000, 0x80);
+    /* One from after another start is a fault of its own even at the same VA. */
+    bad |= nv_rs_pgraph_rc_merge_slot(&mmu, 0, 0x1000, 31, 1, 0x4000, 0x10100, 1) || mmu.restarts;
+    bad |= check("xid31 of another run", mmu, 1, 0x4000, 0x80);
+    /* Diagnostic-only Xid 31 (`inst_ptr == 0`): exact duplicate VA coalesces regardless of
+     * restarts, while distinct VAs stay separate. */
+    struct nv_rs_pgraph_rc_req diag_mmu = { .inst_ptr = 0, .xid_code = 31, .ex_mask = 1, .detail = 0x4000, .warp_esr = 0x80 };
+    bad |= !nv_rs_pgraph_rc_merge_slot(&diag_mmu, 0, 0, 31, 1, 0x4000, 0x10100, 1);
+    bad |= check("diag xid31 matching VA coalesces", diag_mmu, 1, 0x4000, 0x80);
+    bad |= merge(&diag_mmu, 31, 2, 0x8000, 0x10100);
+    bad |= merge(&diag_mmu, 31, 1, 0x8000, 0x10100);
+    bad |= merge(&diag_mmu, 31, 2, 0x4000, 0x10100);
+    bad |= check("diag xid31 distinct VA does not merge", diag_mmu, 1, 0x4000, 0x80);
     struct nv_rs_pgraph_rc_req gr = { .xid_code = 13, .ex_mask = 1, .detail = 0, .warp_esr = 0 };
     bad |= !merge(&gr, 13, 2, 0x55, 0x66);
     bad |= check("xid13 ORs the mask, fills empty words", gr, 3, 0x55, 0x66);
@@ -62,6 +84,15 @@ int main(void)
         bad |= !merge(&sm, 13, 0, 2, esr[i][1]);
         bad |= check("an MMU_NACK hides no other error", sm, 0, esr[i][3], esr[i][2]);
     }
+    /* On a GP10x the first warp error stays, also 0x20. */
+    gv100 = false;
+    struct nv_rs_pgraph_rc_req old = { .xid_code = 13, .detail = 1, .warp_esr = 0x20 };
+    bad |= !merge(&old, 13, 0, 2, 0xe);
+    bad |= check("0x20 stays on a GP10x", old, 0, 1, 0x20);
+    old.warp_esr = 0;
+    bad |= !merge(&old, 13, 0, 2, 0x20);
+    bad |= check("0x20 fills an empty word on a GP10x", old, 0, 1, 0x20);
+    gv100 = true;
     /* Xid 48 (ECC) has no MMU_NACK. Its place 0 is GPC 0, TPC 0. { ESR of the Xid 13, kept }. */
     static const u32 ecc_esr[][2] = { { 0xe, 0xe }, { 0, 0 }, { 0x20, 0 } };
     for (u32 i = 0; i < sizeof(ecc_esr) / sizeof(ecc_esr[0]); i++) {
@@ -79,13 +110,16 @@ int main(void)
     struct nv_rs_pgraph_rc_req pbdma = { .xid_code = 32, .ex_mask = 1, .detail = 1, .warp_esr = 0x20 };
     bad |= !merge(&pbdma, 32, 2, 2, 2);
     bad |= check("xid32 ORs every word", pbdma, 3, 3, 0x22);
+    struct nv_rs_pgraph_rc_req pbcrc = { .xid_code = 80, .ex_mask = 1, .detail = 1, .warp_esr = 0x20 };
+    bad |= !merge(&pbcrc, 80, 2, 2, 2);
+    bad |= check("xid80 ORs every word", pbcrc, 3, 3, 0x22);
     /* Another instance, runtime or Xid is another request. */
-    static const u32 xids[] = { 8, 13, 31, 32, 48 };
-    for (u32 i = 0; i < 5; i++) {
+    static const u32 xids[] = { 8, 13, 31, 32, 48, 80 };
+    for (u32 i = 0; i < 6; i++) {
         struct nv_rs_pgraph_rc_req one = { .runtime_gen = 1, .inst_ptr = 1, .xid_code = xids[i] };
-        bad |= nv_rs_pgraph_rc_merge_slot(&one, 2, 1, xids[i], 1, 1, 1);
-        bad |= nv_rs_pgraph_rc_merge_slot(&one, 1, 2, xids[i], 1, 1, 1);
-        for (u32 j = 0; j < 5; j++)
+        bad |= nv_rs_pgraph_rc_merge_slot(&one, 2, 1, xids[i], 1, 1, 1, 0);
+        bad |= nv_rs_pgraph_rc_merge_slot(&one, 1, 2, xids[i], 1, 1, 1, 0);
+        for (u32 j = 0; j < 6; j++)
             if (i != j && xids[i] + xids[j] != 13 + 48)
                 bad |= merge(&one, xids[j], 1, 1, 1);
         bad |= one.xid_code != xids[i];
@@ -102,11 +136,13 @@ RETRY_HARNESS = r"""
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#define max(a, b) ((a) > (b) ? (a) : (b))
 #define NV_RS_PGRAPH_RC_GPU_RING_CAP 64u
 #define NV_RS_RMAPI_MAX_GPUS 2
 #define spin_lock_irqsave(lock, flags) ((void)(flags = 0))
 #define spin_unlock_irqrestore(lock, flags) ((void)(flags))
 #define queue_work(queue, work) ((void)0)
+static bool nv_rs_gpu_has_mmu_nack(u32 gpu_id) { return gpu_id == 7; }
 /* CODE */
 static struct nv_rs_pgraph_rc_gpu_queue nv_rs_pgraph_rc_gpus[NV_RS_RMAPI_MAX_GPUS];
 static bool nv_rs_pgraph_rc_stopping, nv_rs_pgraph_rc_inflight_stale;
@@ -133,7 +169,8 @@ static int check_ecc(u32 first, u64 inst, bool retry)
         if (i && retry)
             nv_rs_pgraph_rc_requeue_retry(&req, 5);
         else
-            nv_rs_rmapi_schedule_pgraph_rc_fault(7, 9, inst, req.xid_code, req.ex_mask, req.detail, req.warp_esr, 5);
+            nv_rs_rmapi_schedule_pgraph_rc_fault(7, 9, inst, req.xid_code, req.ex_mask, req.detail,
+                                                 req.warp_esr, 0, 5);
     }
     if (q->count == !!inst && q->diag_valid == !inst && q->reserved == 1 && !q->dropped_count &&
         got->xid_code == 48 && got->ex_mask == 3 && !got->detail && got->warp_esr == 0xe)
@@ -183,6 +220,7 @@ WAIT_HARNESS = r"""
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#define max(a, b) ((a) > (b) ? (a) : (b))
 struct work_struct { int unused; };
 #define NV_RS_PGRAPH_RC_GPU_RING_CAP 64u
 #define NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES 3u
@@ -193,19 +231,31 @@ struct work_struct { int unused; };
 #define wake_up_all(wq) ((void)0)
 #define wait_event(wq, done) assert(done)
 #define mutex_unlock(lock) ((void)0)
+#define nv_rs_rmapi_node_unlock() mutex_unlock(&nv_rs_rmapi_lock)
 static u32 aborted;
 static void pr_err(const char *format, ...) { (void)format; aborted++; }
-static void pr_err_ratelimited(const char *format, ...) { (void)format; }
+static u32 xids_without_context;
+static void pr_err_ratelimited(const char *format, ...)
+{
+    xids_without_context += strstr(format, "without valid FECS_CURRENT_CTX") != NULL;
+}
 static int state, *nv_rs_rmapi_state = &state;
 static void nv_rs_rmapi_lock_acquire(void) {}
 static void nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id) { (void)gpu_id; }
+/* The lines for an MMU_NACK that was read without a context. */
+static u32 nacks_without_context;
 static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u64 fault_info, u32 warp_esr)
 {
-    (void)gpu_id; (void)xid_code; (void)inst_ptr; (void)fault_info; (void)warp_esr;
+    (void)fault_info;
+    nacks_without_context += gpu_id == 7 && xid_code == 13 && !inst_ptr && warp_esr == 0x20;
 }
+/* A GV100 is GPU 7, and GPU 8 is a GP10x. */
+static bool nv_rs_gpu_has_mmu_nack(u32 gpu_id) { return gpu_id == 7; }
 /* CODE */
 static struct nv_rs_pgraph_rc_gpu_queue nv_rs_pgraph_rc_gpus[NV_RS_RMAPI_MAX_GPUS];
 static bool nv_rs_pgraph_rc_stopping, nv_rs_pgraph_rc_inflight, nv_rs_pgraph_rc_inflight_stale;
+static bool nv_rs_pgraph_rc_delayed_armed;
+static unsigned long nv_rs_pgraph_rc_delayed_deadline;
 static u32 nv_rs_pgraph_rc_inflight_gpu_id, nv_rs_pgraph_rc_gpu_cursor;
 static u64 nv_rs_pgraph_rc_inflight_inst_ptr, nv_rs_pgraph_rc_next_epoch;
 static bool nv_rs_pgraph_rc_inflight_is_stale(void) { return nv_rs_pgraph_rc_inflight_stale; }
@@ -222,8 +272,8 @@ static void nv_rs_rmapi_rc_abandon_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64
 static bool recovery_to_come, quiesce_busy;
 static u32 sleeps, asked, others, other_gpu, asked_after_end;
 static void nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime_gen, u64 inst_ptr,
-                                           u64 fault_info, u32 xid_code, u32 warp_esr, bool *retry,
-                                           bool *waits)
+                                           u64 fault_info, u32 xid_code, u32 warp_esr, u64 restarts,
+                                           bool *retry, bool *waits)
 {
     (void)deferred; (void)runtime_gen; (void)fault_info; (void)xid_code; (void)warp_esr;
     *retry = *waits = false;
@@ -234,6 +284,8 @@ static void nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtim
         other_gpu += gpu_id == 8;
         return;
     }
+    /* The newest of its two errors, also after each wait. */
+    assert(restarts == 4);
     asked++;
     if (recovery_to_come)
         *retry = *waits = true;
@@ -245,10 +297,11 @@ static void nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtim
 static void msleep(u32 ms);
 /* FUNCTIONS */
 static enum { RECOVERED, GPU_GONE, CHANNEL_FREED, UNLOAD, BUSY } end;
-static void add(u32 gpu, u64 inst, u32 esr)
+static void add_after(u32 gpu, u64 inst, u32 esr, u64 restarts)
 {
-    nv_rs_rmapi_schedule_pgraph_rc_fault(gpu, 1, inst, 13, 1, 0, esr, 0);
+    nv_rs_rmapi_schedule_pgraph_rc_fault(gpu, 1, inst, 13, 1, 0, esr, restarts, 0);
 }
+static void add(u32 gpu, u64 inst, u32 esr) { add_after(gpu, inst, esr, 0); }
 static void msleep(u32 ms)
 {
     assert(ms == 5 && ++sleeps < 1000);
@@ -281,10 +334,21 @@ int main(void)
         recovery_to_come = true;
         quiesce_busy = false;
         aborted = abandons = sleeps = asked = others = other_gpu = asked_after_end = 0;
-        add(7, WAITER, 0x20);
+        nacks_without_context = xids_without_context = 0;
+        add_after(7, WAITER, 0x20, 3);
+        add_after(7, WAITER, 0x20, 4);
+        add_after(7, WAITER, 0x20, 3);
+        add(7, 0, 0x20);
+        /* On a GP10x the same request is an error: the Xid that it has without this change. */
+        add(8, 0, 0x20);
         for (i = 1; i < NV_RS_PGRAPH_RC_GPU_RING_CAP; i++)
             add(7, WAITER + 0x1000 * i, 0xe);
         nv_rs_pgraph_rc_work_fn(&work);
+        if (nacks_without_context != 1 || xids_without_context != 1) {
+            printf("end %d: %u MMU_NACK lines and %u Xids without a context\n", end, nacks_without_context,
+                   xids_without_context);
+            return 1;
+        }
         for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++)
             left += nv_rs_pgraph_rc_gpus[i].count + nv_rs_pgraph_rc_gpus[i].reserved +
                     nv_rs_pgraph_rc_gpus[i].dropped_count;
@@ -354,6 +418,7 @@ class RcMergeTests(unittest.TestCase):
 
         code = [struct("nv_rs_pgraph_rc_req"), struct("nv_rs_pgraph_rc_gpu_queue")]
         functions = [
+            "static bool nv_rs_is_mmu_nack(",
             "static bool nv_rs_pgraph_rc_merge_slot(",
             "static void nv_rs_pgraph_rc_fill_req(",
             "static void nv_rs_pgraph_rc_clear_gpu_locked(",

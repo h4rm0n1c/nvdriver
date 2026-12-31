@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Linux services for the GA10x GSP-RM client (src/nvidia/kernel/ga10x_*.rs): log lines, a sleeping wait, PCI facts
  * and config space, a BAR0 fill, the CPU clocks, the caller's credentials, module parameters. No GPU logic lives here. */
 #include <linux/acpi.h>
@@ -47,6 +47,9 @@ MODULE_PARM_DESC(uvm_kchan, "GA10x/AD10x on GSP-RM: build the UVM kernel channel
 static uint uvm_r620_faults;
 module_param(uvm_r620_faults, uint, 0444);
 MODULE_PARM_DESC(uvm_r620_faults, "GA10x/AD10x on GSP-RM: 2 registers the replayable fault buffer with GSP-RM and services it cancel-only on the UVM kernel channel (needs uvm_kchan=1); 3 also services faults on pageable (HMM) addresses once HMM is on; 0 off (default: 0)");
+static uint gsp_bar2_window;
+module_param(gsp_bar2_window, uint, 0444);
+MODULE_PARM_DESC(gsp_bar2_window, "Turing on GSP-RM: set up a 16 MiB BAR2 window onto the kernel-side video memory at boot, check it and log the result. 0 off (default), 1 on but unused, 2 on and time page table writes through BAR1, PRAMIN and BAR2 at boot, 3 write the GPU's page tables through it");
 static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
 MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees, and each cancel the UVM R620 servicer issues, with one representative fault for a cancel that covers several (default: 0)");
@@ -77,10 +80,32 @@ u32 nv_rs_uvm_r620_faults_param(void)
     return uvm_r620_faults;
 }
 
+u32 nv_rs_gsp_bar2_window_param(void);
+u32 nv_rs_gsp_bar2_window_param(void)
+{
+    return gsp_bar2_window;
+}
+
 bool nv_rs_uvm_kchan_enabled(void);
 bool nv_rs_uvm_kchan_enabled(void)
 {
     return uvm_kchan;
+}
+
+/* Off by default. probe: after GSP-RM is up, send only the read-only internal NVLink queries stock's CPU-RM sends
+ * (device and IOCTRL info, ARE_LINKS_TRAINED, link and clock info) and log the answers (nvlink_gsp.rs). */
+static char *ga10x_nvlink = "off";
+module_param(ga10x_nvlink, charp, 0444);
+MODULE_PARM_DESC(ga10x_nvlink, "GA10x path on GSP-RM: probe = after GSP-RM is up, send only the read-only internal "
+                 "NVLink queries (discovery, IOCTRL info, links trained, link state and clocks) and log what GSP-RM "
+                 "answers; nothing is trained or kept. status = discover NVLink as stock does and answer the "
+                 "NVLINK_GET_NVLINK_CAPS/STATUS controls from it on the kernel side (GA102-GA107). off (default) "
+                 "sends none. See docs/MODULE_PARAMETERS.md");
+
+const char *nv_rs_ga10x_nvlink(void);
+const char *nv_rs_ga10x_nvlink(void)
+{
+    return ga10x_nvlink ? ga10x_nvlink : "off";
 }
 
 /* The UVM kernel channel's producer mutexes (uvm_kchan.rs), one per push port (MAX_GPUS in ga10x.rs), as stock has one
