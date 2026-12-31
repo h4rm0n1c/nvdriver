@@ -1194,6 +1194,12 @@ impl LiveIrqContext {
             if final_servicer.hub_paused_for_capacity {
                 batch.mark_hub_paused();
             }
+            // The last attempt left the front end off, because its register could not be read. Nothing
+            // else turns it on until PGRAPH raises again, so the RC worker polls once after a delay.
+            #[cfg(not(nv_rs_edu_guest))]
+            if final_servicer.pgraph_fifo_restore_pending {
+                request_pgraph_rc_poll(gpu_id, Some(5));
+            }
             if outcome.stuck_mask != 0 {
                 // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
                 unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_STORM, outcome.stuck_mask) };
@@ -25067,6 +25073,32 @@ mod tests {
         assert_eq!((batch.len(), fault), (1, Some((0, 13))));
         assert_eq!(irq.active_mask.load(Ordering::Acquire), PMC_BIT_PGRAPH);
         assert!(NOTES.take().contains(&(NOTE_PGRAPH_UNREAD, 0x40_9b00)));
+    }
+
+    /// The front end is off when the last attempt of the interrupt thread can't read `PGRAPH_FIFO`. The
+    /// attempt still succeeds, and the RC worker is asked for one poll after 5 ms, which turns it on. The
+    /// mark stays set until then.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn an_unread_front_end_at_the_last_attempt_asks_for_a_poll() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.plain_regs.extend([(0x40_0100, 0), (0x40_0500, 0xbadf_1300), (u64::from(PMC_INTR_0), 0)]);
+            m.reg_writes.clear();
+        });
+        let irq = LiveIrqContext::new(0);
+        irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(PMC_BIT_PGRAPH));
+        irq.pgraph_fifo_restore_pending.store(true, Ordering::Release);
+        irq.armed.store(true, Ordering::Release);
+        NOTES.take();
+        DELAYED_POLL_CALLS.take();
+        let mut batch = FatalFaultBatch::new(0x100);
+        irq.thread_service(&mut batch);
+        assert_eq!(DELAYED_POLL_CALLS.take(), [(0x100, 5)]);
+        assert!(irq.pgraph_fifo_restore_pending.load(Ordering::Acquire));
+        assert!(mock_writes_to(0x40_0500).is_empty());
+        assert_eq!(irq.active_mask.load(Ordering::Acquire), PMC_BIT_PGRAPH);
+        assert!(NOTES.take().contains(&(NOTE_PGRAPH_UNREAD, 0x40_0500)));
     }
 
     fn faults_of(batch: &FatalFaultBatch) -> Vec<(u64, u32)> {
