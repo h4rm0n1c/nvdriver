@@ -72,7 +72,7 @@ unsafe extern "C" {
     #[cfg(not(test))]
     fn nv_rs_disable_cuda_p2() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_nonstall_fast_invalidate();
+    fn nv_rs_rmapi_nonstall_fast_invalidate(off: bool);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_nonstall_fast_sync(
         entries: *const FastNonstallEntry,
@@ -11092,11 +11092,23 @@ fn clear_nonstall_actions(gone: impl Fn(&NonstallAction) -> bool) {
     }
 }
 
-/// Marks the C hardirq nonstall fast-post snapshot temporarily not-ready while Rust
-/// event/action/async-waiter state is about to be mutated under `nv_rs_rmapi_lock`.
+/// Rust event/action/async-waiter state is about to be mutated under `nv_rs_rmapi_lock`: until
+/// [`sync_fast_nonstall_table`] the hard interrupt keeps posting the previous snapshot table and starts the thread as
+/// well (stock divergence SD-4349).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 pub(crate) fn invalidate_fast_nonstall_table() {
+    begin_fast_nonstall_change(false);
+}
+
+/// The node goes: the hard interrupt posts nothing any more.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn stop_fast_nonstall_table() {
+    begin_fast_nonstall_change(true);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn begin_fast_nonstall_change(off: bool) {
     // Mark RM async waiters active BEFORE RM lowers any monitored-fence threshold and
     // wait out any in-flight fast threshold raise so `update_fast_semsurf_threshold()`
     // can never clobber an RM waiter's threshold with `u64::MAX` during registration.
@@ -11107,7 +11119,8 @@ pub(crate) fn invalidate_fast_nonstall_table() {
         crate::ga10x_events::spin_then_sleep_pause(&mut spins);
     }
     LAST_FAST_EV_GEN.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
-    unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
+    // SAFETY: takes a spinlock and sets two flags.
+    unsafe { nv_rs_rmapi_nonstall_fast_invalidate(off) };
 }
 
 fn is_tesla_p4_gpu(node: &Node, gpu_id: u32) -> bool {
@@ -12015,12 +12028,21 @@ fn set_disp_channel_pushbuf(
             } else {
                 0
             };
+            // `kdispSetPushBufferParamsToPhysical_IMPL` asks for the channel number before the context DMA. Which
+            // windows the board has is not known here (stock divergence SD-4771).
+            use nv_rs_core::gpu::display::display_channels::{nvdisp_v0300_channel_num, DispChannelClass};
+            if let Err(st) = DispChannelClass::from_rm_class(class)
+                .and_then(|dc| nvdisp_v0300_channel_num(dc, ch_inst, 0xff, 0xffff_ffff))
+            {
+                return st;
+            }
             let ctx_entry = node.classes.find(client, h_ctxdma);
-            let h_mem = ctx_entry.map_or(0, |e| e.instance);
+            // As for an image: only the memory the context DMA was made over.
+            let h_mem = node.classes.context_dma_memory(client, h_ctxdma);
             let ctx_offset = ctx_entry.map_or(0, |e| e.ctxdma_offset);
             let ctx_limit = ctx_entry.map_or(0, |e| e.ctxdma_limit);
             let pb_desc: Option<(u32, u64, u64, u32)> =
-                if let Some(mem) = node.classes.memory.find(client, h_mem) {
+                if let Some(mem) = h_mem.and_then(|h| node.classes.memory.find(client, h)) {
                     match mem.backing {
                         nv_rs_core::rmapi::memory::Backing::System {
                             pages, contiguous, ..
@@ -12081,9 +12103,17 @@ fn set_disp_channel_pushbuf(
                         Some((1u32, phys_addr, limit, 1u32))
                     }
                 } else {
-                    None
+                    // A DMA channel without its context DMA gets the status of `ctxdmaGetByHandle`. One whose memory
+                    // is gone, or a copy bound to none (stock divergence SD-66), is refused as an image bind is.
+                    return match ctx_entry {
+                        // the root and other objects only the server knows are objects too, and no context DMA
+                        None if node.server.object(client, h_ctxdma).is_some() => ST_INVALID_OBJECT_HANDLE,
+                        None => ST_OBJECT_NOT_FOUND,
+                        Some(e) if e.kind != nv_rs_core::rmapi::gpu::Kind::ContextDma => ST_INVALID_OBJECT_HANDLE,
+                        Some(_) => ST_INVALID_ARGUMENT,
+                    };
                 };
-            (pb_size, subdev_id, pb_desc, h_ctxdma, h_mem)
+            (pb_size, subdev_id, pb_desc, h_ctxdma, h_mem.unwrap_or(0))
         } else {
             (0, 0, None, 0, 0)
         };
@@ -13195,6 +13225,11 @@ static TEST_RM_ENGINE_EVENTS_KICKS: core::sync::atomic::AtomicU32 =
 static TEST_QUEUED_KCBS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 #[cfg(test)]
+std::thread_local! {
+    /// Acquisitions of `FAST_SEMSURF_LOCK` on this test thread.
+    static TEST_FAST_SEMSURF_LOCKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+#[cfg(test)]
 static TEST_FORCE_KCB_FULL: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static mut FAST_SEMSURFS: [FastSemSurf; MAX_FAST_SEMSURFS] =
@@ -13224,6 +13259,8 @@ impl FastSemSurfLockGuard {
             {
                 core::hint::spin_loop();
             }
+            #[cfg(test)]
+            TEST_FAST_SEMSURF_LOCKS.with(|n| n.set(n.get() + 1));
         }
         Self
     }
@@ -14118,6 +14155,32 @@ fn clear_fast_semsurf_threshold_pending(slot: usize, slot_order: u64) {
     }
 }
 
+/// Under `FAST_SEMSURF_LOCK`, find the next matching non-firing slot or the table size.
+/// Report skipped matching firing waiters so threshold re-arm can request a retry.
+fn next_fast_semsurf_waiter(
+    waiters: &[FastSemWaiter; MAX_FAST_SEMSURF_WAITERS],
+    from: usize,
+    gpu_filter: Option<u32>,
+    sid_filter: Option<u32>,
+) -> (usize, bool) {
+    let mut i = from;
+    let mut saw_firing = false;
+    while i < MAX_FAST_SEMSURF_WAITERS {
+        let w = &waiters[i];
+        if w.active
+            && gpu_filter.is_none_or(|g| g == w.gpu)
+            && sid_filter.is_none_or(|sid| sid == w.semsurf_id)
+        {
+            if !w.firing {
+                break;
+            }
+            saw_firing = true;
+        }
+        i += 1;
+    }
+    (i, saw_firing)
+}
+
 /// Re-lowers monitored-fence thresholds for active fast waiters after RM's own
 /// `update_semsurf_threshold` may have raised a slot to `u64::MAX`.
 ///
@@ -14136,14 +14199,15 @@ fn rearm_fast_semsurf_thresholds(gpu_filter: Option<u32>, os: &mut dyn FastSemSu
     while i < MAX_FAST_SEMSURF_WAITERS {
         let (pin, slot_order, was_thresh_pend) = {
             let _guard = FastSemSurfLockGuard::acquire();
-            // SAFETY: `FAST_SEMSURF_WAITERS` is synchronized by `FastSemSurfLockGuard` and `i < MAX_FAST_SEMSURF_WAITERS`.
-            let w = unsafe { &(*core::ptr::addr_of!(FAST_SEMSURF_WAITERS))[i] };
-            if !w.active || gpu_filter.is_some_and(|g| g != w.gpu) {
-                (None, 0, false)
-            } else if w.firing {
-                needs_retry = true;
+            // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, so no one mutates the table during this borrow.
+            let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
+            let (next, firing) = next_fast_semsurf_waiter(waiters, i, gpu_filter, None);
+            i = next;
+            needs_retry |= firing;
+            if i == MAX_FAST_SEMSURF_WAITERS {
                 (None, 0, false)
             } else {
+                let w = &waiters[i];
                 if w.satisfied {
                     needs_retry = true;
                 }
@@ -14479,15 +14543,13 @@ fn pump_fast_semsurf_waiters_with_retry(
         while i < MAX_FAST_SEMSURF_WAITERS {
             let cand = {
                 let _guard = FastSemSurfLockGuard::acquire();
+                // SAFETY: the guard gives this thread exclusive access to the waiter table.
                 let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
-                let w = &mut waiters[i];
-                if !w.active
-                    || w.firing
-                    || gpu_filter.is_some_and(|g| g != w.gpu)
-                    || sid_filter.is_some_and(|sid| sid != w.semsurf_id)
-                {
+                i = next_fast_semsurf_waiter(waiters, i, gpu_filter, sid_filter).0;
+                if i == MAX_FAST_SEMSURF_WAITERS {
                     None
                 } else {
+                    let w = &mut waiters[i];
                     let s_idx = w.surf_slot as usize;
                     let surfs = unsafe { &*core::ptr::addr_of!(FAST_SEMSURFS) };
                     if s_idx < MAX_FAST_SEMSURFS
@@ -22638,14 +22700,38 @@ mod tests {
         node.classes.events.events.insert(Event { handle: 0x13, ..fifo }).unwrap();
         assert_eq!(nonstall_action(gpu, 1, 0x2080, 0x23), 0);
         let fast = post(&node);
+        assert_eq!((disabled, enabled, fast), (1, 1, 1));
+
+        // 6) An interrupt during another program's allocation or free: its file is posted at once, the thread runs as
+        //    well (a waiter may be new) and does not post it again.
+        let posted = || {
+            // SAFETY: `_lock` (`lock_test_engine_pool`) serializes all accesses to the C test fixture.
+            unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }
+        };
+        let run_gpu_events = |node: &mut Node, mask: u32| {
+            // SAFETY: `_lock` (`lock_test_engine_pool`) serializes the C test fixture, and `node` refers to the
+            // exclusively held, initialized local `Node` for the duration of this synchronous call.
+            unsafe { nv_rs_gpu_events(core::ptr::from_mut(node).cast(), gpu, mask) };
+        };
+        // SAFETY: `_lock` (`lock_test_engine_pool`) serializes all accesses to the C test fixture.
         unsafe { nv_rs_test_fast_nonstall_clear_posts() };
         invalidate_fast_nonstall_table();
         let rem = crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit);
-        assert_eq!(rem, ce0_bit);
+        assert_eq!((rem, posted()), (ce0_bit, 1));
         sync_fast_nonstall_table(&node);
-        unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, rem) };
-        let threaded = unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) };
-        assert_eq!((disabled, enabled, fast, threaded), (1, 1, 1, 1));
+        run_gpu_events(&mut node, rem);
+        assert_eq!(posted(), 1);
+        // the change has ended: no thread for this slot any more, although no event has changed
+        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
+        assert_eq!(posted(), 2);
+
+        // 7) Switched off, the hard interrupt posts nothing. What it missed is posted once.
+        stop_fast_nonstall_table();
+        let rem = crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit);
+        assert_eq!((rem, posted()), (ce0_bit, 2));
+        sync_fast_nonstall_table(&node);
+        run_gpu_events(&mut node, rem);
+        assert_eq!(posted(), 3);
     }
 
     struct MockSemOs {
@@ -24312,6 +24398,116 @@ mod tests {
             None
         );
         assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), MAX_FAST_SEMSURF_WAITERS as u32);
+    }
+
+    #[test]
+    fn fast_semsurf_scans_skip_empty_slots_under_one_lock_hold() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        static FIRED: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn record_cb(
+            arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            _h: u32,
+            _d: u32,
+            _st: u32,
+        ) {
+            FIRED.store(
+                FIRED.load(Ordering::Acquire) * 10 + arg as u64,
+                Ordering::Release,
+            );
+        }
+        let mut os = MockSemOs::new();
+        assert!(publish_fast_semsurf_entry(&FastSemSurf {
+            active: true,
+            is_64bit: true,
+            monitored_fence: true,
+            client: 0xc1d6_0001,
+            handle: 0x000b_0601,
+            gpu: 0x206,
+            semsurf_id: 906,
+            sem_pages: 0x1001,
+            sem_size: 256,
+            slots: 4,
+            ..FastSemSurf::EMPTY
+        }));
+        // (slot, gpu, already firing, callback argument, index, value waited for)
+        let seeds = [
+            (0usize, 0x206u32, false, 1u64, 0u64, 10u64),
+            (63, 0x207, false, 2, 1, 5),
+            (64, 0x206, false, 3, 1, 20),
+            (300, 0x206, true, 4, 2, 5),
+            (511, 0x206, false, 5, 3, 30),
+        ];
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, which gives this thread the table alone.
+            let table = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+            for (slot, gpu, firing, arg, index, wait_val) in seeds {
+                table[slot] = FastSemWaiter {
+                    active: true,
+                    firing,
+                    direct_cb: true,
+                    semsurf_id: 906,
+                    gpu,
+                    client: 0xc1d6_0001,
+                    index,
+                    wait_val,
+                    callback_fn: record_cb as *const () as usize as u64,
+                    callback_arg: arg,
+                    order: 10 - arg,
+                    ..FastSemWaiter::EMPTY
+                };
+                FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
+            }
+            let next = |from, gpu, sid| next_fast_semsurf_waiter(table, from, gpu, sid);
+            assert_eq!(next(0, Some(0x207), None), (63, false));
+            assert_eq!(next(65, None, Some(906)), (511, true));
+            assert_eq!(next(0, None, Some(907)), (MAX_FAST_SEMSURF_WAITERS, false));
+        }
+
+        let at = |index: usize| index * FAST_SEMSURF_STRIDE as usize;
+        let fence = |index: usize| at(index) + FAST_SEMSURF_MONITORED_FENCE_OFF as usize;
+        for index in 0..4 {
+            os.wr64(0x1001, fence(index), u64::MAX);
+        }
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(!rearm_fast_semsurf_thresholds(Some(0x208), &mut os));
+        assert_eq!(TEST_FAST_SEMSURF_LOCKS.get(), 1);
+        // Only the matching firing waiter at 300 requires a retry.
+        assert!(rearm_fast_semsurf_thresholds(Some(0x206), &mut os));
+        let armed = [0, 1, 2, 3].map(|index| os.rd64(0x1001, fence(index)));
+        assert_eq!(armed, [10, 20, u64::MAX, 30]);
+        assert!(TEST_FAST_SEMSURF_LOCKS.get() <= 16);
+
+        for (index, value) in [(0, 10), (1, 20), (3, 30)] {
+            os.wr64(0x1001, at(index), value);
+        }
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(pump_fast_semsurf_waiters_inner(
+            Some(0x206),
+            None,
+            true,
+            true,
+            &mut os
+        ));
+        // Slot order, the last slot included, without the other GPU's and the firing waiter.
+        assert_eq!(FIRED.load(Ordering::Acquire), 135);
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 2);
+        assert!(TEST_FAST_SEMSURF_LOCKS.get() <= 32);
+
+        // A firing waiter still requests a retry when the scan reaches the end without a candidate.
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(rearm_fast_semsurf_thresholds(Some(0x206), &mut os));
+        assert_eq!(TEST_FAST_SEMSURF_LOCKS.get(), 1);
+
+        // The other GPU's waiter is due, but not on the surface asked for: one scan, nothing fires.
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(!pump_fast_semsurf_waiters_inner(Some(0x207), Some(907), true, true, &mut os));
+        assert_eq!(FIRED.load(Ordering::Acquire), 135);
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 2);
+        assert_eq!(TEST_FAST_SEMSURF_LOCKS.get(), 1);
     }
 
     #[test]
@@ -35766,6 +35962,147 @@ mod tests {
         assert_eq!(rd64(pb_pio, 0x10), 0);
         assert_eq!(rd(pb_pio, 0x1c), 0xc57a);
         let _ = &mut node;
+    }
+
+    /// A display channel's push buffer is read through its context DMA like an image (`disp_channel.c:816-835`): the
+    /// memory the context DMA was made over. Without one, nothing is sent.
+    #[test]
+    fn a_display_push_buffer_needs_its_context_dma_and_that_ones_memory() {
+        use nv_rs_core::rmapi::gpu::Kind;
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects, Objects};
+        use nv_rs_abi::NvStatus;
+        use nv_rs_core::resources::ResourceDescriptor;
+        use nv_rs_core::rmapi::control_table::ControlMethod;
+        use nv_rs_core::rmapi::server::{ObjectRef, Scope};
+        struct Constructs;
+        impl Objects for Constructs {
+            fn construct(&mut self, _: &ObjectRef, _: &'static ResourceDescriptor, _: &mut [u8], _: &Scope) -> NvStatus {
+                NvStatus(0)
+            }
+            fn destruct(&mut self, _: &ObjectRef) {}
+            fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+                NvStatus(0x56)
+            }
+        }
+        const H: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        const PAGES: u64 = 0x7_0000_0000;
+        const VIDEO: u64 = 0x1200_0000;
+        let (gpu, client, memory, ctxdma) = (0xd09, 0xc1d0_0090, 0x5c00_0e01, 0x5c00_0e02);
+        let server_only = 0x5c00_0e04;
+        let caller = Caller { owner: 0x9998, pid: 0, admin: false, gpu_access: 1, pinned: false };
+        let mut params = [0u8; 40];
+        (wr(&mut params, 4, ctxdma), wr(&mut params, 0x1c, 0x1000), wr(&mut params, 0x20, 1));
+        let mut reply = std::vec![0u8; H + 56];
+        wr(&mut reply, 8, 0x2080_0a58);
+        let object = |handle, gpu, backing| Object {
+            client,
+            handle,
+            gpu,
+            size: 0x2000,
+            backing,
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let system = Backing::System {
+            pages: PAGES,
+            contiguous: true,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+            pte_kind: 0,
+            spilled: false,
+        };
+        // what a failed VA reserve leaves with the client: a record under handle 0 (`gvaspaceAlloc_IMPL`)
+        let orphan = Backing::Virtual {
+            space: 0x5c00_0e03,
+            range: None,
+            pte_kind: 0,
+            page_size: 0x1000,
+            sparse: false,
+        };
+        // the status, and the valid flag and address sent; `sends`: whether GSP-RM is asked at all
+        let attach_as = |class, inst, handle, orphaned: bool, modeset: bool, sends: bool, build: &dyn Fn(&mut Node)| {
+            let mut params = params;
+            (wr(&mut params, 0, inst), wr(&mut params, 4, handle));
+            let mut node = Node::new();
+            // a root and a child of it that only the server knows
+            let mut root = Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
+            assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects).0, 0);
+            let mut child = Alloc { root: client, parent: client, new: server_only, class: 0x80, flags: 0 };
+            assert_eq!(node.server.alloc(&caller, &mut child, true, &mut [0; 56], &mut Constructs).0, 0);
+            assert!(node.classes.find(client, server_only).is_none());
+            if orphaned {
+                node.classes.memory.insert(object(0, gpu, orphan)).unwrap();
+            }
+            build(&mut node);
+            let replies = [(fw::function::GSP_RM_CONTROL, reply.as_slice())];
+            crate::ga10x_gsp::with_test_rm_replies(&replies[..usize::from(sends)], |gsp| {
+                let st = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    if modeset {
+                        assert!(record_modeset_mem(gpu, client, 0x8000_0001, memory, true, VIDEO, 0x1000, 0));
+                        assert!(record_modeset_ctx(gpu, client, 0x8000_0001, ctxdma, memory, 0, 0, 0xfff));
+                    }
+                    let st =
+                        set_disp_channel_pushbuf(ga10x::get(gpu).unwrap(), &node, gpu, client, class, &params);
+                    purge_modeset_client(gpu, client);
+                    st
+                });
+                assert_eq!(gsp.test_cmdq_writes() != 0, sends, "a refusal sends nothing");
+                let sent = gsp.test_cmdq_payload(0, H + 56);
+                (st, sent[H + 0x24], rd64(&sent[H..], 0x08))
+            })
+        };
+        let attach = |orphaned, modeset, sends, build: &dyn Fn(&mut Node)| {
+            attach_as(0xc57d, 0, ctxdma, orphaned, modeset, sends, build)
+        };
+        // a context DMA over memory of `mem_gpu`
+        let bound = |mem_gpu, reused| {
+            move |node: &mut Node| {
+                node.classes.memory.insert(object(memory, mem_gpu, system)).unwrap();
+                insert_test_entry(&mut node.classes, client, gpu, ctxdma, Kind::ContextDma, memory);
+                node.classes.rebind_copied_context_dma(client, ctxdma);
+                if reused {
+                    let old = node.classes.memory.remove(client, memory).unwrap();
+                    node.classes.memory.insert(old).unwrap();
+                }
+            }
+        };
+        let refused = |st| (st, 0, 0);
+        for orphaned in [false, true] {
+            // also for another device's system memory: stock has no device check here either
+            for mem_gpu in [gpu, gpu + 1] {
+                assert_eq!(attach(orphaned, false, true, &bound(mem_gpu, false)), (0, 1, PAGES));
+            }
+            // other memory under the old handle
+            assert_eq!(attach(orphaned, false, false, &bound(gpu, true)), refused(ST_INVALID_ARGUMENT));
+            // `ctxdmaGetByHandle`: no object, and an object that is no context DMA
+            assert_eq!(attach(orphaned, false, false, &|_| ()), refused(ST_OBJECT_NOT_FOUND));
+            let subdevice = |node: &mut Node| {
+                insert_test_entry(&mut node.classes, client, gpu, ctxdma, Kind::Subdevice, 0);
+            };
+            assert_eq!(attach(orphaned, false, false, &subdevice), refused(ST_INVALID_OBJECT_HANDLE));
+            // a copy whose client has no memory under the handle is bound to none (SD-66)
+            let copy = |node: &mut Node| {
+                insert_test_entry(&mut node.classes, client, gpu, ctxdma, Kind::ContextDma, memory);
+            };
+            assert_eq!(attach(orphaned, false, false, &copy), refused(ST_INVALID_ARGUMENT));
+            // the channel number is asked for first: window 32 does not exist
+            for class in [0xc57e, 0xc57b] {
+                let window = |inst| attach_as(class, inst, ctxdma, orphaned, false, false, &|_| ());
+                // 31 is in range; whether the board has it is not known here (SD-4771)
+                assert_eq!((window(32), window(31)), (refused(ST_INVALID_ARGUMENT), refused(ST_OBJECT_NOT_FOUND)));
+            }
+            // the client's own root, and an object only the server knows, under the handle
+            for handle in [client, server_only] {
+                let st = attach_as(0xc57d, 0, handle, orphaned, false, false, &|_| ());
+                assert_eq!(st, refused(ST_INVALID_OBJECT_HANDLE));
+            }
+            // the kernel modeset client's context DMA is in its own table, not among the node's objects
+            assert_eq!(attach(orphaned, true, true, &|_| ()), (0, 1, VIDEO));
+        }
     }
 
     #[test]
