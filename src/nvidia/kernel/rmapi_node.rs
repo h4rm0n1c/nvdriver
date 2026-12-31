@@ -11931,7 +11931,12 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
 
         (*node).gpus.facts_mut(gp104).unwrap().props.is_virtual = true;
         fixture_mmio_set(0x9400, 0xa000_0000);
-        let inputs = nv_rs_core::rmapi::nvml_ctrl::PowerInputs { device: 0, mw: [Some(20_000), None, None] };
+        let inputs = nv_rs_core::rmapi::nvml_ctrl::PowerInputs {
+            device: 0,
+            mw: [Some(20_000), None, None],
+            ma: [None; 3],
+            mv: [None; 3],
+        };
         let measured = nv_rs_core::rmapi::nvml_ctrl::BoardPower { mw: 26_000, inputs: Some(inputs) };
         update_live_telemetry(pci, 0, None, Some(measured), None, true);
         assert_eq!((*node).gpus.facts(gp104).unwrap().live_power_inputs, Some(inputs));
