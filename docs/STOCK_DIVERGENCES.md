@@ -4834,9 +4834,9 @@ Existing entries keep their original numbers.
   (absolute `0x260 = 0x1000_0ccd`, `0x264 = 0x3` in Slot 2 on 4-die Tesla M10 `GM107`; note that
   slot-relative `+0x20`/`+0x24`, absolute `0x240`/`0x244`, are the separate integral-control words
   from `eo+35..+41` when `flags1 & 2 != 0`).
-- **nvdriver:** `pmgr_pwr_policy_info_with_vbios` zeroes the output buffer before writing decoded
-  fields, and its `rm_type == 0x00` (`PWR_POLICY_TOTAL_GPU`) arm leaves the disabled Table 2.0
-  `pff` words (`s[0x40..0x48]`, absolute `0x260`/`0x264` in Slot 2) zeroed.
+- **nvdriver:** the table reader keeps stock's one parameter block across entries, and stock's
+  other carried words with it, but zeroes these two words of a Table 2.0 `PWR_POLICY_TOTAL_GPU`
+  record (`+0x40..+0x48`, absolute `0x260`/`0x264` in Slot 2).
 - **Why:** Reproducing stale stack-union carryover from an earlier VBIOS entry is undefined
   behavior and leaks bytes across unrelated policy union variants.
 - **Stock's likely reason (guess):** `_nv000255rm` reuses one stack `policyData` union across
@@ -4846,8 +4846,8 @@ Existing entries keep their original numbers.
   words at `PWR_POLICY_TOTAL_GPU` (`rm_type == 0x00`) slot-relative `+0x40`/`+0x44` (e.g.,
   absolute `0x260`/`0x264` in Slot 2) matching union bytes from an earlier policy slot while PFF
   is disabled.
-- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_policy_info_with_vbios`,
-  `rm_type == 0x00` arm, comment `stock divergence SD-5141`).
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`decode_pwr_policy_table`, type 0 arm, comment
+  `stock divergence SD-5141`).
 - **Status:** open (intentional clean-room divergence).
 
 ## Linux hwmon observation
