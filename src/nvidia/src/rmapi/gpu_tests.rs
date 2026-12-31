@@ -17264,18 +17264,57 @@ fn gp100_power_policies_match_stock() {
     let reply = [(0x0c, 0xff), (0x10, 0x4), (0x110, 250_000)];
     assert_eq!(control(&mut p100, 0x4), reply);
 
-    // The limits of the board's own VBIOS, when it was read.
+    // Other limits of the driver do not change the table.
     let limits = crate::rmapi::nvml_ctrl::PwrLimits {
         min_mw: 100_000,
         default_mw: 200_000,
         max_mw: 225_000,
     };
     p100.facts().set_vbios_pwr_limits(limits);
-    for (at, mw) in [(0x228, 100_000u32), (0x22c, 200_000), (0x230, 225_000)] {
-        stock[at..at + 4].copy_from_slice(&mw.to_le_bytes());
-    }
     assert_eq!(info(&mut p100), stock);
     assert_eq!(control(&mut p100, 0x4)[2], (0x110, 200_000));
+}
+
+/// Stock 580.178.04 `_nv051723rm`: a V100 of project G503 with an old VBIOS has a board limit of 100 to 300 W,
+/// whatever its table says. Both info replies have it, also beside the 150 W minimum of the driver's fallback,
+/// and a request is checked against it.
+#[test]
+fn a_v100_board_fix_up_sets_the_limits_in_all_replies() {
+    use crate::rmapi::nvml_ctrl;
+    let rom = nvml_ctrl::tests::pwr_g503_rom(0x0100_0000);
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db1_10de);
+    read_pwr_policy_table(&mut sub, &rom);
+    // The runtime engine holds the GPU to the limit, so a request is not refused for that.
+    sub.facts().gv100_gr_static_info_loaded = true;
+    assert_eq!(sub.facts().pwr_limits().min_mw, 150_000);
+    let limits = |sub: &mut Gp100Subdevice| {
+        let mut all = std::vec![0u8; 8620];
+        assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut all), 0);
+        assert_eq!(all[0x45], 16);
+        let mut one = std::vec![0u8; 232];
+        one[0] = 1;
+        assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_IDX_INFO_GET, &mut one), 0);
+        [(all, 0x58 + 16 * 0xe4), (one, 4)]
+            .map(|(reply, policy)| [8, 0x0c, 0x10].map(|at| word(&reply, policy + at)))
+    };
+    let stock = [[100_000, 300_000, 300_000]; 2];
+    assert_eq!(limits(&mut sub), stock);
+    let request = |sub: &mut Gp100Subdevice, mw: u32| {
+        let mut params = std::vec![0u8; 12];
+        (params[0], params[1]) = (1, 0xfd);
+        params[4..8].copy_from_slice(&mw.to_le_bytes());
+        sub.control(CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET, &mut params)
+    };
+    assert_eq!(request(&mut sub, 120_000), 0x1f);
+    let read = nvml_ctrl::read_prom_vbios_pwr_limits(|at| {
+        let at = (at - 0x30_0000) as usize;
+        rom.get(at..at + 4)
+            .map_or(u32::MAX, |b| u32::from_le_bytes(b.try_into().unwrap()))
+    });
+    sub.facts().set_vbios_pwr_limits(read.expect("limits"));
+    assert_eq!(request(&mut sub, 120_000), 0);
+    assert_eq!(request(&mut sub, 99_999), 0x1f);
+    assert_eq!(limits(&mut sub), stock);
 }
 
 /// The driver has no limits of this board, only its policy table: all replies have the limits of the

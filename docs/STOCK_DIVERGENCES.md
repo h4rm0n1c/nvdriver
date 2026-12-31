@@ -4786,7 +4786,8 @@ Existing entries keep their original numbers.
   mask 0x1, one policy). On a GPU with an MXM structure (notebooks) the four platform limits are not bound to the
   policy of index 3. A control with a policy index answers 0x56 when the table has no policy there.
 - **nvdriver:** on Maxwell, Pascal and GV100 it decodes table versions 2.x and 3.x, with stock's board fix-ups.
-  - Minimum, rated and maximum of the board policy (index 1, else 8, else 3) are the limits that the driver reports.
+  - Minimum, rated and maximum of the board policy (index 1, else 8, else 3) are those of the table. The driver takes
+    its own limits from the same policy, with the fix-up that replaces it on some V100 boards (100 to 300 W).
   - The platform limits are bound as on a board without an MXM structure. MXM is not detected.
   - A table is refused when its form was not checked: a 3.x header with another byte 12 than 0xff, a PWM power source
     other than a GPIO output, a policy channel that the power topology lacks, a board fix-up that is not reproduced.

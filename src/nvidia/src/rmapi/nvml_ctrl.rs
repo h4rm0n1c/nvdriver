@@ -6354,9 +6354,10 @@ impl<'a> PwrPolicies<'a> {
         (limit != 0).then_some(limit)
     }
 
-    /// Minimum, rated and maximum of the board policy at `record` are those the driver reports.
+    /// Without a table, the board policy at `record` has the limits of the driver. A table has its own,
+    /// with the changes that stock makes for some boards.
     fn put_limits(&self, record: &mut [u8]) {
-        if let Some(limits) = self.limits {
+        if let (None, Some(limits)) = (self.table(), self.limits) {
             put(record, 8, limits.min_mw);
             put(record, 0x0c, limits.default_mw);
             put(record, 0x10, limits.max_mw);
@@ -11961,6 +11962,8 @@ struct PromPwrPolicyIndex {
     tgp: bool,
     /// `None` when the index or its entry lies outside the table or the PROM window.
     entry: Option<u32>,
+    /// Stock puts [`PwrFix::BoardLimit`] in the place of the TGP policy.
+    replaced: bool,
 }
 
 /// Reads the board power policy envelope `(min_mw, default_mw, max_mw)` from PROM VBIOS
@@ -11975,7 +11978,12 @@ struct PromPwrPolicyIndex {
 /// 0xff: TGP (`+0x28`), table entry 8 (`+0x2a`), then table entry 3 (`+0x47`).
 #[inline(never)]
 pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosPwrPolicy> {
-    let PromPwrPolicyIndex { family, tgp, entry } = prom_pwr_policy_index(&mut rd32).ok()??;
+    let PromPwrPolicyIndex {
+        family,
+        tgp,
+        entry,
+        replaced,
+    } = prom_pwr_policy_index(&mut rd32).ok()??;
     let entry = entry?;
     let first = prom_u8(&mut rd32, entry);
     if !tgp && first & 0x10 != 0 {
@@ -11991,10 +11999,18 @@ pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<Vb
             return None;
         }
     }
-    let limits = PwrLimits {
-        min_mw: prom_u32(&mut rd32, entry + 2),
-        default_mw: prom_u32(&mut rd32, entry + 6),
-        max_mw: prom_u32(&mut rd32, entry + 10),
+    let limits = if tgp && replaced {
+        PwrLimits {
+            min_mw: FIX_UP_BOARD_LIMIT[0],
+            default_mw: FIX_UP_BOARD_LIMIT[1],
+            max_mw: FIX_UP_BOARD_LIMIT[1],
+        }
+    } else {
+        PwrLimits {
+            min_mw: prom_u32(&mut rd32, entry + 2),
+            default_mw: prom_u32(&mut rd32, entry + 6),
+            max_mw: prom_u32(&mut rd32, entry + 10),
+        }
     };
     // Laptop GP107 and GP108 images hold 5001 W as "no limit", and stock reports it.
     (limits.is_ordered() && limits.max_mw <= 10_000_000).then_some(VbiosPwrPolicy { limits, tgp })
@@ -12126,10 +12142,13 @@ fn prom_pwr_policy_index(
     } else {
         None
     };
+    let replaced = matches!(pwr_board_id(&mut image), Ok(Some(board))
+        if board.fixes().any(|fix| matches!(fix, PwrFix::BoardLimit)));
     Ok(Some(PromPwrPolicyIndex {
         family,
         tgp: nth == 0,
         entry,
+        replaced,
     }))
 }
 
@@ -12680,37 +12699,63 @@ const PWR_POLICY_FIXUPS: &[PwrPolicyFixup] = &[
     (0, b"2005", &[b"0000"], 0, u32::MAX, PwrFix::Unmapped),
 ];
 
-/// Applies the [`PWR_POLICY_FIXUPS`] of the board that BIT `'i'` names.
+/// The limits of [`PwrFix::BoardLimit`]: minimum, then rated and maximum.
+const FIX_UP_BOARD_LIMIT: [u32; 2] = [100_000, 300_000];
+
+/// The board that BIT `'i'` names.
+struct PwrBoardId {
+    chip: u16,
+    build: u32,
+    project: [u8; 4],
+    sku: [u8; 4],
+}
+
+impl PwrBoardId {
+    /// The [`PWR_POLICY_FIXUPS`] of this board.
+    fn fixes(&self) -> impl Iterator<Item = PwrFix> {
+        PWR_POLICY_FIXUPS
+            .iter()
+            .filter(|&&(of, name, skus, above, below, _)| {
+                (of == 0 || of == self.chip)
+                    && *name == self.project
+                    && skus.iter().any(|&s| *s == self.sku)
+                    && above < self.build
+                    && self.build < below
+            })
+            .map(|&(.., fix)| fix)
+    }
+}
+
+fn pwr_board_id<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+) -> Result<Option<PwrBoardId>, VbiosError> {
+    let info = match prom_last_bit_info_image(image)? {
+        Some((size, info)) if size >= 0x3c => info,
+        _ => return Ok(None),
+    };
+    Ok(Some(PwrBoardId {
+        chip: u16::from_be_bytes([image.u8(info + 3)?, image.u8(info + 2)?]),
+        build: image.u32(info + 7)?,
+        project: image.bytes(info + 0x34)?,
+        sku: image.bytes(info + 0x38)?,
+    }))
+}
+
+/// Applies the [`PWR_POLICY_FIXUPS`] of the board.
 #[inline(never)]
 fn apply_pwr_policy_fixups<R: FnMut(u32) -> Option<u32>>(
     image: &mut VbiosImage<R>,
     reply: &mut [u8; LEN_PMGR_PWR_POLICY_GET_INFO],
 ) -> Result<(), PwrPolicyRefusal> {
     use crate::le::idx::{copy, put_u16, put_u32, u32 as get, zero};
-    let Some((size, info)) = prom_last_bit_info_image(image)? else {
+    let Some(board) = pwr_board_id(image)? else {
         return Ok(());
     };
-    if size < 0x3c {
-        return Ok(());
-    }
-    let chip = u16::from_be_bytes([image.u8(info + 3)?, image.u8(info + 2)?]);
-    let build = image.u32(info + 7)?;
-    let project: [u8; 4] = image.bytes(info + 0x34)?;
-    let sku: [u8; 4] = image.bytes(info + 0x38)?;
     // On GV100 stock has 1 here (`ClockManager+0x7ef`), on older chips 0x1000.
-    if chip == 0x8800 {
+    if board.chip == 0x8800 {
         put_u32(reply, 0x38, 1);
     }
-    for &(of, name, skus, above, below, fix) in PWR_POLICY_FIXUPS {
-        let listed = skus.iter().any(|&s| *s == sku);
-        if !(of == 0 || of == chip)
-            || *name != project
-            || !listed
-            || build <= above
-            || build >= below
-        {
-            continue;
-        }
+    for fix in board.fixes() {
         let (mask, rels) = (get(reply, 4), get(reply, 0x1cd8));
         let next = 32 - mask.leading_zeros() as usize;
         match fix {
@@ -12734,9 +12779,11 @@ fn apply_pwr_policy_fixups<R: FnMut(u32) -> Option<u32>>(
             PwrFix::Default(versions) => {
                 let token = image.token(BitTokenId::BiosData, 0..=0xff, 5)?;
                 let (version, oem) = (image.u32(token.at)?, image.u8(token.at + 4)?);
+                // `contains` on bytes can call `memchr` of `core`, which has no return thunk.
+                #[allow(clippy::manual_contains)]
                 let listed = versions
                     .iter()
-                    .any(|&(v, oems)| v == version && oems.contains(&oem));
+                    .any(|&(v, oems)| v == version && oems.iter().any(|&o| o == oem));
                 if !listed || mask & 2 != 0 || rels & 2 != 0 {
                     continue;
                 }
@@ -12755,7 +12802,7 @@ fn apply_pwr_policy_fixups<R: FnMut(u32) -> Option<u32>>(
                 }
                 zero(&mut reply[pwr_policy_at(old)..][..PWR_POLICY_ENTRY_STRIDE]);
                 put_u32(reply, 4, mask & !(1 << old));
-                put_board_limit_policy(reply, next, 0, [100_000, 300_000]);
+                put_board_limit_policy(reply, next, 0, FIX_UP_BOARD_LIMIT);
                 (reply[0x28], reply[0x45]) = (next as u8, next as u8);
             }
             PwrFix::Floor => {
@@ -22455,24 +22502,29 @@ pub(crate) mod tests {
         assert_pwr_reply(&pwr_gp106_rom(), &words);
     }
 
-    /// The fix-ups of a Tesla V100 board, with the words of stock's reply.
-    #[test]
-    fn vbios_pwr_policy_gv100_fix_ups_match_stock() {
+    /// A Tesla V100 board of project G503. Stock changes its policies for a build below 0x15a30dd.
+    pub(crate) fn pwr_g503_rom(build: u32) -> std::vec::Vec<u8> {
         let entries: [PwrEntry<'_>; 3] = [
             (0, 0x0a, 1, [1, 5_001_000, 5_001_000], &[]),
             (2, 0x01, 0, [10_000, 20_000, 30_000], &[]),
             (15, 0x0a, 1, [1, 5_001_000, 5_001_000], &[]),
         ];
         let header = pwr_header_v3(16, 0, [2, 15, 0xff]);
+        let board = PwrBoard {
+            chip: 0x8800,
+            project: b"G503",
+            sku: b"0201",
+            build,
+            bios: (0, 0),
+        };
+        pwr_prom(&header, &entries, &[], &[0, 1], &board)
+    }
+
+    /// The fix-ups of a Tesla V100 board, with the words of stock's reply.
+    #[test]
+    fn vbios_pwr_policy_gv100_fix_ups_match_stock() {
         let decode = |build| {
-            let board = PwrBoard {
-                chip: 0x8800,
-                project: b"G503",
-                sku: b"0201",
-                build,
-                bios: (0, 0),
-            };
-            let rom = pwr_prom(&header, &entries, &[], &[0, 1], &board);
+            let rom = pwr_g503_rom(build);
             let mut table = std::boxed::Box::new(VbiosPwrPolicyTable::EMPTY);
             let read =
                 try_read_prom_vbios_pwr_policy_table_into(try_prom_reader(&rom), false, &mut table);
@@ -22519,8 +22571,9 @@ pub(crate) mod tests {
     /// The limits that the driver reports are those of the board policy of the same table.
     #[test]
     fn vbios_pwr_policy_limits_are_those_of_the_driver() {
-        for rom in [pwr_p100_rom(), pwr_gp106_rom()] {
-            let prom = |at| try_prom_reader(&rom)(at);
+        let g503 = [0x0100_0000, 0x0200_0000].map(pwr_g503_rom);
+        for rom in [pwr_p100_rom(), pwr_gp106_rom()].iter().chain(&g503) {
+            let prom = |at| try_prom_reader(rom)(at);
             let limits = read_prom_vbios_pwr_policy(|at| prom(at).unwrap_or(0));
             let limits = limits.expect("limits").limits;
             let mut table = std::boxed::Box::new(VbiosPwrPolicyTable::EMPTY);
