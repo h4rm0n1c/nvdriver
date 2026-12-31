@@ -5954,7 +5954,8 @@ fn decode_power_topology(
         if cls == 0 {
             continue;
         }
-        if !(1..=3).contains(&cls) {
+        // A target is a channel of the 32-bit mask.
+        if !(1..=3).contains(&cls) || target >= 32 {
             return Ok(None);
         }
         out.rel_meta[i] = [cls - 1, target];
@@ -5994,9 +5995,9 @@ fn add_board_power_channel<R: FnMut(u32) -> Option<u32>>(
     };
     for fix in board.fixes() {
         if let PwrFix::Default(versions) = fix {
-            if out.masks[0] & 1 << 7 == 0
+            if pwr_bios_is_listed(image, versions)?
+                && out.masks[0] & 1 << 7 == 0
                 && out.masks[2] & (1 << 5 | 1 << 6) == 0
-                && pwr_bios_is_listed(image, versions)?
             {
                 out.ch_meta[7] = [1, 0xf1, 0];
                 out.ch_words[7] = NEUTRAL_CHANNEL_WORDS;
@@ -12896,7 +12897,7 @@ fn apply_pwr_policy_fixups<R: FnMut(u32) -> Option<u32>>(
                 }
             }
             PwrFix::Default(versions) => {
-                if mask & 2 != 0 || rels & 2 != 0 || !pwr_bios_is_listed(image, versions)? {
+                if !pwr_bios_is_listed(image, versions)? || mask & 2 != 0 || rels & 2 != 0 {
                     continue;
                 }
                 // Its channel is one that stock adds to the power topology of these boards
@@ -22613,24 +22614,100 @@ pub(crate) mod tests {
         }
     }
 
+    /// Without a power reading the request is not supported, and a table without a power channel gives
+    /// the power of the board in the header only.
+    #[test]
+    fn the_power_monitor_status_without_a_reading_or_without_a_power_channel() {
+        let mut facts = power_facts((0x1170_00a2, 0x1380), topology_of(&gm107_topology_rom()));
+        facts.props.is_virtual = false;
+        facts.live_energy_mj = 0x1234;
+        let mut reply = std::vec![0xa5; 16916];
+        assert_eq!(
+            pmgr_pwr_monitor_status_for_gpu(&facts, &mut reply),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(nonzero_words(&reply), [(0x04, 7)]);
+
+        let mut rom = gm107_topology_rom();
+        rom[0x406 + 2 * 18 + 1] = 0xf9;
+        facts.vbios_pwr_topology = topology_of(&rom).map(VbiosTableRef::Static);
+        facts.live_power_mw = 1_317;
+        reply.fill(0xa5);
+        assert_eq!(
+            pmgr_pwr_monitor_status_for_gpu(&facts, &mut reply),
+            status::OK
+        );
+        assert_eq!(nonzero_words(&reply), [(0x04, 7), (0x08, 1_317)]);
+    }
+
+    /// A relationship names a channel of the 32-bit mask, in both table versions.
+    #[test]
+    fn a_power_relationship_past_the_channel_mask_is_refused() {
+        let v1 = gm107_topology_rom();
+        let mut v2 = v1.clone();
+        crate::le::idx::copy(&mut v2[0x400..0x406], &[0x20, 6, 22, 1, 6, 2]);
+        v2[0x406..0x41c].fill(0);
+        v2[0x406] = 2;
+        crate::le::idx::copy(
+            &mut v2[0x41c..0x428],
+            &[1, 0, 0, 0x10, 0, 0, 1, 1, 0, 0x10, 0, 0],
+        );
+        for (rom, second) in [(v1, 0x406 + 15 * 18 + 6), (v2, 0x422)] {
+            for (target, taken) in [(0, true), (31, true), (32, false), (0xff, false)] {
+                let mut rom = rom.clone();
+                rom[second + 1] = target;
+                let topology = topology_of(&rom);
+                assert_eq!(topology.is_some(), taken, "{target}");
+                assert!(topology.is_none_or(|t| t.rel_meta[1] == [0, target]));
+            }
+        }
+    }
+
+    /// A BIOS version that can't be read refuses both tables of a board whose fix-up depends on it, also
+    /// when the slots of the fix-up are in use.
+    #[test]
+    fn an_unread_bios_version_refuses_the_power_tables_of_a_listed_board() {
+        let mut rom = pwr_gp106_rom();
+        let (slot, policy) = (0x800 + 37 + 46, 0x800 + 37 + 3 * 46);
+        rom.copy_within(policy..policy + 46, slot);
+        rom[0x706 + 7] = 1;
+        let rom = widen_topology(rom);
+        let mut policies = std::boxed::Box::new(VbiosPwrPolicyTable::EMPTY);
+        let mut topology = std::boxed::Box::new(VbiosPowerTopology::EMPTY);
+        let mut read = |unread: u64| {
+            let prom = |at: u64| (at != 0x30_0000 + unread).then(|| try_prom_reader(&rom)(at))?;
+            (
+                try_read_prom_vbios_pwr_policy_table_into(prom, false, &mut policies),
+                decode_power_topology(prom, false, &mut topology),
+            )
+        };
+        assert_eq!(read(0xffc), (Ok(()), Ok(Some(()))));
+        let unread = VbiosError::Unread;
+        assert_eq!(
+            read(0x1d0),
+            (Err(PwrPolicyRefusal::Image(unread)), Err(unread))
+        );
+    }
+
+    /// The topology of the policy images is only channel classes; this gives its rows 22 bytes.
+    fn widen_topology(mut rom: std::vec::Vec<u8>) -> std::vec::Vec<u8> {
+        let classes: std::vec::Vec<u8> = rom[0x706..0x726].to_vec();
+        crate::le::idx::put_u32(&mut rom, 0x13c, 0xc00);
+        crate::le::idx::copy(&mut rom[0xc00..0xc06], &[0x20, 6, 22, 32, 6, 0]);
+        for (channel, class) in classes.into_iter().enumerate() {
+            rom[0xc06 + 22 * channel] = class;
+        }
+        rom
+    }
+
     /// Every channel that a power policy names is one that the monitor reply has, also the one that
     /// stock adds to some boards.
     #[test]
     fn the_monitor_reply_has_the_channel_of_every_power_policy() {
-        use crate::le::idx::{put_u32, u32 as word};
-        // The topology of the policy images is only channel classes; give its rows 22 bytes.
-        let widen = |mut rom: std::vec::Vec<u8>| {
-            let classes: std::vec::Vec<u8> = rom[0x706..0x726].to_vec();
-            put_u32(&mut rom, 0x13c, 0xc00);
-            crate::le::idx::copy(&mut rom[0xc00..0xc06], &[0x20, 6, 22, 32, 6, 0]);
-            for (channel, class) in classes.into_iter().enumerate() {
-                rom[0xc06 + 22 * channel] = class;
-            }
-            rom
-        };
+        use crate::le::idx::u32 as word;
         for (rom, added) in [
-            (widen(pwr_index_3_rom()), false),
-            (widen(pwr_gp106_rom()), true),
+            (widen_topology(pwr_index_3_rom()), false),
+            (widen_topology(pwr_gp106_rom()), true),
         ] {
             let mut policies = std::boxed::Box::new(VbiosPwrPolicyTable::EMPTY);
             let read = try_read_prom_vbios_pwr_policy_table_into(
