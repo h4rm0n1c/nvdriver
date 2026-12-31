@@ -5144,6 +5144,22 @@ Existing entries keep their original numbers.
   comments `stock divergence SD-3278`).
 - **Status:** open.
 
+### SD-5352: the CPU runs the power counter of a GM107 without a sensor chip, and only while the runtime worker polls
+
+- **Stock:** the PMU firmware of 580.178.04 sets the counter up (`0x10013`, `0x10057` and `0x10079` of its GM107 image) and
+  gives it the factor (`0x202e8`) and the leakage (`0x202f4`) again when the voltage or the temperature changes. After an
+  unload of stock the registers still hold these values.
+- **nvdriver:** the runtime worker does it from the CPU, with the same arithmetic. It looks at the voltage and the
+  temperature when it polls (every 200 ms). While the voltage changes, the counter keeps the old values until the next
+  poll. At unload the worker puts back what the ten registers held before.
+- **Why:** nvdriver runs no PMU firmware on a GM107 for this.
+- **Stock's likely reason:** guess: the PMU also uses the counter for its power limit, so it needs the values at once.
+- **Suspect it when:** the power of a GM107 is wrong for a fraction of a second after a change of voltage, or a tool that
+  reads `0x20330` after the unload of nvdriver finds that the counter does not run.
+- **Code:** `src/nvidia/src/gpu/ba_power.rs` (`Meter`, comment `stock divergence SD-5352`),
+  `src/nvidia/kernel/adapter_start.rs` (`start_ba_power`, `poll_ba_power`, `stop_ba_power`).
+- **Status:** open. Seen on a GTX 750 Ti at idle only.
+
 ### SD-5141: Power Policy 2.0 (`0x2080a618`) keeps disabled `TOTAL_GPU` PFF words (`+0x40/+0x44`) zeroed instead of copying stock stack-union residue
 
 - **Stock:** 580.178.04 `_nv000255rm` zeroes its stack-allocated `0x588`-byte `policyData` union

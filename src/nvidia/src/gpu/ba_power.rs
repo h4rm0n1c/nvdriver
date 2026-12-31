@@ -355,7 +355,7 @@ fn change(io: &mut impl RegisterIo, register: u32, mask: u32, value: u32) -> Res
     io.write32(register, keep | value)
 }
 
-/// A power counter that runs.
+/// A power counter that runs. The CPU does what the PMU does in stock (stock divergence SD-5352).
 #[derive(Clone, Copy, Debug)]
 pub struct Meter {
     counter: BaPower,
