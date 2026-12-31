@@ -4784,7 +4784,7 @@ Existing entries keep their original numbers.
 - **Stock:** 580.178.04 answers `0x2080a618` and `0x2080a61c` from the VBIOS Power Policy Table and lists its
   policies also when the table names none of them (every index 0xff; a GTX 1080 image, `86.04.17.00.F8`: type 0x30,
   mask 0x1, one policy). On a GPU with an MXM structure (notebooks) the four platform limits are not bound to the
-  policy of index 8. A control with a policy index answers 0x56 when the table has no policy there.
+  policy of index 3. A control with a policy index answers 0x56 when the table has no policy there.
 - **nvdriver:** on Maxwell, Pascal and GV100 it decodes table versions 2.x and 3.x, with stock's board fix-ups.
   - Minimum, rated and maximum of the board policy (index 1, else 8, else 3) are the limits that the driver reports.
   - The platform limits are bound as on a board without an MXM structure. MXM is not detected.
