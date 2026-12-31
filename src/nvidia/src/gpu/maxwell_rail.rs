@@ -123,8 +123,8 @@ fn board(image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>) -> Result<Board
     }
 }
 
-/// The MHz and the map entry of the clock step. Every step of the P-state must name an entry that
-/// the map has. A step of 0 MHz is none.
+/// The MHz and the map entry of the clock step. The range of the P-state must be inside the table,
+/// and each of its steps must name an entry that the map has. A step of 0 MHz is none.
 #[inline(never)]
 fn clock_step(
     image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
@@ -142,9 +142,7 @@ fn clock_step(
     let wish = request.gpc2_khz.saturating_sub(STEP_TOLERANCE_KHZ);
     let (mut chosen, mut found) = (None, false);
     for index in first..=last {
-        let Some(at) = steps.entry(index) else {
-            break;
-        };
+        let at = steps.entry(index).ok_or(VbiosError::Bounds)?;
         let mhz = image.u16(at)?;
         if mhz == 0 {
             continue;

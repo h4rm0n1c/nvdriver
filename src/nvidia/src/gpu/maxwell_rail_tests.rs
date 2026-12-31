@@ -221,6 +221,16 @@ fn step_choice_and_rounding() {
 }
 
 #[test]
+fn a_range_that_names_a_missing_step_is_refused() {
+    let mut rom = board_rom(&board_rows(), 0);
+    let steps = [(1000, 3), (1500, 4), (2000, 5)];
+    rom.cstep(&[(15 << 5, 0, 3), (16 << 5 | 16, 0, 0)], &steps);
+    for khz in [900_000, 2_000_000, 2_100_000] {
+        assert_eq!(p0(&rom, khz), Err(VbiosError::Bounds), "{khz}");
+    }
+}
+
+#[test]
 fn limits_are_returned_and_do_not_lower_the_rail() {
     let mut rows = board_rows();
     rows[6] = flat(1_200_000, 0);

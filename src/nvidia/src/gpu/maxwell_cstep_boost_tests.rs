@@ -166,6 +166,10 @@ fn private_oracle_matches_stock_parser_output() {
                 stock_boost.is_empty(),
                 "{label}: BOOST records without a BOOST table"
             );
+        } else if boost_bytes[0] == 0x10 {
+            // Stock also takes BOOST 1.0. None of our Kepler and Maxwell images has it, so no reader.
+            let refused = boost11(&mut image, &perf).err();
+            assert_eq!(refused, Some(VbiosError::Version), "{label}");
         } else {
             let table = boost11(&mut image, &perf).unwrap().whole().unwrap();
             let mut found: Vec<(u8, u32, u32)> = Vec::new();

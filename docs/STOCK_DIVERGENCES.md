@@ -6254,7 +6254,8 @@ Existing entries keep their original numbers.
   of the voltage map on and off (`_nv016415rm`). The minimum of a P-state can be a number and not the name of a map
   entry (`_nv000258rm`; P-state table 4.0, bit 11 clear and bits 9:0 not 0).
 - **nvdriver:** `gpu/maxwell_rail.rs` returns an error and no voltage when the state of the mode 2 gate changes the
-  result, for a minimum in the number form, and for a clock step or a minimum that names no entry of the map.
+  result, for a minimum in the number form, for a clock step or a minimum that names no entry of the map, and for
+  a range of clock steps that leaves its table, where stock reads other memory.
   `gpu/vbios_vdt50.rs` refuses a PWM period that is 0 or has more than 12 bits, and a negative PWM scale.
 - **Why:** the VBIOS does not have the state of the mode 2 gate, and the number form is not derived. A voltage that is
   too low can hang the card, so there is no guess.
