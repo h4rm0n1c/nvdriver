@@ -6264,6 +6264,8 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// 0xa06f0103 `NVA06F_CTRL_CMD_GPFIFO_SCHEDULE` (`_nv039940rm`, 3 bytes) on a channel.
+    // Out of line: the frame of `channel_control` is at the limit of the module check.
+    #[inline(never)]
     pub fn channel_schedule(
         &mut self,
         engine: &mut dyn Engine,
