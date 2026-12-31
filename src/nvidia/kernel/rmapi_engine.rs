@@ -1194,6 +1194,14 @@ impl LiveIrqContext {
             if final_servicer.hub_paused_for_capacity {
                 batch.mark_hub_paused();
             }
+            // The error is cleared, so no interrupt comes back for a front end that is still off. The
+            // poll turns it on. If the storm breaker turned PGRAPH off, the next recovery does it.
+            #[cfg(not(nv_rs_edu_guest))]
+            if final_servicer.pgraph_fifo_restore_pending
+                && (final_servicer.active_mask & PMC_BIT_PGRAPH) != 0
+            {
+                request_pgraph_rc_poll(gpu_id, Some(5));
+            }
             if outcome.stuck_mask != 0 {
                 // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
                 unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_STORM, outcome.stuck_mask) };
@@ -25137,6 +25145,43 @@ mod tests {
             let off = if stays { PMC_BIT_PGRAPH } else { 0 };
             assert_eq!(irq.active_mask.load(Ordering::Acquire), GV100_LIVE_IRQ_MASK & !off, "{stays}");
             assert_eq!(irq.stuck_mask.load(Ordering::Acquire), off, "{stays}");
+        }
+    }
+
+    /// The front end stays off if its register can't be read in any attempt. No interrupt comes back for
+    /// that, so the thread asks for a poll, and the poll turns the front end on.
+    #[test]
+    fn a_front_end_that_stays_off_after_the_last_attempt_gets_a_poll() {
+        for unread in 0..=SWEEP_ATTEMPTS as usize {
+            let mock = MockPraminGuard::install();
+            graphics_error_and_hub_fault(&mock, &[]);
+            mock.with(|m| {
+                m.read_seq.insert(0x40_0100, [0x0020_0000].into());
+                m.read_seq.insert(0x40_0500, vec![0xbadf_1201; unread].into());
+                m.plain_regs.insert(0x40_0500, 0);
+            });
+            DELAYED_POLL_CALLS.take();
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 0x100;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.irq_ctx_slot = 0;
+            let irq = eng.live_irq_ctx().unwrap();
+            irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(GV100_LIVE_IRQ_MASK));
+            irq.armed.store(true, Ordering::Release);
+            irq.thread_service(&mut FatalFaultBatch::new(0x100));
+            let still_off = unread == SWEEP_ATTEMPTS as usize;
+            let polls: &[(u32, u32)] = if still_off { &[(0x100, 5)] } else { &[] };
+            assert_eq!(DELAYED_POLL_CALLS.take(), polls, "{unread}");
+            assert_eq!(irq.active_mask.load(Ordering::Acquire), GV100_LIVE_IRQ_MASK, "{unread}");
+            assert_eq!(mock_writes_to(0x40_0500).is_empty(), still_off, "{unread}");
+            // The worker turns the interrupt off before it polls.
+            irq.armed.store(false, Ordering::Release);
+            let outcome = eng.service_interrupts_outcome(&mut FatalFaultBatch::new(0x100));
+            assert_eq!(outcome, PfifoPollOutcome::Complete, "{unread}");
+            assert_eq!(mock_writes_to(0x40_0500), [1], "{unread}");
+            assert!(!irq.pgraph_fifo_restore_pending.load(Ordering::Acquire), "{unread}");
         }
     }
 

@@ -6493,7 +6493,8 @@ Existing entries keep their original numbers.
     the error with it, and only the note below names the chip id.
   - A failed attempt does not turn the front end's FIFO access (`0x400500` bit 0) on. The next attempt or pass that
     clears `PGRAPH_INTR` or finds it at 0 does it. If `0x400500` itself is unread, it is not written, and a later pass
-    does the write. After the last attempt of an interrupt the note below names it.
+    does the write. After the last attempt of an interrupt the note below names it. The worker then polls every 5 ms until
+    the write is done. If the storm breaker turned the PGRAPH interrupt off, the next recovery does the write.
   - `PGRAPH_INTR` (`0x400100`) can answer a fault word too, as during a reset of GR0. It is then no interrupt and is not
     written back. If the last attempt of the interrupt thread still reads one, only the PGRAPH interrupt is turned
     off, and PFIFO and HUB stay on.
@@ -6525,6 +6526,7 @@ Existing entries keep their original numbers.
   program waits for ever after note `0x49520008`.
 - **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`read_word`, `reset_hww` and
   `clear_pgraph_exceptions_capturing`, comments `Stock divergence SD-2825b`).
+- **Status:** open.
 
 ### SD-2825c: a shader trap stops the channel with Xid 13, not Xid 43
 
