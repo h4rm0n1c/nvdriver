@@ -6962,13 +6962,20 @@ fn nvml_complete_parity_controls() {
 
     // 6. Power limits (0x2080a618 / 0x2080a61d / 0x2080a61f) & draw (0x2080a613)
     let mut ppol = std::vec![0u8; 8620];
-    assert_eq!(nvml_ctrl::pmgr_pwr_policy_info(&mut ppol), status::OK);
+    let board_only = nvml_ctrl::PwrPolicies {
+        table: None,
+        limits: Some(nvml_ctrl::GV100_PWR_LIMITS),
+    };
     assert_eq!(
-        u32::from_le_bytes(ppol[0x3f0..0x3f4].try_into().unwrap()),
+        nvml_ctrl::pmgr_pwr_policy_info(board_only, &mut ppol),
+        status::OK
+    );
+    assert_eq!(
+        u32::from_le_bytes(ppol[0x60..0x64].try_into().unwrap()),
         150_000
     );
     assert_eq!(
-        u32::from_le_bytes(ppol[0x3f4..0x3f8].try_into().unwrap()),
+        u32::from_le_bytes(ppol[0x64..0x68].try_into().unwrap()),
         300_000
     );
     let mut plim_client = [0u8; 12];
@@ -17103,6 +17110,23 @@ fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
     assert_eq!(gv100.power_limit_mw, 300_000);
 }
 
+/// Gives the GPU the power policy table that `rom` holds.
+fn read_pwr_policy_table(sub: &mut Gp100Subdevice, rom: &[u8]) {
+    use crate::rmapi::nvml_ctrl::{
+        try_read_prom_vbios_pwr_policy_table_into, VbiosPwrPolicyTable, VbiosTableRef,
+    };
+    let mut table = std::boxed::Box::new(VbiosPwrPolicyTable::EMPTY);
+    let prom = |at: u64| {
+        let at = usize::try_from(at.checked_sub(0x30_0000)?).ok()?;
+        Some(u32::from_le_bytes(rom.get(at..at + 4)?.try_into().unwrap()))
+    };
+    assert_eq!(
+        try_read_prom_vbios_pwr_policy_table_into(prom, false, &mut table),
+        Ok(())
+    );
+    sub.facts().vbios_pwr_policy = Some(VbiosTableRef::Static(std::boxed::Box::leak(table)));
+}
+
 /// Tesla P100 PCIe 16 GB (10de:15f8) power envelope: stock 580.178.04 reports min 125 W,
 /// default and max 250 W and takes `nvidia-smi -pl 150` [O]. Nothing here holds a P100 to a
 /// limit, so it is refused (SD-155). The 12 GB board (10de:15f7, not observed) and GV100 keep
@@ -17113,8 +17137,11 @@ fn gp100_pcie_16gb_power_limits_are_125_to_250_w() {
         let mut info = std::vec![0u8; 8620];
         assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut info), 0);
         // Byte 0x28 is the index of the policy that NVML takes the limits from.
+        if info[0x28] == 0xff {
+            return None;
+        }
         let at = 0x60 + usize::from(info[0x28]) * 0xe4;
-        (word(&info, at), word(&info, at + 4), word(&info, at + 8))
+        Some((word(&info, at), word(&info, at + 4), word(&info, at + 8)))
     };
     // Policy index 1, client 0xfe, as nvidia-smi sends them.
     let request = |mw: u32| {
@@ -17133,22 +17160,26 @@ fn gp100_pcie_16gb_power_limits_are_125_to_250_w() {
 
     let mut p100 = Gp100Subdevice::new();
     assert_eq!(p100.facts().power_limit_mw, 250_000);
-    assert_eq!(limits(&mut p100), (125_000, 250_000, 250_000));
+    assert_eq!(limits(&mut p100), Some((125_000, 250_000, 250_000)));
     assert_eq!(current(&mut p100), 250_000);
     let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
     assert_eq!(p100.control(set, &mut request(150_000)), 0x56);
     assert_eq!(current(&mut p100), 250_000);
 
-    for (boot0, pci) in [(0x1300_00a1, 0x15f7_10de), (0x1400_00a1, 0x1db5_10de)] {
+    // Without a VBIOS read, the driver's limits of these two are a V100's: only the V100 gets them.
+    for (boot0, pci, expected) in [
+        (0x1300_00a1, 0x15f7_10de, None),
+        (0x1400_00a1, 0x1db5_10de, Some((150_000, 300_000, 300_000))),
+    ] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         assert_eq!(other.facts().power_limit_mw, 300_000);
-        assert_eq!(limits(&mut other), (150_000, 300_000, 300_000));
+        assert_eq!(limits(&mut other), expected);
     }
 }
 
 /// The power policy table of a Tesla P100 PCIe 16 GB, word by word as stock 580.178.04 gives it to
-/// `nvidia-smi` [O], and the limit in force. Only policy 2 follows the limits of the board. No other
-/// board gets this table.
+/// `nvidia-smi` [O], and the limit in force, from the table of its VBIOS. Only policy 2, the board
+/// policy, follows the limits of the board.
 #[test]
 fn gp100_power_policies_match_stock() {
     const STOCK: [(usize, &[u32]); 55] = [
@@ -17227,6 +17258,7 @@ fn gp100_power_policies_match_stock() {
         }
     }
     let mut p100 = Gp100Subdevice::new();
+    read_pwr_policy_table(&mut p100, &crate::rmapi::nvml_ctrl::tests::pwr_p100_rom());
     assert_eq!(info(&mut p100), stock);
     // NVML asks for the policy that the table names, by its bit.
     let reply = [(0x0c, 0xff), (0x10, 0x4), (0x110, 250_000)];
@@ -17244,15 +17276,6 @@ fn gp100_power_policies_match_stock() {
     }
     assert_eq!(info(&mut p100), stock);
     assert_eq!(control(&mut p100, 0x4)[2], (0x110, 200_000));
-
-    // The 12 GB board (not observed) and GV100 keep the table of GV100, with its policy 4.
-    for (boot0, pci) in [(0x1300_00a1, 0x15f7_10de), (0x1400_00a1, 0x1db5_10de)] {
-        let mut other = Gp100Subdevice::with_chip(boot0, pci);
-        let table = info(&mut other);
-        assert_eq!((word(&table, 0x04), table[0x28]), (0x8013, 4));
-        let reply = [(0x0c, 0xff), (0x10, 0x10), (0x204, 3), (0x208, 300_000)];
-        assert_eq!(control(&mut other, 0x10), reply);
-    }
 }
 
 /// Tesla P100 PCIe 16 GB `0x2080a612`: stock 580.178.04 names ten channels, 0 to 7, 10 and 11
@@ -17279,6 +17302,7 @@ fn gp100_power_monitor_info_lists_stock_channels() {
     assert!(info[0x11..0x18].iter().all(|&b| b == 0));
 
     // Every channel named by a P100 power policy's type word is in the power-monitor mask.
+    read_pwr_policy_table(&mut p100, &nvml_ctrl::tests::pwr_p100_rom());
     let mut policies = std::vec![0u8; 8620];
     assert_eq!(p100.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut policies), 0);
     let mut policy_channels = 0u32;
@@ -17319,6 +17343,7 @@ fn gp100_power_monitor_info_lists_stock_channels() {
 #[test]
 fn gp100_power_policy_control_of_an_unobserved_mask_has_the_board_limit_only() {
     let mut p100 = Gp100Subdevice::new();
+    read_pwr_policy_table(&mut p100, &crate::rmapi::nvml_ctrl::tests::pwr_p100_rom());
     for (mask, answered) in [(0u32, 0x4u32), (0xc49f, 0xc49f)] {
         let mut params = std::vec![0u8; 4432];
         params[0x10..0x14].copy_from_slice(&mask.to_le_bytes());
@@ -17393,10 +17418,12 @@ fn a_board_without_a_power_limit_reports_none() {
     const CONTROL: u32 = CMD_PMGR_PWR_POLICY_GET_CONTROL;
     for (boot0, pci) in [(0x1170_00a2, 0x139b_10de), (0x1370_00a1, 0x1c82_10de)] {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
-        // Not read, or the read failed: the fallback limits stay.
-        let mut info = std::vec![0u8; 8620];
-        assert_eq!(sub.control(INFO, &mut info), 0);
-        assert_eq!(word(&info, 0x3f4), 300_000);
+        // Not read, or the read failed: the driver has no limits of this board, so no policy.
+        let mut unread = std::vec![0xa5u8; 8620];
+        assert_eq!(sub.control(INFO, &mut unread), 0);
+        let mut unread_control = std::vec![0xa5u8; 4432];
+        unread_control[0x10..0x14].fill(0);
+        assert_eq!(sub.control(CONTROL, &mut unread_control), 0);
 
         let gpus = &mut sub.node.gpus;
         gpus.facts_mut(Gp100Subdevice::GPU_ID)
@@ -17412,11 +17439,13 @@ fn a_board_without_a_power_limit_reports_none() {
         }
         expected[0x217c..0x2180].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
         assert_eq!(info, expected);
+        assert_eq!(unread, expected);
         let mut control = std::vec![0xa5u8; 4432];
         assert_eq!(sub.control(CONTROL, &mut control), 0);
         expected[..4432].fill(0);
         expected[0x0c] = 0xff;
         assert_eq!(control, expected[..4432]);
+        assert_eq!(unread_control, control);
 
         for (cmd, size) in [
             (CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET, 8),
@@ -17476,6 +17505,9 @@ fn a_board_without_a_policy_and_a_governor_refuses_a_power_limit() {
         sub.facts().vbios_no_pwr_limit = no_policy;
         sub.facts().gv100_gr_static_info_loaded = governor;
         assert_eq!(sub.facts().has_power_governor(), governor);
+        // The board's own limits, as its VBIOS was read.
+        sub.facts()
+            .set_vbios_pwr_limits(crate::rmapi::nvml_ctrl::GV100_PWR_LIMITS);
         assert_eq!(state(&mut sub), expected);
         // In the range of the fallback, outside it, and the reset.
         for mw in [200_000, 1, u32::MAX] {
@@ -17950,9 +17982,8 @@ fn p106_power_limit_request_survives_fallback_and_reset_clears_override() {
 #[test]
 fn pmgr_pwr_policy_idx_info_matches_policy_table_across_boards() {
     use crate::rmapi::nvml_ctrl::{
-        gp100_pcie_pwr_policy_idx_info, pmgr_pwr_policy_idx_info_for_limits,
-        pmgr_pwr_policy_without_limit, PwrLimits, GP100_PCIE_16GB_PWR_LIMITS as P100,
-        LEN_PMGR_PWR_POLICY_IDX_INFO_GET as LEN,
+        pmgr_pwr_policy_idx_info, pmgr_pwr_policy_without_limit, tests::pwr_p100_rom, PwrLimits,
+        PwrPolicies, GP100_PCIE_16GB_PWR_LIMITS as P100, LEN_PMGR_PWR_POLICY_IDX_INFO_GET as LEN,
     };
 
     const CMD: u32 = CMD_PMGR_PWR_POLICY_IDX_INFO_GET;
@@ -17962,10 +17993,10 @@ fn pmgr_pwr_policy_idx_info_matches_policy_table_across_boards() {
         max_mw: 75_000,
     };
     let boards = [
-        (0x1400_00a1, 0x1db5_10de, None, false, 2),
-        (0x1340_00a1, 0x1bb3_10de, Some(P4), false, 2),
+        (0x1400_00a1, 0x1db5_10de, None, false, 1),
+        (0x1340_00a1, 0x1bb3_10de, Some(P4), false, 1),
         (0x1300_00a1, 0x15f8_10de, Some(P100), false, 3),
-        (0x1300_00a1, 0x15f9_10de, None, false, 2),
+        (0x1300_00a1, 0x15f9_10de, None, false, 0),
         (0x1370_00a1, 0x1c8c_10de, None, true, 0),
     ];
     for (boot0, pci_id, lim, no_limit, exp_ok) in boards {
@@ -17973,6 +18004,9 @@ fn pmgr_pwr_policy_idx_info_matches_policy_table_across_boards() {
         sub.facts().vbios_no_pwr_limit = no_limit;
         if let Some(lim) = lim {
             sub.facts().set_vbios_pwr_limits(lim);
+        }
+        if pci_id == 0x15f8_10de {
+            read_pwr_policy_table(&mut sub, &pwr_p100_rom());
         }
         let mut a618 = std::vec![0u8; 8620];
         assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut a618), 0);
@@ -18056,50 +18090,35 @@ fn pmgr_pwr_policy_idx_info_matches_policy_table_across_boards() {
     }
     // Version 0x20 TOTAL_GPU (e.g. Maxwell) omits +0xd8..+0xe3, leaving the exact 30 bytes
     // observed untouched on stock (`[1..3],[7],[26..2b],[64],[6e..6f],[ac],[af],[d5..e3]`).
-    let mut dst = [0xa5u8; 0xe4];
-    super::nvml_ctrl::zero_pwr_policy_idx_written(&mut dst, 0x20, 0x00, 0);
-    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst, 0x00, 0x20, 0x20, 0x00, 0);
-    let kept: Vec<usize> = dst
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &b)| (b == 0xa5).then_some(i))
-        .collect();
-    assert_eq!(
-        kept.as_slice(),
-        &[
-            1, 2, 3, 7, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x64, 0x6e, 0x6f, 0xac, 0xaf, 0xd5,
-            0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3,
-        ]
-    );
-    assert_eq!(dst[0], 0x20);
-    // When `_nv053583rm` sees `bUseChannelIdxForStatic != 0` (`static_flag != 0`), it writes
-    // a single byte at `+0x84`, leaving `+0x85..+0x87` untouched while writing `+0x70..+0x84`
-    // and `+0x88..+0xac`.
-    let mut dst_static = [0xa5u8; 0xe4];
-    super::nvml_ctrl::zero_pwr_policy_idx_written(&mut dst_static, 0x20, 0x00, 1);
-    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst_static, 0x70, 0x11, 0x20, 0x00, 1);
-    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst_static, 0x84, 0x9988_7722, 0x20, 0x00, 1);
-    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst_static, 0x88, 0x33, 0x20, 0x00, 1);
-    let kept_static: Vec<usize> = dst_static
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &b)| (b == 0xa5).then_some(i))
-        .collect();
-    assert_eq!(
-        kept_static.as_slice(),
-        &[
-            1, 2, 3, 7, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x64, 0x6e, 0x6f, 0x85, 0x86, 0x87,
-            0xac, 0xaf, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0,
-            0xe1, 0xe2, 0xe3,
-        ]
-    );
-    assert_eq!(
-        (dst_static[0x70], dst_static[0x84], dst_static[0x88]),
-        (0x11, 0x22, 0x33)
-    );
-    let direct: [(fn(&mut [u8]) -> nv_rs_abi::NvStatus, _); 3] = [
-        (|b| pmgr_pwr_policy_idx_info_for_limits(P4, b), status::OK),
-        (|b| gp100_pcie_pwr_policy_idx_info(P100, b), status::OK),
+    // With `bUseChannelIdxForStatic` (`_nv053583rm`), one byte is written at `+0x84`.
+    let kept = |static_flag| -> Vec<usize> {
+        (0..0xe4)
+            .filter(|&off| {
+                !super::nvml_ctrl::pwr_policy_idx_byte_written(0x20, 0x00, static_flag, off)
+            })
+            .collect()
+    };
+    let mut untouched = std::vec![
+        1, 2, 3, 7, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x64, 0x6e, 0x6f, 0xac, 0xaf, 0xd5, 0xd6,
+        0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3,
+    ];
+    assert_eq!(kept(0), untouched);
+    untouched.splice(13..13, [0x85, 0x86, 0x87]);
+    assert_eq!(kept(1), untouched);
+    let direct: [(fn(&mut [u8]) -> nv_rs_abi::NvStatus, _); 2] = [
+        (
+            |b| {
+                let limits = Some(P4);
+                pmgr_pwr_policy_idx_info(
+                    PwrPolicies {
+                        table: None,
+                        limits,
+                    },
+                    b,
+                )
+            },
+            status::OK,
+        ),
         (
             |b| pmgr_pwr_policy_without_limit(CMD, b),
             status::NOT_SUPPORTED,
@@ -18122,22 +18141,26 @@ fn pmgr_pwr_policy_idx_info_matches_policy_table_across_boards() {
 #[test]
 fn pmgr_pwr_policy_tgp_limit_arb_a629_a62b_matches_stock_across_boards() {
     use crate::rmapi::nvml_ctrl::{
-        pmgr_pwr_policy_idx_tgp_limit_arb_input_get, pmgr_pwr_policy_idx_tgp_limit_arb_output_get,
-        pmgr_pwr_policy_without_limit,
+        pmgr_pwr_policy_idx_tgp_limit_arb_input_get as input_get,
+        pmgr_pwr_policy_idx_tgp_limit_arb_output_get as output_get, pmgr_pwr_policy_without_limit,
+        tests::pwr_p100_rom, PwrPolicies, GP100_PCIE_16GB_PWR_LIMITS as P100,
     };
 
     const A629: u32 = CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET;
     const A62B: u32 = CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET;
     let boards = [
-        (0x1400_00a1, 0x1db5_10de, false, false, 0, 2),
-        (0x1340_00a1, 0x1bb3_10de, false, false, 0, 2),
+        (0x1400_00a1, 0x1db5_10de, false, false, 0, 1),
+        (0x1340_00a1, 0x1bb3_10de, false, false, 0, 1),
         (0x1300_00a1, 0x15f8_10de, true, false, 1, 3),
-        (0x1300_00a1, 0x15f9_10de, false, false, 0, 2),
+        (0x1300_00a1, 0x15f9_10de, false, false, 0, 0),
         (0x1370_00a1, 0x1c8c_10de, false, true, 0, 0),
     ];
     for (boot0, pci_id, is_p100, no_limit, exp_a629_ok, exp_a62b_ok) in boards {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci_id);
         sub.facts().vbios_no_pwr_limit = no_limit;
+        if is_p100 {
+            read_pwr_policy_table(&mut sub, &pwr_p100_rom());
+        }
         let mut a618 = std::vec![0u8; 8620];
         assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut a618), 0);
 
@@ -18207,36 +18230,23 @@ fn pmgr_pwr_policy_tgp_limit_arb_a629_a62b_matches_stock_across_boards() {
             }
         }
     }
+    // The board-only policy is not of type TOTAL_GPU; without a limit there is no policy.
+    const BOARD_ONLY: PwrPolicies<'static> = PwrPolicies {
+        table: None,
+        limits: Some(P100),
+    };
     let direct: [(
         usize,
         fn(&mut [u8]) -> nv_rs_abi::NvStatus,
         nv_rs_abi::NvStatus,
-    ); 6] = [
-        (
-            12,
-            |b| pmgr_pwr_policy_idx_tgp_limit_arb_input_get(false, b),
-            status::NOT_SUPPORTED,
-        ),
-        (
-            12,
-            |b| pmgr_pwr_policy_idx_tgp_limit_arb_input_get(true, b),
-            status::OK,
-        ),
+    ); 4] = [
+        (12, |b| input_get(BOARD_ONLY, b), status::NOT_SUPPORTED),
         (
             12,
             |b| pmgr_pwr_policy_without_limit(A629, b),
             status::NOT_SUPPORTED,
         ),
-        (
-            8,
-            |b| pmgr_pwr_policy_idx_tgp_limit_arb_output_get(false, b),
-            status::OK,
-        ),
-        (
-            8,
-            |b| pmgr_pwr_policy_idx_tgp_limit_arb_output_get(true, b),
-            status::OK,
-        ),
+        (8, |b| output_get(BOARD_ONLY, b), status::OK),
         (
             8,
             |b| pmgr_pwr_policy_without_limit(A62B, b),

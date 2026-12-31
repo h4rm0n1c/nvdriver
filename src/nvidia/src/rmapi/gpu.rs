@@ -3223,6 +3223,10 @@ pub struct GpuFacts {
     /// unsupported so GV100 keeps its prior reply.
     pub vbios_pwr_topology:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPowerTopology>>,
+    /// Decoded VBIOS Power Policy Table (`BIT 'P'` slot `0x2c`), `None` when not read or refused.
+    pub vbios_pwr_policy: Option<
+        crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPwrPolicyTable>,
+    >,
     /// Decoded VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) for `0x2080b209`;
     /// `None` keeps `NOT_SUPPORTED`.
     pub vbios_volt_policies:
@@ -3704,6 +3708,7 @@ impl GpuFacts {
             vbios_thermal_channel: None,
             vbios_volt_devices: None,
             vbios_pwr_topology: None,
+            vbios_pwr_policy: None,
             vbios_volt_policies: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
@@ -4507,6 +4512,29 @@ impl GpuFacts {
         self.vbios_pwr_limits.unwrap_or_else(|| {
             crate::rmapi::nvml_ctrl::pwr_limits_for_board(self.arch(), self.pci_device_id)
         })
+    }
+    /// [`Self::pwr_limits`] when they are limits of this board: the common fallback is a V100's.
+    fn own_pwr_limits(&self) -> Option<crate::rmapi::nvml_ctrl::PwrLimits> {
+        let limits = self.pwr_limits();
+        let a_v100s = self.vbios_pwr_limits.is_none()
+            && !self.is_gv100()
+            && limits == crate::rmapi::nvml_ctrl::GV100_PWR_LIMITS;
+        (!a_v100s).then_some(limits)
+    }
+    /// What the power policy controls answer from.
+    fn with_pwr_policies<R>(
+        &self,
+        answer: impl FnOnce(crate::rmapi::nvml_ctrl::PwrPolicies<'_>) -> R,
+    ) -> R {
+        use crate::rmapi::nvml_ctrl::PwrPolicies;
+        let limits = self.own_pwr_limits();
+        match self.vbios_pwr_policy {
+            Some(table) => table.with_table(|table| answer(PwrPolicies { table, limits })),
+            None => answer(PwrPolicies {
+                table: None,
+                limits,
+            }),
+        }
     }
     /// Applies VBIOS `PWR_POLICY` limits discovered during bring-up. With no explicit
     /// operator request (`power_limit_request_mw == 0`) the effective cap follows
@@ -20031,37 +20059,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_without_limit(method.id, params)
             }
-            CMD_PMGR_PWR_POLICY_GET_INFO if is_gp100_recorded_board(gpu) => {
-                crate::rmapi::nvml_ctrl::gp100_pcie_pwr_policy_info(gpu.pwr_limits(), params)
-            }
-            CMD_PMGR_PWR_POLICY_GET_INFO => {
-                let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info_for_limits(limits, params)
-            }
-            CMD_PMGR_PWR_POLICY_IDX_INFO_GET if is_gp100_recorded_board(gpu) => {
-                crate::rmapi::nvml_ctrl::gp100_pcie_pwr_policy_idx_info(gpu.pwr_limits(), params)
-            }
-            CMD_PMGR_PWR_POLICY_IDX_INFO_GET => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_info_for_limits(
-                    gpu.pwr_limits(),
-                    params,
-                )
-            }
-            CMD_PMGR_PWR_POLICY_GET_CONTROL if is_gp100_recorded_board(gpu) => {
-                crate::rmapi::nvml_ctrl::gp100_pcie_pwr_policy_control(
-                    gpu.pwr_limits(),
+            CMD_PMGR_PWR_POLICY_GET_INFO => gpu.with_pwr_policies(|policies| {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info(policies, params)
+            }),
+            CMD_PMGR_PWR_POLICY_IDX_INFO_GET => gpu.with_pwr_policies(|policies| {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_info(policies, params)
+            }),
+            CMD_PMGR_PWR_POLICY_GET_CONTROL => gpu.with_pwr_policies(|policies| {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control(
+                    policies,
+                    gpu.pwr_limits().default_mw,
                     gpu.power_limit_mw,
                     params,
                 )
-            }
-            CMD_PMGR_PWR_POLICY_GET_CONTROL => {
-                let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control_for_limits(
-                    limits,
-                    gpu.power_limit_mw,
-                    params,
-                )
-            }
+            }),
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT => {
                 let limits = gpu.pwr_limits();
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get_for_limits(
@@ -20078,18 +20089,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
-            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET => {
+            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET => gpu.with_pwr_policies(|policies| {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_input_get(
-                    is_gp100_recorded_board(gpu),
-                    params,
+                    policies, params,
                 )
-            }
-            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET => {
+            }),
+            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET => gpu.with_pwr_policies(|policies| {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_output_get(
-                    is_gp100_recorded_board(gpu),
-                    params,
+                    policies, params,
                 )
-            }
+            }),
             // On GSP-RM GPUs stock sends 0x2080e61e to GSP-RM (flags 0x44) and never applies or
             // stores the limit in the kernel. When the route is not taken here, refuse it rather
             // than accept it against the local (pre-GSP) bounds.

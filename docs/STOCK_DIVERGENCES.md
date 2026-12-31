@@ -4748,16 +4748,30 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::has_power_governor`, comment `stock divergence SD-155`).
 - **Status:** open. Add a chip to `has_power_governor` when it gets a governor.
 
-### SD-163: a board without a power limit gets an empty power policy table
+### SD-163: power policy replies of a board without a limit or without a decoded table
 
-- **Stock:** 580.178.04 lists each policy of a VBIOS power policy table in `0x2080a618`, also when the table names none
-  of them (every index 0xff). With a GTX 1080 image (`86.04.17.00.F8`) the reply has type 0x30, mask 0x1 and one policy.
-- **nvdriver:** always the reply that stock gives without a table: type 0, mask 0, no policy, every index 0xff. Byte 0x0c
-  of `0x2080a61a` is 0xff; stock has 0 there without a table. With a version 0x1x table stock sets byte 1 of the first.
-- **Why:** NVML looks only at the indices. nvdriver does not parse the other fields of a policy.
-- **Stock's likely reason:** not known. The one policy holds 5001 W, which other images use as "no limit" (a guess).
-- **Suspect it when:** a tool that reads the policy mask, not the indices, shows no policy on a Maxwell or Pascal board.
-- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_policy_without_limit`).
+- **Stock:** 580.178.04 answers `0x2080a618` and `0x2080a61c` from the VBIOS Power Policy Table and lists its
+  policies also when the table names none of them (every index 0xff; a GTX 1080 image, `86.04.17.00.F8`: type 0x30,
+  mask 0x1, one policy). On a GPU with an MXM structure (notebooks) the four platform limits are not bound to the
+  policy of index 8. A control with a policy index answers 0x56 when the table has no policy there.
+- **nvdriver:** on Maxwell, Pascal and GV100 it decodes table versions 2.x and 3.x, with stock's board fix-ups.
+  - Minimum, rated and maximum of the board policy (index 1, else 8, else 3) are the limits that the driver reports.
+  - The platform limits are bound as on a board without an MXM structure. MXM is not detected.
+  - A table is refused when its form was not checked: a 3.x header with another byte 12 than 0xff, a PWM power source
+    other than a GPIO output, a policy channel that the power topology lacks, a board fix-up that is not reproduced.
+    A board whose table is refused or not read gets only the board policy of index 1, with the driver's limits.
+  - Without limits of its own as well (the common fallback is a V100's), it gets stock's reply without a table.
+  - A board whose VBIOS names no limit gets that reply too: type 0, mask 0, every index 0xff. Byte 0x0c of
+    `0x2080a61a` is 0xff; stock has 0 there without a table. With a version 0x1x table stock sets byte 1 of the first.
+  - `0x2080a61d` and `0x2080a61f` answer every index with the limit in force, as before the table was decoded.
+- **Why:** NVML reads the indices and the limits of the board policy, so one value has one source. A reply from an
+  unchecked form, or with another board's words, would be a guess.
+- **Stock's likely reason:** not known. The one policy of a table without an index holds 5001 W, which other images use
+  as "no limit" (a guess).
+- **Suspect it when:** a tool shows no policy, one policy or other platform limits than stock does on a Maxwell, Pascal
+  or V100 board, mostly a notebook, or `0x2080a61d` answers an index for which stock answers 0x56.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PwrPolicies`, `decode_pwr_policy_table`,
+  `pmgr_pwr_policy_without_limit`), `src/nvidia/src/rmapi/gpu.rs` (`with_pwr_policies`).
 - **Status:** open.
 
 ### SD-268: a Tesla P100 lists ten power channels and has no power producer
@@ -4783,8 +4797,8 @@ Existing entries keep their original numbers.
   per-channel draw or energy on a P100, an unrecorded GP100 board or unmodelled VBIOS table takes the fallback, or
   pre-activation falls back before the table is published.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_monitor_info`, `pmgr_pwr_monitor_info_gp100`,
-  `pmgr_pwr_monitor_info_with_topology`, `pmgr_pwr_monitor_info_for_gpu`, `try_read_prom_vbios_power_topology_into`,
-  `gp100_pcie_pwr_policy_info`), `src/nvidia/src/rmapi/gpu.rs` (`is_gp100_recorded_board`),
+  `pmgr_pwr_monitor_info_with_topology`, `pmgr_pwr_monitor_info_for_gpu`, `try_read_prom_vbios_power_topology_into`),
+  `src/nvidia/src/rmapi/gpu.rs` (`is_gp100_recorded_board`),
   `src/nvidia/kernel/rmapi_node.rs` (`VBIOS_PWR_TOPOLOGY`).
 - **Status:** partially closed — legacy Maxwell/Pascal runtime activation with modelled Power Topology Table 2.0
   publishes VBIOS channels, and the recorded Tesla P100 PCIe 16 GB fallback now lists the stock ten-channel mask
