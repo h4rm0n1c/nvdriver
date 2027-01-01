@@ -1,6 +1,9 @@
 //! The bits of the memory control registers that come from the clock row, its strap entry and its timing entry, and
 //! the two memory voltage lines. The rules are those of `memprog.py` of vbios-lab: each table bit was changed in the
 //! tables of stock 580.178.04, and stock built the switch again. Every word has the mask of its known bits only.
+//! Three rules differ from `memprog.py`, as the whole scripts of stock show: bit 21 of 0x..808 has no use flag, bit 5
+//! of 0x..808 has no word if bits 3:2 of row byte 8 are 0, and 0x..694 has a word for a strap byte 4 of 0 on the
+//! reference PLL.
 
 use super::super::rom_dcb::{self, DcbGpioEntry};
 use super::super::vbios_image::{if_present, Table, VbiosError, VbiosImage};
@@ -239,7 +242,7 @@ static COPIED: [Copied; 39] = [
     (G5,     Row,    0x11, 7, 1, false, Keep,   0x978, 7),
     (ALL,    Strap,  0x01, 0, 1, true,  Keep,   0x614, 8),
     (ALL,    Strap,  0x01, 1, 1, true,  Keep,   0x610, 8),
-    (ALL,    Strap,  0x01, 2, 1, true,  Invert, 0x808, 21),
+    (ALL,    Strap,  0x01, 2, 1, false, Invert, 0x808, 21),
     (M,      Strap,  0x01, 2, 1, true,  Invert, 0x808, 29),
     (ALL,    Strap,  0x01, 3, 1, true,  Invert, 0x200, 12),
     (ALL,    Strap,  0x01, 4, 1, true,  Keep,   0x10_0770, 2),
@@ -326,7 +329,10 @@ pub(super) fn control_words(
     if let (Some(v), Some(mode)) = (strap(7, 7, 1), row(8, 2, 2)) {
         let bits = if pascal { 5 << 23 } else { 5 << 23 | 1 << 28 };
         set(0x808, bits, (v ^ 1) * bits);
-        set(0x808, 1 << 5, (v | u32::from(mode == 0)) << 5);
+        // With a mode of 0 stock leaves bit 5 as it is.
+        if mode != 0 {
+            set(0x808, 1 << 5, v << 5);
+        }
     }
     if let Some(v) = timing_if_set(0x2f, 2, 6) {
         for offset in [0x610, 0x614] {
@@ -383,8 +389,8 @@ pub(super) fn control_words(
         let value = if mode == 0 { delay * 0x0101_0101 } else { 0 };
         set(0x698, u32::MAX, value);
         set(0x69c, u32::MAX, value);
-        // With 0 stock leaves the register as it is.
-        if delay != 0 {
+        // With 0 stock writes these bytes for the reference PLL only.
+        if delay != 0 || !dram {
             set(0x694, 0xff00_ff00, delay * 0x0100_0100);
         }
         // Without data training boards differ in bit 30, so it has no rule.

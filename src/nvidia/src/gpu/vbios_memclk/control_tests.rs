@@ -438,7 +438,75 @@ fn words_of_stock_switches() {
             bits += word.mask.count_ones();
         }
     }
-    assert_eq!((compared, bits), (186, 1637));
+    // 4 bits less than memprog-control.json gives: bit 5 of 0x..808 in the 4 words of a row with a mode of 0.
+    assert_eq!((compared, bits), (186, 1633));
+}
+
+/// The used rows of a Tesla P40 image with memory strap 2, of 405, 810, 3003 and 3615 MHz. No row has bit 2 of strap
+/// byte 1, and strap byte 4 is 0 in all of them.
+#[rustfmt::skip]
+const P40H: Case = Case {
+    name: "Tesla P40 strap 2",
+    kind: Kind::PascalGddr5,
+    dram: false,
+    sizes: [20, 11, 68],
+    row: 0,
+    rows: &[
+        [
+            &[(0x08, 0x4d), (0x11, 0x03), (0x13, 0x00)],
+            &[(0x01, 0x00), (0x02, 0x00), (0x03, 0x50), (0x04, 0x00), (0x07, 0x01), (0x08, 0x00)],
+            &[(0x14, 0xe2), (0x2b, 0x04), (0x2c, 0x0a), (0x2d, 0x01), (0x2f, 0x6c), (0x30, 0x13), (0x31, 0x33), (0x32, 0x33), (0x33, 0x03)],
+        ],
+        [
+            &[(0x08, 0x4d), (0x11, 0x47), (0x13, 0x00)],
+            &[(0x01, 0x00), (0x02, 0x00), (0x03, 0x50), (0x04, 0x00), (0x07, 0x01), (0x08, 0x00)],
+            &[(0x14, 0xb2), (0x2b, 0x06), (0x2c, 0x8a), (0x2d, 0x01), (0x2f, 0x6c), (0x30, 0x13), (0x31, 0x33), (0x32, 0x33), (0x33, 0x00)],
+        ],
+        [
+            &[(0x08, 0x40), (0x11, 0x4b), (0x13, 0x00)],
+            &[(0x01, 0x00), (0x02, 0x00), (0x03, 0x50), (0x04, 0x00), (0x07, 0x00), (0x08, 0x00)],
+            &[(0x14, 0xe2), (0x2b, 0x8f), (0x2c, 0x0a), (0x2d, 0x04), (0x2f, 0x90), (0x30, 0x14), (0x31, 0x44), (0x32, 0x44), (0x33, 0x00)],
+        ],
+        [
+            &[(0x08, 0x40), (0x11, 0x4b), (0x13, 0x00)],
+            &[(0x01, 0x00), (0x02, 0x00), (0x03, 0x50), (0x04, 0x00), (0x07, 0x00), (0x08, 0x00)],
+            &[(0x14, 0xe2), (0x2b, 0x98), (0x2c, 0x13), (0x2d, 0x06), (0x2f, 0x90), (0x30, 0x14), (0x31, 0x44), (0x32, 0x44), (0x33, 0x03)],
+        ],
+    ],
+    words: &[],
+};
+
+/// The word of `address` for a clock row of [`P40H`].
+fn p40h(row: usize, dram: bool, address: u32) -> Option<Word> {
+    let case = Case { row, dram, ..P40H };
+    let (bytes, tables) = image(&case);
+    let words = words(&case, &bytes, tables);
+    words.words().iter().find(|w| w.address == address).copied()
+}
+
+/// Stock at 405 MHz turns 0x48000070 into 0x4aa00050.
+#[test]
+fn bit_21_of_808_has_no_use_flag() {
+    let word = p40h(0, false, 0x9a_0808).unwrap();
+    assert_eq!(word.mask & 1 << 21, 1 << 21);
+    assert_eq!(word.value, 0x4aa0_0050 & word.mask);
+}
+
+/// Stock at 3003 MHz, from the clock of 810 MHz, turns 0x4aa00050 into 0x4aa80050.
+#[test]
+fn a_mode_of_0_leaves_bit_5_of_808() {
+    let word = p40h(2, true, 0x9a_0808).unwrap();
+    assert_eq!(word.mask, 0x02a0_0000);
+    assert_eq!(word.value, 0x4aa8_0050 & word.mask);
+}
+
+/// Stock at 405 MHz turns 0x060c060c of 0x..694 into 0x000c000c. At 3003 MHz it does not write the register.
+#[test]
+fn a_strap_byte_4_of_0_clears_694_for_the_reference_pll() {
+    let word = p40h(0, false, 0x9a_0694).unwrap();
+    assert_eq!(word.mask, 0xff00_ff00);
+    assert_eq!(word.value, 0x000c_000c & word.mask);
+    assert_eq!(p40h(2, true, 0x9a_0694), None);
 }
 
 /// Three rows with the script indexes 0, 1 and 2 of both lists, and the maximum clock of each row.
