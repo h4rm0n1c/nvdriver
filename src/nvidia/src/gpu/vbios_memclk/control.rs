@@ -8,6 +8,7 @@
 use super::super::rom_dcb::{self, DcbGpioEntry};
 use super::super::vbios_image::{if_present, Table, VbiosError, VbiosImage};
 use super::{MemClockWords, Word};
+use crate::le::idx;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -43,6 +44,14 @@ impl Entries {
         timing: [0; 0x44],
         timing_len: 0,
     };
+
+    /// Empties the room of a former call. A copy of [`EMPTY`](Self::EMPTY) would become a call of memset.
+    pub(super) fn clear(&mut self) {
+        idx::zero(&mut self.row);
+        idx::zero(&mut self.strap);
+        idx::zero(&mut self.timing);
+        (self.row_len, self.strap_len, self.timing_len) = (0, 0, 0);
+    }
 
     /// The entries of the clock row at `row` for strap index `index`. `false` if the row names no timing entry.
     pub(super) fn read<R: FnMut(u32) -> Option<u32>>(
@@ -82,14 +91,14 @@ impl Entries {
     /// A dword of the timing entry, if the entry holds all of it.
     pub(super) fn dword(&self, index: usize) -> Option<u32> {
         let bytes = self.timing[..self.timing_len.into()].get(4 * index..4 * index + 4)?;
-        Some(crate::le::idx::u32(bytes, 0))
+        Some(idx::u32(bytes, 0))
     }
 }
 
 /// The order in which the rows of the board use the values of a 2-bit script index, and the script of the lowest
 /// clock.
 #[derive(Clone, Copy)]
-struct Scripts {
+pub(super) struct Scripts {
     order: [u8; 4],
     len: u8,
     /// The clock of the lowest row so far, with its script.
@@ -113,46 +122,60 @@ impl Scripts {
         }
     }
 
-    /// Stock `_nv045445rm` gives the slots when the driver loads: slot 0 to the script of the lowest clock, which the
-    /// card starts at, then the free ones in the order of the rows. The index counts in a list of the VBIOS that has
-    /// one script for each slot (3 and 2 in every image that we have). `None` if a used script index is not below
-    /// `slots`, or the value has no slot.
+    /// The slot of a card that loaded the driver at the lowest clock.
     fn slot(&self, value: u32, slots: u8) -> Option<u32> {
+        let (_, first) = self.lowest?;
+        self.slot_from(value, slots, (first, 0))
+    }
+
+    /// Stock `_nv045445rm` gives the slots when the driver loads: the script of the clock of that time, `first`,
+    /// keeps the slot `at` that is in use then, and the others take the free ones in the order of the rows. The index
+    /// counts in a list of the VBIOS that has one script for each slot (3 and 2 in every image that we have). `None`
+    /// if a used script index or `at` is not below `slots`, or the value has no slot.
+    pub(super) fn slot_from(&self, value: u32, slots: u8, (first, at): (u8, u32)) -> Option<u32> {
         let order = &self.order[..self.len.into()];
-        if order.iter().any(|&value| value >= slots) {
+        if order.iter().any(|&value| value >= slots) || at >= u32::from(slots) {
             return None;
         }
-        let (_, first) = self.lowest?;
         if u32::from(first) == value {
-            return Some(0);
+            return Some(at);
         }
-        let slot = order
+        let nth = order
             .iter()
             .filter(|&&v| v != first)
-            .position(|&v| u32::from(v) == value)?;
-        Some(slot as u32 + 1)
+            .position(|&v| u32::from(v) == value)? as u32;
+        Some(if nth < at { nth } else { nth + 1 })
     }
 }
 
 /// The bits that a used row of the board has set. Stock `_nv045883rm` keeps a flag for some fields: if no row uses
 /// such a field, the register keeps its bits.
 pub(super) struct Used {
-    set: Entries,
-    /// Bit 2 of strap byte 2 is not the same in all rows.
-    fbvddq_differs: bool,
-    scripts: [Scripts; 2],
+    pub(super) set: Entries,
+    /// The bits of strap bytes 0 to 3 that are not the same in all rows.
+    pub(super) differs: [u8; 4],
+    pub(super) scripts: [Scripts; 2],
 }
 
 impl Used {
     pub(super) const EMPTY: Self = Self {
         set: Entries::EMPTY,
-        fbvddq_differs: false,
+        differs: [0; 4],
         scripts: [Scripts {
             order: [0; 4],
             len: 0,
             lowest: None,
         }; 2],
     };
+
+    /// As [`Entries::clear`].
+    pub(super) fn clear(&mut self) {
+        self.set.clear();
+        idx::zero(&mut self.differs);
+        for scripts in &mut self.scripts {
+            (scripts.len, scripts.lowest) = (0, None);
+        }
+    }
 
     /// Fills an [`EMPTY`](Self::EMPTY) one.
     pub(super) fn read<R: FnMut(u32) -> Option<u32>>(
@@ -177,7 +200,13 @@ impl Used {
             let clock = u32::from(raw & 0x3fff);
             self.scripts[0].add(clock, entries.field(Row, 0x11, 2, 2));
             self.scripts[1].add(clock, entries.field(Row, 0x13, 0, 2));
-            self.fbvddq_differs |= (entries.strap[2] ^ own.strap[2]) & 4 != 0;
+            for (differs, (a, b)) in self
+                .differs
+                .iter_mut()
+                .zip(entries.strap.iter().zip(&own.strap))
+            {
+                *differs |= a ^ b;
+            }
             for (set, from) in [
                 (&mut self.set.row[..], &entries.row[..]),
                 (&mut self.set.strap[..], &entries.strap[..]),
@@ -440,7 +469,7 @@ pub(super) fn voltage_lines<R: FnMut(u32) -> Option<u32>>(
 ) -> Result<[Option<Word>; 2], VbiosError> {
     let mut lines = [None; 2];
     let wanted = [
-        (0x18, 2, used.fbvddq_differs),
+        (0x18, 2, used.differs[2] & 4 != 0),
         (0x2e, 3, used.set.strap[2] & 8 != 0),
     ];
     if !wanted.iter().any(|line| line.2) {

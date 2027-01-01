@@ -1,8 +1,8 @@
 //! The register words of a memory clock of a GDDR5 / GDDR5X board (Maxwell, Pascal), computed from its VBIOS for
 //! a strap value and a target clock. The rules are those of `memprog.py` and `memory.py` of vbios-lab; the tests
 //! expect what scripts of stock 580.178.04 wrote. No register is read or written, and the words say nothing about
-//! order or polls. A mask has the bits that come from the VBIOS; the others keep the value of the card or belong to
-//! the sequence.
+//! order or polls: [`switch`] has those. A mask has the bits that come from the VBIOS; the others keep the value of
+//! the card or belong to the sequence.
 
 use core::ops::RangeInclusive;
 
@@ -13,6 +13,7 @@ use super::vbios_image::{Shape, Table, VbiosError, VbiosImage};
 use crate::le::idx::{u16 as le16, u32 as le32};
 
 mod control;
+pub mod switch;
 use control::{Entries, Kind, Used};
 
 /// 15 timing words, 7 mode and flag words, 4 PLL words, 38 other control registers, 2 voltage lines.
@@ -164,8 +165,18 @@ struct Config {
     /// Of the per-strap entries of the Memory Clock Table.
     index: u8,
     gddr5x: bool,
-    /// Byte 3 of the Memory Information Table entry, and its clock limit in MHz if the entry holds one.
-    info: Option<(u8, Option<u16>)>,
+    info: Option<Info>,
+}
+
+/// The Memory Information Table entry that the strap selects.
+#[derive(Clone, Copy)]
+struct Info {
+    at: u32,
+    byte3: u8,
+    /// The clock limit in MHz, if the entry holds one.
+    limit: Option<u16>,
+    /// More than one entry is for the strap.
+    more: bool,
 }
 
 /// The rule of `memory.py`: the Memory Information Table of BIT 'M', else the strap translation table, else the
@@ -215,8 +226,8 @@ fn information<R: FnMut(u32) -> Option<u32>>(
     if image.u8(at + 4)? & 7 != 0 {
         return Err(Refusal::SelectionMode);
     }
-    let (mut first, mut groups_differ, mut other_type, mut gddr5x) =
-        (None::<(u8, u32, u8)>, false, false, false);
+    let (mut first, mut groups_differ, mut other_type, mut gddr5x, mut entries) =
+        (None::<(u8, u32, u8)>, false, false, false, 0u32);
     for row in table.entries() {
         let [head, group] = image.bytes(row)?;
         let extra = if table.entry_size >= 5 {
@@ -229,6 +240,7 @@ fn information<R: FnMut(u32) -> Option<u32>>(
             continue;
         }
         let (slot, group) = (extra & 15, group & 15 | (extra & 0x40) >> 2);
+        entries += 1;
         match first {
             Some((lowest, ..)) if slot > lowest => {}
             Some((lowest, _, other)) if slot == lowest => groups_differ |= group != other,
@@ -252,7 +264,12 @@ fn information<R: FnMut(u32) -> Option<u32>>(
     Ok(Config {
         index,
         gddr5x,
-        info: Some((image.u8(row + 3)?, limit)),
+        info: Some(Info {
+            at: row,
+            byte3: image.u8(row + 3)?,
+            limit,
+            more: entries > 1,
+        }),
     })
 }
 
@@ -555,6 +572,30 @@ pub fn memory_clock_words<R: FnMut(u32) -> Option<u32>>(
     mhz: u32,
     out: &mut MemClockWords,
 ) -> Result<(), Refusal> {
+    let mut entries = Entries::EMPTY;
+    let mut used = Used::EMPTY;
+    words_of(image, chip, (strap, mhz), (&mut entries, &mut used), out).map(drop)
+}
+
+/// What the words were made from, for [`switch`].
+struct Source {
+    config: Config,
+    /// The Memory Clock Table.
+    clock: Table,
+    /// The DRAM PLL gives the clock.
+    dram: bool,
+    /// The FBVDDQ and the FBVREF line.
+    lines: [Option<Word>; 2],
+}
+
+/// [`memory_clock_words`], with the entries of the clock row and of the used rows in the caller's room.
+fn words_of<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+    chip: BootId,
+    (strap, mhz): (u32, u32),
+    (entries, used): (&mut Entries, &mut Used),
+    out: &mut MemClockWords,
+) -> Result<Source, Refusal> {
     let family = family(chip).ok_or(Refusal::Chip)?;
     if strap > family.strap_mask {
         return Err(Refusal::StrapRange);
@@ -584,7 +625,6 @@ pub fn memory_clock_words<R: FnMut(u32) -> Option<u32>>(
         return Err(Refusal::NoTiming);
     }
     let tables = (clock, tweak);
-    let mut entries = Entries::EMPTY;
     if !entries.read(image, tables, row, config.index)? {
         return Err(Refusal::TimingIndex);
     }
@@ -594,8 +634,7 @@ pub fn memory_clock_words<R: FnMut(u32) -> Option<u32>>(
     if entries.timing[4] & 0x7f == 0 {
         return Err(Refusal::NoTiming);
     }
-    let mut used = Used::EMPTY;
-    used.read(image, tables, config.index, &entries)?;
+    used.read(image, tables, config.index, entries)?;
     let pll = pll_words(
         image,
         &entries.row,
@@ -607,7 +646,7 @@ pub fn memory_clock_words<R: FnMut(u32) -> Option<u32>>(
         (_, false) => Kind::PascalGddr5,
         (_, true) => Kind::PascalGddr5x,
     };
-    let lines = control::voltage_lines(image, &entries, &used, kind).map_err(Refusal::GpioTable)?;
+    let lines = control::voltage_lines(image, entries, used, kind).map_err(Refusal::GpioTable)?;
 
     let base = family.fbpa;
     out.len = 0;
@@ -620,8 +659,8 @@ pub fn memory_clock_words<R: FnMut(u32) -> Option<u32>>(
     let quad = entries.row[17] & 0x80 != 0;
     // Stock `_nv044290rm` (GM107, GM108) and `_nv044291rm`, called by `_nv044293rm` above 500 MHz: up to the clock limit
     // of the memory, bits 31:24 of this word are fixed.
-    let limited =
-        matches!(config.info, Some((_, Some(limit))) if mhz > 500 && mhz <= u32::from(limit));
+    let limit = config.info.and_then(|info| info.limit);
+    let limited = matches!(limit, Some(limit) if mhz > 500 && mhz <= u32::from(limit));
     let top = if matches!(chip.chip_id, 0x117 | 0x118) {
         0x22
     } else {
@@ -667,7 +706,7 @@ pub fn memory_clock_words<R: FnMut(u32) -> Option<u32>>(
     );
     // MR1, stock `_nv000298rm`. Bits 5:4 need byte 3 of the information entry.
     let low = u32::from((timing[46] & 3) << 2 | timing[47] & 3);
-    if let Some((byte3, limit)) = config.info {
+    if let Some(Info { byte3, limit, .. }) = config.info {
         let shift = if byte3 & 7 == 2 { 6 } else { 4 };
         let high = u32::from(timing[46] >> shift & 3);
         out.push(base + 0x330, 0x3f, high << 4 | low);
@@ -679,7 +718,7 @@ pub fn memory_clock_words<R: FnMut(u32) -> Option<u32>>(
     } else {
         out.push(base + 0x330, 0xf, low);
     }
-    control::control_words(&entries, &used, base, kind, pll.dram.is_some(), out);
+    control::control_words(entries, used, base, kind, pll.dram.is_some(), out);
     for line in lines.into_iter().flatten() {
         out.push(line.address, line.mask, line.value);
     }
@@ -689,7 +728,12 @@ pub fn memory_clock_words<R: FnMut(u32) -> Option<u32>>(
     if let Some(dram) = pll.dram {
         out.push(0x13_2004, 0x103f_ffff, dram);
     }
-    Ok(())
+    Ok(Source {
+        config,
+        clock,
+        dram: pll.dram.is_some(),
+        lines,
+    })
 }
 
 #[cfg(test)]
