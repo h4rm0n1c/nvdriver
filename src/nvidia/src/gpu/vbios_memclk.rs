@@ -56,6 +56,7 @@ pub enum Refusal {
     /// The strap entries of the Memory Clock Table are too short or too few.
     StrapIndex,
     NoClockRow,
+    /// The clock row names no timing entry for this strap, or an empty one.
     NoTiming,
     TimingIndex,
     GpioTable(VbiosError),
@@ -586,6 +587,11 @@ pub fn memory_clock_words<R: FnMut(u32) -> Option<u32>>(
     let mut entries = Entries::EMPTY;
     if !entries.read(image, tables, row, config.index)? {
         return Err(Refusal::TimingIndex);
+    }
+    // Some boards have an empty timing entry. Stock `_nv045776rm` stops the switch when the row has no CL but another
+    // row of the strap has one. Timings of zero are of no use on a strap without any CL, so that is refused too.
+    if entries.timing[4] & 0x7f == 0 {
+        return Err(Refusal::NoTiming);
     }
     let mut used = Used::EMPTY;
     used.read(image, tables, config.index, &entries)?;
