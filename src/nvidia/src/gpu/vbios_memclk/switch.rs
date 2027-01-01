@@ -687,7 +687,7 @@ impl Builder<'_> {
         let value = self.now(0x200);
         self.put(0x200, value | 0x8000_0000);
         self.write(0x314, 1);
-        self.put(0x200, value & !0x8000_0000);
+        self.write(0x200, value & !0x8000_0000);
         self.writes(&[(0x90, 0x61), (0x90, 0xc000_007f)]);
         self.step(Step::Delay { ns: 1000 });
         self.writes(&[(0x698, 0), (0x69c, 0)]);

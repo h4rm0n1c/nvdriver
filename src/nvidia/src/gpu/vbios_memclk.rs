@@ -565,6 +565,9 @@ fn pll_words<R: FnMut(u32) -> Option<u32>>(
 
 /// Fills `out` with the words of `mhz` for a board whose strap field holds `strap`. A refusal leaves `out` as it
 /// was. The caller owns the room, so that no copy or fill of it becomes `memcpy` or `memset` here.
+///
+/// On GDDR5, stock writes bits 3:0 of 0x..250 and bits 8:4 of 0x..33c only on a board with EDC. The words have them on
+/// each board; the steps of [`switch`] follow stock.
 pub fn memory_clock_words<R: FnMut(u32) -> Option<u32>>(
     image: &mut VbiosImage<R>,
     chip: BootId,
@@ -698,7 +701,9 @@ fn words_of<R: FnMut(u32) -> Option<u32>>(
     }
     let mr8 = u32::from(cl > 20) | u32::from(wr > 19) << 1;
     out.push(base + 0x354, 3, mr8);
-    out.push(base + 0x344, 0xff0, u32::from(entries.strap[6]) << 4);
+    if used.set.strap[6] != 0 {
+        out.push(base + 0x344, 0xff0, u32::from(entries.strap[6]) << 4);
+    }
     out.push(
         base + 0xd40,
         0x20,

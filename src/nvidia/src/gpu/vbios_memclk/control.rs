@@ -259,7 +259,7 @@ enum Sense {
 use Sense::{Invert, Keep};
 
 #[rustfmt::skip]
-static COPIED: [Copied; 39] = [
+static COPIED: [Copied; 38] = [
     (ALL,    Row,    0x08, 0, 1, true,  Keep,   0x200, 11),
     (X,      Row,    0x08, 7, 1, false, Keep,   0x348, 2),
     (PASCAL, Row,    0x11, 0, 1, false, Keep,   0x13_202c, 9),
@@ -282,7 +282,6 @@ static COPIED: [Copied; 39] = [
     (M,      Strap,  0x02, 0, 2, true,  Keep,   0x10_0770, 0),
     (ALL,    Strap,  0x02, 4, 1, true,  Keep,   0x348, 7),
     (M,      Strap,  0x02, 6, 1, false, Invert, 0x824, 13),
-    (ALL,    Strap,  0x03, 4, 2, false, Keep,   0x13_73ec, 16),
     (M,      Strap,  0x07, 4, 1, false, Invert, 0x824, 14),
     (ALL,    Strap,  0x08, 0, 1, false, Keep,   0x82c, 20),
     (ALL,    Strap,  0x08, 1, 1, false, Keep,   0x830, 14),
@@ -349,6 +348,10 @@ pub(super) fn control_words(
         set(0x824, 0x8_02a0, all_but([9, 19, 7, 5], a));
         set(0x824, 0x8000_0540, all_but([10, 31, 8, 6], b));
         set(0x800, 3 << 4, (a ^ b) << 4);
+        // Stock leaves this divider as it is if all rows have the same bits 7:4.
+        if used.differs[3] >> 4 != 0 {
+            set(0x13_73ec, 3 << 16, a << 16);
+        }
     }
     if let Some(v) = strap(7, 1, 1) {
         let value = if v != 0 { 0x0100_0000 } else { 0x8002_0000 };

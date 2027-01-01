@@ -365,6 +365,31 @@ fn up() -> Setup {
     setup("p40", "3615 from low, patterns loaded")
 }
 
+/// The write that ends the self refresh command of 0x..200 is also its value for the later steps, if the register had
+/// the command bit at the start.
+#[test]
+fn the_self_refresh_command_ends_once() {
+    let after_entry = |setup: &Setup| {
+        let (result, steps) = setup.run();
+        assert_eq!(result, Ok(()));
+        let entry = |step: &Step| {
+            matches!(
+                step,
+                Step::Write {
+                    address: 0x9a_0314,
+                    value: 1
+                }
+            )
+        };
+        let at = steps.iter().position(entry).expect("self refresh entry");
+        steps[at..].to_vec()
+    };
+    let mut setup = down();
+    let plain = after_entry(&setup);
+    *setup.reg(0x90_0200) |= 0x8000_0000;
+    assert_eq!(after_entry(&setup), plain);
+}
+
 #[test]
 fn refused_what_the_words_refuse() {
     let mut setup = down();

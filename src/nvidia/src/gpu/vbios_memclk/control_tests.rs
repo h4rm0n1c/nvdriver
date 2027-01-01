@@ -509,6 +509,12 @@ fn a_strap_byte_4_of_0_clears_694_for_the_reference_pll() {
     assert_eq!(p40h(2, true, 0x9a_0694), None);
 }
 
+/// Strap byte 3 is 0x50 in all rows, and no stock script of this board writes 0x1373ec.
+#[test]
+fn a_divider_that_is_the_same_in_all_rows_has_no_word() {
+    assert_eq!(p40h(0, false, 0x13_73ec), None);
+}
+
 /// Three rows with the script indexes 0, 1 and 2 of both lists, and the maximum clock of each row.
 fn slots(clocks: [u8; 3], scripts: [u8; 3], row: usize) -> [Option<u32>; 2] {
     const ROWS: [[Bytes; 3]; 3] = [[&[], &[], &[]]; 3];

@@ -592,7 +592,11 @@ fn compare(board: &Board, known: fn(u32) -> u32) -> usize {
         let form = form(fbpa, board.kind == 8, script.mhz > 1620);
         for &(address, mask) in &form {
             let word = words.words().iter().find(|w| w.address == address);
-            assert_eq!(word.expect(name).mask & mask, mask, "{name}: {address:#x}");
+            let has = word.map_or(0, |w| w.mask & mask);
+            // These bits are there only if a row of the board has strap byte 6.
+            if has != 0 || address != fbpa + 0x344 {
+                assert_eq!(has, mask, "{name}: {address:#x}");
+            }
         }
         let dram = words.words().iter().any(|w| w.address == 0x13_2004);
         assert_eq!(dram, script.mhz > 1620, "{name}");
@@ -669,6 +673,18 @@ fn the_row_is_chosen_by_its_maximum() {
         assert_eq!(row(mhz), Some(expected), "{mhz}");
     }
     assert_eq!(rows(&[(0, 0)]).run(0x132, 0, 405), Err(Refusal::NoClockRow));
+}
+
+/// [`rows`] gives strap byte 6 the number of the row.
+#[test]
+fn strap_byte_6_counts_if_a_row_has_it() {
+    let bits = |rom: Rom| {
+        let words = rom.run(0x132, 0, 405).unwrap();
+        let word = words.words().iter().find(|w| w.address == 0x9a_0344);
+        word.map_or(0, |w| w.mask) & 0xff0
+    };
+    assert_eq!(bits(rows(&[(0, 405)])), 0);
+    assert_eq!(bits(rows(&[(0, 405), (0, 810)])), 0xff0);
 }
 
 #[test]
