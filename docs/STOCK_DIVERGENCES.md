@@ -6959,6 +6959,17 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/vbios_memclk.rs` (`pll_words`, `dram_search`, `SEARCH_LIMIT`).
 - **Status:** open. Nothing calls the calculation yet.
 
+### SD-5463: a memory strap without any CAS latency gives no memory clock
+
+- **Stock:** 580.178.04 `_nv045776rm` stops a memory clock switch when the timing entry of the clock row has no CAS
+  latency (CL) but another row of the strap has one. If no row of the strap has a CL, it goes on.
+- **nvdriver:** `memory_clock_words` refuses each clock row whose timing entry has no CL (`NoTiming`).
+- **Why:** timings of zero are of no use. No VBIOS image that we have has a strap without any CL.
+- **Stock's likely reason:** not known.
+- **Suspect it when:** a caller gets `NoTiming` for a clock that stock can set.
+- **Code:** `src/nvidia/src/gpu/vbios_memclk.rs` (`words_of`, comment `stock divergence SD-5463`).
+- **Status:** open. Nothing calls the calculation yet.
+
 ### SD-3840: GP102 MCLK PMU SEQ scripts omit PDISP vblank wait and profiler stamps
 
 - **Stock:** In the 580.178.04 headless GP102 MCLK traces (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt`,
