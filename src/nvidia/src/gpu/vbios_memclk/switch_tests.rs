@@ -512,6 +512,10 @@ fn refused_script_slot() {
     let mut setup = down();
     setup.case.state.slot_at_load = 3;
     assert_eq!(setup.refusal(), SwitchRefusal::ScriptSlot);
+    // The second list has two slots.
+    let mut setup = down();
+    setup.target().base[0x13] = 2;
+    assert_eq!(setup.refusal(), SwitchRefusal::ScriptSlot);
 }
 
 /// The row of the clock at load has script `script` and no timing entry for the strap, so it is not a used row.

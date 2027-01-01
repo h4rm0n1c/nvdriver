@@ -1100,6 +1100,7 @@ impl Builder<'_> {
     /// Stock `_nv045801rm` after `_nv045800rm`.
     fn timing_tail(&mut self) {
         if !self.maxwell() {
+            self.refuse_if(self.word(0x8e0).is_none(), No::ScriptSlot);
             self.load(0x8e0, 0xff);
             // Bit 0 of 0x..390 goes on after self refresh.
             let value = self.value(0x390) & !1;
