@@ -5793,12 +5793,14 @@ impl VbiosPowerTopology {
         (channel < 32 && self.masks[0] >> channel & 1 != 0).then_some(channel)
     }
 
-    /// The power of a channel in mW, as the PMU firmware of stock 580.178.04 makes it. `input`
-    /// gives the values of one input of a power device (`device`, `provider`). `None`: the row, or
-    /// a value that it needs from an input, is not one that this function knows.
+    /// The power of a channel in mW, as the PMU firmware of stock 580.178.04 makes it. `None`: the
+    /// row, or a value that it needs from `inputs`, is not one that this function knows.
     ///
     /// - A sensor row (type 3) is one input.
-    /// - A sum row (type 1) adds sensor rows, each times the factor of its relationship.
+    /// - An estimate (type 2) has no power of its own, only the offset of its row (GM107 `0x13b87`
+    ///   keeps 0, GP102/GP104/GP107 `0x1caaa`).
+    /// - An estimate for each P-state (type 4, only in table 2.0) is [`Self::pstate_sample`].
+    /// - A sum row (type 1) adds rows of the other types, each times the factor of its relationship.
     ///
     /// Then the slope (20.12, rounded to nearest) and the signed offset of the row apply, and a
     /// result below 0 is 0. Only rows with mode 0 are known.
@@ -5810,22 +5812,13 @@ impl VbiosPowerTopology {
     ///   then the voltage times the new current. A sum adds power and current apart.
     ///
     /// A row whose other pair changes something is refused.
-    pub fn channel_power_mw(
-        &self,
-        channel: usize,
-        input: impl Fn(u8, u8) -> Option<PowerSample>,
-    ) -> Option<u32> {
-        Some(self.channel_sample(channel, &input)?.mw)
+    pub fn channel_power_mw(&self, channel: usize, inputs: &PowerInputs) -> Option<u32> {
+        Some(self.channel_sample(channel, inputs)?.mw)
     }
 
     /// The body of [`Self::channel_power_mw`]. A table 2.0 also gives the current of the channel.
-    fn channel_sample(
-        &self,
-        channel: usize,
-        input: &impl Fn(u8, u8) -> Option<PowerSample>,
-    ) -> Option<PowerSample> {
+    fn channel_sample(&self, channel: usize, inputs: &PowerInputs) -> Option<PowerSample> {
         match self.linear_row(channel)? {
-            (3, row) => self.sensor_sample(&row, input),
             (1, row) => {
                 let (first, last) = row.pair;
                 let (mut power, mut current) = (0i64, Some(0i64));
@@ -5834,10 +5827,7 @@ impl VbiosPowerTopology {
                     if self.masks[2] >> i & 1 == 0 || kind != 0 {
                         return None;
                     }
-                    let (3, sensor) = self.linear_row(usize::from(source))? else {
-                        return None;
-                    };
-                    let sample = self.sensor_sample(&sensor, input)?;
+                    let sample = self.source_sample(usize::from(source), inputs)?;
                     let factor = i64::from(self.rel_param0[i] as i32);
                     power = power.checked_add(times_20_12(sample.mw.into(), factor)?)?;
                     current = match (current, sample.ma) {
@@ -5853,22 +5843,63 @@ impl VbiosPowerTopology {
                     row.correct_power(power)
                 }
             }
-            _ => None,
+            _ => self.source_sample(channel, inputs),
         }
     }
 
-    /// The values of a sensor row, with its slope and offset.
-    fn sensor_sample(
-        &self,
-        row: &LinearRow,
-        input: &impl Fn(u8, u8) -> Option<PowerSample>,
-    ) -> Option<PowerSample> {
-        let sample = input(row.pair.0, row.pair.1)?;
+    /// The values of a row that is not a sum, with its slope and offset.
+    fn source_sample(&self, channel: usize, inputs: &PowerInputs) -> Option<PowerSample> {
+        let (kind, row) = self.linear_row(channel)?;
+        let sample = match kind {
+            3 => inputs.get(row.pair.0, row.pair.1)?,
+            2 => PowerSample {
+                mw: 0,
+                ma: Some(0),
+                mv: Some(self.fixed_mv(channel)?),
+            },
+            4 => self.pstate_sample(channel, inputs.pstate)?,
+            _ => return None,
+        };
         if self.is_table_2() {
             row.correct_current(sample)
         } else {
             row.correct_power(sample.mw.into())
         }
+    }
+
+    /// The voltage of an estimate in mV: a fixed one of its row.
+    fn fixed_mv(&self, channel: usize) -> Option<u32> {
+        let [microvolts, ..] = self.ch_words.get(channel)?;
+        Some(microvolts.checked_add(500)? / 1_000)
+    }
+
+    /// An estimate for each P-state (GP102/GP104/GP107 `0x1caf0`). The row names two P-states, the
+    /// slower one first, each with a power in mW. The first power is for that P-state and the slower
+    /// ones, the second one for the P-states up to the other one, and a faster P-state has no power.
+    /// (Stock compares performance levels, which `_nv050904rm` makes from the P-states.)
+    fn pstate_sample(&self, channel: usize, pstate: u8) -> Option<PowerSample> {
+        let &[microvolts, _, _, _, _, slow, fast] = self.ch_words.get(channel)?;
+        // `_nv000178rm`: the table has 15 for P0 and 0 for P15.
+        let state = |word: u32| 15u8.checked_sub(word as u8);
+        let (slow_state, fast_state) = (state(slow)?, state(fast)?);
+        // Stock refuses a row with the faster one first (`_nv015460rm`).
+        if slow_state < fast_state {
+            return None;
+        }
+        let mw = match pstate {
+            p if p >= slow_state => slow >> 8,
+            p if p >= fast_state => fast >> 8,
+            _ => 0,
+        };
+        // Stock makes the current in whole amperes: it divides before it goes from A to mA.
+        let amperes = (microvolts / 2)
+            .checked_add(mw.checked_mul(1_000)?)?
+            .checked_div(microvolts)?;
+        Some(PowerSample {
+            mw,
+            ma: Some(amperes.checked_mul(1_000)?),
+            mv: Some(self.fixed_mv(channel)?),
+        })
     }
 
     fn is_table_2(&self) -> bool {
@@ -5974,7 +6005,7 @@ impl PowerSample {
 }
 
 /// The inputs of the board's INA3221 in mW, mA and mV; `None` for an input without a shunt, or for
-/// a value that the reader does not have.
+/// a value that the reader does not have. And the P-state of that time, for the estimates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PowerInputs {
     /// Index of the monitor in the VBIOS Power Sensors Table, which the topology rows name.
@@ -5982,16 +6013,18 @@ pub struct PowerInputs {
     pub mw: [Option<u32>; 3],
     pub ma: [Option<u32>; 3],
     pub mv: [Option<u32>; 3],
+    pub pstate: u8,
 }
 
 impl PowerInputs {
-    /// The inputs of one reading of the monitor `sensor`.
-    fn new(sensor: &VbiosIna3221, reading: &Ina3221Reading) -> Self {
+    /// The inputs of one reading of the monitor `sensor`, in P-state `pstate`.
+    fn new(sensor: &VbiosIna3221, reading: &Ina3221Reading, pstate: u8) -> Self {
         let mut inputs = Self {
             device: sensor.device,
             mw: [None; 3],
             ma: [None; 3],
             mv: [None; 3],
+            pstate,
         };
         for (i, &shunt) in sensor.shunts_fxp8_8.iter().enumerate() {
             if shunt != 0 {
@@ -6028,15 +6061,17 @@ impl From<u32> for BoardPower {
 }
 
 impl BoardPower {
-    /// [`Self::from_inputs`] with the inputs of one reading of the monitor `sensor`.
+    /// [`Self::from_inputs`] with the inputs of one reading of the monitor `sensor`, in P-state
+    /// `pstate`.
     pub fn from_reading(
         sensor: &VbiosIna3221,
         reading: &Ina3221Reading,
+        pstate: u8,
         topology: Option<&VbiosPowerTopology>,
     ) -> Self {
         Self::from_inputs(
             reading.total_mw,
-            PowerInputs::new(sensor, reading),
+            PowerInputs::new(sensor, reading, pstate),
             topology,
         )
     }
@@ -6047,11 +6082,7 @@ impl BoardPower {
         inputs: PowerInputs,
         topology: Option<&VbiosPowerTopology>,
     ) -> Self {
-        let board = topology.and_then(|t| {
-            t.channel_power_mw(t.power_channel()?, |device, input| {
-                inputs.get(device, input)
-            })
-        });
+        let board = topology.and_then(|t| t.channel_power_mw(t.power_channel()?, &inputs));
         Self {
             mw: board.unwrap_or(total_mw),
             inputs: Some(inputs),
@@ -6440,8 +6471,7 @@ fn pmgr_pwr_monitor_status_with_topology(
     put(params, 0x08, power_mw);
     if let Some(inputs) = inputs {
         for channel in 0..32 {
-            let power =
-                topology.channel_power_mw(channel, |device, input| inputs.get(device, input));
+            let power = topology.channel_power_mw(channel, inputs);
             for record in [0x10, 0x24] {
                 put(params, record + 0x204 * channel, power.unwrap_or(0));
             }
@@ -23609,11 +23639,12 @@ pub(crate) mod tests {
             mw: [Some(first), Some(second), Some(0)],
             ma: [None; 3],
             mv: [None; 3],
+            pstate: 0,
         }
     }
 
     fn channels(t: &VbiosPowerTopology, inputs: PowerInputs) -> [Option<u32>; 5] {
-        core::array::from_fn(|channel| t.channel_power_mw(channel, |d, p| inputs.get(d, p)))
+        core::array::from_fn(|channel| t.channel_power_mw(channel, &inputs))
     }
 
     /// Replies of stock 580.196.07 to `0x2080a613` on eight dies of two Tesla M10, in P0 and in P8.
@@ -23659,7 +23690,7 @@ pub(crate) mod tests {
         assert_eq!(board(m10_topology(), inputs), 8465);
         assert_eq!(BoardPower::from_inputs(3324, inputs, None).mw, 3324);
         for change in [
-            (|t| t.ch_meta[1][0] = 2) as fn(&mut VbiosPowerTopology),
+            (|t| t.ch_meta[1][0] = 5) as fn(&mut VbiosPowerTopology),
             |t| t.ch_meta[1][2] = 1,
             |t| t.ch_words[1][3] = 0x1001,
             |t| t.ch_words[2][4] = 1,
@@ -23890,11 +23921,12 @@ pub(crate) mod tests {
             mw: values.map(|v| Some(v.0)),
             ma: values.map(|v| Some(v.1)),
             mv: values.map(|v| Some(v.2)),
+            pstate: 0,
         }
     }
 
     fn sample(t: &VbiosPowerTopology, channel: usize, inputs: PowerInputs) -> Option<PowerSample> {
-        t.channel_sample(channel, &|d, p| inputs.get(d, p))
+        t.channel_sample(channel, &inputs)
     }
 
     fn values(mw: u32, ma: u32, mv: u32) -> Option<PowerSample> {
@@ -24037,7 +24069,7 @@ pub(crate) mod tests {
         let inputs = inputs_2([(50_000, 4150, 12_048), (9000, 750, 12_000), (0, 0, 0)]);
         for change in [
             (|t| t.ch_meta[0][2] = 1) as fn(&mut VbiosPowerTopology),
-            |t| t.ch_meta[0][0] = 2,
+            |t| t.ch_meta[0][0] = 5,
             |t| t.ch_meta[0][0] = 1, // a sum of a sum
             |t| t.ch_meta[2][2] = 1,
             |t| t.ch_words[0][1] = 0x1001,
@@ -24057,6 +24089,154 @@ pub(crate) mod tests {
         table.rel_param0[..2].fill(i32::MIN as u32);
         let largest = inputs_2([(u32::MAX, u32::MAX, u32::MAX); 3]);
         assert_eq!(sample(&table, 2, largest), None);
+    }
+
+    /// A board whose 3.3 V supply has no sensor, as a Tesla P4 (`10de:1bb3`) and Pascal laptops have
+    /// it: input 0 is the whole 12 V supply, inputs 1 and 2 are parts of it. `estimate` is the row of
+    /// the 3.3 V supply: its class, its last words, and its offset.
+    fn board_with_an_estimate(
+        class: u8,
+        microvolts: u32,
+        [slow, fast]: [u32; 2],
+        offset: i32,
+    ) -> &'static VbiosPowerTopology {
+        use crate::le::idx::{copy, put_u32};
+        let mut rows = [[0u8; 22]; 8];
+        for (row, (class, rail, last)) in rows.iter_mut().zip([
+            (2, 0xf5, 0x0100), // the board: relationships 0 and 1
+            (1, 0xf6, 0x0100),
+            (1, 0xf0, 0x0200),
+            (1, 0xff, 0x0000),
+            (class, 0xfe, slow),
+            (0, 0, 0),
+            (0, 0, 0),
+            (2, 0xf1, 0x0604), // the rest: relationships 4 to 6
+        ]) {
+            (row[0], row[1]) = (class, rail);
+            put_u32(row, 2, 12_000_000);
+            put_u32(row, 6, 0x1000);
+            put_u32(row, 14, last);
+        }
+        put_u32(&mut rows[4], 2, microvolts);
+        put_u32(&mut rows[4], 10, offset as u32);
+        put_u32(&mut rows[4], 18, fast);
+        let mut relationships = [[0u8; 6]; 7];
+        for (at, source, factor) in [
+            (0, 3, 0x1000),
+            (1, 4, 0x1000),
+            (4, 1, -0x1000i32),
+            (5, 2, -0x1000),
+            (6, 3, 0x1000),
+        ] {
+            (relationships[at][0], relationships[at][1]) = (1, source);
+            put_u32(&mut relationships[at], 2, factor as u32);
+        }
+        let mut rom = gm107_topology_rom();
+        rom[0x400..0x600].fill(0);
+        copy(&mut rom[0x400..0x406], &[0x20, 6, 22, 8, 6, 7]);
+        copy(&mut rom[0x406..][..8 * 22], rows.as_flattened());
+        copy(
+            &mut rom[0x406 + 8 * 22..][..42],
+            relationships.as_flattened(),
+        );
+        topology_of(&rom).unwrap()
+    }
+
+    /// The VBIOS has 15 for P0 and 7 for P8.
+    fn in_pstate(state: u32, mw: u32) -> u32 {
+        mw << 8 | (15 - state)
+    }
+
+    /// The expected values of the estimate are those of the function of stock 580.178.04
+    /// (`0x1caf0`), run offline.
+    #[test]
+    fn an_estimate_for_each_pstate_gives_the_power_that_stock_gives() {
+        let measured = inputs_2([
+            (50_000, 4150, 12_048),
+            (30_000, 2500, 12_000),
+            (5000, 417, 12_000),
+        ]);
+        #[rustfmt::skip]
+        let cases = [
+            // The slower and the faster P-state of the row with their power, and the voltage.
+            ((8, 1950), (0, 3230), 3_300_000, [(8, 1950, 1000), (5, 3230, 1000), (2, 3230, 1000), (0, 3230, 1000)]),
+            ((5, 23_916), (0, 23_917), 12_000_000, [(8, 23_916, 2000), (5, 23_916, 2000), (2, 23_917, 2000), (0, 23_917, 2000)]),
+            ((8, 7000), (5, 8000), 12_000_000, [(8, 7000, 1000), (5, 8000, 1000), (2, 0, 0), (0, 0, 0)]),
+        ];
+        for ((slow, first), (fast, second), microvolts, expected) in cases {
+            let words = [in_pstate(slow, first), in_pstate(fast, second)];
+            let table = board_with_an_estimate(4, microvolts, words, 0);
+            for (pstate, mw, ma) in expected {
+                let inputs = PowerInputs { pstate, ..measured };
+                let estimate = values(mw, ma, microvolts / 1000);
+                assert_eq!(sample(table, 4, inputs), estimate, "P{pstate}");
+                let board = BoardPower::from_inputs(85_000, inputs, Some(table));
+                assert_eq!(board.mw, 50_000 + mw, "P{pstate}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tesla_p4_does_not_count_its_gpu_core_twice() {
+        let words = [in_pstate(8, 3000), in_pstate(0, 3000)];
+        let table = board_with_an_estimate(4, 3_300_000, words, 0);
+        let inputs = inputs_2([
+            (50_000, 4150, 12_048),
+            (30_000, 2500, 12_000),
+            (5000, 417, 12_000),
+        ]);
+        let channels = [0, 1, 2, 3, 4, 7].map(|c| table.channel_power_mw(c, &inputs));
+        let expected = [53_000, 30_000, 5000, 50_000, 3000, 15_000].map(Some);
+        assert_eq!(channels, expected);
+        let board = BoardPower::from_inputs(85_000, inputs, Some(table));
+        assert_eq!(board.mw, 53_000);
+
+        let mut facts = power_facts((0x1340_00a1, 0x1bb3), Some(table));
+        (facts.live_power_mw, facts.live_power_inputs) = (board.mw, board.inputs);
+        let mut reply = std::vec![0; LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        let status = pmgr_pwr_monitor_status_for_gpu(&facts, &mut reply);
+        assert_eq!(status, status::OK);
+        let word = |channel: usize| crate::le::idx::u32(&reply, 0x10 + 0x204 * channel);
+        assert_eq!([0, 1, 2, 3, 4, 7].map(word).map(Some), expected);
+    }
+
+    /// A fixed estimate has no power and no current of its own (stock `0x1caaa`), so the offset of its
+    /// row is its value: 1152 mA at 3.3 V, as on a GTX 1050.
+    #[test]
+    fn a_fixed_estimate_is_the_offset_of_its_row() {
+        let inputs = inputs_2([(50_000, 4150, 12_048), (0, 0, 0), (0, 0, 0)]);
+        let table = board_with_an_estimate(3, 3_300_000, [0; 2], 1152);
+        assert_eq!(sample(table, 4, inputs), values(3802, 1152, 3300));
+        assert_eq!(table.channel_power_mw(0, &inputs), Some(53_802));
+        let nothing = board_with_an_estimate(3, 3_300_000, [0; 2], 0);
+        assert_eq!(nothing.channel_power_mw(0, &inputs), Some(50_000));
+        // In a table 1.0 the offset is in mW: here 6 W instead of a sensor.
+        let mut table = *m10_topology();
+        (table.ch_meta[1][0], table.ch_words[1][2]) = (2, 6000);
+        let channels = channels(&table, m10_inputs(1956, 1368));
+        assert_eq!(channels[1], Some(6000));
+        assert_eq!(channels[2], Some(1531 + 6000 + 6000));
+    }
+
+    #[test]
+    fn an_estimate_that_stock_refuses_or_that_overflows_gives_no_power() {
+        let inputs = inputs_2([(50_000, 4150, 12_048), (0, 0, 0), (0, 0, 0)]);
+        let good = [in_pstate(8, 1950), in_pstate(0, 3230)];
+        for (microvolts, words) in [
+            (3_300_000, [good[1], good[0]]), // the faster P-state first
+            (3_300_000, [good[0] | 0xff, good[1]]),
+            (3_300_000, [good[0], good[1] | 0x10]),
+            (3_300_000, [good[0], 0xffff_ff0f]),
+            (0, good),
+            (u32::MAX, good),
+        ] {
+            let table = board_with_an_estimate(4, microvolts, words, 0);
+            assert_eq!(sample(table, 4, inputs), None, "{microvolts} {words:x?}");
+            let board = BoardPower::from_inputs(50_000, inputs, Some(table));
+            assert_eq!(board.mw, 50_000);
+        }
+        let table = board_with_an_estimate(3, u32::MAX, [0; 2], 1152);
+        assert_eq!(sample(table, 4, inputs), None);
     }
 
     /// Channel 7 that stock adds to some GP104 and GP106 boards is channel 0 minus channel 1.
@@ -24102,13 +24282,16 @@ pub(crate) mod tests {
         assert_eq!(reading.ch_mv, [12_000, 0, 12_000]);
         let rows = [(SENSOR, 0xf5, 0x1000, 400, [0, 0])];
         let table = topology_2(22, &rows, &[]).unwrap();
-        let power = BoardPower::from_reading(&sensor, &reading, Some(table));
+        let power = BoardPower::from_reading(&sensor, &reading, 0, Some(table));
         assert_eq!(power.mw, 12_000 * 8400 / 1000);
         let inputs = power.inputs.unwrap();
         assert_eq!(inputs.mw, [Some(96_000), None, Some(0)]);
         assert_eq!(inputs.ma, [Some(8000), None, Some(0)]);
         assert_eq!(inputs.mv, [Some(12_000), None, Some(12_000)]);
-        assert_eq!(BoardPower::from_reading(&sensor, &reading, None).mw, 96_000);
+        assert_eq!(
+            BoardPower::from_reading(&sensor, &reading, 0, None).mw,
+            96_000
+        );
     }
 
     /// The topology of the policy images is only channel classes; this gives its rows 22 bytes.

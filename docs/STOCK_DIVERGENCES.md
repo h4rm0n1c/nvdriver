@@ -5155,10 +5155,11 @@ Existing entries keep their original numbers.
   channels (`pmgr_pwr_monitor_status_for_gpu`): the power channel has the live power and energy. When the CPU or the
   GP104/GP106 LS PMU reads the INA3221 (both give each input's power, current and bus voltage),
   `VbiosPowerTopology::channel_power_mw` makes the power of the board and of the other channels from its inputs, as
-  stock does. It knows sensor rows and sums of them with mode 0: in a table 1.0 the slope and offset act on the power,
-  in a table 2.0 on the current, and the power is then the voltage times that current. With any other row in the board's
-  channel, or without a value that a row needs, the power is the plain sum of the inputs, and a channel that it cannot
-  make is 0. The records of `0x2080a613` have no current and no voltage. The 2.0 arithmetic is checked offline only,
+  stock does. It knows sensor rows, estimates and sums of them with mode 0: in a table 1.0 the slope and offset act on
+  the power, in a table 2.0 on the current, and the power is then the voltage times that current. An estimate is a fixed
+  value of its row or one value for each of two P-states; for it the driver takes the P-state that `nvidia-smi` shows,
+  where stock takes the performance level of its PMU. With any other row in the board's channel, or without a value that
+  a row needs, the power is the plain sum of the inputs, and a channel that it cannot make is 0. The records of `0x2080a613` have no current and no voltage. The 2.0 arithmetic is checked offline only,
   not run on hardware. NVML asks for the mask of `0x2080a612` and reads the channel
   that its byte `+0x10` names, so both replies must come from one table. A Tesla P100 PCIe 16 GB (`10de:15f8`) without a
   live table (pre-activation, pool exhaustion, or absent/unreadable/unmodelled VBIOS table) gets

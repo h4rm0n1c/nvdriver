@@ -12012,6 +12012,7 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
             mw: [Some(20_000), None, None],
             ma: [None; 3],
             mv: [None; 3],
+            pstate: 0,
         };
         let measured = nv_rs_core::rmapi::nvml_ctrl::BoardPower { mw: 26_000, inputs: Some(inputs) };
         update_live_telemetry(pci, 0, None, Some(measured), None, true);
@@ -12154,6 +12155,33 @@ pub(crate) unsafe fn legacy_ina3221_config(
         };
         nv_rs_rmapi_node_unlock();
         cfg
+    }
+}
+
+/// The P-state of the GPU as the replies to `nvidia-smi` have it, from the clock of the last
+/// [`update_live_telemetry`]. 0 (P0) when it is not known or the node lock is busy: the runtime
+/// worker calls this and must not wait for the lock, which `RM_FREE` can hold while it waits for the
+/// worker.
+///
+/// # Safety
+/// `pci` is null or a live PCI handle.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn live_pstate(pci: *mut core::ffi::c_void) -> u8 {
+    if pci.is_null() {
+        return 0;
+    }
+    // SAFETY: `pci` is live by contract, and the guard protects the node and its facts.
+    unsafe {
+        let Some(_node_guard) = RmapiNodeLockGuard::try_acquire() else {
+            return 0;
+        };
+        let Some(node) = RMAPI_NODE_PTR.as_mut() else {
+            return 0;
+        };
+        sync_live_clock_state(node);
+        let facts = node.gpus.facts(nv_rs_pci_gpu_id(pci));
+        facts.map_or(0, |f| f.current_pstate_index()) as u8
     }
 }
 

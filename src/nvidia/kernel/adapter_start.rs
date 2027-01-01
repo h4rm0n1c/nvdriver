@@ -3512,12 +3512,15 @@ fn poll_legacy_ina3221(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn board_power(
+    lease: &GpuLease,
     cfg: &nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
     reading: &nv_rs_core::gpu::pmgr_i2c::Ina3221Reading,
     topology: Option<&crate::rmapi_node::PowerTopologyRef>,
 ) -> Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower> {
     use nv_rs_core::rmapi::nvml_ctrl::BoardPower;
-    let make = |table: Option<&_>| BoardPower::from_reading(cfg, reading, table);
+    // SAFETY: the lease keeps its PCI token live for the call.
+    let pstate = unsafe { crate::rmapi_node::live_pstate(lease.pci_token()) };
+    let make = |table: Option<&_>| BoardPower::from_reading(cfg, reading, pstate, table);
     let power = topology.map_or_else(|| make(None), |t| t.with_table(make));
     nv_rs_core::gpu::thermal_power::is_valid_power_mw(power.mw).then_some(power)
 }
@@ -3540,7 +3543,7 @@ fn poll_cpu_board_power(
     let cfg = (*sensor)?;
     let (power, result) = match poll_legacy_ina3221(lease, cfg, chip.is_pascal(), first) {
         LegacyIna3221Poll::Identified(reading) => {
-            (board_power(&cfg, &reading, topology), first.then_some(0))
+            (board_power(lease, &cfg, &reading, topology), first.then_some(0))
         }
         LegacyIna3221Poll::Unavailable {
             code,
@@ -3698,7 +3701,7 @@ fn poll_and_publish_board_power(
             let hdr = (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
             let power = session
                 .poll_ina3221(lease, cfg)
-                .and_then(|reading| board_power(&cfg, &reading, topology));
+                .and_then(|reading| board_power(lease, &cfg, &reading, topology));
             let result = hdr | if power.is_some() { 0 } else { 0x0500 };
             // SAFETY: the lease keeps its PCI token live for the call.
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, result) };
@@ -3713,7 +3716,7 @@ fn poll_and_publish_board_power(
             || unsafe { ApiGuard::try_acquire() },
             || session.poll_ina3221(lease, cfg),
         )?
-        .and_then(|reading| board_power(&cfg, &reading, topology)),
+        .and_then(|reading| board_power(lease, &cfg, &reading, topology)),
         (Some(_), None) => poll_cpu_board_power(lease, chip, sensor, topology, first),
     };
     // SAFETY: the lease keeps its PCI handle live for the call.
