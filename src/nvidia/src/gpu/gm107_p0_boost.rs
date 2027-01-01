@@ -22,6 +22,9 @@ use nv_rs_abi::NvStatus;
 /// (the qualification runner's own start limit) until a thermal policy gives one with its
 /// source.
 pub const BOOST_ADMIT_MAX_C: i32 = 70;
+/// Lowest on-die temperature (whole °C) at which `boost_gm107_p0` starts. Our policy too: the
+/// boost never ran on a colder chip, and a sensor that reads 0 may not work.
+pub const BOOST_ADMIT_MIN_C: i32 = 1;
 
 const BOOT0: u32 = 0x000000;
 const PWM_PERIOD: u32 = 0x020340;
@@ -517,9 +520,10 @@ pub fn boost_gm107_p0(
 }
 
 /// Refuses the boost unless the chip's die sensor (`DieSensor::for_pmc_boot0`; `0x200f8` on
-/// GM107) gives a reading (`die_temperature_celsius`) at or below `BOOST_ADMIT_MAX_C`. A chip
-/// without a modelled sensor is refused with its `BOOT0` word; an invalid reading is refused
-/// with the sensor register and its raw word.
+/// GM107) gives a reading (`die_temperature_celsius`) from `BOOST_ADMIT_MIN_C` to
+/// `BOOST_ADMIT_MAX_C`. A chip without a modelled sensor is refused with its `BOOT0` word; an
+/// invalid reading, or one outside that range, is refused with the sensor register and its raw
+/// word.
 fn admit_temperature(io: &mut impl RegisterIo) -> Result<(), ClockError> {
     let boot0 = read(io, BOOT0)?;
     let Some(sensor) = DieSensor::for_pmc_boot0(boot0) else {
@@ -531,7 +535,7 @@ fn admit_temperature(io: &mut impl RegisterIo) -> Result<(), ClockError> {
     let offset = sensor.register();
     let raw = read(io, offset)?;
     match die_temperature_celsius(Some(sensor), |_| raw) {
-        Some(celsius) if celsius <= BOOST_ADMIT_MAX_C => Ok(()),
+        Some(BOOST_ADMIT_MIN_C..=BOOST_ADMIT_MAX_C) => Ok(()),
         _ => Err(ClockError::Readback { offset, value: raw }),
     }
 }

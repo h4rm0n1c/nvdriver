@@ -279,7 +279,7 @@ fn the_temperature_comes_from_the_die_sensor_of_the_chip() {
 }
 
 #[test]
-fn a_session_boosts_only_on_a_valid_temperature_at_or_below_the_limit() {
+fn a_session_boosts_only_on_a_valid_temperature_within_the_limits() {
     let limit = BOOST_ADMIT_MAX_C * 32;
     for (raw, admitted) in [
         (sensor_word(1, limit), true),
@@ -289,11 +289,13 @@ fn a_session_boosts_only_on_a_valid_temperature_at_or_below_the_limit() {
         (sensor_word(1, 32), true),
         (sensor_word(1, limit + 32), false),
         (sensor_word(1, 125 * 32), false),
-        // Not readings: bits 30:29 clear (stock's INVALID_STATE), below 1 °C, negative,
-        // above 125 °C, a PRI error and bus loss.
-        (sensor_word(0, 45 * 32), false),
+        // Valid readings of a chip that is too cold: below 1 °C, and negative.
+        (sensor_word(1, 0), false),
         (sensor_word(1, 31), false),
         (sensor_word(1, -5 * 32), false),
+        // Not readings: bits 30:29 clear (stock's INVALID_STATE), above 125 °C, a PRI error
+        // and bus loss.
+        (sensor_word(0, 45 * 32), false),
         (sensor_word(1, 126 * 32), false),
         (0, false),
         (0xbadf_1100, false),
