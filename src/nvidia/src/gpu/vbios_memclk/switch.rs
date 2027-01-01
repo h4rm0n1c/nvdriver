@@ -282,7 +282,7 @@ pub fn memory_switch_steps<R: FnMut(u32) -> Option<u32>>(
         settle_us: header7.into(),
         from_dram: false,
     };
-    builder.not_recorded(if info.byte3 & 7 == 2 { 6 } else { 4 });
+    builder.not_recorded(info.mr1_high_shift());
     // The first pass drops the steps, the second one gives them.
     for live in [false, true] {
         if let Some(refusal) = builder.refused {
@@ -757,7 +757,7 @@ impl Builder<'_> {
             if !dram {
                 self.leave_dram_pll();
             }
-            if self.used.differs[2] & 4 != 0 {
+            if self.used.fbvddq_differs() {
                 self.voltage();
             }
             if dram {
@@ -910,7 +910,7 @@ impl Builder<'_> {
 
     /// The divider of strap byte 3 bits 5:4 in 0x1373ec, if the rows of the board differ in bits 7:4.
     fn divider(&mut self, changed_only: bool) {
-        if self.used.differs[3] >> 4 == 0 {
+        if !self.used.divider_differs() {
             return;
         }
         let value = self.applied(0x13_73ec, 0x3_0000);

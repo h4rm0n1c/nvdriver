@@ -179,6 +179,17 @@ struct Info {
     more: bool,
 }
 
+impl Info {
+    /// The place of MR1 bits 5:4 in byte 46 of the timing entry (stock `_nv000298rm`).
+    fn mr1_high_shift(&self) -> u32 {
+        if self.byte3 & 7 == 2 {
+            6
+        } else {
+            4
+        }
+    }
+}
+
 /// The rule of `memory.py`: the Memory Information Table of BIT 'M', else the strap translation table, else the
 /// strap itself. Without an information table the memory counts as GDDR5.
 fn configuration<R: FnMut(u32) -> Option<u32>>(
@@ -711,12 +722,11 @@ fn words_of<R: FnMut(u32) -> Option<u32>>(
     );
     // MR1, stock `_nv000298rm`. Bits 5:4 need byte 3 of the information entry.
     let low = u32::from((timing[46] & 3) << 2 | timing[47] & 3);
-    if let Some(Info { byte3, limit, .. }) = config.info {
-        let shift = if byte3 & 7 == 2 { 6 } else { 4 };
-        let high = u32::from(timing[46] >> shift & 3);
+    if let Some(info) = config.info {
+        let high = u32::from(timing[46] >> info.mr1_high_shift() & 3);
         out.push(base + 0x330, 0x3f, high << 4 | low);
         // Stock `_nv000180rm` keeps the limit, `_nv020814rm` compares it with the target clock.
-        if let Some(limit) = limit {
+        if let Some(limit) = info.limit {
             let above = limit != 0 && u32::from(limit) < mhz;
             out.push(base + 0x338, 0xc00, if above { 0xc00 } else { 0 });
         }

@@ -169,6 +169,16 @@ impl Used {
         }; 2],
     };
 
+    /// The rows differ in the FBVDDQ bit. If not, stock leaves the line alone.
+    pub(super) fn fbvddq_differs(&self) -> bool {
+        self.differs[2] & 4 != 0
+    }
+
+    /// The rows differ in bits 7:4 of strap byte 3. If not, stock leaves the divider in 0x1373ec alone.
+    pub(super) fn divider_differs(&self) -> bool {
+        self.differs[3] >> 4 != 0
+    }
+
     /// As [`Entries::clear`].
     pub(super) fn clear(&mut self) {
         self.set.clear();
@@ -349,8 +359,7 @@ pub(super) fn control_words(
         set(0x824, 0x8_02a0, all_but([9, 19, 7, 5], a));
         set(0x824, 0x8000_0540, all_but([10, 31, 8, 6], b));
         set(0x800, 3 << 4, (a ^ b) << 4);
-        // Stock leaves this divider as it is if all rows have the same bits 7:4.
-        if used.differs[3] >> 4 != 0 {
+        if used.divider_differs() {
             set(0x13_73ec, 3 << 16, a << 16);
         }
     }
@@ -473,7 +482,7 @@ pub(super) fn voltage_lines<R: FnMut(u32) -> Option<u32>>(
 ) -> Result<[Option<Word>; 2], VbiosError> {
     let mut lines = [None; 2];
     let wanted = [
-        (0x18, 2, used.differs[2] & 4 != 0),
+        (0x18, 2, used.fbvddq_differs()),
         (0x2e, 3, used.set.strap[2] & 8 != 0),
     ];
     if !wanted.iter().any(|line| line.2) {
