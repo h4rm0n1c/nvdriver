@@ -482,7 +482,8 @@ struct Pll {
 /// The PLL words. `row` is the Memory Clock Table row: byte 8 bit 6 allows the sigma-delta PLL, byte 17
 /// bits 0 and 1 are spread on and down, byte 18 the spread amount. Ahead of the DRAM PLL, stock `_nv019854rm` (GP107,
 /// GP108: `gp107`) sets the reference PLL to the target divided by the factor of the DRAM PLL, and
-/// `_nv019853rm` (the other chips) to the output that the search found without sigma-delta.
+/// `_nv019853rm` (the other chips) to the output that the search found without sigma-delta. `_nv019854rm` does not
+/// compare the new output with the input limits of the DRAM PLL again, so neither does this.
 fn pll_words<R: FnMut(u32) -> Option<u32>>(
     image: &mut VbiosImage<R>,
     row: &[u8; 20],
@@ -507,14 +508,7 @@ fn pll_words<R: FnMut(u32) -> Option<u32>>(
     let feed = match cascade {
         None => target,
         // N is at least 1: `dram_search` gives no clock of 0.
-        Some((_, md, nd)) if gp107 => {
-            let feed = target * md / nd;
-            // The DRAM PLL takes this clock divided by its M, which must be inside its input limits.
-            if !d.input.contains(&(feed / md)) {
-                return Err(Refusal::NoDramSetting);
-            }
-            feed
-        }
+        Some((_, md, nd)) if gp107 => target * md / nd,
         Some((feed, ..)) => feed,
     };
     let setting =

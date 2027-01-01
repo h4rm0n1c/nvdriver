@@ -441,6 +441,52 @@ fn words_of_stock_switches() {
     assert_eq!((compared, bits), (186, 1637));
 }
 
+/// Three rows with the script indexes 0, 1 and 2 of both lists, and the maximum clock of each row.
+fn slots(clocks: [u8; 3], scripts: [u8; 3], row: usize) -> [Option<u32>; 2] {
+    const ROWS: [[Bytes; 3]; 3] = [[&[], &[], &[]]; 3];
+    let case = Case {
+        row,
+        rows: &ROWS,
+        ..CASES[0]
+    };
+    let (mut bytes, tables) = image(&case);
+    for (i, (clock, script)) in clocks.into_iter().zip(scripts).enumerate() {
+        let at = tables.0.entry(i as u8).unwrap() as usize;
+        bytes[at + 2..at + 4].copy_from_slice(&[clock, 0x40]); // bit 14 is no part of the clock
+        bytes[at + 0x11] = script << 2;
+        bytes[at + 0x13] = script;
+    }
+    let words = words(&case, &bytes, tables);
+    [0x9a_065c, 0x9a_08e0].map(|address| {
+        let word = words.words().iter().find(|w| w.address == address)?;
+        assert_eq!(word.mask, 0xff);
+        Some(word.value)
+    })
+}
+
+/// The same rule in the words of a whole board, for each row that the switch can go to.
+#[test]
+fn the_script_of_the_lowest_clock_has_the_first_slot() {
+    for (clocks, scripts, expected) in [
+        ([1, 2, 3], [0, 1, 2], [0x00, 0x11, 0x22]),
+        ([1, 2, 3], [2, 0, 1], [0x00, 0x11, 0x22]),
+        ([2, 3, 1], [1, 2, 0], [0x11, 0x22, 0x00]),
+        ([3, 1, 2], [2, 0, 1], [0x11, 0x00, 0x22]),
+        ([3, 2, 1], [0, 1, 1], [0x11, 0x00, 0x00]),
+        ([3, 2, 1], [1, 1, 1], [0x00, 0x00, 0x00]),
+    ] {
+        for (row, slot) in expected.into_iter().enumerate() {
+            let words = slots(clocks, scripts, row);
+            assert_eq!(words[0], Some(slot), "{clocks:?} {scripts:?}");
+            // The second list has two scripts.
+            let second = (!scripts.contains(&2)).then_some(slot);
+            assert_eq!(words[1], second, "{clocks:?} {scripts:?}");
+        }
+    }
+    // The first list has three.
+    assert_eq!(slots([1, 2, 3], [0, 1, 3], 0), [None; 2]);
+}
+
 /// Slot 0 goes to the script of the lowest clock, though its row is not the first one.
 #[test]
 fn slot_zero_is_the_script_of_the_lowest_clock() {

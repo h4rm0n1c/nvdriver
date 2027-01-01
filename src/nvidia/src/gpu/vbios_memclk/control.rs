@@ -111,7 +111,8 @@ impl Scripts {
     }
 
     /// Stock `_nv045445rm` gives the slots when the driver loads: slot 0 to the script of the lowest clock, which the
-    /// card starts at, then the free ones in the order of the rows. `None` if a used script index is not below
+    /// card starts at, then the free ones in the order of the rows. The index counts in a list of the VBIOS that has
+    /// one script for each slot (3 and 2 in every image that we have). `None` if a used script index is not below
     /// `slots`, or the value has no slot.
     fn slot(&self, value: u32, slots: u8) -> Option<u32> {
         let order = &self.order[..self.len.into()];
