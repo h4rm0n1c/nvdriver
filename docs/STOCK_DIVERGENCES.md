@@ -5177,7 +5177,9 @@ Existing entries keep their original numbers.
   the power, in a table 2.0 on the current, and the power is then the voltage times that current. An estimate is a fixed
   value of its row or one value for each of two P-states; for it the driver takes the P-state that `nvidia-smi` shows,
   where stock takes the performance level of its PMU. With any other row in the board's channel, or without a value that
-  a row needs, the power is the plain sum of the inputs, and a channel that it cannot make is 0. The records of `0x2080a613` have no current and no voltage. The 2.0 arithmetic is checked offline only,
+  a row needs, the power is the plain sum of the inputs, and a channel that it cannot make is 0. A relationship of type 4
+  (the loss of a voltage regulator, table 2.0) is in `0x2080a612` as in stock, but the driver cannot make the power of a
+  channel that needs it; no board channel of the known VBIOS images does. The records of `0x2080a613` have no current and no voltage. The 2.0 arithmetic is checked offline only,
   not run on hardware. NVML asks for the mask of `0x2080a612` and reads the channel
   that its byte `+0x10` names, so both replies must come from one table. A Tesla P100 PCIe 16 GB (`10de:15f8`) without a
   live table (pre-activation, pool exhaustion, or absent/unreadable/unmodelled VBIOS table) gets
