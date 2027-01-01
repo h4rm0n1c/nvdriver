@@ -93,7 +93,10 @@ pub mod firmware_unpack;
 pub mod fsp;
 pub mod ga10x_gsp;
 pub mod gddr5x_timings;
+pub mod gk104_disp_channel;
+pub mod gk104_disp_memory;
 pub mod gk104_disp_super;
+pub mod gk104_evo917d;
 pub mod gk104_gr;
 mod gk104_gr_data;
 pub mod gk104_vbios_script;
@@ -125,6 +128,7 @@ pub mod gp100_vbios_devinit;
 #[cfg(test)]
 mod gp100_vbios_rom_tests;
 pub mod gp100_vbios_tables;
+pub mod gp100_vfe;
 pub mod gp100_voltage;
 pub mod gp102_nonstall;
 pub mod gp104_ce;
