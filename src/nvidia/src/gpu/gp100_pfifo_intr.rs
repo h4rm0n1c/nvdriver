@@ -121,7 +121,8 @@ pub fn restore_pfifo_interrupts(
 }
 
 /// Turns the MMU fault interrupt on again that the interrupt service turned off
-/// (`gv100_irq_service::ServiceOutcome::mmu_fault_left`). `false`: it stays off, because a fault is still pending.
+/// (`gv100_irq_service::ServiceOutcome::mmu_fault_left`). `false`: it is off, because a fault is
+/// still pending or the write had no effect.
 pub fn rearm_mmu_fault(io: &mut impl RegisterIo) -> Result<bool, NvStatus> {
     let en = read(io, PFIFO_INTR_EN_0)?;
     if en & PFIFO_INTR_0_MMU_FAULT != 0 {
@@ -131,7 +132,7 @@ pub fn rearm_mmu_fault(io: &mut impl RegisterIo) -> Result<bool, NvStatus> {
         return Ok(false);
     }
     io.write32(PFIFO_INTR_EN_0, en | PFIFO_INTR_0_MMU_FAULT)?;
-    Ok(true)
+    Ok(read(io, PFIFO_INTR_EN_0)? & PFIFO_INTR_0_MMU_FAULT != 0)
 }
 
 fn read(io: &mut impl RegisterIo, offset: u32) -> Result<u32, NvStatus> {

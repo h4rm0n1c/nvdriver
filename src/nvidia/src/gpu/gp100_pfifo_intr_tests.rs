@@ -236,4 +236,15 @@ fn the_mmu_fault_interrupt_comes_on_again_when_no_fault_is_pending() {
         assert_eq!(rearm_mmu_fault(&mut m), result);
         assert_eq!(m.rd(PFIFO_INTR_EN_0), after);
     }
+    // The write has no effect.
+    struct Stuck;
+    impl RegisterIo for Stuck {
+        fn read32(&mut self, a: u32) -> Result<u32, NvStatus> {
+            Ok(if a == PFIFO_INTR_EN_0 { 0x6fff_ffff } else { 0 })
+        }
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+    }
+    assert_eq!(rearm_mmu_fault(&mut Stuck), Ok(false));
 }
