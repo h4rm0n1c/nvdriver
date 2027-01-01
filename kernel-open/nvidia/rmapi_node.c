@@ -18390,8 +18390,8 @@ static bool nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot, u64 run
 {
     bool nack = nv_rs_gpu_has_mmu_nack(slot->gpu_id);
     bool ecc = slot->xid_code == 13u && xid_code == 48u;
-    bool old_nack = nack && slot->xid_code == 13u && slot->warp_esr == 0x20u;
-    bool new_nack = nack && xid_code == 13u && warp_esr == 0x20u;
+    bool old_nack = nv_rs_is_mmu_nack(slot->gpu_id, slot->xid_code, slot->warp_esr);
+    bool new_nack = nv_rs_is_mmu_nack(slot->gpu_id, xid_code, warp_esr);
 
     if (slot->runtime_gen != runtime_gen || slot->inst_ptr != inst_ptr ||
         (slot->xid_code != xid_code && !ecc && !(slot->xid_code == 48u && xid_code == 13u)))

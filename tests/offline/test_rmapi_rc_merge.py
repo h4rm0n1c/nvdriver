@@ -389,6 +389,7 @@ class RcMergeTests(unittest.TestCase):
         code = [
             "struct nv_rs_pgraph_rc_req {",
             "struct nv_rs_pgraph_rc_gpu_queue {",
+            "static bool nv_rs_is_mmu_nack(",
             "static bool nv_rs_pgraph_rc_merge_slot(",
             "static void nv_rs_pgraph_rc_fill_req(",
             "static bool nv_rs_pgraph_rc_gpu_idle_locked(",
@@ -442,10 +443,13 @@ class RcMergeTests(unittest.TestCase):
     def test_merge_rules(self):
         text = SOURCE.read_text()
         req = re.search(r"^struct nv_rs_pgraph_rc_req \{.*?^\};", text, re.M | re.S)
+        nack = re.search(r"^static bool nv_rs_is_mmu_nack\(.*?^\}", text, re.M | re.S)
         merge = re.search(r"^static bool nv_rs_pgraph_rc_merge_slot\(.*?^\}", text, re.M | re.S)
         self.assertIsNotNone(req)
+        self.assertIsNotNone(nack)
         self.assertIsNotNone(merge)
-        harness = HARNESS.replace("/* REQ */", req.group()).replace("/* MERGE */", merge.group())
+        harness = HARNESS.replace("/* REQ */", req.group())
+        harness = harness.replace("/* MERGE */", nack.group() + "\n" + merge.group())
         self.run_harness(harness, "rmapi_rc_merge")
 
 
