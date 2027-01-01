@@ -2560,6 +2560,8 @@ impl StormGuardedServicer {
             };
             let fresh_fifo = raw_fresh & !self.pfifo_left;
             if raw_fresh & self.pfifo_left & PFIFO_INTR_0_MMU_FAULT != 0 {
+                // Before the accesses below, because an error of one ends the service.
+                outcome.mmu_fault_left = true;
                 let source = read_non_pri_fault(io, PFIFO_INTR_EN_0);
                 let Some(en) = Self::tag_err(source, outcome, PMC_BIT_PFIFO)? else {
                     break;
@@ -2572,7 +2574,6 @@ impl StormGuardedServicer {
                     *pfifo_budget -= 1;
                     let masked = io.write32(PFIFO_INTR_EN_0, en & !PFIFO_INTR_0_MMU_FAULT);
                     Self::tag_err(masked, outcome, PMC_BIT_PFIFO)?;
-                    outcome.mmu_fault_left = true;
                     *remaining = Self::tag_err(
                         Self::read_remaining_pmc(io, self.active_mask),
                         outcome,
@@ -3149,6 +3150,8 @@ mod tests {
         enable: u32,
         /// Writes of the enable have no effect.
         stays_on: bool,
+        /// Accesses of the enable fail: 1 the read, 2 the write.
+        fails: u32,
         enable_writes: u32,
         pmc_enable: u32,
     }
@@ -3160,6 +3163,7 @@ mod tests {
                 words: std::collections::VecDeque::new(),
                 enable: 0x7fff_ffff,
                 stays_on: false,
+                fails: 0,
                 enable_writes: 0,
                 pmc_enable: PMC_BIT_PFIFO,
             }
@@ -3179,6 +3183,7 @@ mod tests {
                 PMC_INTR_0 if self.pending & self.enable != 0 => PMC_BIT_PFIFO,
                 PMC_INTR_EN_0 => self.pmc_enable,
                 PFIFO_INTR_0 => self.pending,
+                PFIFO_INTR_EN_0 if self.fails == 1 => return Err(NvStatus(0x40)),
                 PFIFO_INTR_EN_0 => self.words.pop_front().unwrap_or(self.enable),
                 // The runlist interrupt of this GPU cannot be read.
                 PFIFO_INTR_RUNLIST => 0xbad0_0000,
@@ -3187,6 +3192,7 @@ mod tests {
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             match offset {
+                PFIFO_INTR_EN_0 if self.fails == 2 => return Err(NvStatus(0x40)),
                 PFIFO_INTR_EN_0 => {
                     self.enable_writes += 1;
                     assert!(self.enable_writes < 999, "the service does not end");
@@ -3241,6 +3247,16 @@ mod tests {
                 (out.mmu_fault_left, out.stuck_mask, served),
                 (true, PMC_BIT_PFIFO, false)
             );
+        }
+        // An access of the enable fails: the service ends with the error, and still asks for the poll.
+        for fails in [1, 2] {
+            let mut gpu = LeftFault::new(0x0001_0000);
+            gpu.fails = fails;
+            let mut out = ServiceOutcome::default();
+            let mut service =
+                StormGuardedServicer::new(PMC_BIT_PFIFO).leaving_pfifo(PFIFO_INTR_0_MMU_FAULT);
+            assert!(service.thread_service_into(&mut gpu, &mut out).is_err());
+            assert!(out.mmu_fault_left, "{fails}");
         }
         // A source that can be served is served, also when the MMU fault interrupt is already off.
         for enable in [0x7fff_ffff, 0x6fff_ffff] {
