@@ -71,6 +71,7 @@ pub struct State {
     /// An extra training round is not done yet.
     pub retrain_once: bool,
     /// Bits 7:4 of 0x..65c and the memory clock when the driver filled the script slots. A clock of 0: it was not read.
+    /// The slots of the second script list (0x..8e0) do not depend on the state at load.
     pub slot_at_load: u32,
     pub load_mhz: u32,
     /// The registry values `RMFBTrainingCMOS`, `RMFBTrainingCML` and `RmIsoHubMCLKSwitch`.

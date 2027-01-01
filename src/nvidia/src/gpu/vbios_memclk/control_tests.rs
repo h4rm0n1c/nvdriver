@@ -559,7 +559,7 @@ fn the_script_of_the_lowest_clock_has_the_first_slot() {
         ([1, 2, 3], [0, 1, 2], [0x00, 0x11, 0x22]),
         ([1, 2, 3], [2, 0, 1], [0x00, 0x11, 0x22]),
         ([2, 3, 1], [1, 2, 0], [0x11, 0x22, 0x00]),
-        ([3, 1, 2], [2, 0, 1], [0x11, 0x00, 0x22]),
+        ([3, 1, 2], [2, 0, 1], [0x22, 0x00, 0x11]),
         ([3, 2, 1], [0, 1, 1], [0x11, 0x00, 0x00]),
         ([3, 2, 1], [1, 1, 1], [0x00, 0x00, 0x00]),
     ] {
@@ -578,11 +578,7 @@ fn the_script_of_the_lowest_clock_has_the_first_slot() {
 /// Slot 0 goes to the script of the lowest clock, though its row is not the first one.
 #[test]
 fn slot_zero_is_the_script_of_the_lowest_clock() {
-    let mut scripts = Scripts {
-        order: [0; 4],
-        len: 0,
-        lowest: None,
-    };
+    let mut scripts = Scripts::EMPTY;
     scripts.add(3615, Some(2));
     scripts.add(405, Some(0));
     assert_eq!([scripts.slot(0, 3), scripts.slot(2, 3)], [Some(0), Some(1)]);
@@ -591,11 +587,7 @@ fn slot_zero_is_the_script_of_the_lowest_clock() {
 /// A script index must be below the number of slots, and a sparse index gets the next free slot.
 #[test]
 fn a_script_index_needs_a_slot_below_the_count() {
-    let mut scripts = Scripts {
-        order: [0; 4],
-        len: 0,
-        lowest: None,
-    };
+    let mut scripts = Scripts::EMPTY;
     scripts.add(405, Some(0));
     scripts.add(3615, Some(3));
     assert_eq!(scripts.slot(3, 3), None);

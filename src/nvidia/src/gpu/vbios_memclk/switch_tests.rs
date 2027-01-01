@@ -308,12 +308,19 @@ fn text(steps: &[Step]) -> Vec<String> {
     out
 }
 
+/// Also with the clock rows in reverse order: stock sorts them before it uses them. For the GTX 1080 Ti, an offline run
+/// of stock with the rows of its VBIOS in reverse order gave the same steps.
 #[test]
 fn the_steps_are_those_of_stock() {
     // One room for all, as a driver may keep it.
     let mut room = std::boxed::Box::new(Room::EMPTY);
     let mut cases = 0;
-    for board in boards() {
+    let both = boards().into_iter().flat_map(|board| {
+        let mut reversed = board.clone();
+        reversed.rows.reverse();
+        [(board, "sorted"), (reversed, "reversed")]
+    });
+    for (board, rows) in both {
         let rom = board.image();
         for case in &board.cases {
             let setup = Setup {
@@ -321,7 +328,7 @@ fn the_steps_are_those_of_stock() {
                 case: case.clone(),
             };
             let (result, steps) = setup.run_in(&rom, &mut room);
-            let name = format!("{}: {}", board.name, case.name);
+            let name = format!("{} ({rows} rows): {}", board.name, case.name);
             assert_eq!(result, Ok(()), "{name}");
             let text = text(&steps);
             let differs = text.iter().zip(&case.steps).position(|(a, b)| a != b);
@@ -334,7 +341,7 @@ fn the_steps_are_those_of_stock() {
             cases += 1;
         }
     }
-    assert_eq!(cases, 12);
+    assert_eq!(cases, 2 * 12);
 }
 
 /// `run_in` checks that no register is asked twice. A register that the reader does not have, early or late in the

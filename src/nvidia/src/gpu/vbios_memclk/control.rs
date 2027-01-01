@@ -100,47 +100,62 @@ impl Entries {
     }
 }
 
-/// The order in which the rows of the board use the values of a 2-bit script index, and the script of the lowest
-/// clock.
+/// The values of a 2-bit script index that the rows of the board use, in the order of the clock. Stock `_nv045883rm`
+/// sorts the rows by clock before it gives the slots, so their order in the VBIOS does not count.
 #[derive(Clone, Copy)]
 pub(super) struct Scripts {
-    order: [u8; 4],
+    /// The lowest clock of a row with the script, and the script.
+    order: [(u32, u8); 4],
     len: u8,
-    /// The clock of the lowest row so far, with its script.
-    lowest: Option<(u32, u8)>,
 }
 
 impl Scripts {
+    pub(super) const EMPTY: Self = Self {
+        order: [(0, 0); 4],
+        len: 0,
+    };
+
     fn add(&mut self, clock: u32, value: Option<u32>) {
         let Some(value) = value.map(|value| value as u8) else {
             return;
         };
-        if self.lowest.is_none_or(|(least, _)| clock < least) {
-            self.lowest = Some((clock, value));
-        }
         let len = usize::from(self.len);
-        if !self.order[..len].contains(&value)
-            && let Some(to) = self.order.get_mut(len)
-        {
-            *to = value;
+        let known = self.order[..len]
+            .iter()
+            .position(|&(_, script)| script == value);
+        let mut at = known.unwrap_or(len);
+        let Some(entry) = self.order.get_mut(at) else {
+            return;
+        };
+        if known.is_some() && entry.0 <= clock {
+            return;
+        }
+        *entry = (clock, value);
+        if known.is_none() {
             self.len += 1;
         }
+        while at > 0 && self.order[at - 1].0 > clock {
+            self.order.swap(at - 1, at);
+            at -= 1;
+        }
     }
 
-    /// The slot of a card that loaded the driver at the lowest clock.
+    /// The slot of a card that loaded the driver at the lowest clock. For the second list (0x..8e0) this is the slot
+    /// on each card: stock `_nv045446rm` gives these slots in the order of the clock and does not look at the script
+    /// that is in use. It only puts the slot in use back into the register at the end.
     fn slot(&self, value: u32, slots: u8) -> Option<u32> {
-        let (_, first) = self.lowest?;
-        self.slot_from(value, slots, (first, 0))
+        let (_, lowest) = *self.order[..self.len.into()].first()?;
+        self.slot_from(value, slots, (lowest, 0))
     }
 
-    /// Stock `_nv045445rm` gives the slots when the driver loads: the script of the clock of that time, `first`,
-    /// keeps the slot `at` that is in use then, and the others take the free ones in the order of the rows. The index
-    /// counts in a list of the VBIOS that has one script for each slot (3 and 2 in every image that we have). `None`
-    /// if `first`, a used script index or `at` is not below `slots`, or the value has no slot.
+    /// Stock `_nv045445rm` gives the slots of the first list (0x..65c) when the driver loads: the script of the clock of
+    /// that time, `first`, keeps the slot `at` that is in use then, and the others take the free ones in the order of the
+    /// clock. The index counts in a list of the VBIOS that has one script for each slot (3 and 2 in every image that we
+    /// have). `None` if `first`, a used script index or `at` is not below `slots`, or the value has no slot.
     pub(super) fn slot_from(&self, value: u32, slots: u8, (first, at): (u8, u32)) -> Option<u32> {
         let order = &self.order[..self.len.into()];
-        let mut scripts = order.iter().chain([&first]);
-        if scripts.any(|&value| value >= slots) || at >= u32::from(slots) {
+        let mut scripts = order.iter().map(|&(_, script)| script).chain([first]);
+        if scripts.any(|script| script >= slots) || at >= u32::from(slots) {
             return None;
         }
         if u32::from(first) == value {
@@ -148,8 +163,8 @@ impl Scripts {
         }
         let nth = order
             .iter()
-            .filter(|&&v| v != first)
-            .position(|&v| u32::from(v) == value)? as u32;
+            .filter(|&&(_, script)| script != first)
+            .position(|&(_, script)| u32::from(script) == value)? as u32;
         Some(if nth < at { nth } else { nth + 1 })
     }
 }
@@ -167,11 +182,7 @@ impl Used {
     pub(super) const EMPTY: Self = Self {
         set: Entries::EMPTY,
         differs: [0; 4],
-        scripts: [Scripts {
-            order: [0; 4],
-            len: 0,
-            lowest: None,
-        }; 2],
+        scripts: [Scripts::EMPTY; 2],
     };
 
     /// The rows differ in the FBVDDQ bit. If not, stock leaves the line alone.
@@ -189,7 +200,7 @@ impl Used {
         self.set.clear();
         idx::zero(&mut self.differs);
         for scripts in &mut self.scripts {
-            (scripts.len, scripts.lowest) = (0, None);
+            scripts.len = 0;
         }
     }
 
