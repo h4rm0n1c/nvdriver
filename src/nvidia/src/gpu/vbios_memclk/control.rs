@@ -131,10 +131,11 @@ impl Scripts {
     /// Stock `_nv045445rm` gives the slots when the driver loads: the script of the clock of that time, `first`,
     /// keeps the slot `at` that is in use then, and the others take the free ones in the order of the rows. The index
     /// counts in a list of the VBIOS that has one script for each slot (3 and 2 in every image that we have). `None`
-    /// if a used script index or `at` is not below `slots`, or the value has no slot.
+    /// if `first`, a used script index or `at` is not below `slots`, or the value has no slot.
     pub(super) fn slot_from(&self, value: u32, slots: u8, (first, at): (u8, u32)) -> Option<u32> {
         let order = &self.order[..self.len.into()];
-        if order.iter().any(|&value| value >= slots) || at >= u32::from(slots) {
+        let mut scripts = order.iter().chain([&first]);
+        if scripts.any(|&value| value >= slots) || at >= u32::from(slots) {
             return None;
         }
         if u32::from(first) == value {

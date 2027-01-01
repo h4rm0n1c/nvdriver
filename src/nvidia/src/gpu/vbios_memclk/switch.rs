@@ -91,7 +91,7 @@ pub enum SwitchRefusal {
     Register(u32),         // the reader does not have this register
     RegisterRoom,
     ClockSource, // 0x1373f4 names no PLL
-    Partitions,  // the mask of partitions is empty
+    Partitions,  // the mask of partitions is empty, or has a partition that is not one of 0 to 15
     ScriptSlot,  // no script slot for the clock row
 
     // stock divergence SD-5505: what follows is in stock, but no compared script of stock shows it.
@@ -340,7 +340,8 @@ impl Builder<'_> {
             || !gddr5x && self.mhz > 2499 && has(COMMANDS_AFTER_START) && has(COMMANDS_LONG);
         let divider = !dram && (strap[2] & 0x40 != 0 || strap[7] & 0x10 != 0);
         let pulse = self.pulse != self.source.lines[0].is_some();
-        // MR1 bits 5:4 and 3:2 are in use on each board, bits 1:0 on none.
+        // MR1 bits 5:4 and 3:2 are in use on each board, bits 1:0 on none. Stock `_nv000298rm` keeps bits 2:0 of byte
+        // 46, and `_nv045883rm` tests all three for the use flag. Only the lower two go to MR1.
         let mr1 = any.timing[46];
         let mode = mr1 >> mr1_high & 3 == 0 || mr1 & 7 == 0 || any.timing[47] & 3 != 0;
         let edc = has(EDC) && (gddr5x || maxwell || !has(EDC_REPLAY))
@@ -555,9 +556,10 @@ impl Builder<'_> {
 
     /// A poll for each partition that is on.
     fn poll_training(&mut self) {
-        self.refuse_if(self.state.fbp_mask == 0, No::Partitions);
+        let mask = self.state.fbp_mask;
+        self.refuse_if(mask == 0 || mask >> 16 != 0, No::Partitions);
         for index in 0..16 {
-            if self.state.fbp_mask >> index & 1 != 0 {
+            if mask >> index & 1 != 0 {
                 self.poll(self.partition(index, 0x974), 0xf, 0, 500);
             }
         }

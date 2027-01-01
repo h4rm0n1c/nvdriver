@@ -501,8 +501,10 @@ fn refused_clock_source() {
 #[test]
 fn refused_partitions() {
     let mut setup = down();
-    setup.case.state.fbp_mask = 0;
-    assert_eq!(setup.refusal(), SwitchRefusal::Partitions);
+    for mask in [0, 0x1_0000, 0x1_0001] {
+        setup.case.state.fbp_mask = mask;
+        assert_eq!(setup.refusal(), SwitchRefusal::Partitions, "{mask:#x}");
+    }
 }
 
 #[test]
@@ -510,6 +512,26 @@ fn refused_script_slot() {
     let mut setup = down();
     setup.case.state.slot_at_load = 3;
     assert_eq!(setup.refusal(), SwitchRefusal::ScriptSlot);
+}
+
+/// The row of the clock at load has script `script` and no timing entry for the strap, so it is not a used row.
+#[test]
+fn refused_script_of_an_unused_row() {
+    let run = |script: u8| {
+        let mut setup = down();
+        let mut row = setup.board.rows[0].clone();
+        row.base[2..4].copy_from_slice(&[0xff, 0x3f]);
+        row.base[17] = row.base[17] & !0xc | script << 2;
+        setup.board.rows.push(row);
+        setup.case.state.load_mhz = 0;
+        let mut rom = setup.board.image();
+        let (base, entries) = (setup.board.rows[0].base.len(), setup.board.group + 1);
+        let last = CLOCK + HEADER + (setup.board.rows.len() - 1) * (base + entries * 11);
+        rom.put(last + base + setup.board.group * 11, &[0xff]);
+        setup.run_in(&rom, &mut std::boxed::Box::new(Room::EMPTY))
+    };
+    assert_eq!(run(2).0, Ok(()));
+    assert_eq!(run(3), (Err(SwitchRefusal::ScriptSlot), Vec::new()));
 }
 
 #[test]
