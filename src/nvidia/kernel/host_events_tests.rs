@@ -866,6 +866,8 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
     static QUARANTINE_DONE: AtomicBool = AtomicBool::new(false);
     static QUARANTINED_IN_WINDOW: AtomicBool = AtomicBool::new(false);
     static WINDOW_SIGNALLED: AtomicBool = AtomicBool::new(false);
+    static TOP_ENTERED: AtomicBool = AtomicBool::new(false);
+    static ENTERED_IN_WINDOW: AtomicBool = AtomicBool::new(false);
 
     unsafe extern "C" {
         fn fixture_irq_regs(
@@ -890,10 +892,21 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
                     // lock, keeps the top half out until the window closes.
                     if !WINDOW_SIGNALLED.swap(true, Ordering::AcqRel) {
                         WINDOW_OPEN.store(true, Ordering::Release);
+                        // The deadline only bounds a hang: wait until the top half is at its lock.
                         let deadline =
-                            std::time::Instant::now() + std::time::Duration::from_millis(500);
-                        while !QUARANTINE_DONE.load(Ordering::Acquire)
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        while !TOP_ENTERED.load(Ordering::Acquire)
                             && std::time::Instant::now() < deadline
+                        {
+                            core::hint::spin_loop();
+                        }
+                        ENTERED_IN_WINDOW.store(TOP_ENTERED.load(Ordering::Acquire), Ordering::Release);
+                        // Time for the top half to quarantine here if nothing holds it back. Not a
+                        // failure bound: a correct arm makes the top half wait past this point.
+                        let grace =
+                            std::time::Instant::now() + std::time::Duration::from_millis(50);
+                        while !QUARANTINE_DONE.load(Ordering::Acquire)
+                            && std::time::Instant::now() < grace
                         {
                             core::hint::spin_loop();
                         }
@@ -943,13 +956,16 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
             while !WINDOW_OPEN.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
                 core::hint::spin_loop();
             }
-            // SAFETY: the slot belongs to this test until both threads join; `top` runs under
-            // the owner's `top_lock`, the exclusion the arm's window holds, and only atomics of
-            // the slot are touched.
             let e_ptr = e_addr as *mut HostEvents;
+            // SAFETY: the slot belongs to this test until both threads join, and only its atomics are read here.
             let e = unsafe { &*e_ptr };
+            TOP_ENTERED.store(true, Ordering::Release);
+            // SAFETY: `e.owner` is the live owner bound to this slot; the lock is released below.
             let flags = unsafe { nv_rs_irq_top_lock(e.owner) };
+            // SAFETY: `top` runs under the owner's `top_lock` taken above, the exclusion the arm's
+            // window holds, and only atomics of the slot are touched.
             let _handled = unsafe { top(e_ptr.cast(), 0) };
+            // SAFETY: matches the `nv_rs_irq_top_lock` above on the same owner.
             unsafe { nv_rs_irq_top_unlock(e.owner, flags) };
             QUARANTINE_DONE.store(true, Ordering::Release);
         });
@@ -969,6 +985,10 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
         )
     };
     assert_eq!(rc, 0, "the arm reports success");
+    assert!(
+        ENTERED_IN_WINDOW.load(Ordering::Acquire),
+        "the top half must reach its lock while the arm's window is open, or the test proves nothing"
+    );
     assert!(
         !QUARANTINED_IN_WINDOW.load(Ordering::Acquire),
         "the stall top half must wait for the arm's enable window: the arm did not hold \
