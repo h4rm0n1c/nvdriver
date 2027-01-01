@@ -456,8 +456,8 @@ impl Builder<'_> {
         word.map_or(0, |word| word.value)
     }
 
-    /// `memorder.py` sets these bits whether or not a row of the board uses the field, the words only if one does.
-    /// Refused where the two give different values.
+    /// Bits that the words give only if a row of the board uses the field. No compared script shows a board without
+    /// such a row, so it is refused if its register does not already hold `stock`, the value of an unused field.
     fn unflagged(&mut self, register: u32, mask: u32, stock: u32) {
         let word = self.word(register);
         let flagged = word.is_some_and(|word| word.mask & mask != 0);
