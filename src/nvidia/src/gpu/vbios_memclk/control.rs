@@ -444,7 +444,10 @@ pub(super) fn voltage_lines<R: FnMut(u32) -> Option<u32>>(
         return Ok(lines);
     }
     let dcb = image.relocate(dcb.into())?;
-    if !matches!(image.u8(dcb)?, 0x40 | 0x41) || image.u32(dcb + 6)? != rom_dcb::DCB_SIGNATURE {
+    if !matches!(image.u8(dcb)?, 0x40 | 0x41)
+        || image.u8(dcb + 1)? < 23
+        || image.u32(dcb + 6)? != rom_dcb::DCB_SIGNATURE
+    {
         return Err(VbiosError::Version);
     }
     let pointer = image.u16(dcb + 10)?;

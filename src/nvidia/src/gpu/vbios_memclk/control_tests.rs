@@ -392,7 +392,9 @@ fn image(case: &Case) -> (Vec<u8>, (Table, Table)) {
         // Strap index 1 is the one that counts.
         let strap = tables.0.sub(at, 1).unwrap();
         let timing = tables.1.entry(i as u8).unwrap();
-        bytes[at as usize + 2] = 1;
+        // Ascending clocks: the lowest row is the first one, as the script order of the fixtures needs.
+        let clock = (i as u16 + 1) * 405;
+        bytes[at as usize + 2..at as usize + 4].copy_from_slice(&clock.to_le_bytes());
         bytes[strap as usize] = i as u8;
         for (at, part) in [at, strap, timing].into_iter().zip(parts) {
             for &(offset, value) in *part {
