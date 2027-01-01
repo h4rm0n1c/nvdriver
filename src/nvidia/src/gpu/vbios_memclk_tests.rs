@@ -768,6 +768,27 @@ fn the_clock_limit_counts_above_itself_only() {
     assert_eq!((limit(405), limit(406)), (Some(0), Some(0xc00)));
 }
 
+/// Stock 580.178.04, run offline with the VBIOS of a Tesla P40 and memory strap 1 (limit 3800 MHz), writes `0x000040ec` at
+/// 3615 MHz and `0x220018ec` at 405 MHz. With strap 0 (no limit) the first word is `0x230040ec`, as in the recording.
+#[test]
+fn the_clock_limit_fixes_the_top_byte_of_a_timing_word() {
+    let word = |board: &Board, limit, mhz| {
+        let rom = Rom::board(&Board { limit, ..*board });
+        let words = rom.run(board.chip, board.strap, mhz).unwrap();
+        value(&words, 0x9a_029c).or(value(&words, 0x10_f29c))
+    };
+    assert_eq!(word(P40, 3800, 3615), Some(0x0000_40ec));
+    assert_eq!(word(P40, 3615, 3615), Some(0x0000_40ec));
+    assert_eq!(word(P40, 3614, 3615), Some(0x2300_40ec));
+    assert_eq!(word(P40, 0, 3615), Some(0x2300_40ec));
+    assert_eq!(word(P40, 3800, 405), Some(0x2200_18ec));
+
+    // The same run for our GTX 750 Ti at 2700 MHz, with a limit put into the driver's copy of the memory entry.
+    let gm107 = RECORDED.iter().find(|board| board.chip == 0x117).unwrap();
+    assert_eq!(word(gm107, 3800, 2700), Some(0x2200_31cc));
+    assert_eq!(word(gm107, 0, 2700), Some(0x2300_31cc));
+}
+
 /// Two stock words that the captures lack: `test_gm107_stock_words` and `test_spread_without_width` of
 /// `test_memprog.py`. The first is a GTX 750 Ti whose spread step is 1.
 #[test]
