@@ -598,9 +598,9 @@ unsafe fn unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
             || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0)
         {
             // Arm healthy non-stall sources or publish delivery after a successful stall-only arm.
-            // An error of the inner stall unmask stays the result, as it does when the owner is bound to it directly.
+            // Without an error here, one of the inner stall unmask stays the result.
             let hw = e.unmask_hw(owner_arm);
-            if rc == 0 {
+            if hw != 0 {
                 rc = hw;
             }
         }

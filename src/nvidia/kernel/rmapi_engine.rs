@@ -22721,8 +22721,9 @@ mod tests {
         gpu.eng.pfifo_sources = PfifoSources::Unchanged;
         gpu.irq.pfifo(|p| p.fifo_en = Some(0x11));
         gpu.irq.0.with(|m| m.fail_reg_writes = vec![0x4_010c]);
-        // The way back fails at the same register, now and at the next recovery.
+        // The way back fails at the same register, now and at the next recovery. As if another register had kept its new value.
         assert!(!gpu.eng.arm_pgraph_irq());
+        gpu.irq.pfifo(|p| p.fifo_en = Some(0x7fff_ffff));
         let recover = |gpu: &mut ColdOwner| {
             // SAFETY: `new` bound the interrupt.
             assert_eq!(unsafe { quiesce_irq_handle(Gv100Irq::OWNER) }, 0);
