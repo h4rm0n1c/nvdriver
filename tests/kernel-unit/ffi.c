@@ -238,13 +238,27 @@ void nv_rs_live_irq_state_lock_release(u32 slot)
         abort();
 }
 
+/* Who holds `irq_top_lock`, and how often a caller found it held for its own `irq`. */
+static void *irq_top_holder;
+static size_t irq_top_lock_waits;
+
 size_t nv_rs_irq_top_lock(void *irq)
 {
     if (!irq)
         return 0;
-    if (pthread_mutex_lock(&irq_top_lock))
-        abort();
+    if (pthread_mutex_trylock(&irq_top_lock)) {
+        if (__atomic_load_n(&irq_top_holder, __ATOMIC_SEQ_CST) == irq)
+            __atomic_fetch_add(&irq_top_lock_waits, 1, __ATOMIC_SEQ_CST);
+        if (pthread_mutex_lock(&irq_top_lock))
+            abort();
+    }
+    __atomic_store_n(&irq_top_holder, irq, __ATOMIC_SEQ_CST);
     return 0;
+}
+
+size_t fixture_irq_top_lock_waits(void)
+{
+    return __atomic_load_n(&irq_top_lock_waits, __ATOMIC_SEQ_CST);
 }
 
 void nv_rs_irq_top_unlock(void *irq, size_t flags)
@@ -252,6 +266,7 @@ void nv_rs_irq_top_unlock(void *irq, size_t flags)
     (void)flags;
     if (!irq)
         return;
+    __atomic_store_n(&irq_top_holder, NULL, __ATOMIC_SEQ_CST);
     if (pthread_mutex_unlock(&irq_top_lock))
         abort();
 }

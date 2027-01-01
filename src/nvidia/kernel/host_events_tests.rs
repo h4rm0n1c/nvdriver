@@ -866,8 +866,11 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
     static QUARANTINE_DONE: AtomicBool = AtomicBool::new(false);
     static QUARANTINED_IN_WINDOW: AtomicBool = AtomicBool::new(false);
     static WINDOW_SIGNALLED: AtomicBool = AtomicBool::new(false);
+    /// The top half found the lock held by the arm while the window was open.
+    static WAITED_IN_WINDOW: AtomicBool = AtomicBool::new(false);
 
     unsafe extern "C" {
+        fn fixture_irq_top_lock_waits() -> usize;
         fn fixture_irq_regs(
             model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
         );
@@ -886,17 +889,24 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
                 MSI_REARM => {
                     // The arm's re-arm write falls between the mask snapshot and the enable
                     // write: the window the top half must be excluded from. Open it here and
-                    // wait for the top half's quarantine; the arm's exclusion, if it takes the
-                    // lock, keeps the top half out until the window closes.
+                    // keep it open until the top half waits for the lock that the arm holds, or
+                    // until it ran because the arm does not hold it. The deadline only ends a
+                    // test that fails.
                     if !WINDOW_SIGNALLED.swap(true, Ordering::AcqRel) {
+                        // SAFETY: a counter of the fixture, here and below.
+                        let waits = unsafe { fixture_irq_top_lock_waits() };
                         WINDOW_OPEN.store(true, Ordering::Release);
                         let deadline =
-                            std::time::Instant::now() + std::time::Duration::from_millis(500);
-                        while !QUARANTINE_DONE.load(Ordering::Acquire)
+                            std::time::Instant::now() + std::time::Duration::from_secs(30);
+                        let mut waited = false;
+                        while !waited
+                            && !QUARANTINE_DONE.load(Ordering::Acquire)
                             && std::time::Instant::now() < deadline
                         {
                             core::hint::spin_loop();
+                            waited = unsafe { fixture_irq_top_lock_waits() } != waits;
                         }
+                        WAITED_IN_WINDOW.store(waited, Ordering::Release);
                         QUARANTINED_IN_WINDOW.store(
                             QUARANTINE_DONE.load(Ordering::Acquire),
                             Ordering::Release,
@@ -973,6 +983,10 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
         !QUARANTINED_IN_WINDOW.load(Ordering::Acquire),
         "the stall top half must wait for the arm's enable window: the arm did not hold \
          `owner->top_lock` across the mask snapshot and the enable write"
+    );
+    assert!(
+        WAITED_IN_WINDOW.load(Ordering::Acquire),
+        "the stall top half reached the lock while the window was open"
     );
     assert!(
         QUARANTINE_DONE.load(Ordering::Acquire),
