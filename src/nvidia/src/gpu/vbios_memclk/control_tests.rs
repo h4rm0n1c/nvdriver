@@ -438,3 +438,30 @@ fn words_of_stock_switches() {
     }
     assert_eq!((compared, bits), (186, 1637));
 }
+
+/// Slot 0 goes to the script of the lowest clock, though its row is not the first one.
+#[test]
+fn slot_zero_is_the_script_of_the_lowest_clock() {
+    let mut scripts = Scripts {
+        order: [0; 4],
+        len: 0,
+        lowest: None,
+    };
+    scripts.add(3615, Some(2));
+    scripts.add(405, Some(0));
+    assert_eq!([scripts.slot(0, 3), scripts.slot(2, 3)], [Some(0), Some(1)]);
+}
+
+/// A script index must be below the number of slots, and a sparse index gets the next free slot.
+#[test]
+fn a_script_index_needs_a_slot_below_the_count() {
+    let mut scripts = Scripts {
+        order: [0; 4],
+        len: 0,
+        lowest: None,
+    };
+    scripts.add(405, Some(0));
+    scripts.add(3615, Some(3));
+    assert_eq!(scripts.slot(3, 3), None);
+    assert_eq!([scripts.slot(0, 4), scripts.slot(3, 4)], [Some(0), Some(1)]);
+}

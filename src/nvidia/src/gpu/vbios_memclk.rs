@@ -507,7 +507,14 @@ fn pll_words<R: FnMut(u32) -> Option<u32>>(
     let feed = match cascade {
         None => target,
         // N is at least 1: `dram_search` gives no clock of 0.
-        Some((_, md, nd)) if gp107 => target * md / nd,
+        Some((_, md, nd)) if gp107 => {
+            let feed = target * md / nd;
+            // The DRAM PLL takes this clock divided by its M, which must be inside its input limits.
+            if !d.input.contains(&(feed / md)) {
+                return Err(Refusal::NoDramSetting);
+            }
+            feed
+        }
         Some((feed, ..)) => feed,
     };
     let setting =

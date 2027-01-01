@@ -83,18 +83,24 @@ impl Entries {
     }
 }
 
-/// The order in which the rows of the board use the values of a 2-bit script index.
+/// The order in which the rows of the board use the values of a 2-bit script index, and the script of the lowest
+/// clock.
 #[derive(Clone, Copy)]
 struct Scripts {
     order: [u8; 4],
     len: u8,
+    /// The clock of the lowest row so far, with its script.
+    lowest: Option<(u32, u8)>,
 }
 
 impl Scripts {
-    fn add(&mut self, value: Option<u32>) {
+    fn add(&mut self, clock: u32, value: Option<u32>) {
         let Some(value) = value.map(|value| value as u8) else {
             return;
         };
+        if self.lowest.is_none_or(|(least, _)| clock < least) {
+            self.lowest = Some((clock, value));
+        }
         let len = usize::from(self.len);
         if !self.order[..len].contains(&value)
             && let Some(to) = self.order.get_mut(len)
@@ -105,14 +111,22 @@ impl Scripts {
     }
 
     /// Stock `_nv045445rm` gives the slots when the driver loads: slot 0 to the script of the lowest clock, which the
-    /// card starts at, then the free ones in the order of the rows. `None` if a board has more scripts than slots.
+    /// card starts at, then the free ones in the order of the rows. `None` if a used script index is not below
+    /// `slots`, or the value has no slot.
     fn slot(&self, value: u32, slots: u8) -> Option<u32> {
         let order = &self.order[..self.len.into()];
         if order.iter().any(|&value| value >= slots) {
             return None;
         }
-        let slot = order.iter().position(|&v| u32::from(v) == value)?;
-        Some(slot as u32)
+        let (_, first) = self.lowest?;
+        if u32::from(first) == value {
+            return Some(0);
+        }
+        let slot = order
+            .iter()
+            .filter(|&&v| v != first)
+            .position(|&v| u32::from(v) == value)?;
+        Some(slot as u32 + 1)
     }
 }
 
@@ -132,6 +146,7 @@ impl Used {
         scripts: [Scripts {
             order: [0; 4],
             len: 0,
+            lowest: None,
         }; 2],
     };
 
@@ -148,14 +163,16 @@ impl Used {
         self.set.timing_len = own.timing_len;
         let mut entries = Entries::EMPTY;
         for row in tables.0.entries() {
-            if image.u16(row + 2)? == 0 {
+            let raw = image.u16(row + 2)?;
+            if raw == 0 {
                 continue;
             }
             if !entries.read(image, tables, row, index)? {
                 continue;
             }
-            self.scripts[0].add(entries.field(Row, 0x11, 2, 2));
-            self.scripts[1].add(entries.field(Row, 0x13, 0, 2));
+            let clock = u32::from(raw & 0x3fff);
+            self.scripts[0].add(clock, entries.field(Row, 0x11, 2, 2));
+            self.scripts[1].add(clock, entries.field(Row, 0x13, 0, 2));
             self.fbvddq_differs |= (entries.strap[2] ^ own.strap[2]) & 4 != 0;
             for (set, from) in [
                 (&mut self.set.row[..], &entries.row[..]),
