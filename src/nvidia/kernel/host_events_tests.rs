@@ -893,7 +893,7 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
                     // until it ran because the arm does not hold it. The deadline only ends a
                     // test that fails.
                     if !WINDOW_SIGNALLED.swap(true, Ordering::AcqRel) {
-                        // SAFETY: a counter of the fixture, here and below.
+                        // SAFETY: the fixture reads an atomic counter and takes no pointer.
                         let waits = unsafe { fixture_irq_top_lock_waits() };
                         WINDOW_OPEN.store(true, Ordering::Release);
                         let deadline =
@@ -904,6 +904,7 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
                             && std::time::Instant::now() < deadline
                         {
                             core::hint::spin_loop();
+                            // SAFETY: the fixture reads an atomic counter and takes no pointer.
                             waited = unsafe { fixture_irq_top_lock_waits() } != waits;
                         }
                         WAITED_IN_WINDOW.store(waited, Ordering::Release);
