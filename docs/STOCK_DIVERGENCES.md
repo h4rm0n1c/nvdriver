@@ -806,7 +806,8 @@ Existing entries keep their original numbers.
 - **nvdriver:** for a GPC clock above 1290 MHz the rail is the higher of the constants of SD-200 and the curve of the
   card plus 43.75 mV. The CPU evaluates the curve of the GPC domain, at its worst temperature from 0 to 81 C. It
   counts only if the PMU gave the fuse of this die (not blank), the value is in the range of the VBIOS and
-  `v100_p0_volt_uv` is not set; else voltage and clocks are those of every card. A clock that the rail or the ceiling
+  `v100_p0_volt_uv` is not set; else voltage and clocks are those of every card, and without a set
+  `v100_p0_volt_uv` the clock is not above the boost clock of the VBIOS (SD-5479). A clock that the rail or the ceiling
   (the VBIOS maximum, 1,050 mV) does not carry runs lower, by this rule never below 1290 MHz. Up to 1290 MHz the
   curve changes nothing, also where it asks for more than the rail. At the start the rail goes up in two steps,
   because the PMU reads the fuse only after it got the power groups.
@@ -823,6 +824,40 @@ Existing entries keep their original numbers.
 - **Status:** open. Commit `5b281e75a` ran at 1380 MHz on a Tesla V100 PCIe (fuse 1959) and a Quadro GV100 (fuse
   1885), both with the rail that the curve gives, 825 mV. No higher clock ran, no later commit ran, and no card ran the
   check of the settled rail on a board whose PWM the CPU writes.
+
+### SD-5479: a GV100 GPC clock above the VBIOS boost clock is opt-in and needs the curve of the die
+
+- **Stock:** 580.178.04 keeps the GPC clock inside the P0 range of the VBIOS, whose top is the boost entry of
+  `VPSTATE` (table `0x38`, parsed by `extract_vbios_vf_profile`): 1380 MHz on a Tesla V100 PCIe 16/32 GB
+  (`10de:1db4`/`1db6`), 1530 MHz on a V100-SXM2, the boost clocks of NVIDIA's data sheets for these boards. This is
+  read from the tables and the data sheets; no stock function was traced for it in this change.
+- **nvdriver:** by default (`v100_p0_gpc_ndiv=511`) the GPC clock stays at or below 1290 MHz, below stock's boost on
+  every V100. An explicit `v100_p0_gpc_ndiv` (or its map, or an `nvidia-smi -lgc` floor) above 172 may go above the
+  VBIOS boost clock, up to 1530 MHz (204), but only while the rail comes from the V/F curve of this die (SD-5031) or
+  from `v100_p0_volt_uv`. Without either, no GPC write is above the VBIOS boost clock (the `VPSTATE` boost entry, else
+  its rated entry, else the P0 maximum of the `PSTATE` table), rounded down to a whole NDIV and not below 1290 MHz
+  (1290 MHz if the VBIOS gives none): 1380 MHz (184) on a V100 PCIe, unchanged on a V100-SXM2. The limit holds for the
+  request and for every clock that a lock floor, a wake or the power governor raises later (`cap_on_rail`). The start
+  asks for at most that clock, because the curve is read later in the start; the runtime tick raises the clock once
+  the curve is in use. `dmesg` names the request, the limit and the VBIOS boost clock in the `GV100 GPC voltage ...
+  V/F curve of this card is not used` line, once for each request. The parameter reads back what
+  was asked. The unload restores the clocks and the rail from before the start (`restore_gv100_p0`), as for every
+  boost.
+- **Why:** without the curve the rail comes from the constants of SD-200, which were made on V100-SXM2 boards that
+  boost to 1530 MHz. By the VBIOS of a V100 PCIe its slowest die needs 937.5 mV at 1425 MHz, where the constants give
+  837.5 mV. Above the card's own boost clock only the curve of the die shows that the rail is within the card's voltage
+  table. A V100 PCIe with an INA3221 gets the curve only with `v100_pmu_power=1`, because the PMU reads the speed fuse
+  only after it got the power groups.
+- **Stock's likely reason:** the boost clock is the highest clock that NVIDIA qualified for the board's power and
+  cooling (250 W, passive, on the PCIe card). This is a guess.
+- **Suspect it when:** a V100 PCIe with `v100_p0_gpc_ndiv=190` or `204` runs at 1380 MHz and `dmesg` has the line
+  above; or, with the curve in use, a clock above the VBIOS boost gives wrong results, Xid 13/31 or SM ECC errors, or
+  more power or heat than the board is made for. `v100_p0_gpc_ndiv=511` is the stock-safe setting.
+- **Code:** `src/nvidia/src/gpu/gv100_p0_boost.rs` (`no_curve_gpc_limit`), `src/nvidia/kernel/pmu_bringup.rs`
+  (`RuntimeP0State::gpc_limit`, `compute_startup_gpc_and_volt`, `cap_on_rail` and the runtime retune),
+  `kernel-open/nvidia/gpu_owner.c` (`nv_rs_pmu_power_log`
+  stage 28); comment `stock divergence SD-5479`.
+- **Status:** open. Host tests only; the hardware run of the PR measures configs B, D and D2 on a Tesla V100 PCIe 16 GB.
 
 ### SD-5199: `core_rail` gives no voltage for cases of the VBIOS that it does not know
 
@@ -7405,3 +7440,46 @@ Existing entries keep their original numbers.
 - **Suspect it when:** Pageable HMM UVM fault servicing (`uvm_r620_faults=3`) fails to register pageable access, `trace-cmd record -e nvidia_rs` records no events, or HDMI/DP HDA audio codecs stay runtime-suspended during display bring-up on a default module build.
 - **Code:** `kernel-open/nvidia/hmm_adapter.c`, `kernel-open/nvidia/nv_rs_trace.c`, `kernel-open/nvidia/nv_rs_trace.h`, `kernel-open/nvidia/modeset_iface_exports.c` (`stock divergence SD-5247`).
 - **Status:** open (opt-in via `-DNV_RS_GPL_HMM=1`, `-DNV_RS_GPL_TRACEPOINTS=1`, `-DNV_RS_GPL_PM_RUNTIME=1` with a GPL-compatible module license).
+
+## Tesla P4 NVML reporting
+
+### SD-5487: a Tesla P4's current P-state comes from its live clocks and the VBIOS P8 level
+
+- **Stock:** 580.178.04 `_nv058389rm` (`NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE`, `0x20802068`) returns the P-state of the
+  performance level stored as current, which the PMU's P-state sequencer sets; no clock is read for it.
+- **nvdriver:** The pre-GSP Tesla P4 (`10de:1bb3`) has no P-state sequencer here. With its VBIOS P-state table read
+  (`GpuFacts::tesla_clocks`), the driver answers P8 only while the live GPC clock (NAFLL request `0x132a58`) is at most
+  the table's P8 graphics maximum plus two NDIV steps (455.5 + 25.3 MHz) and the last valid live memory clock, when
+  there is one, is nearer the P8 memory clock (405 MHz) than the P0 one (3003 MHz). Otherwise P0. The idle governor's
+  low-power flag still means P8. Without the table, and on other boards, the NDIV-74 cutoff stays. The same P-state goes
+  to hwmon and to the board-power inputs.
+- **Why:** The P4's P0 level starts at its P8 graphics clock (GPC2CLK 911..3062 MHz in P0, 911 MHz in P8, `0x2080a0a7`
+  [O]), so the earlier cutoff (GPC below 936 MHz means P8) called a P4 running P0 at its 885 MHz base clock P8. The
+  memory clock is the clock that differs between the two levels.
+- **Stock's likely reason:** Guess: stock knows the level it asked the PMU for, so it has no need to infer it.
+- **Suspect it when:** `nvidia-smi --query-gpu=pstate` on a P4 differs from what its clocks say (P8 with the memory at
+  3003 MHz, or P0 with both clocks at their P8 values), or a P4 shows P0 with its graphics clock between 481 and
+  936 MHz and its memory clock at 405 MHz where stock would not run.
+- **Code:** `GpuFacts::tesla_p4_pstate_index` and `GpuFacts::pstate_index_at` in `src/nvidia/src/rmapi/gpu.rs`
+  (`stock divergence SD-5487`); the hwmon P-state in `update_live_telemetry`, `src/nvidia/kernel/rmapi_node.rs`.
+- **Status:** open.
+
+### SD-5487b: pre-GSP chips other than GP104 read the GPU's link registers from PCI config space
+
+- **Stock:** 580.178.04 pre-GSP RM reads the GPU's own Link Capabilities and Link Control/Status for
+  `NV2080_CTRL_CMD_BUS_GET_INFO(_V2)` with `GPU_BUS_CFG_RD32` (`kbifGetGpuLinkCapabilities`,
+  `kbifGetGpuLinkControlStatus`, `kernel_bif.c`), which on GM107 and later is `gpuReadBusConfigReg_GM107`
+  (`kern_gpu_gm107.c`): a BAR0 read of the `NV_PCFG` mirror at `0x88000 + offset` (`0x88084`, `0x88088`).
+- **nvdriver:** GP104 reads those two words from the BAR0 mirror (`LinkCaps::with_pcfg_mirror`) and keeps the config-space
+  words only when a mirror word is unusable (PRI error, all ones, no speed or width). Every other pre-GSP chip reads them
+  with Linux config cycles (`nv_rs_ga10x_link_caps`). With no usable reading at all, the replies fall back to a fixed
+  Gen3 x16 (`0x1103_0100`) as before.
+- **Why:** The GP104 change came with a P4 hardware check; the other chips keep the path they were validated on. On
+  bare metal the two sources hold the same link.
+- **Stock's likely reason:** Guess: the mirror needs no OS config access and works the same in a guest.
+- **Suspect it when:** `nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.width.current` on a pre-GSP card other
+  than GP104 differs from `lspci -vvv` LnkSta read on the host, typically in a VM guest, or shows Gen3 x16 on a link that
+  is not.
+- **Code:** `refresh_live_pcie_link_caps` in `src/nvidia/kernel/rmapi_node.rs` (`stock divergence SD-5487b`);
+  `LinkCaps::with_pcfg_mirror` in `src/nvidia/src/gpu/cpu_rm_info.rs`.
+- **Status:** open.
