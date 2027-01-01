@@ -856,6 +856,11 @@ fn top_slot(owner: usize, pci: usize, mask: u32, gr_bit: u32, ce0: u32) -> *mut 
 /// IRQ holds around `ops.top`. With the exclusion it waits for the window and quarantines after
 /// it, and the source is never left enabled while quarantined; without it the top half runs
 /// inside the window and the arm enables a stuck source it reports success for.
+///
+/// Contention is confirmed on the top half's actual acquisition path: the host fixture records
+/// a failed `trylock` of `owner->top_lock` before blocking, and the window stays open until that
+/// count rises or the quarantine completes. The test fails unless the top half was seen waiting
+/// on the lock while the window was open, so a top half delayed past the window cannot pass it.
 #[test]
 fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
     const PGRAPH: u32 = 1 << 12;
@@ -866,11 +871,14 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
     static QUARANTINE_DONE: AtomicBool = AtomicBool::new(false);
     static QUARANTINED_IN_WINDOW: AtomicBool = AtomicBool::new(false);
     static WINDOW_SIGNALLED: AtomicBool = AtomicBool::new(false);
+    static CONTENDED_IN_WINDOW: AtomicBool = AtomicBool::new(false);
+    static WAITS_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
     unsafe extern "C" {
         fn fixture_irq_regs(
             model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
         );
+        fn fixture_irq_top_lock_waits() -> usize;
     }
     unsafe extern "C" fn regs(_: *mut c_void, off: u64, v: *mut u32, write: bool) -> i32 {
         if write {
@@ -886,17 +894,28 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
                 MSI_REARM => {
                     // The arm's re-arm write falls between the mask snapshot and the enable
                     // write: the window the top half must be excluded from. Open it here and
-                    // wait for the top half's quarantine; the arm's exclusion, if it takes the
-                    // lock, keeps the top half out until the window closes.
+                    // keep it open until the top half either waits on `owner->top_lock`
+                    // (its `trylock` failed, so the lock is held across the window) or
+                    // finishes its quarantine inside the window (the arm holds no lock). The
+                    // deadline only bounds a broken run: reaching it leaves contention
+                    // unconfirmed, and the test fails.
                     if !WINDOW_SIGNALLED.swap(true, Ordering::AcqRel) {
                         WINDOW_OPEN.store(true, Ordering::Release);
+                        let base = WAITS_BASE.load(Ordering::Acquire);
                         let deadline =
-                            std::time::Instant::now() + std::time::Duration::from_millis(500);
-                        while !QUARANTINE_DONE.load(Ordering::Acquire)
+                            std::time::Instant::now() + std::time::Duration::from_secs(10);
+                        let mut contended = false;
+                        while !contended
+                            && !QUARANTINE_DONE.load(Ordering::Acquire)
                             && std::time::Instant::now() < deadline
                         {
-                            core::hint::spin_loop();
+                            // SAFETY: read-only host fixture counter.
+                            contended = unsafe { fixture_irq_top_lock_waits() } > base;
+                            if !contended {
+                                core::hint::spin_loop();
+                            }
                         }
+                        CONTENDED_IN_WINDOW.store(contended, Ordering::Release);
                         QUARANTINED_IN_WINDOW.store(
                             QUARANTINE_DONE.load(Ordering::Acquire),
                             Ordering::Release,
@@ -933,13 +952,17 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
     }
     let _guard = ArmGuard(owner);
     HW_EN.store(0, Ordering::Release);
+    // SAFETY: read-only host fixture counter; the kernel unit tests run one at a time.
+    WAITS_BASE.store(unsafe { fixture_irq_top_lock_waits() }, Ordering::Release);
 
     let rc = std::thread::scope(|scope| {
         let e_addr = e as usize;
         scope.spawn(move || {
             // The stall top half, as the adapter runs it: under the owner's `top_lock`. Wait
-            // for the arm's window to open, then quarantine the pending GR source.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            // for the arm's window to open, then quarantine the pending GR source. The
+            // deadline only bounds an arm that never opens the window; the top half then takes
+            // the lock uncontended and the contention assertion below fails.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while !WINDOW_OPEN.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
                 core::hint::spin_loop();
             }
@@ -970,9 +993,18 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
     };
     assert_eq!(rc, 0, "the arm reports success");
     assert!(
+        WINDOW_SIGNALLED.load(Ordering::Acquire),
+        "the arm reached its MSI re-arm write, the window under test"
+    );
+    assert!(
         !QUARANTINED_IN_WINDOW.load(Ordering::Acquire),
         "the stall top half must wait for the arm's enable window: the arm did not hold \
          `owner->top_lock` across the mask snapshot and the enable write"
+    );
+    assert!(
+        CONTENDED_IN_WINDOW.load(Ordering::Acquire),
+        "the stall top half must be seen waiting on `owner->top_lock` while the arm's window \
+         is open: contention was never confirmed"
     );
     assert!(
         QUARANTINE_DONE.load(Ordering::Acquire),
