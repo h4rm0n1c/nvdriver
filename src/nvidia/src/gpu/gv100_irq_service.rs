@@ -2559,20 +2559,28 @@ impl StormGuardedServicer {
                 break;
             };
             let fresh_fifo = raw_fresh & !self.pfifo_left;
-            if fresh_fifo == 0 && raw_fresh & self.pfifo_left & PFIFO_INTR_0_MMU_FAULT != 0 {
+            if raw_fresh & self.pfifo_left & PFIFO_INTR_0_MMU_FAULT != 0 {
                 let en = Self::tag_err(io.read32(PFIFO_INTR_EN_0), outcome, PMC_BIT_PFIFO)?;
-                if is_pri_fault_word(en) || en & PFIFO_INTR_0_MMU_FAULT == 0 {
+                if is_pri_fault_word(en) {
                     break;
                 }
-                let masked = io.write32(PFIFO_INTR_EN_0, en & !PFIFO_INTR_0_MMU_FAULT);
-                Self::tag_err(masked, outcome, PMC_BIT_PFIFO)?;
-                outcome.mmu_fault_left = true;
-                *remaining = Self::tag_err(
-                    Self::read_remaining_pmc(io, self.active_mask),
-                    outcome,
-                    self.active_mask,
-                )?;
-                continue;
+                if en & PFIFO_INTR_0_MMU_FAULT != 0 {
+                    // Each pass of this branch spends budget, so a write the hardware ignores ends the loop.
+                    if *pfifo_budget == 0 {
+                        break;
+                    }
+                    *pfifo_budget -= 1;
+                    let masked = io.write32(PFIFO_INTR_EN_0, en & !PFIFO_INTR_0_MMU_FAULT);
+                    Self::tag_err(masked, outcome, PMC_BIT_PFIFO)?;
+                    outcome.mmu_fault_left = true;
+                    *remaining = Self::tag_err(
+                        Self::read_remaining_pmc(io, self.active_mask),
+                        outcome,
+                        self.active_mask,
+                    )?;
+                    continue;
+                }
+                // Already masked: the rest of the FIFO status is drained below.
             }
             if fresh_fifo == 0 || *pfifo_budget == 0 {
                 break;
