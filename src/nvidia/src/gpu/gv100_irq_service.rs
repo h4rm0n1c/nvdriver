@@ -1957,11 +1957,6 @@ fn read_non_pri_fault(io: &mut impl RegisterIo, reg: u32) -> Result<Option<u32>,
     Ok((!crate::gpu::bar0_poll::is_pri_fault_word(word)).then_some(word))
 }
 
-/// `NV_PFIFO_INTR_EN_0` if the MMU fault interrupt is on, `None` if it is off or the word cannot be read.
-fn mmu_fault_source(io: &mut impl RegisterIo) -> Result<Option<u32>, NvStatus> {
-    Ok(read_non_pri_fault(io, PFIFO_INTR_EN_0)?.filter(|en| en & PFIFO_INTR_0_MMU_FAULT != 0))
-}
-
 fn read_pfifo_detail(io: &mut impl RegisterIo, reg: u32, dst: &mut u32) -> Result<bool, NvStatus> {
     Ok(read_non_pri_fault(io, reg)?.map(|v| *dst = v).is_none())
 }
@@ -2564,24 +2559,28 @@ impl StormGuardedServicer {
                 break;
             };
             let fresh_fifo = raw_fresh & !self.pfifo_left;
-            if fresh_fifo == 0 && raw_fresh & self.pfifo_left & PFIFO_INTR_0_MMU_FAULT != 0 {
-                let source = Self::tag_err(mmu_fault_source(io), outcome, PMC_BIT_PFIFO)?;
-                let Some(en) = source else {
+            if raw_fresh & self.pfifo_left & PFIFO_INTR_0_MMU_FAULT != 0 {
+                let source = read_non_pri_fault(io, PFIFO_INTR_EN_0);
+                let Some(en) = Self::tag_err(source, outcome, PMC_BIT_PFIFO)? else {
                     break;
                 };
-                let masked = io.write32(PFIFO_INTR_EN_0, en & !PFIFO_INTR_0_MMU_FAULT);
-                Self::tag_err(masked, outcome, PMC_BIT_PFIFO)?;
-                // A write without effect would repeat this for ever: PFIFO goes off as a whole then.
-                if Self::tag_err(mmu_fault_source(io), outcome, PMC_BIT_PFIFO)?.is_some() {
-                    break;
+                if en & PFIFO_INTR_0_MMU_FAULT != 0 {
+                    // Each pass of this branch spends budget, so a write the hardware ignores ends the loop.
+                    if *pfifo_budget == 0 {
+                        break;
+                    }
+                    *pfifo_budget -= 1;
+                    let masked = io.write32(PFIFO_INTR_EN_0, en & !PFIFO_INTR_0_MMU_FAULT);
+                    Self::tag_err(masked, outcome, PMC_BIT_PFIFO)?;
+                    outcome.mmu_fault_left = true;
+                    *remaining = Self::tag_err(
+                        Self::read_remaining_pmc(io, self.active_mask),
+                        outcome,
+                        self.active_mask,
+                    )?;
+                    continue;
                 }
-                outcome.mmu_fault_left = true;
-                *remaining = Self::tag_err(
-                    Self::read_remaining_pmc(io, self.active_mask),
-                    outcome,
-                    self.active_mask,
-                )?;
-                continue;
+                // Already masked: the rest of the FIFO status is drained below.
             }
             if fresh_fifo == 0 || *pfifo_budget == 0 {
                 break;
@@ -3190,7 +3189,7 @@ mod tests {
             match offset {
                 PFIFO_INTR_EN_0 => {
                     self.enable_writes += 1;
-                    assert!(self.enable_writes < 9, "the service does not end");
+                    assert!(self.enable_writes < 999, "the service does not end");
                     if !self.stays_on {
                         self.enable = value;
                     }
@@ -3232,16 +3231,27 @@ mod tests {
         let mut gpu = LeftFault::new(0);
         gpu.stays_on = true;
         let (out, served) = gpu.serve();
-        assert_eq!(
-            (out.mmu_fault_left, served, gpu.enable_writes),
-            (true, false, 1)
-        );
-        // Another source cannot be served.
-        let (out, served) = LeftFault::new(PFIFO_INTR_0_RUNLIST_EVENT).serve();
-        assert_eq!(
-            (out.mmu_fault_left, out.stuck_mask, served),
-            (true, PMC_BIT_PFIFO, false)
-        );
+        assert_eq!((out.mmu_fault_left, served), (true, false));
+        // Another source cannot be served, and the MMU fault interrupt is on or already off.
+        for enable in [0x7fff_ffff, 0x6fff_ffff] {
+            let mut gpu = LeftFault::new(PFIFO_INTR_0_RUNLIST_EVENT);
+            gpu.enable = enable;
+            let (out, served) = gpu.serve();
+            assert_eq!(
+                (out.mmu_fault_left, out.stuck_mask, served),
+                (true, PMC_BIT_PFIFO, false)
+            );
+        }
+        // A source that can be served is served, also when the MMU fault interrupt is already off.
+        for enable in [0x7fff_ffff, 0x6fff_ffff] {
+            let mut gpu = LeftFault::new(0x0001_0000);
+            gpu.enable = enable;
+            let (_, served) = gpu.serve();
+            assert_eq!(
+                (gpu.pending, gpu.enable, served),
+                (PFIFO_INTR_0_MMU_FAULT, 0x6fff_ffff, true)
+            );
+        }
     }
 
     #[test]

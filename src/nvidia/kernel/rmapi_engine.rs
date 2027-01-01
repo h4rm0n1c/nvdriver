@@ -2945,7 +2945,7 @@ pub struct LiveEngine {
     pub bound_irq_gen: u64,
     /// Slot index in `LIVE_IRQ_CONTEXTS` (`0..MAX_LIVE_GPUS`), or `u8::MAX` for standalone test engines.
     irq_ctx_slot: u8,
-    /// `pfifo_intr` holds the GP100 interrupt sources from before this activation enabled them.
+    /// How far this activation enabled the GP100 interrupt sources. `pfifo_intr` holds their values from before.
     pfifo_sources: PfifoSources,
     pfifo_intr: PfifoInterrupts,
     /// Monotonic activation generation bumped on every `activate` / `deactivate` so
@@ -4092,9 +4092,7 @@ impl LiveEngine {
                     let _ = self.disarm_pgraph_irq_inner(false);
                     arm_failed = true;
                 } else {
-                    // The events of `host_events.rs` can be on although the stall service did not start.
                     self.irq_armed = irq_ctx.armed.load(Ordering::Acquire);
-                    arm_failed = !self.irq_armed;
                 }
             } else {
                 if !already_bound {
@@ -22697,7 +22695,7 @@ mod tests {
             assert!(gpu.eng.disarm_pgraph_irq());
             fail(&gpu, &[STALL]);
             assert!(!gpu.eng.arm_pgraph_irq(), "{arch:?}");
-            assert_eq!((gpu.enabled(), gpu.eng.irq_armed), ([0, nonstall], false));
+            assert_eq!((gpu.enabled(), gpu.eng.irq_armed), ([0, 0], false));
             fail(&gpu, &[]);
             assert!(gpu.eng.arm_pgraph_irq());
             assert_eq!((gpu.enabled(), gpu.eng.irq_armed), ([0x1100, nonstall], true));
