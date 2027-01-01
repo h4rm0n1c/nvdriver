@@ -94,7 +94,7 @@ pub enum SwitchRefusal {
     Partitions,  // the mask of partitions is empty
     ScriptSlot,  // no script slot for the clock row
 
-    // What follows is in stock, but no compared script of stock shows it.
+    // stock divergence SD-5505: what follows is in stock, but no compared script of stock shows it.
     StopDelay,
     TrainingOverride,
     VendorSequence,
