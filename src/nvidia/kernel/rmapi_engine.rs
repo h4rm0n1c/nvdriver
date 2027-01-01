@@ -14,7 +14,7 @@ use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
 use nv_rs_core::gpu::gp100_cold_post;
 use nv_rs_core::gpu::gp100_pfifo_intr::{
-    enable_pfifo_interrupts, rearm_mmu_fault, restore_pfifo_interrupts, PfifoInterrupts,
+    enable_pfifo_interrupts, rearm_mmu_fault, restore_pfifo_interrupts, PfifoInterrupts, PfifoSources,
 };
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
@@ -2946,7 +2946,7 @@ pub struct LiveEngine {
     /// Slot index in `LIVE_IRQ_CONTEXTS` (`0..MAX_LIVE_GPUS`), or `u8::MAX` for standalone test engines.
     irq_ctx_slot: u8,
     /// `pfifo_intr` holds the GP100 interrupt sources from before this activation enabled them.
-    pfifo_saved: bool,
+    pfifo_sources: PfifoSources,
     pfifo_intr: PfifoInterrupts,
     /// Monotonic activation generation bumped on every `activate` / `deactivate` so
     /// deferred RC recovery work from a prior runtime activation never targets a recycled
@@ -3315,7 +3315,7 @@ impl LiveEngine {
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
             irq_ctx_slot: u8::MAX,
-            pfifo_saved: false,
+            pfifo_sources: PfifoSources::Unchanged,
             pfifo_intr: PfifoInterrupts::EMPTY,
             runtime_gen: 0,
             scrub_ce: ScrubCeState::empty(),
@@ -3954,26 +3954,32 @@ impl LiveEngine {
 
     /// Turns the PFIFO and PBDMA interrupt sources of a GP100 on, once per activation and with all PMC interrupts
     /// masked. Its boot path does not run the FIFO load that does it on a GV100. Only the interrupt service of a cold
-    /// IRQ owner needs them.
-    fn enable_gp100_pfifo_sources(&mut self) {
-        if self.pfifo_saved
+    /// IRQ owner needs them. `false`: an access failed, and they are not all on.
+    fn enable_gp100_pfifo_sources(&mut self) -> bool {
+        if self.pfifo_sources == PfifoSources::On
             || cfg!(nv_rs_edu_guest)
             || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100))
             || lookup_cold_irq_handle(self.pci).0.is_null()
         {
-            return;
+            return true;
         }
-        self.pfifo_saved =
-            enable_pfifo_interrupts(&mut PciCheckedIo(self.pci), &mut self.pfifo_intr).is_ok();
-        if !self.pfifo_saved {
+        // After a try that failed half-way, the old values come back first. Else the next try saves the new ones as old.
+        if self.pfifo_sources == PfifoSources::Unchanged
+            || restore_pfifo_interrupts(&mut PciCheckedIo(self.pci), &self.pfifo_intr).is_ok()
+        {
+            self.pfifo_sources = enable_pfifo_interrupts(&mut PciCheckedIo(self.pci), &mut self.pfifo_intr);
+        }
+        if self.pfifo_sources != PfifoSources::On {
             // SAFETY: `self.pci` is live while the engine is active.
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
         }
+        self.pfifo_sources == PfifoSources::On
     }
 
     /// Gives the sources of [`Self::enable_gp100_pfifo_sources`] their old values back. The interrupt is off.
     fn restore_gp100_pfifo_sources(&mut self) {
-        if core::mem::take(&mut self.pfifo_saved) && !self.pci.is_null() && !pci_is_removed(self.pci) {
+        let sources = core::mem::replace(&mut self.pfifo_sources, PfifoSources::Unchanged);
+        if sources != PfifoSources::Unchanged && !self.pci.is_null() && !pci_is_removed(self.pci) {
             let _ = restore_pfifo_interrupts(&mut PciCheckedIo(self.pci), &self.pfifo_intr);
         }
     }
@@ -3981,7 +3987,7 @@ impl LiveEngine {
     /// The bits of `0x2100` that the interrupt service leaves: the channel interrupt of a GV100, and the MMU fault of a
     /// GP100, which the poll reports ([`Self::queue_pascal_mmu_faults`]).
     fn pfifo_left_by_irq(&self) -> u32 {
-        let mmu_fault = if self.pfifo_saved { PFIFO_INTR_0_MMU_FAULT } else { 0 };
+        let mmu_fault = if self.pfifo_sources == PfifoSources::Unchanged { 0 } else { PFIFO_INTR_0_MMU_FAULT };
         self.channel_intr_bit() | mmu_fault
     }
 
@@ -4006,13 +4012,18 @@ impl LiveEngine {
             && let Some(chip) = crate::host_events::chip(self.arch_mode)
         {
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
-            if !raw.is_null()
-                && r#gen != 0
-                // SAFETY: the caller holds the RM API lock, and `raw` is the live cold IRQ owner of `self.pci`.
-                && unsafe { crate::host_events::alone(chip, raw, self.pci, self.gpu_id) } == 0
-            {
-                self.irq_handle = raw;
-                register_live_irq_handle(self.gpu_id, raw);
+            if raw.is_null() || r#gen == 0 {
+                return true;
+            }
+            // SAFETY: the caller holds the RM API lock, and `raw` is the live cold IRQ owner of `self.pci`.
+            match unsafe { crate::host_events::alone(chip, raw, self.pci, self.gpu_id) } {
+                Some(0) => {
+                    self.irq_handle = raw;
+                    register_live_irq_handle(self.gpu_id, raw);
+                    reset_irq_refresh_retries(self.gpu_id);
+                }
+                Some(_) => return false,
+                None => {}
             }
             return true;
         }
@@ -4027,7 +4038,7 @@ impl LiveEngine {
         if !self.mask_all_or_fail_close_cold_owner(core::ptr::null_mut()) {
             return false;
         }
-        self.enable_gp100_pfifo_sources();
+        let pfifo_on = self.enable_gp100_pfifo_sources();
         let mut outcome = ServiceOutcome::default();
         let (servicer, mut drained) = self.probe_pgraph_only_servicer(follow_up, false, &mut outcome);
         self.irq_servicer = servicer;
@@ -4081,7 +4092,9 @@ impl LiveEngine {
                     let _ = self.disarm_pgraph_irq_inner(false);
                     arm_failed = true;
                 } else {
+                    // The events of `host_events.rs` can be on although the stall service did not start.
                     self.irq_armed = irq_ctx.armed.load(Ordering::Acquire);
+                    arm_failed = !self.irq_armed;
                 }
             } else {
                 if !already_bound {
@@ -4127,7 +4140,7 @@ impl LiveEngine {
             // SAFETY: `self.pci` is live while `self.active` holds.
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
         }
-        if arm_failed {
+        if arm_failed || !pfifo_on {
             return false;
         }
         #[cfg(not(nv_rs_edu_guest))]
@@ -4322,6 +4335,8 @@ impl LiveEngine {
         if !self.mask_all_or_fail_close_cold_owner(self.irq_handle) {
             return false;
         }
+        // Another try after a failed one at the arm. The poll finds the errors if it fails again.
+        let _ = self.enable_gp100_pfifo_sources();
         let mut outcome = ServiceOutcome::default();
         let (servicer, mut drained) = self.probe_pgraph_only_servicer(Some(batch), true, &mut outcome);
         drained |= !self.irq_handle.is_null() && left_to_interrupt(&outcome);
@@ -9167,7 +9182,7 @@ impl LiveEngine {
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.store_quarantined_hub_fault(None);
         self.pgraph_fifo_restore_pending = false;
-        self.pfifo_saved = false;
+        self.pfifo_sources = PfifoSources::Unchanged;
         if let Some(irq) = self.live_irq_ctx() {
             irq.pgraph_fifo_restore_pending
                 .store(false, Ordering::Release);
@@ -15043,7 +15058,7 @@ impl LiveEngine {
             self.queue_gv100_non_replayable_mmu_fault();
         }
         // A fault that came in after the queue was read needs another poll: its interrupt is still off.
-        if self.pfifo_saved && rearm_mmu_fault(self) != Ok(true) {
+        if self.pfifo_sources != PfifoSources::Unchanged && rearm_mmu_fault(self) != Ok(true) {
             outcome = outcome.combine(PfifoPollOutcome::RetryableIoError);
         }
         let mut drained_zero = false;
@@ -22443,7 +22458,7 @@ mod tests {
                     assert_eq!(crate::host_events::chain(chip, Self::OWNER, mock.pci(), 7, &LIVE_IRQ_OPS, ctx, true), 0);
                     assert_eq!(nv_rs_irq_arm(Self::OWNER), 0);
                 } else {
-                    assert_eq!(crate::host_events::alone(chip, Self::OWNER, mock.pci(), 7), 0);
+                    assert_eq!(crate::host_events::alone(chip, Self::OWNER, mock.pci(), 7), Some(0));
                 }
             }
             Self(mock)
@@ -22663,8 +22678,64 @@ mod tests {
             let gpu = ColdOwner::new(arch, 3, false);
             assert_eq!(gpu.enabled(), [0, nonstall]);
             assert_eq!((gpu.interrupt(|p| p.gr = 2), gpu.posted()), (crate::irq::HANDLED, [0, 1, 0]));
-            assert!(!gpu.eng.pfifo_saved);
+            assert_eq!(gpu.eng.pfifo_sources, PfifoSources::Unchanged);
         }
+    }
+
+    /// The stall service, or the events alone, do not start at the first try. The arm says so, and the retry turns them on.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn an_arm_that_failed_in_part_is_tried_again() {
+        const STALL: u64 = 0x160;
+        const NONSTALL: u64 = 0x164;
+        let fail = |gpu: &ColdOwner, registers: &[u64]| {
+            gpu.irq.0.with(|m| m.fail_reg_writes = registers.to_vec());
+            FAILED_WRITE.store(registers.first().copied().unwrap_or(0), Ordering::Relaxed);
+        };
+        for (arch, nonstall) in PASCALS_WITH_EVENTS.into_iter().zip([0x1020, 0x1420]) {
+            let mut gpu = ColdOwner::new(arch, 3, true);
+            assert!(gpu.eng.disarm_pgraph_irq());
+            fail(&gpu, &[STALL]);
+            assert!(!gpu.eng.arm_pgraph_irq(), "{arch:?}");
+            assert_eq!((gpu.enabled(), gpu.eng.irq_armed), ([0, nonstall], false));
+            fail(&gpu, &[]);
+            assert!(gpu.eng.arm_pgraph_irq());
+            assert_eq!((gpu.enabled(), gpu.eng.irq_armed), ([0x1100, nonstall], true));
+        }
+        for (arch, nonstall) in PASCALS_WITH_EVENTS.into_iter().zip([0x1020, 0x1420]) {
+            let mut gpu = ColdOwner::new(arch, 3, false);
+            gpu.eng.irq_handle = core::ptr::null_mut();
+            crate::host_events::owner_closed(Gv100Irq::OWNER);
+            fail(&gpu, &[NONSTALL]);
+            assert!(!gpu.eng.arm_pgraph_irq(), "{arch:?}");
+            assert!(gpu.eng.irq_handle.is_null());
+            fail(&gpu, &[]);
+            assert!(gpu.eng.arm_pgraph_irq());
+            assert_eq!((gpu.enabled()[1], gpu.eng.irq_handle), (nonstall, Gv100Irq::OWNER));
+        }
+    }
+
+    /// The PFIFO sources of a GP100 do not come on at the arm. The next recovery tries again, and keeps the old values.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp100_pfifo_sources_are_tried_again() {
+        let mut gpu = ColdOwner::new(EngineArchMode::Pascal(ChipId::Gp100), 3, true);
+        gpu.eng.pfifo_sources = PfifoSources::Unchanged;
+        gpu.irq.pfifo(|p| p.fifo_en = Some(0x11));
+        gpu.irq.0.with(|m| m.fail_reg_writes = vec![0x4_010c]);
+        // The way back fails at the same register, now and at the next recovery.
+        assert!(!gpu.eng.arm_pgraph_irq());
+        let recover = |gpu: &mut ColdOwner| {
+            // SAFETY: `new` bound the interrupt.
+            assert_eq!(unsafe { quiesce_irq_handle(Gv100Irq::OWNER) }, 0);
+            assert!(gpu.eng.refresh_pgraph_irq_servicer(false, &mut FatalFaultBatch::new(7)));
+            (gpu.irq.pfifo(|p| p.fifo_en), gpu.eng.pfifo_sources)
+        };
+        assert_eq!(recover(&mut gpu).1, PfifoSources::Partly);
+        gpu.irq.0.with(|m| m.fail_reg_writes.clear());
+        assert_eq!(recover(&mut gpu), (Some(0x7fff_ffff), PfifoSources::On));
+        gpu.eng.restore_gp100_pfifo_sources();
+        assert_eq!(gpu.irq.pfifo(|p| p.fifo_en), Some(0x11), "the values from before the first try");
     }
 
     /// The other chips, and a parameter with bit 0 off, get only the callbacks of nvdriver.
@@ -22698,8 +22769,8 @@ mod tests {
         // Start again with old values in the registers.
         gpu.irq.pfifo(|p| p.fifo_en = Some(0x11));
         gpu.irq.0.with(|m| m.plain_regs.extend([(0x2528, 0x22), (0x4_010c, 0x33)]));
-        gpu.eng.pfifo_saved = false;
-        assert!(gpu.eng.arm_pgraph_irq() && gpu.eng.pfifo_saved);
+        gpu.eng.pfifo_sources = PfifoSources::Unchanged;
+        assert!(gpu.eng.arm_pgraph_irq() && gpu.eng.pfifo_sources == PfifoSources::On);
         assert_eq!(source(&gpu), 0x7fff_ffff);
         assert_eq!([0x2528, 0x4_010c].map(|r| wrote(&gpu, r)), [Some(0x8000_0000), Some(0xffff_f7ff)]);
         // A second arm does not save the new values as the old ones.
@@ -22725,7 +22796,7 @@ mod tests {
 
         assert!(gpu.eng.disarm_pgraph_irq());
         gpu.eng.restore_gp100_pfifo_sources();
-        assert_eq!((source(&gpu), gpu.eng.pfifo_saved), (0x11, false));
+        assert_eq!((source(&gpu), gpu.eng.pfifo_sources), (0x11, PfifoSources::Unchanged));
         assert_eq!([0x2528, 0x4_010c].map(|r| wrote(&gpu, r)), [Some(0x22), Some(0x33)]);
     }
 

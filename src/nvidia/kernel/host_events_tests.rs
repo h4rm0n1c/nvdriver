@@ -338,7 +338,7 @@ fn bind_is_called_with_events_lock_released() {
     unsafe { fixture_host_events_lock_bind_reset() };
     // SAFETY: the fixture stands for the owner, and the callbacks are static.
     let rc = unsafe { alone(&GV100, owner, pci, 7) };
-    assert_ne!(rc, 0, "saturated table leaves alone bind with EINVAL");
+    assert_eq!(rc, None, "a full table leaves the events off");
     assert_eq!(
         counts(),
         (0, 0),
@@ -715,7 +715,7 @@ fn take_pending_rejects_slot_reused_between_load_and_swap() {
             fixture_irq_regs(Some(regs));
             assert_eq!(alone_gp104(owner, pci, 42, &sources), 0);
             assert_eq!(alone_gp104(owner, pci, 42, &sources), EINVAL);
-            assert_eq!(alone(&GV100, owner, pci, 42), EINVAL);
+            assert_eq!(alone(&GV100, owner, pci, 42), None);
         }
         let e = ENTRIES
             .0

@@ -902,12 +902,13 @@ pub(crate) unsafe fn chain(
 }
 
 /// `LiveEngine::arm_pgraph_irq` with `live_pci_irq` off: our callbacks alone on the GPU's cold IRQ owner, armed.
+/// `None`: the events are off for this chip, so there is nothing to bind.
 ///
 /// # Safety
 /// The caller holds the RM API lock, and `owner` and `pci` are live.
-pub(crate) unsafe fn alone(chip: &'static Chip, owner: *mut c_void, pci: *mut c_void, gpu: u32) -> i32 {
+pub(crate) unsafe fn alone(chip: &'static Chip, owner: *mut c_void, pci: *mut c_void, gpu: u32) -> Option<i32> {
     // SAFETY: the caller's contract.
-    unsafe { bind(chip, owner, pci, gpu, None, core::ptr::null_mut(), false) }.unwrap_or(EINVAL)
+    unsafe { bind(chip, owner, pci, gpu, None, core::ptr::null_mut(), false) }
 }
 
 /// Bind and arm the GP104 PF non-stall IRQ callbacks on the GPU's cold IRQ owner.
