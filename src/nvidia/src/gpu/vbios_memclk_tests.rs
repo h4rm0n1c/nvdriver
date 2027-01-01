@@ -861,7 +861,7 @@ fn what_the_tables_do_not_allow_is_refused() {
         (|r| r.put(CLOCK + 3, &[8]), 405, StrapIndex),
         (|r| r.put(CLOCK + 4, &[3]), 405, StrapIndex),
         (|r| r.put(r.strap_entry(1), &[0xff]), 405, NoTiming),
-        // As in a GTX 1050 Ti image with strap 2 at 2505 MHz, where stock 580.178.04 builds no script.
+        // An all-zero timing entry, as in a GTX 1050 Ti image with strap 2, where stock 580.178.04 builds no script.
         (|r| r.put(r.timing(1), &[0; 48]), 405, NoTiming),
         (|r| r.put(r.strap_entry(1), &[3]), 405, TimingIndex),
         (|r| r.put(0x11c, b"X"), 405, PllPointer(VbiosError::Absent)),
