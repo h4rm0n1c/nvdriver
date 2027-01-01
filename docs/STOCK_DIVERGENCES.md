@@ -7082,7 +7082,7 @@ Existing entries keep their original numbers.
 - **Why:** timings of zero are of no use. No VBIOS image that we have has a strap without any CL.
 - **Stock's likely reason:** not known.
 - **Suspect it when:** a caller gets `NoTiming` for a clock that stock can set.
-- **Code:** `src/nvidia/src/gpu/vbios_memclk.rs` (`words_of`, comment `stock divergence SD-5463`).
+- **Code:** `src/nvidia/src/gpu/vbios_memclk.rs` (`memory_clock_words`, comment `stock divergence SD-5463`).
 - **Status:** open. Nothing calls the calculation yet.
 
 ### SD-3840: GP102 MCLK PMU SEQ scripts omit PDISP vblank wait and profiler stamps
