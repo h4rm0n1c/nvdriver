@@ -953,13 +953,15 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
             while !WINDOW_OPEN.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
                 core::hint::spin_loop();
             }
-            // SAFETY: the slot belongs to this test until both threads join; `top` runs under
-            // the owner's `top_lock`, the exclusion the arm's window holds, and only atomics of
-            // the slot are touched.
             let e_ptr = e_addr as *mut HostEvents;
+            // SAFETY: the slot belongs to this test until both threads join, and only its atomics are read here.
             let e = unsafe { &*e_ptr };
+            // SAFETY: `e.owner` is the live owner bound to this slot; the lock is released below.
             let flags = unsafe { nv_rs_irq_top_lock(e.owner) };
+            // SAFETY: `top` runs under the owner's `top_lock` taken above, the exclusion the arm's
+            // window holds, and only atomics of the slot are touched.
             let _handled = unsafe { top(e_ptr.cast(), 0) };
+            // SAFETY: matches the `nv_rs_irq_top_lock` above on the same owner.
             unsafe { nv_rs_irq_top_unlock(e.owner, flags) };
             QUARANTINE_DONE.store(true, Ordering::Release);
         });
