@@ -80,6 +80,11 @@ impl Entries {
         Ok(true)
     }
 
+    /// Each entry has at least this size: the clock row, its strap entry, its timing entry.
+    pub(super) fn hold(&self, (row, strap, timing): (u8, u8, u8)) -> bool {
+        self.row_len >= row && self.strap_len >= strap && self.timing_len >= timing
+    }
+
     fn field(&self, part: Part, at: usize, low: u32, width: u32) -> Option<u32> {
         let entry = match part {
             Row => &self.row[..self.row_len.into()],

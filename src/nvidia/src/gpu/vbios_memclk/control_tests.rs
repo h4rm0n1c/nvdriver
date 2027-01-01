@@ -476,6 +476,20 @@ const P40H: Case = Case {
     words: &[],
 };
 
+#[test]
+fn entries_hold_their_sizes() {
+    let (bytes, tables) = image(&P40H);
+    let read = |at: u32| crate::le::get::u32(&bytes, at as usize);
+    let mut image = VbiosImage::open(read, false).unwrap();
+    let mut own = Entries::EMPTY;
+    let row = tables.0.entry(0).unwrap();
+    assert!(own.read(&mut image, tables, row, 1).unwrap());
+    assert!(own.hold((20, 11, 68)));
+    for larger in [(21, 11, 68), (20, 12, 68), (20, 11, 69)] {
+        assert!(!own.hold(larger), "{larger:?}");
+    }
+}
+
 /// The word of `address` for a clock row of [`P40H`].
 fn p40h(row: usize, dram: bool, address: u32) -> Option<Word> {
     let case = Case { row, dram, ..P40H };

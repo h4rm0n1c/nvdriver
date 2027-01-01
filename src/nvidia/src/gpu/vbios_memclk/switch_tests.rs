@@ -434,20 +434,9 @@ fn refused_board_data() {
     assert!(matches!(result, Err(SwitchRefusal::BoardData(_))));
 }
 
+/// No script of a board comes near the room or lacks a word, so the builder is filled by hand.
 #[test]
-fn refused_word() {
-    // A timing entry without dwords 13 to 16 gives no word for 0x..390.
-    let mut setup = down();
-    setup.board.timing_size = 51;
-    for row in &mut setup.board.rows {
-        row.timing.truncate(51);
-    }
-    assert_eq!(setup.refusal(), SwitchRefusal::Word(0x9a_0390));
-}
-
-/// No script of a board comes near the room, so the builder is filled by hand.
-#[test]
-fn refused_register_room() {
+fn refused_word_and_register_room() {
     let setup = down();
     let rom = setup.board.image();
     let read = |at: u32| le::get::u32(&rom.bytes, at as usize);
@@ -489,6 +478,10 @@ fn refused_register_room() {
     assert_eq!(builder.refused, None);
     builder.keep(0x20_0000, 0);
     assert_eq!(builder.refused, Some(SwitchRefusal::RegisterRoom));
+    builder.refused = None;
+    // No word has this register.
+    assert_eq!(builder.value(0x7fc), 0);
+    assert_eq!(builder.refused, Some(SwitchRefusal::Word(0x9a_07fc)));
 }
 
 #[test]
@@ -505,6 +498,21 @@ fn refused_partitions() {
         setup.case.state.fbp_mask = mask;
         assert_eq!(setup.refusal(), SwitchRefusal::Partitions, "{mask:#x}");
     }
+}
+
+#[test]
+fn refused_short_entries() {
+    let mut setup = down();
+    for row in &mut setup.board.rows {
+        row.base.truncate(19);
+    }
+    assert_eq!(setup.refusal(), SwitchRefusal::ShortEntries);
+    let mut setup = down();
+    setup.board.timing_size = 51;
+    for row in &mut setup.board.rows {
+        row.timing.truncate(51);
+    }
+    assert_eq!(setup.refusal(), SwitchRefusal::ShortEntries);
 }
 
 #[test]

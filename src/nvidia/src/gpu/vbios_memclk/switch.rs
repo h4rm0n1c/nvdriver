@@ -87,8 +87,9 @@ pub enum SwitchRefusal {
     Chip,
     MemoryEntries,         // not one Memory Information Table entry for the strap
     BoardData(VbiosError), // no BIT 'i' token, or a field of the memory entry is missing
-    Word(u32),             // the words have no value for this register
-    Register(u32),         // the reader does not have this register
+    ShortEntries, // the clock row, its strap entry or its timing entry is shorter than on the compared boards
+    Word(u32),    // the words have no value for this register
+    Register(u32), // the reader does not have this register
     RegisterRoom,
     ClockSource, // 0x1373f4 names no PLL
     Partitions,  // the mask of partitions is empty, or has a partition that is not one of 0 to 15
@@ -232,6 +233,14 @@ pub fn memory_switch_steps<R: FnMut(u32) -> Option<u32>>(
     own.clear();
     used.clear();
     let source = words_of(image, chip, (strap, mhz), (own, used), words)?;
+    // The words leave out a field that the entry does not have, and the steps would then keep the value of the card.
+    let sizes = match chip.chip_id {
+        0x117 => (19, 11, 51),
+        _ => (20, 11, 64),
+    };
+    if !own.hold(sizes) {
+        return Err(No::ShortEntries);
+    }
 
     let info = source.config.info.ok_or(No::MemoryEntries)?;
     if info.more {
