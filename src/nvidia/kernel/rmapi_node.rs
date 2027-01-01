@@ -12124,36 +12124,63 @@ fn the_shared_pwm_pair_is_a_fan_speed_on_every_chip_but_gv100() {
     }
 }
 
-/// Returns the VBIOS-discovered INA3221 configuration for `pci` and the live topology table that
-/// makes the board power from its inputs, acquiring
-/// `nv_rs_rmapi_node_lock` (after the caller's `nv_rs_rm_api_lock`) so concurrent
-/// GPU removal cannot race with reading `node.gpus`.
+/// The INA3221 that the VBIOS of `pci` names, and the live topology table that says what the board
+/// power is made of. Each is `None` when the VBIOS does not have it. Takes `nv_rs_rmapi_node_lock`
+/// (after the caller's `nv_rs_rm_api_lock`) so concurrent GPU removal cannot race with reading
+/// `node.gpus`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) unsafe fn legacy_ina3221_config(
+pub(crate) unsafe fn legacy_power_tables(
     pci: *mut core::ffi::c_void,
-) -> Option<(nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221, Option<PowerTopologyRef>)> {
+) -> (Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221>, Option<PowerTopologyRef>) {
     // SAFETY: A non-null PCI handle is live by contract. The caller holds the RM API lock
     // and the node lock protects the facts read.
     unsafe {
         if pci.is_null() {
-            return None;
+            return (None, None);
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
-        if gpu_id == u32::MAX {
-            return None;
-        }
-        nv_rs_rmapi_node_lock();
-        let cfg = if RMAPI_NODE_PTR.is_null() {
-            None
-        } else {
-            (*RMAPI_NODE_PTR)
-                .gpus
-                .facts(gpu_id)
-                .and_then(|f| Some((f.vbios_ina3221?, f.vbios_pwr_topology)))
-        };
-        nv_rs_rmapi_node_unlock();
-        cfg
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        RMAPI_NODE_PTR
+            .as_ref()
+            .and_then(|node| node.gpus.facts(gpu_id))
+            .map_or((None, None), |f| (f.vbios_ina3221, f.vbios_pwr_topology))
+    }
+}
+
+/// A board without a sensor chip still gives its topology table: the worker looks there for the
+/// channel of the board power before it starts the counter of a GM107.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_board_without_a_sensor_still_gives_its_power_topology() {
+    use nv_rs_core::rmapi::nvml_ctrl::{VbiosPowerTopology, VbiosTableRef};
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut core::ffi::c_void;
+        fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+        fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+    }
+    static TABLE: VbiosPowerTopology = VbiosPowerTopology::EMPTY;
+    let test_node = test_rmapi_node();
+    let node = test_node.node;
+    // The sensor and the table.
+    let has = |pci| {
+        // SAFETY: `pci` is null or the live handle of the test.
+        let (sensor, topology) = unsafe { legacy_power_tables(pci) };
+        (sensor.is_some(), topology.is_some())
+    };
+    // SAFETY: the serial kernel-unit test owns the node and its PCI handle.
+    unsafe {
+        let pci = fixture_pci_create();
+        let gm107 = add_test_gpu(node, 6, 0x1380, 0x1170_00a2);
+        assert_eq!(has(core::ptr::null_mut()), (false, false));
+        nv_rs_test_pci_gpu_id_set(u32::MAX);
+        assert_eq!(has(pci), (false, false));
+        nv_rs_test_pci_gpu_id_set(gm107);
+        assert_eq!(has(pci), (false, false));
+        (*node).gpus.facts_mut(gm107).unwrap().vbios_pwr_topology = Some(VbiosTableRef::Static(&TABLE));
+        assert_eq!(has(pci), (false, true));
+        nv_rs_test_pci_gpu_id_set(u32::MAX);
+        fixture_pci_close(pci);
     }
 }
 

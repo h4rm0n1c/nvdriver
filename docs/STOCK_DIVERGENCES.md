@@ -5226,6 +5226,8 @@ Existing entries keep their original numbers.
 - **nvdriver:** the runtime worker does it from the CPU, with the same arithmetic. It looks at the voltage and the
   temperature when it polls (every 200 ms). While the voltage changes, the counter keeps the old values until the next
   poll. At unload the worker puts back what the ten registers held before.
+  It does this only if the VBIOS has a channel for the board power (GTX 750, GTX 750 Ti, Quadro K2200): the counter
+  measures the GPU core. Laptop boards have no such channel, and neither driver shows a power for them.
 - **Why:** nvdriver runs no PMU firmware on a GM107 for this.
 - **Stock's likely reason:** guess: the PMU also uses the counter for its power limit, so it needs the values at once.
 - **Suspect it when:** the power of a GM107 is wrong for a fraction of a second after a change of voltage, or a tool that

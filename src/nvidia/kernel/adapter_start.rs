@@ -4522,9 +4522,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 );
                 return Err(failure.error);
             }
-            let sensor = crate::rmapi_node::legacy_ina3221_config(pci);
-            let mut legacy_ina3221 = sensor.map(|(cfg, _)| cfg);
-            let power_topology = sensor.and_then(|(_, topology)| topology);
+            let (mut legacy_ina3221, power_topology) = crate::rmapi_node::legacy_power_tables(pci);
             let mut pmu_i2c_err: Option<i32> = None;
             let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
                 (Some(_), Some(fw)) => {
@@ -4606,8 +4604,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 #[cfg(not(nv_rs_edu_guest))]
                 // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-3278).
                 crate::rmapi_node::reset_live_energy_mj(energy_gpu_id);
+                // The counter measures the GPU core. This is the power of the board only if the VBIOS has a
+                // channel for it; without one (laptops) stock shows no power.
                 #[cfg(not(nv_rs_edu_guest))]
-                let mut ba_power = if legacy_ina3221.is_none() && profile.id == ChipId::Gm107 {
+                let mut ba_power = if legacy_ina3221.is_none()
+                    && profile.id == ChipId::Gm107
+                    && power_topology.is_some_and(|t| {
+                        t.with_table(|t| t.is_some_and(|t| t.power_channel().is_some()))
+                    }) {
                     start_ba_power(lease)
                 } else {
                     None

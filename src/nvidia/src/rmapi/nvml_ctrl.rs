@@ -5788,7 +5788,7 @@ impl VbiosPowerTopology {
     };
 
     /// The channel whose power is that of the board.
-    fn power_channel(&self) -> Option<usize> {
+    pub fn power_channel(&self) -> Option<usize> {
         let channel = usize::from(self.hdr_idx[0]);
         (channel < 32 && self.masks[0] >> channel & 1 != 0).then_some(channel)
     }
