@@ -52,21 +52,15 @@ fn restore_is_serialized_with_owner_close() {
     let owner = 0x3000usize as *mut c_void;
     let pci = 0x2000usize as *mut c_void;
     let idx = ENTRIES
-        .0
         .iter()
-        .position(|c| {
-            // SAFETY: test-only single-threaded fixture setup; no IRQ is bound to a free slot.
-            unsafe { (*c.get()).pci.load(Ordering::Acquire).is_null() }
-        })
+        .position(|e| e.pci.load(Ordering::Acquire).is_null())
         .expect("free entry");
-    // SAFETY: the slot is free and the test owns it until the assertions below.
-    let e = unsafe { &*ENTRIES.0[idx].get() };
+    let e = &ENTRIES[idx];
     {
         let _lock = EventsLock::acquire();
-        // SAFETY: test owns the free slot under `EventsLock`; no IRQ callbacks are bound.
-        let m = unsafe { &mut *ENTRIES.0[idx].get() };
+        let m = &ENTRIES[idx];
         m.pci.store(pci, Ordering::Release);
-        m.owner = owner;
+        m.owner.store(owner, Ordering::Release);
         m.gpu.store(7, Ordering::Release);
         m.on.store(true, Ordering::Release);
         m.pending.store(0x5, Ordering::Release);
@@ -78,8 +72,7 @@ fn restore_is_serialized_with_owner_close() {
     let owner_addr = owner as usize;
     let got = std::thread::scope(|scope| {
         let consumer = scope.spawn(|| {
-            // SAFETY: the slot stays owned by the test until both threads join.
-            let e = unsafe { &*ENTRIES.0[idx].get() };
+            let e = &ENTRIES[idx];
             let _lock = EventsLock::acquire();
             take_pending(
                 &e.gpu,
@@ -137,7 +130,7 @@ fn restore_is_serialized_with_owner_close() {
     assert_eq!(got, None);
     assert!(close_done.load(Ordering::Acquire));
     assert!(e.pci.load(Ordering::Acquire).is_null());
-    assert_eq!(e.owner, core::ptr::null_mut());
+    assert!(e.owner().is_null());
     assert_eq!(
         e.pending.load(Ordering::Acquire),
         0,
@@ -154,19 +147,14 @@ fn retry_post_counter_is_attributed_to_captured_activation() {
     let owner = 0x3100usize as *mut c_void;
     let pci = 0x2100usize as *mut c_void;
     let idx = ENTRIES
-        .0
         .iter()
-        .position(|c| {
-            // SAFETY: test-only single-threaded fixture setup; no IRQ is bound to a free slot.
-            unsafe { (*c.get()).pci.load(Ordering::Acquire).is_null() }
-        })
+        .position(|e| e.pci.load(Ordering::Acquire).is_null())
         .expect("free entry");
     let setup = |pending: u32, generation: u32| {
         let _lock = EventsLock::acquire();
-        // SAFETY: test owns the free slot under `EventsLock`; no IRQ callbacks are bound.
-        let m = unsafe { &mut *ENTRIES.0[idx].get() };
+        let m = &ENTRIES[idx];
         m.pci.store(pci, Ordering::Release);
-        m.owner = owner;
+        m.owner.store(owner, Ordering::Release);
         m.gpu.store(7, Ordering::Release);
         m.on.store(true, Ordering::Release);
         m.pending.store(pending, Ordering::Release);
@@ -178,8 +166,7 @@ fn retry_post_counter_is_attributed_to_captured_activation() {
     let mut posted = Vec::new();
     retry(&mut |gpu, p| posted.push((gpu, p)));
     assert!(posted.contains(&(7, 0x5)), "posted: {posted:?}");
-    // SAFETY: the slot is owned by this single-threaded test.
-    let e = unsafe { &*ENTRIES.0[idx].get() };
+    let e = &ENTRIES[idx];
     assert_eq!(e.posts.load(Ordering::Acquire), 1);
 
     // 2. Owner close during `post_now`: the reset entry does not get the old activation's post.
@@ -201,10 +188,9 @@ fn retry_post_counter_is_attributed_to_captured_activation() {
             posted.push((gpu, p));
             owner_closed(owner);
             let _lock = EventsLock::acquire();
-            // SAFETY: test owns the free slot under `EventsLock`; no IRQ callbacks are bound.
-            let m = unsafe { &mut *ENTRIES.0[idx].get() };
+            let m = &ENTRIES[idx];
             m.pci.store(pci, Ordering::Release);
-            m.owner = owner;
+            m.owner.store(owner, Ordering::Release);
             m.gpu.store(9, Ordering::Release);
             m.on.store(true, Ordering::Release);
             m.pending.store(0x8, Ordering::Release);
@@ -316,11 +302,9 @@ fn bind_is_called_with_events_lock_released() {
     // Saturate the table: the fallback bind must also run outside the lock.
     {
         let _lock = EventsLock::acquire();
-        for (i, cell) in ENTRIES.0.iter().enumerate() {
-            // SAFETY: the test owns the table under EventsLock.
-            let e = unsafe { &mut *cell.get() };
+        for (i, e) in ENTRIES.iter().enumerate() {
             e.pci.store((0x5000 + i) as *mut c_void, Ordering::Release);
-            e.owner = owner;
+            e.owner.store(owner, Ordering::Release);
             e.gpu.store(u32::try_from(i).unwrap() + 1, Ordering::Release);
         }
     }
@@ -718,13 +702,10 @@ fn take_pending_rejects_slot_reused_between_load_and_swap() {
             assert_eq!(alone(&GV100, owner, pci, 42), None);
         }
         let e = ENTRIES
-            .0
             .iter()
-            // SAFETY: single-threaded test owns the bound slot until `_guard` drops.
-            .map(|c| unsafe { &*c.get() })
             .find(|e| e.pci.load(Ordering::Acquire) == pci)
             .expect("bound P4 slot");
-        assert!(e.p4.is_some());
+        assert!(e.p4.get().is_some());
         GR_ACK.store(0, Ordering::Release);
         REARM_BEFORE_SET.store(0, Ordering::Release);
         // SAFETY: the fixture holds the registered callback until close.
@@ -792,7 +773,7 @@ fn take_pending_rejects_slot_reused_between_load_and_swap() {
         }
         // SAFETY: the fixture holds the live owner and registered callbacks.
         assert_eq!(unsafe { nv_rs_irq_close_notify(owner, retire) }, 0);
-        assert!(e.p4.is_none() && e.pci.load(Ordering::Acquire).is_null());
+        assert!(e.p4.get().is_none() && e.pci.load(Ordering::Acquire).is_null());
         // Incumbent-owner -EBUSY (ops->mask not invoked) must not touch hardware or retain slot.
         CLEAR_WRITES.store(0, Ordering::Release);
         // SAFETY: fixture register model is active with live tokens.
@@ -802,11 +783,11 @@ fn take_pending_rejects_slot_reused_between_load_and_swap() {
         }
         assert_eq!(CLEAR_WRITES.load(Ordering::Acquire), 0);
         assert!(
-            e.p4.is_none()
+            e.p4.get().is_none()
                 && !e.p4_mask_dirty.load(Ordering::Acquire)
                 && !e.p4_mask_attempted.load(Ordering::Acquire)
                 && e.pci.load(Ordering::Acquire).is_null()
-                && e.owner.is_null()
+                && e.owner().is_null()
         );
         MODE.store(1, Ordering::Release);
         // SAFETY: the fixture owns the callback and tokens through the successful close.
@@ -814,38 +795,29 @@ fn take_pending_rejects_slot_reused_between_load_and_swap() {
             assert_eq!(alone_gp104(owner, pci, 42, &sources), ESTALE);
             assert_eq!(CLEAR_WRITES.load(Ordering::Acquire), 2);
             assert_eq!(nv_rs_irq_close_notify(owner, retire), -5);
-            assert!(e.p4.is_some() && e.p4_mask_dirty.load(Ordering::Acquire));
+            assert!(e.p4.get().is_some() && e.p4_mask_dirty.load(Ordering::Acquire));
             MODE.store(0, Ordering::Release);
             assert_eq!(nv_rs_irq_close_notify(owner, retire), 0);
         }
-        assert!(e.p4.is_none() && !e.p4_mask_dirty.load(Ordering::Acquire));
+        assert!(e.p4.get().is_none() && !e.p4_mask_dirty.load(Ordering::Acquire));
     }
 
 /// A free table slot of the GP102 chip for a direct call of the top half or the arm: the given non-stall mask, GR bit and CE0
 /// bit (`u32::MAX`: none), nothing stuck or pending.
-fn top_slot(owner: usize, pci: usize, mask: u32, gr_bit: u32, ce0: u32) -> *mut HostEvents {
-    let idx = ENTRIES
-        .0
-        .iter()
-        .position(|c| {
-            // SAFETY: test-only single-threaded fixture setup; no IRQ is bound to a free slot.
-            unsafe { (*c.get()).pci.load(Ordering::Acquire).is_null() }
-        })
-        .expect("free entry");
+fn top_slot(owner: usize, pci: usize, mask: u32, gr_bit: u32, ce0: u32) -> &'static HostEvents {
     let _lock = EventsLock::acquire();
-    // SAFETY: the test owns the free slot under `EventsLock`; no IRQ callbacks are bound.
-    let e = unsafe { &mut *ENTRIES.0[idx].get() };
-    e.chip = &GP102;
+    let e = ENTRIES
+        .iter()
+        .find(|e| e.pci.load(Ordering::Acquire).is_null())
+        .expect("free entry");
+    e.gr_ack.store(GP102.gr_ack, Ordering::Release);
     e.pci.store(pci as *mut c_void, Ordering::Release);
-    e.owner = owner as *mut c_void;
+    e.owner.store(owner as *mut c_void, Ordering::Release);
     e.gpu.store(7, Ordering::Release);
     e.mask.store(mask, Ordering::Release);
-    e.gr_bit = gr_bit;
-    e.ce_bit = [u32::MAX; 9];
-    if ce0 != u32::MAX {
-        e.ce_bit[0] = ce0;
-    }
-    e.inner_is_live_irq = false;
+    e.gr_bit.store(gr_bit, Ordering::Release);
+    e.ce_bit[0].store(ce0, Ordering::Release);
+    e.inner_is_live_irq.store(false, Ordering::Release);
     e
 }
 
@@ -905,7 +877,7 @@ fn a_standalone_interrupt_with_nothing_pending_is_rearmed() {
         STALL_EN.store(enabled, Ordering::Release);
         REARMS.store(0, Ordering::Release);
         // SAFETY: the slot belongs to this test and has no stall handler.
-        assert_eq!(unsafe { top(e.cast(), 0) }, NONE, "{name}");
+        assert_eq!(unsafe { top(ctx_of(e), 0) }, NONE, "{name}");
         assert_eq!(REARMS.load(Ordering::Acquire), rearms, "{name}");
     }
     assert_eq!(OTHER_WRITES.load(Ordering::Acquire), 0);
@@ -1008,7 +980,6 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
     HW_EN.store(0, Ordering::Release);
 
     let rc = std::thread::scope(|scope| {
-        let e_addr = e as usize;
         scope.spawn(move || {
             // The stall top half, as the adapter runs it: under the owner's `top_lock`. Wait
             // for the arm's window to open, then quarantine the pending GR source.
@@ -1016,33 +987,26 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
             while !WINDOW_OPEN.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
                 core::hint::spin_loop();
             }
-            let e_ptr = e_addr as *mut HostEvents;
-            // SAFETY: the slot belongs to this test until both threads join, and only its atomics are read here.
-            let e = unsafe { &*e_ptr };
-            // SAFETY: `e.owner` is the live owner bound to this slot; the lock is released below.
-            let flags = unsafe { nv_rs_irq_top_lock(e.owner) };
+            // SAFETY: `e.owner()` is the live owner bound to this slot; the lock is released below.
+            let flags = unsafe { nv_rs_irq_top_lock(e.owner()) };
             // SAFETY: `top` runs under the owner's `top_lock` taken above, the exclusion the arm's
-            // window holds, and only atomics of the slot are touched.
-            let _handled = unsafe { top(e_ptr.cast(), 0) };
+            // window holds.
+            let _handled = unsafe { top(ctx_of(e), 0) };
             // SAFETY: matches the `nv_rs_irq_top_lock` above on the same owner.
-            unsafe { nv_rs_irq_top_unlock(e.owner, flags) };
+            unsafe { nv_rs_irq_top_unlock(e.owner(), flags) };
             QUARANTINE_DONE.store(true, Ordering::Release);
         });
         // SAFETY: the slot belongs to this test; the arm runs while the top half waits for the
         // window or for the exclusion the arm holds.
-        unsafe { unmask_mode(e.cast(), true) }
+        unsafe { unmask_mode(ctx_of(e), true) }
     });
 
-    let (hw_en, stuck, mask, on) = {
-        // SAFETY: the slot belongs to this test until the guard drops.
-        let e = unsafe { &*e };
-        (
-            HW_EN.load(Ordering::Acquire),
-            e.stuck.load(Ordering::Acquire),
-            e.mask.load(Ordering::Acquire),
-            e.on.load(Ordering::Acquire),
-        )
-    };
+    let (hw_en, stuck, mask, on) = (
+        HW_EN.load(Ordering::Acquire),
+        e.stuck.load(Ordering::Acquire),
+        e.mask.load(Ordering::Acquire),
+        e.on.load(Ordering::Acquire),
+    );
     assert_eq!(rc, 0, "the arm reports success");
     assert!(
         !QUARANTINED_IN_WINDOW.load(Ordering::Acquire),
@@ -1065,4 +1029,79 @@ fn arm_excludes_the_top_half_quarantine_from_the_enable_window() {
     assert_ne!(stuck & PGRAPH, 0, "the quarantine took the GR source");
     assert_eq!(mask & PGRAPH, 0, "the GR source is out of the mask");
     assert!(on, "the arm left the non-stall events on");
+}
+
+/// A failed stall unmask enables no non-stall source: the adapter does not always call `mask` after it. The masked PFIFO
+/// stays in `stuck`, and the next arm that succeeds takes it again.
+#[test]
+fn a_failed_stall_unmask_enables_nothing_and_keeps_the_pfifo_retry() {
+    unsafe extern "C" {
+        fn fixture_irq_regs(
+            model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
+        );
+    }
+    static STALL_RC: AtomicU32 = AtomicU32::new(0);
+    static WRITES: AtomicU32 = AtomicU32::new(0);
+    static ENABLED: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "C" fn regs(_: *mut c_void, off: u64, v: *mut u32, write: bool) -> i32 {
+        // SAFETY: the fixture passes a valid word.
+        let v = unsafe { &mut *v };
+        if !write {
+            *v = 0;
+            return 0;
+        }
+        WRITES.fetch_add(1, Ordering::AcqRel);
+        if off as u32 == PMC_INTR_EN_SET_NONSTALL {
+            ENABLED.fetch_or(*v, Ordering::AcqRel);
+        }
+        0
+    }
+    unsafe extern "C" fn stall_unmask(_: *mut c_void) -> i32 {
+        STALL_RC.load(Ordering::Acquire) as i32
+    }
+    unsafe extern "C" fn stall_ok(_: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn stall_top(_: *mut c_void, _: u32) -> u32 {
+        NONE
+    }
+    unsafe extern "C" fn stall_thread(_: *mut c_void, _: u32) {}
+    static STALL: IrqCallbacks = IrqCallbacks {
+        mask: stall_ok,
+        unmask: stall_unmask,
+        top: stall_top,
+        thread: stall_thread,
+    };
+    struct StallGuard(*mut c_void);
+    impl Drop for StallGuard {
+        fn drop(&mut self) {
+            owner_closed(self.0);
+            // SAFETY: reverses the `fixture_irq_regs(Some(regs))` of the test.
+            unsafe { fixture_irq_regs(None) };
+        }
+    }
+    let (owner, pci) = (0x7f00usize as *mut c_void, 0x7f10usize as *mut c_void);
+    // SAFETY: a static register model, removed by the guard.
+    unsafe { fixture_irq_regs(Some(regs)) };
+    let e = top_slot(owner as usize, pci as usize, 1 << 12, 12, u32::MAX);
+    let _guard = StallGuard(owner);
+    e.inner.store(core::ptr::from_ref(&STALL).cast_mut(), Ordering::Release);
+    e.stuck.store(PMC_BIT_PFIFO, Ordering::Release);
+
+    STALL_RC.store(-5i32 as u32, Ordering::Release);
+    for owner_arm in [true, false] {
+        // SAFETY: the slot belongs to this test, and its stall callbacks are static.
+        assert_eq!(unsafe { unmask_mode(ctx_of(e), owner_arm) }, -5);
+        assert_eq!(WRITES.load(Ordering::Acquire), 0, "no enable and no MSI re-arm, {owner_arm}");
+        assert!(!e.on.load(Ordering::Acquire));
+        assert_eq!(e.mask.load(Ordering::Acquire), 1 << 12);
+        assert_eq!(e.stuck.load(Ordering::Acquire), PMC_BIT_PFIFO);
+    }
+
+    STALL_RC.store(0, Ordering::Release);
+    // SAFETY: as above.
+    assert_eq!(unsafe { unmask_mode(ctx_of(e), true) }, 0);
+    assert_eq!(ENABLED.load(Ordering::Acquire), (1 << 12) | PMC_BIT_PFIFO);
+    assert!(e.on.load(Ordering::Acquire));
+    assert_eq!(e.stuck.load(Ordering::Acquire), 0);
 }

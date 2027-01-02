@@ -23056,10 +23056,11 @@ mod tests {
         assert_eq!(state(&irq), (0x1000, 1));
         assert_eq!((irq.top().0, state(&irq)), (NONE, (0x1000, 1)));
         // An open that cannot enable the interrupts fails, and PFIFO stays masked.
-        for reg in [0x8_8704, 0x164] {
+        // The stall unmask writes the MSI re-arm too: when that fails, its error is the result.
+        for (reg, rc) in [(0x8_8704, -5), (0x164, -19)] {
             FAILED_WRITE.store(reg, Ordering::Relaxed);
             // SAFETY: `new` bound the interrupt.
-            assert_eq!(unsafe { (nv_rs_irq_quiesce(Gv100Irq::OWNER), nv_rs_irq_arm(Gv100Irq::OWNER)) }, (0, -19));
+            assert_eq!(unsafe { (nv_rs_irq_quiesce(Gv100Irq::OWNER), nv_rs_irq_arm(Gv100Irq::OWNER)) }, (0, rc));
             FAILED_WRITE.store(0, Ordering::Relaxed);
             assert_eq!((irq.top().0, state(&irq)), (NONE, (0, 1)));
         }
