@@ -3056,7 +3056,7 @@ struct nv_rs_kms_device {{
     u32 gpu_id;
     u64 dma_session_id;
     u32 h_client;
-    bool rm_open;
+    bool rm_open, rm_open_lendable;
     bool hw_channels_ready, dp_manual_enabled;
     u32 ca_boot_dpy, ca_boot_head;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class; }} caps;
@@ -3141,6 +3141,9 @@ static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
     dma_free_calls++;
     memset(b, 0, sizeof(*b));
 }}
+static void nv_rs_rmapi_kernel_open_lendable(u32 g, bool on) {{ (void)g; (void)on; }}
+static u32 nv_rs_idle_get(u32 g) {{ (void)g; return 0; }}
+static void nv_rs_idle_put_all(u32 taken) {{ (void)taken; }}
 static void nv_rs_modeset_close_gpu(u32 g, void *p) {{ (void)g; (void)p; }}
 static void kfree(void *p) {{ free(p); }}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
@@ -3826,7 +3829,7 @@ struct nv_rs_kms_device {{
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads;
     u64 dma_session_id;
-    bool rm_open, hw_channels_ready, is_placeholder, removing;
+    bool rm_open, rm_open_lendable, hw_channels_ready, is_placeholder, removing;
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_teardown_sleep_mask;
@@ -3893,6 +3896,9 @@ static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return rm
 static bool probe_channels;
 static u32 fail_head, irq_calls, gpu_closes, client_frees, dma_frees;
 static u32 detached_windows, freed_windows, core_frees;
+static void nv_rs_rmapi_kernel_open_lendable(u32 g, bool on) {{ (void)g; (void)on; }}
+static u32 nv_rs_idle_get(u32 g) {{ (void)g; return 0; }}
+static void nv_rs_idle_put_all(u32 taken) {{ (void)taken; }}
 static void nv_rs_modeset_close_gpu(u32 g, void *p) {{
     (void)g; (void)p;
     if (probe_channels)
