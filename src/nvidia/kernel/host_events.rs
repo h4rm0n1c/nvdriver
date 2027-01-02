@@ -390,15 +390,19 @@ impl HostEvents {
     }
 
     /// Hard IRQ: clears our sources, posts nothing; `got` slots into `pending`. A pending bit whose source we cannot
-    /// find would send the MSI again at once: that engine's events stay off.
-    fn top(&self) -> bool {
+    /// find would send the MSI again at once: that engine's events stay off. True if one of our sources was pending;
+    /// `None` if the status cannot be read.
+    fn top(&self) -> Option<bool> {
         let pci = self.pci.load(Ordering::Relaxed);
         self.irqs.fetch_add(1, Ordering::Relaxed);
         let raw = rd(pci, PMC_INTR_NONSTALL);
         let mask = self.mask.load(Ordering::Acquire);
         let p = raw & mask;
-        if p == 0 || is_pri_fault_word(raw) {
-            return false;
+        if is_pri_fault_word(raw) {
+            return None;
+        }
+        if p == 0 {
+            return Some(false);
         }
         let (mut got, mut stuck) = (0u32, 0u32);
         let mut fifo = (0, 0);
@@ -467,7 +471,7 @@ impl HostEvents {
                 self.pending.fetch_or(rem, Ordering::AcqRel);
             }
         }
-        true
+        Some(true)
     }
 
     /// Counts an interrupt that left PFIFO pending; true above [`FIFO_LEFT_LIMIT`] in a row, within a second.
@@ -664,10 +668,15 @@ unsafe extern "C" fn top(ctx: *mut c_void, vector: u32) -> u32 {
             };
         }
         let Some(inner) = e.inner else {
-            if !e.top() {
+            let handled = e.top();
+            // With nothing pending, the GPU sends no other MSI until this write. An enabled stall interrupt that is
+            // pending here belongs to something else: the write would only send its MSI again.
+            if handled == Some(true) || handled == Some(false) && e.stall_left(None) == 0 {
+                e.rearm();
+            }
+            if handled != Some(true) {
                 return NONE;
             }
-            wr(e.pci.load(Ordering::Relaxed), MSI_REARM, 0);
             return if e.pending.load(Ordering::Acquire) != 0 { WAKE_THREAD } else { HANDLED };
         };
         let look = || {
@@ -678,7 +687,7 @@ unsafe extern "C" fn top(ctx: *mut c_void, vector: u32) -> u32 {
             }
         };
         let (mut a, mut status) = look();
-        let ours = e.top();
+        let ours = e.top() == Some(true);
         let pci = e.pci.load(Ordering::Relaxed);
         // Re-arm delivers an MSI for any stall arriving after this status sample.
         // A nonzero sample can include enabled stall sources outside the inner mask.

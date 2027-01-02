@@ -849,6 +849,68 @@ fn top_slot(owner: usize, pci: usize, mask: u32, gr_bit: u32, ce0: u32) -> *mut 
     e
 }
 
+/// Without a stall handler (`live_pci_irq=0`), an MSI that finds nothing pending is re-armed, else the GPU sends no other
+/// one. A status that cannot be read, or an enabled stall interrupt of something else, is not.
+#[test]
+fn a_standalone_interrupt_with_nothing_pending_is_rearmed() {
+    unsafe extern "C" {
+        fn fixture_irq_regs(
+            model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
+        );
+    }
+    static NONSTALL: AtomicU32 = AtomicU32::new(0);
+    static STALL: AtomicU32 = AtomicU32::new(0);
+    static STALL_EN: AtomicU32 = AtomicU32::new(0);
+    static REARMS: AtomicU32 = AtomicU32::new(0);
+    static OTHER_WRITES: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "C" fn regs(_: *mut c_void, off: u64, v: *mut u32, write: bool) -> i32 {
+        if write {
+            let count = if off as u32 == MSI_REARM { &REARMS } else { &OTHER_WRITES };
+            count.fetch_add(1, Ordering::AcqRel);
+            return 0;
+        }
+        let value = match off as u32 {
+            PMC_INTR_NONSTALL => NONSTALL.load(Ordering::Acquire),
+            0x100 => STALL.load(Ordering::Acquire),
+            0x140 => STALL_EN.load(Ordering::Acquire),
+            _ => 0,
+        };
+        // SAFETY: the fixture passes a valid output word.
+        unsafe { *v = value };
+        0
+    }
+    let (owner, pci) = (0x7d00usize as *mut c_void, 0x7e00usize as *mut c_void);
+    struct RearmGuard(*mut c_void);
+    impl Drop for RearmGuard {
+        fn drop(&mut self) {
+            owner_closed(self.0);
+            // SAFETY: reverses the `fixture_irq_regs(Some(regs))` of the test.
+            unsafe { fixture_irq_regs(None) };
+        }
+    }
+    // SAFETY: a static register model, removed by the guard.
+    unsafe { fixture_irq_regs(Some(regs)) };
+    let e = top_slot(owner as usize, pci as usize, 1 << 12, 12, u32::MAX);
+    let _guard = RearmGuard(owner);
+    for (name, nonstall, stall, enabled, rearms) in [
+        ("nothing pending", 0, 0, 0, 1),
+        ("a source that is not ours", 1 << 5, 0, 0, 1),
+        ("a stall interrupt that is off", 0, 1 << 24, 0, 1),
+        ("a stall interrupt of something else", 0, 1 << 24, 1 << 24, 0),
+        ("the status cannot be read", u32::MAX, 0, 0, 0),
+        ("the status is a PRI error", 0xbadf_1100, 0, 0, 0),
+    ] {
+        NONSTALL.store(nonstall, Ordering::Release);
+        STALL.store(stall, Ordering::Release);
+        STALL_EN.store(enabled, Ordering::Release);
+        REARMS.store(0, Ordering::Release);
+        // SAFETY: the slot belongs to this test and has no stall handler.
+        assert_eq!(unsafe { top(e.cast(), 0) }, NONE, "{name}");
+        assert_eq!(REARMS.load(Ordering::Acquire), rearms, "{name}");
+    }
+    assert_eq!(OTHER_WRITES.load(Ordering::Acquire), 0);
+}
+
 /// The ordinary arm takes the top half's exclusion (`owner->top_lock`) across the mask snapshot
 /// and the enable write, so a stall top half quarantining a pending source in between cannot be
 /// re-enabled from the stale snapshot. The interleaving is injected at the arm's MSI re-arm
