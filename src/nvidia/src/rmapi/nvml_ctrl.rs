@@ -7,6 +7,7 @@
 use crate::gpu::maxwell_cstep_boost::{boost11, cstep10, gpc_row, Cstep};
 use crate::gpu::pmgr_i2c::Ina3221Reading;
 use crate::gpu::pstate40_table;
+use crate::gpu::rom_dcb::thermal_sensor_left_out;
 use crate::gpu::thermal_power::{NvTemp, ThermalPowerPolicy};
 use crate::gpu::vbios_image::{
     if_present, if_usable, ImageChain, Shape, Table, TableRule, Token, VbiosError, VbiosImage,
@@ -4650,6 +4651,16 @@ pub fn read_prom_vbios_thermal_device_into(
     }
 }
 
+const THERMAL_DEVICE_RULE: TableRule = TableRule {
+    sizes: |v| (v & 0xf0 == 0x10).then_some((4, 0)),
+    max_count: MAX_VBIOS_THERMAL_DEVICES as u8,
+};
+
+/// The row of device `index` in the thermal device table. Stock treats an entry size below 3 as 3.
+fn thermal_device_row(table: Table, index: u32) -> u32 {
+    table.at + u32::from(table.header_size) + index * u32::from(table.entry_size.max(3))
+}
+
 pub(crate) fn read_prom_vbios_thermal_device_from_image<R>(
     image: &mut VbiosImage<R>,
     out: &mut VbiosThermalDevice,
@@ -4657,37 +4668,22 @@ pub(crate) fn read_prom_vbios_thermal_device_from_image<R>(
 where
     R: FnMut(u32) -> Option<u32>,
 {
-    let rule = TableRule {
-        sizes: |v| (v & 0xf0 == 0x10).then_some((4, 0)),
-        max_count: MAX_VBIOS_THERMAL_DEVICES as u8,
-    };
-    let Some(table) = image.perf_table(0x14, &rule)? else {
+    let Some(table) = image.perf_table(0x14, &THERMAL_DEVICE_RULE)? else {
         reset_vbios_thermal_device(out);
         return Ok(true);
     };
-    let ptr = table.at;
-    // The stock thermal-device reader treats strides below three as three-byte rows.
-    let header_size = u32::from(table.header_size);
-    let raw_entry_size = u32::from(table.entry_size);
+    let raw_entry_size = table.entry_size;
     let entry_count = u32::from(table.count);
-    let entry_stride = raw_entry_size.max(3);
-    if ptr
-        .checked_add(header_size)
-        .and_then(|v| v.checked_add(entry_count.checked_mul(entry_stride)?))
-        .is_none_or(|end| end > PROM_BYTES)
-    {
+    if thermal_device_row(table, entry_count) > PROM_BYTES {
         return Err(VbiosError::Bounds);
     }
 
     reset_vbios_thermal_device(out);
     for idx in 0..entry_count {
-        let eoff = ptr
-            .checked_add(header_size)
-            .and_then(|v| v.checked_add(idx.checked_mul(entry_stride)?))
-            .ok_or(VbiosError::Bounds)?;
-        let vbios_class = image.u8(eoff)?;
+        let eoff = thermal_device_row(table, idx);
+        let [vbios_class, i2c] = image.bytes(eoff)?;
         let rm_class = map_vbios_thermal_device_v10_class(vbios_class);
-        if rm_class == 0 {
+        if rm_class == 0 || thermal_sensor_left_out([vbios_class, i2c], &mut |at| image.u8(at))? {
             continue;
         }
         // Reject classes refused with 0x40 in `_nv013051rm` / `_nv059431rm` (`0x06..0x08`, `0x0a`, `0x0f`).
@@ -4918,6 +4914,7 @@ where
         Err(VbiosError::Absent) => None,
         Err(error) => return Err(error),
     };
+    let devices = if_usable(image.perf_table(0x14, &THERMAL_DEVICE_RULE))?.flatten();
     if adj_table.is_some_and(|adj| adj.count > 0 && adj.entry_size < 5) {
         return Err(VbiosError::Bounds);
     }
@@ -4934,6 +4931,12 @@ where
             continue;
         }
         let dev_idx = image.u8(ep + 1)?;
+        if let Some(table) = devices.filter(|table| dev_idx < table.count) {
+            let sensor = image.bytes(thermal_device_row(table, dev_idx.into()))?;
+            if thermal_sensor_left_out(sensor, &mut |at| image.u8(at))? {
+                continue;
+            }
+        }
         let dev_prov_idx = image.u8(ep + 2)?;
         let rel_byte = image.u8(ep + 3)?;
         let flags = image.u8(ep + 4)?;
@@ -20767,6 +20770,17 @@ pub(crate) mod tests {
         assert_eq!(half(&gv_vp_info, 0x364 + 6), 1178);
     }
 
+    /// A DCB at 0x300 with an I2C devices table at 0x340, and one row of each type.
+    fn put_dcb_i2c_devices(rom: &mut [u8], types: [u8; 3]) {
+        rom[0x36..0x38].copy_from_slice(&[0x00, 0x03]);
+        rom[0x306..0x30a].copy_from_slice(&[0xcb, 0xbd, 0xdc, 0x4e]);
+        rom[0x312..0x314].copy_from_slice(&[0x40, 0x03]);
+        rom[0x340..0x344].copy_from_slice(&[0x40, 0x05, 0x03, 0x04]);
+        for (i, kind) in types.into_iter().enumerate() {
+            rom[0x345 + i * 4] = kind;
+        }
+    }
+
     #[test]
     fn vbios_thermal_device_table_decodes_p4_and_multi_device_and_rejects_bad() {
         // Construct a synthetic expansion-ROM image resembling Tesla P4:
@@ -20830,6 +20844,13 @@ pub(crate) mod tests {
         prom[0x3210..0x3214].copy_from_slice(&[0x03, 0x99, 0x00, 0x00]);
         prom[0x3214..0x3218].copy_from_slice(&[0x70, 0x03, 0x00, 0x00]);
         prom[0x3218..0x321c].copy_from_slice(&[0x71, 0x88, 0x00, 0x00]);
+        // Without a device in the DCB I2C devices table, stock leaves the I2C sensor out (`_nv013051rm`).
+        assert!(read_prom_vbios_thermal_device_into(
+            prom_reader(&prom),
+            &mut dev
+        ));
+        assert_eq!(dev.device_mask, 0b11_1001);
+        put_dcb_i2c_devices(&mut prom, [0xff, 0xff, 0x02]);
         assert!(read_prom_vbios_thermal_device_into(
             prom_reader(&prom),
             &mut dev
@@ -20846,6 +20867,23 @@ pub(crate) mod tests {
         assert_eq!((get(&out, 0x0bc), get(&out, 0x0c0)), (0x03, 0x000));
         assert_eq!((get(&out, 0x0f4), get(&out, 0x0f8)), (0x10, 0x300));
         assert_eq!((get(&out, 0x12c), get(&out, 0x130)), (0x11, 0x000));
+
+        // The temperature channels of a notebook GTX 1070 and 1080 VBIOS: 2 and 3 are of the I2C sensor.
+        prom[0x10e] = 0x50;
+        prom[0x248..0x24c].copy_from_slice(&0x2300u32.to_le_bytes());
+        prom[0x3300..0x3309].copy_from_slice(&[0x10, 9, 5, 4, 0, 2, 0xff, 0xff, 0xff]);
+        prom[0x3309..0x331d]
+            .copy_from_slice(&[1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 2, 0, 2, 1, 1, 2, 1, 2, 1]);
+        for (i2c_type, mask, primary) in [(0x02, 0b1111, 2), (0xff, 0b0011, 0xff)] {
+            put_dcb_i2c_devices(&mut prom, [0xff, 0xff, i2c_type]);
+            let mut channels = VbiosThermalChannel::EMPTY;
+            assert!(read_prom_vbios_thermal_channel_into(
+                prom_reader(&prom),
+                &mut channels
+            ));
+            assert_eq!(channels.channel_mask, mask);
+            assert_eq!(channels.pri_ch_idx, [0, primary, 0xff, 0xff, 0xff]);
+        }
 
         // Slot 0x14 == 0 => valid empty table (device_mask = 0).
         prom[0x214..0x218].copy_from_slice(&0u32.to_le_bytes());
