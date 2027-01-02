@@ -252,7 +252,21 @@ pub(super) fn limits(rom: &[u8]) -> String {
     roots.push(("policy delta min".into(), p.delta_min_equation));
     roots.push(("policy delta max".into(), p.delta_max_equation));
     for (name, root) in roots {
-        let at = |temp_c| vfe::evaluate_uv(&t.vfe, root, &defaults(&t.vfe, temp_c));
+        // The boot voltage has its own calculation (type 4).
+        let boot = t
+            .voltage
+            .rails()
+            .iter()
+            .position(|r| name == format!("rail{} boot", r.index));
+        let at = |temp_c| {
+            let inputs = defaults(&t.vfe, temp_c);
+            match boot {
+                Some(rail) => vfe::rail_limits(&t.vfe, &t.voltage, &inputs).rails[rail]
+                    .boot_uv
+                    .unwrap(),
+                None => vfe::evaluate_uv(&t.vfe, root, &inputs),
+            }
+        };
         o += &format!(" {name}: e{root} = {:?} (25C) {:?} (85C)\n", at(25), at(85));
         o += &tree(&t.vfe, root);
     }

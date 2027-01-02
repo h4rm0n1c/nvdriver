@@ -14,9 +14,9 @@
 //!   after the other. The sum is not limited again.
 //! - The answer is the whole part of the sum.
 //!
-//! Where the PMU stops, this refuses. It also refuses what no known table has and the PMU would
-//! calculate: a range that is upside down, a coefficient or a value that is no finite number, and an
-//! answer that an `i32` cannot hold.
+//! Where the PMU stops, this refuses. Stock divergence SD-5563: it also refuses what no known table has
+//! and the PMU would calculate: a range that is upside down, a coefficient or a value that is no finite
+//! number, and an answer of `2^31` or more, or `-2^31` or less.
 //!
 //! Equation type 4 has another calculator, [`boot_uv`].
 
