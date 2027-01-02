@@ -6,7 +6,7 @@
 //! chooses no voltage. The caller gives the temperature, the voltage and the fuses.
 //!
 //! A fuse variable without an input in [`Inputs`] is refused. The default of the VBIOS is accepted as an
-//! explicit choice ([`FuseInput::Default`]): stock uses it where the fuse has no value.
+//! explicit choice ([`FuseInput::Default`]): stock uses it where the fuse reads zero.
 
 use super::gp100_perf_tables::{
     Equation, Variable, Vfe, EQU_QUADRATIC_FXP, MAX_VARIABLES, VAR_SENSED_FUSE,

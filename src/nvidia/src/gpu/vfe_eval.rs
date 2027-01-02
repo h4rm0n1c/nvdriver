@@ -15,8 +15,8 @@
 //! - The answer is the whole part of the sum.
 //!
 //! Where the PMU stops, this refuses. It also refuses what no known table has and the PMU would
-//! calculate: a range that is upside down, a coefficient that is no number, and a value above
-//! [`LIMIT`].
+//! calculate: a range that is upside down, a coefficient or a value that is no finite number, and an
+//! answer that an `i32` cannot hold.
 //!
 //! Equation type 4 has another calculator, [`boot_uv`].
 
@@ -33,8 +33,8 @@ const MAX_EQUATION_LEVELS: u32 = 8;
 const MAX_VARIABLE_LEVELS: u32 = 8;
 /// Equations and variables that one evaluation may use. The known tables need 54 at most.
 const MAX_WORK: u32 = 256;
-/// `2^40`. The values of the known tables stay below `2^32`.
-const LIMIT: Scalar = Scalar::from_bits((127 + 40) << 23);
+/// `2^31`: the whole part of an answer is an `i32`.
+const ANSWER_LIMIT: Scalar = Scalar::from_bits((127 + 31) << 23);
 /// The `next` byte of the last equation of a chain.
 pub const NO_EQUATION: u8 = 0xff;
 
@@ -59,7 +59,7 @@ pub enum Refusal {
     /// A coefficient is NaN or infinite, or a range is upside down or has a NaN. The index is the one
     /// of the equation, also if the range is the one of its variable.
     Range(u8),
-    /// A value is too large.
+    /// A value is too large for an `f32`, or the answer is too large for an `i32`.
     Overflow,
     /// Too many levels, or too many equations and variables.
     Work,
@@ -98,7 +98,7 @@ pub fn default_raw(row: &Variable) -> u32 {
 /// `value` in the range that the two `f32` at `at` give.
 fn within(row: &[u8], at: usize, value: Scalar, equation: u8) -> Result<Scalar, Refusal> {
     let (low, high) = range(row, at, equation)?;
-    limited(if value < low {
+    finite(if value < low {
         low
     } else if value > high {
         high
@@ -118,8 +118,8 @@ fn range(row: &[u8], at: usize, equation: u8) -> Result<(Scalar, Scalar), Refusa
     }
 }
 
-fn limited(value: Scalar) -> Result<Scalar, Refusal> {
-    if value.abs() <= LIMIT {
+fn finite(value: Scalar) -> Result<Scalar, Refusal> {
+    if value.is_finite() {
         Ok(value)
     } else {
         Err(Refusal::Overflow)
@@ -144,7 +144,12 @@ where
         point,
         work: MAX_WORK,
     };
-    Ok(evaluation.equation(root, 1)?.trunc())
+    let answer = evaluation.equation(root, 1)?;
+    if answer.abs() < ANSWER_LIMIT {
+        Ok(answer.trunc())
+    } else {
+        Err(Refusal::Overflow)
+    }
 }
 
 /// The boot voltage in uV that equation `root`, of type 4, gives, before the step of the regulator.
@@ -181,7 +186,7 @@ where
     }
     let square = (x * x).checked_mul(part(19)).ok_or(Refusal::Overflow)?;
     let value = part(11) + part(15) * x + (square >> 8);
-    // The start program adds in 32 bits.
+    // The start program adds in 32 bits and would go on with a wrong number.
     let value = i64::from(i32::try_from(value).map_err(|_| Refusal::Overflow)?);
     Ok((value.max(low).min(high) >> 4) as u32)
 }
@@ -212,7 +217,7 @@ where
         let row = rows.variable(index).ok_or(Refusal::Variable(index))?;
         let (low, high) = range(row, 1, equation)?;
         if low == high {
-            return limited(low);
+            return finite(low);
         }
         let value = match row[0] {
             VAR_VOLTAGE => Scalar::from(self.point.uv),
@@ -221,7 +226,7 @@ where
             kind @ (VAR_PRODUCT | VAR_SUM) => {
                 let first = self.variable(row[9], level + 1, equation)?;
                 let second = self.variable(row[10], level + 1, equation)?;
-                limited(if kind == VAR_PRODUCT {
+                finite(if kind == VAR_PRODUCT {
                     first * second
                 } else {
                     first + second
@@ -243,7 +248,7 @@ where
             let value = self.single(next, level)?;
             let total = match sum {
                 None => value,
-                Some(sum) => limited(sum + value)?,
+                Some(sum) => finite(sum + value)?,
             };
             let rows = self.rows;
             match rows.equation(next).map(|row| row[2]) {
@@ -272,7 +277,7 @@ where
             EQU_QUADRATIC => {
                 let (c0, c1, c2) = (float(11)?, float(15)?, float(19)?);
                 let x = self.variable(row[1], 1, index)?;
-                limited((c2 * x + c1) * x + c0)?
+                finite((c2 * x + c1) * x + c0)?
             }
             EQU_MINMAX => {
                 let first = self.equation(row[11], level + 1)?;

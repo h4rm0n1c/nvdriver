@@ -205,6 +205,9 @@ fn a_fuse_has_a_sign_a_scale_and_an_offset() {
     assert_eq!(fuse_value(&signed, default_raw(&signed)), -187);
     assert_eq!(fuse_value(&signed, 3), -36);
     assert_eq!(fuse_value(&plain, default_raw(&plain)), 865);
+    // All 32 bits of the default count.
+    let wide = fuse(ANY, false, [0x12345, 4096, -7]);
+    assert_eq!(fuse_value(&wide, default_raw(&wide)), 74_558);
     assert_eq!(fuse_value(&plain, u32::MAX), i64::from(u32::MAX / 2) + 7);
 }
 
@@ -246,12 +249,32 @@ fn what_the_pmu_program_does_not_calculate_is_refused() {
             Refusal::Range(1),
         ),
         (
-            &|t| put(&mut t.equations[5], 11, &[bits(1.2e12)]),
+            &|t| put(&mut t.equations[5], 11, &[bits(3e9)]),
+            5,
+            Refusal::Overflow,
+        ),
+        (
+            &|t| put(&mut t.equations[5], 15, &[bits(f32::MAX)]),
             5,
             Refusal::Overflow,
         ),
     ] {
         assert_eq!(changed(change, root), Err(refusal));
+    }
+}
+
+/// The answers of NVIDIA's PMU program for values that only the range of the equation makes small.
+#[test]
+fn large_values_are_limited_by_the_range() {
+    let mut table = table();
+    for (c, range, answer) in [
+        ([2_199_023_255_552.0, 0.0, 0.0], [0.0, 0.0], 0),
+        ([1.2e12, 1.3, 0.0], [0.0, 1900.0], 1900),
+        ([-1e30, 1e24, 0.0], [-5.0, 1900.0], -5),
+        ([2_147_483_000.0, 0.0, 0.0], ANY, 2_147_483_008),
+    ] {
+        table.equations[0] = quadratic(2, c, END, range);
+        assert_eq!(simple(&table, 0), Ok(answer));
     }
 }
 
