@@ -7745,13 +7745,15 @@ Existing entries keep their original numbers.
   program in the VBIOS adds the parts of a type 4 equation in 32 bits without a check.
 - **nvdriver:** `vfe_eval` refuses a range that is upside down, a coefficient or a value that is not finite, an answer of
   2^31 or more or of -2^31 or less (also exactly -2^31, which would fit), a type 4 equation with a negative low end, and a
-  type 4 sum that does not fit 32 bits. It also refuses more than 8 levels of variables and more than 256 steps.
+  type 4 sum that does not fit 32 bits. Where it takes the range of a variable in whole numbers (a type 4 equation and
+  the speed fuse of a V/F curve), it refuses a range that is not finite or outside 32 bits. It also refuses more than 8
+  levels of variables and more than 256 steps.
 - **Why:** such a voltage or clock is wrong, and no known VBIOS needs it. In the tables of 369 VBIOS images (70 different
   ones) one GP107 image has one such equation, with coefficients that are not numbers.
 - **Stock's likely reason:** Guess: NVIDIA checks the tables when it makes the VBIOS.
 - **Suspect it when:** a GV100 reports that the V/F curve of the card is not used, or a GP100 rail limit is an error,
   with a VBIOS that is not among these.
-- **Code:** `src/nvidia/src/gpu/vfe_eval.rs` (`evaluate`, `boot_uv`; comment `Stock divergence SD-5563`).
+- **Code:** `src/nvidia/src/gpu/vfe_eval.rs` (`evaluate`, `boot_uv`, `fuse_in_range`; comment `Stock divergence SD-5563`).
 - **Status:** open.
 
 ### SD-5581: one number of the added notebook equation is 0, and a listed board without the equations is refused
