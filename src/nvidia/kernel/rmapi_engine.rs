@@ -1053,6 +1053,7 @@ impl LiveIrqContext {
             pgraph_fifo_restore_pending: self.pgraph_fifo_restore_pending.load(Ordering::Acquire),
             hub_paused_for_capacity: self.hub_paused_for_capacity.load(Ordering::Acquire),
             quarantined_hub_fault: self.quarantined_hub_fault.load(),
+            ..StormGuardedServicer::new(0)
         }
     }
 
@@ -4504,6 +4505,10 @@ impl LiveEngine {
             // ponytail: on a heap failure the block leaks, as before.
             let _ = self.free_blocks.push(addr);
         }
+    }
+
+    pub(crate) fn pci_ptr(&self) -> *mut c_void {
+        self.pci
     }
 
     fn pci_read32_checked(&self, offset: u64) -> Result<u32, NvStatus> {
