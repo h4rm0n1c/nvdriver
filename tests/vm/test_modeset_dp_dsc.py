@@ -2394,6 +2394,9 @@ def close_dependencies(source):
 #define usleep_range(lo, hi) ((void)(lo), (void)(hi))
 #define pr_warn_ratelimited pr_info
 static void pr_info(const char *fmt, ...) { (void)fmt; }
+static void nv_rs_rmapi_kernel_open_lendable(u32 g, bool on) { (void)g; (void)on; }
+static u32 nv_rs_idle_get(u32 g) { (void)g; return 0; }
+static void nv_rs_idle_put_all(u32 taken) { (void)taken; }
 static bool kms_hdmi_drain_pending_disable(struct nv_rs_kms_device *d, u32 skip) { (void)d; (void)skip; return true; }
 static u32 readl(const void *p) { return *(const u32 *)p; }
 /* Kept only from the FE block, which these probes never reach without an FE mapping. */
@@ -3141,9 +3144,6 @@ static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
     dma_free_calls++;
     memset(b, 0, sizeof(*b));
 }}
-static void nv_rs_rmapi_kernel_open_lendable(u32 g, bool on) {{ (void)g; (void)on; }}
-static u32 nv_rs_idle_get(u32 g) {{ (void)g; return 0; }}
-static void nv_rs_idle_put_all(u32 taken) {{ (void)taken; }}
 static void nv_rs_modeset_close_gpu(u32 g, void *p) {{ (void)g; (void)p; }}
 static void kfree(void *p) {{ free(p); }}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
@@ -3896,9 +3896,6 @@ static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return rm
 static bool probe_channels;
 static u32 fail_head, irq_calls, gpu_closes, client_frees, dma_frees;
 static u32 detached_windows, freed_windows, core_frees;
-static void nv_rs_rmapi_kernel_open_lendable(u32 g, bool on) {{ (void)g; (void)on; }}
-static u32 nv_rs_idle_get(u32 g) {{ (void)g; return 0; }}
-static void nv_rs_idle_put_all(u32 taken) {{ (void)taken; }}
 static void nv_rs_modeset_close_gpu(u32 g, void *p) {{
     (void)g; (void)p;
     if (probe_channels)
