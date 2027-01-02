@@ -204,6 +204,7 @@ fn a_variable_range_outside_i32_is_no_whole_number_range() {
     for (range, good) in [
         ([-limit, 2_147_483_520.0], true),
         ([0.0, limit], false),
+        ([(-limit).next_down(), 0.0], false),
         ([-limit * 2.0, 0.0], false),
         ([f32::NEG_INFINITY, 0.0], false),
         ([0.0, f32::INFINITY], false),

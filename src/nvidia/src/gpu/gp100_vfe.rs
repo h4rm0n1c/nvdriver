@@ -155,12 +155,10 @@ mod tests {
     use super::super::gp100_vbios_tables::Gp100Rom;
     use super::super::gp100_voltage as volt;
     use super::super::vfe_table::{
-        EQU_COMPARE, EQU_MINMAX, EQU_QUADRATIC, VAR_PRODUCT, VAR_SENSED_TEMP, VAR_VOLTAGE,
+        EQUATION_BYTES, EQU_COMPARE, EQU_MINMAX, EQU_QUADRATIC, VARIABLE_BYTES, VAR_PRODUCT,
+        VAR_SENSED_TEMP, VAR_VOLTAGE,
     };
     use super::*;
-
-    const VARIABLE_BYTES: usize = 0x19;
-    const EQUATION_BYTES: usize = 0x18;
 
     fn variable(
         kind: u8,

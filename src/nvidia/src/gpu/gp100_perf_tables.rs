@@ -359,10 +359,10 @@ impl<'a> Vfe<'a> {
             if equation[0x17] > 4 {
                 return Err(bad);
             }
-            let [next, first, second] = vfe_table::successors(equation);
-            if (next != NO_EQUATION && !self.equation_enabled(next))
-                || (equation[0] == EQU_MINMAX || equation[0] == EQU_COMPARE)
-                    && !(self.equation_enabled(first) && self.equation_enabled(second))
+            let next = equation[2];
+            let branches = vfe_table::branch_equations(equation);
+            if next != NO_EQUATION && !self.equation_enabled(next)
+                || branches.is_some_and(|to| to.iter().any(|&to| !self.equation_enabled(to)))
             {
                 return Err(reference);
             }

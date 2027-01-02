@@ -87,12 +87,6 @@ pub fn branch_equations(row: &Equation) -> Option<[u8; 2]> {
     branch_offsets(row[0]).map(|at| at.map(|at| row[at]))
 }
 
-/// The next equation of the chain and the two branches, [`NO_EQUATION`] for each that is not there.
-pub fn successors(row: &Equation) -> [u8; 3] {
-    let [first, second] = branch_equations(row).unwrap_or([NO_EQUATION; 2]);
-    [row[2], first, second]
-}
-
 /// Calls `visit` for each equation that is `used`, after the ones that it refers to. `equation` gives
 /// `None` past the last row. `false`: `visit` said so, a reference to a row that is not used, or a cycle.
 pub fn resolve(
@@ -109,8 +103,11 @@ pub fn resolve(
             if !used(&row) || done[at] {
                 continue;
             }
-            let waits = |next: u8| next != NO_EQUATION && !done[usize::from(next)];
-            if successors(&row).into_iter().any(waits) {
+            let is_done = |to: u8| done.get(usize::from(to)) == Some(&true);
+            // A chain can end, but a branch cannot be absent.
+            let chain = row[2] == NO_EQUATION || is_done(row[2]);
+            let branches = branch_equations(&row).is_none_or(|to| to.into_iter().all(is_done));
+            if !chain || !branches {
                 pending = true;
             } else if visit(at, &row) {
                 (done[at], progress) = (true, true);
@@ -194,10 +191,14 @@ mod tests {
         // A sparse table, with a branch and a chain that point forward.
         let sparse = [[EQU_MINMAX, 3, 2, 3], OFF, Q, Q];
         assert_eq!(graph(&sparse), Some(std::vec![2, 3, 0]));
-        // Past the end, into a disabled row, and cycles through `next` and through a branch.
+        // Past the end, into a disabled row, a branch that is not there, and cycles through `next` and through a branch.
         for bad in [
             &[[EQU_QUADRATIC, 1, 0, 0]][..],
             &[[EQU_COMPARE, END, 0, 1], OFF],
+            &[Q, [EQU_MINMAX, END, END, 0]],
+            &[Q, [EQU_MINMAX, END, 0, END]],
+            &[Q, [EQU_COMPARE, END, END, 0]],
+            &[Q, [EQU_COMPARE, END, 0, END]],
             &[[EQU_QUADRATIC, 0, 0, 0]],
             &[[EQU_QUADRATIC, 1, 0, 0], [EQU_MINMAX, END, 0, 0]],
         ] {
