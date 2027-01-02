@@ -4,14 +4,18 @@
 //! (`_nv060129rm`: project, SKU, chip SKU, and a VBIOS build number below a limit) and then writes constants over the
 //! equations that it made from the VBIOS. Here the same change is made before the equations go to the PMU.
 
-use super::{gp107_voltage::locate_token_v2, rom_bit::BitTokenId, vfe_eval::NO_EQUATION};
+use super::{
+    gp107_clock_vfe::{COMPARE, QUADRATIC},
+    rom_bit::{self, BitDirHeader, BitTokenId},
+    vfe_eval::NO_EQUATION,
+};
 use crate::le;
 use crate::rmapi::nvml_ctrl::board_listed_fields;
+use nv_rs_abi::NvStatus;
 
 pub(super) const EQUATION_BYTES: usize = 0x18;
 type Equation = [u8; EQUATION_BYTES];
 
-const QUADRATIC: u8 = 1;
 /// The output type of a voltage in uV.
 const OUTPUT_UV: u8 = 2;
 
@@ -128,7 +132,7 @@ impl BoardEquations {
             Self::Gp104Notebook => match equations.get(usize::from(ADDED))?[0] {
                 // Stock can't add an equation that is there, and then changes nothing.
                 // It makes none for the types 0, 4 and 5.
-                1..=3 => return Some(Self::Vbios),
+                QUADRATIC..=COMPARE => return Some(Self::Vbios),
                 _ => ADDED_TO.iter().all(quadratic),
             },
         };
@@ -149,13 +153,21 @@ impl BoardEquations {
             (b"G4180502975", 0x014b_e4b2),
             (b"G4180532985", 0x014b_e4b2),
         ];
-        // A VBIOS without a board name is on no list.
-        let Ok(info) = locate_token_v2(rom, BitTokenId::InternalUse) else {
+        // The last 'i' token counts. Stock clears the names of one that is not version 2 or has 0x40 bytes or less
+        // (`_nv037435rm`), so such a board is on no list.
+        let read = &mut |at: usize| rom.get(at).copied();
+        let token = rom_bit::locate(rom, 0)
+            .ok()
+            .filter(|bit| bit.status == NvStatus::OK)
+            .and_then(|bit| BitDirHeader::read_dimensions(read, bit.offset as usize))
+            .and_then(|bit| {
+                bit.find_token_of(read, rom.len(), (BitTokenId::InternalUse, 0..=2), 0)
+            });
+        let Some((2, at, size @ 0x41..)) = token else {
             return Self::Vbios;
         };
-        let Some(build) = le::get::u32(info, 7) else {
-            return Self::Vbios;
-        };
+        let info = &rom[at..at + size];
+        let build = le::idx::u32(info, 7);
         let on = |boards| {
             board_listed_fields(0, build, boards, |at| info.get(at as usize).copied()) == Some(true)
         };
@@ -222,24 +234,26 @@ mod tests {
     use super::super::gp107_clock_vfe::{EQUATION_GROUP_BYTES, VARIABLE_GROUP_BYTES};
     use super::super::gp107_voltage::test_rom::{synthetic_bit_rom, synthetic_vfe_rom};
     use super::*;
-    use nv_rs_abi::NvStatus;
 
     const EQUATIONS: usize = 0x420;
-    const INFO: usize = 0x380;
+    const INFO: [usize; 2] = [0x330, 0x380];
 
-    /// 150 quadratic equations without `missing`, on the board `name` (project, SKU, chip SKU).
+    /// A BIT `'i'` token: version, size, the board name (project, SKU, chip SKU) and the VBIOS build number.
+    type Info<'a> = (u8, u16, &'a [u8; 11], u32);
+
+    /// 150 quadratic equations without `missing`, on the board `name`.
     fn rom(name: &[u8; 11], build: u32, missing: &[u8]) -> Vec<u8> {
+        rom_with(&[(2, 0x42, name, build)], missing)
+    }
+
+    fn rom_with(infos: &[Info<'_>], missing: &[u8]) -> Vec<u8> {
         let active: Vec<u8> = (0..150).filter(|index| !missing.contains(index)).collect();
         let tables = synthetic_vfe_rom(150, &active);
-        let mut rom = synthetic_bit_rom(
-            tables.len(),
-            0x100,
-            &[
-                (b'P', 2, 0x40, 0x0200),
-                (b'V', 1, 4, 0x0280),
-                (b'i', 2, 0x42, INFO as u16),
-            ],
-        );
+        let mut tokens = std::vec![(b'P', 2, 0x40, 0x0200), (b'V', 1, 4, 0x0280)];
+        for (&(version, size, ..), at) in infos.iter().zip(INFO) {
+            tokens.push((b'i', version, size, at as u16));
+        }
+        let mut rom = synthetic_bit_rom(tables.len(), 0x100, &tokens);
         rom[0x200..].copy_from_slice(&tables[0x200..]);
         for index in active {
             let row = EQUATIONS + usize::from(index) * EQUATION_BYTES;
@@ -247,9 +261,11 @@ mod tests {
                 le::idx::put_u32(&mut rom, row + at, value.to_bits());
             }
         }
-        le::idx::put_u32(&mut rom, INFO + 7, build);
-        rom[INFO + 0x34..INFO + 0x3c].copy_from_slice(&name[..8]);
-        rom[INFO + 0x30..INFO + 0x33].copy_from_slice(&name[8..]);
+        for (&(_, _, name, build), at) in infos.iter().zip(INFO) {
+            le::idx::put_u32(&mut rom, at + 7, build);
+            rom[at + 0x34..at + 0x3c].copy_from_slice(&name[..8]);
+            rom[at + 0x30..at + 0x33].copy_from_slice(&name[8..]);
+        }
         rom
     }
 
@@ -400,6 +416,32 @@ mod tests {
         ] {
             assert_eq!(sent(&rom(name, 0, &[])), std::vec![Some(PLAIN); 150]);
         }
+    }
+
+    #[test]
+    fn the_name_is_the_one_that_stock_has() {
+        let listed = b"G2100000400";
+        let other = b"G4110000000";
+        let plain = std::vec![Some(PLAIN); 150];
+        // _nv037435rm takes each 'i' token in turn, so the last one stays.
+        assert_ne!(
+            sent(&rom_with(&[(2, 0x42, other, 0), (2, 0x42, listed, 0)], &[])),
+            plain
+        );
+        assert_eq!(
+            sent(&rom_with(&[(2, 0x42, listed, 0), (2, 0x42, other, 0)], &[])),
+            plain
+        );
+        // It clears the names for version 1 and for 0x40 bytes or less.
+        assert_eq!(
+            sent(&rom_with(
+                &[(2, 0x42, listed, 0), (1, 0x42, listed, 0)],
+                &[]
+            )),
+            plain
+        );
+        assert_eq!(sent(&rom_with(&[(2, 0x40, listed, 0)], &[])), plain);
+        assert_ne!(sent(&rom_with(&[(2, 0x41, listed, 0)], &[])), plain);
     }
 
     #[test]

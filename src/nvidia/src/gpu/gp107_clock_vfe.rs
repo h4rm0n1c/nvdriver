@@ -30,9 +30,9 @@ const FUSE: u8 = 4;
 const PRODUCT: u8 = 5;
 const SUM: u8 = 6;
 
-const QUADRATIC: u8 = 1;
+pub(super) const QUADRATIC: u8 = 1;
 const MINMAX: u8 = 2;
-const COMPARE: u8 = 3;
+pub(super) const COMPARE: u8 = 3;
 const INVALID_INDEX: u8 = u8::MAX;
 const RESOLVED: u16 = 1 << 15;
 
@@ -148,7 +148,7 @@ impl<'a> ClockVfe<'a> {
     }
 
     fn equations(&self) -> impl Iterator<Item = (usize, Equation)> + '_ {
-        (0u8..).map_while(|index| Some((usize::from(index), self.equation(index)?)))
+        (0..=u8::MAX).map_while(|index| Some((usize::from(index), self.equation(index)?)))
     }
 
     pub(super) fn has_equation(&self, index: u8) -> bool {

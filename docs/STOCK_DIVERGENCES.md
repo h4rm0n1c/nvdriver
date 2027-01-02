@@ -7720,6 +7720,8 @@ Existing entries keep their original numbers.
   before. `_nv051029rm` and `_nv051030rm` stop at an equation that is missing and leave the changes that they made before it.
 - **nvdriver:** `c2` is 0. This is our choice, not a number of stock. The voltage is then 377.5 mV less 0.18125 mV for each
   unit of the speed fuse. A board of the lists that lacks one of the equations has no V/F tables (`NOT_SUPPORTED`).
+  A listed notebook board whose VBIOS table ends before row `0x94` is refused too; stock can add the equation after the
+  end of the table.
 - **Why:** there is no number of stock to copy, and with 0 the other two numbers give a line that stays useful between its
   limits (12.5 and 68.75 mV). Half of the changes would give wrong voltages. All 29 known VBIOS images of these boards have
   all the equations.
