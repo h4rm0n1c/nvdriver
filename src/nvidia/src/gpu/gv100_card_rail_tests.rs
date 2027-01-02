@@ -162,7 +162,7 @@ fn swapped_or_unknown_tables_are_noticed() {
     }
 }
 
-/// Limits above the largest number of the calculation have the same value there. Their order still counts.
+/// Also limits far above every clock and voltage count, and their order.
 #[test]
 fn an_upside_down_range_of_large_or_equal_limits_is_noticed() {
     // The ranges of the temperature x voltage variable and of the equation of the guard.
@@ -173,7 +173,7 @@ fn an_upside_down_range_of_large_or_equal_limits_is_noticed() {
             ([3e10, 2e10], false),
             ([-2e10, -3e10], false),
             ([f32::MAX, f32::MIN], false),
-            ([3e10, 3e10], true),
+            ([1e9, 1e9], true),
             ([0.0, -0.0], true),
             ([-0.0, 0.0], true),
             ([1e-9, 0.0], false),

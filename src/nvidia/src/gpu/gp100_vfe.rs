@@ -616,10 +616,15 @@ mod tests {
 
     #[test]
     fn gp100_vfe_refuses_overflow_and_work_limits() {
-        // A huge constant coefficient.
+        // A huge constant coefficient: the range of the equation limits it.
         let mut huge = fixture_image();
         let at = equation_at(&huge, 1);
         huge.rom[at + 11..at + 15].copy_from_slice(&f32::MAX.to_le_bytes());
+        with_tables(&huge, |vfe, _| {
+            assert_eq!(evaluate_uv(vfe, 1, &defaults(vfe, 25)), Ok(1_200_000));
+        });
+        // With a second one the sum is infinite.
+        huge.rom[at + 15..at + 19].copy_from_slice(&f32::MAX.to_le_bytes());
         with_tables(&huge, |vfe, _| {
             assert_eq!(
                 evaluate_uv(vfe, 1, &defaults(vfe, 25)),
