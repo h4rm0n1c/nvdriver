@@ -4681,9 +4681,9 @@ where
     reset_vbios_thermal_device(out);
     for idx in 0..entry_count {
         let eoff = thermal_device_row(table, idx);
-        let [vbios_class, i2c] = image.bytes(eoff)?;
+        let [vbios_class, data] = image.bytes(eoff)?;
         let rm_class = map_vbios_thermal_device_v10_class(vbios_class);
-        if rm_class == 0 || thermal_sensor_left_out([vbios_class, i2c], &mut |at| image.u8(at))? {
+        if rm_class == 0 || thermal_sensor_left_out([vbios_class, data], &mut |at| image.u8(at))? {
             continue;
         }
         // Reject classes refused with 0x40 in `_nv013051rm` / `_nv059431rm` (`0x06..0x08`, `0x0a`, `0x0f`).
@@ -4693,12 +4693,12 @@ where
                 // `GPU_SCI+0xe8` (`+0x05` in `0x20808536`). With `entry_size == 3` (Tesla P4
                 // `01 00 00`), stock `580.178.04` reports `0x01` at `+0x05` (matching GV100).
                 if raw_entry_size > 3 {
-                    image.u8(eoff + 1)? & 1
+                    data & 1
                 } else {
                     1
                 }
             }
-            0x02 | 0x09 | 0x0b..=0x0e | 0x10 | 0x12 => image.u8(eoff + 1)?,
+            0x02 | 0x09 | 0x0b..=0x0e | 0x10 | 0x12 => data,
             0x03 | 0x04 | 0x05 | 0x11 | 0x13 => 0,
             _ => return Err(VbiosError::Version),
         };
@@ -4914,7 +4914,9 @@ where
         Err(VbiosError::Absent) => None,
         Err(error) => return Err(error),
     };
-    let devices = if_usable(image.perf_table(0x14, &THERMAL_DEVICE_RULE))?.flatten();
+    let devices = if_usable(image.perf_table(0x14, &THERMAL_DEVICE_RULE))?
+        .flatten()
+        .filter(|table| thermal_device_row(*table, table.count.into()) <= PROM_BYTES);
     if adj_table.is_some_and(|adj| adj.count > 0 && adj.entry_size < 5) {
         return Err(VbiosError::Bounds);
     }
@@ -20773,6 +20775,7 @@ pub(crate) mod tests {
     /// A DCB at 0x300 with an I2C devices table at 0x340, and one row of each type.
     fn put_dcb_i2c_devices(rom: &mut [u8], types: [u8; 3]) {
         rom[0x36..0x38].copy_from_slice(&[0x00, 0x03]);
+        rom[0x300..0x302].copy_from_slice(&[0x41, 35]);
         rom[0x306..0x30a].copy_from_slice(&[0xcb, 0xbd, 0xdc, 0x4e]);
         rom[0x312..0x314].copy_from_slice(&[0x40, 0x03]);
         rom[0x340..0x344].copy_from_slice(&[0x40, 0x05, 0x03, 0x04]);
@@ -20884,6 +20887,22 @@ pub(crate) mod tests {
             assert_eq!(channels.channel_mask, mask);
             assert_eq!(channels.pri_ch_idx, [0, primary, 0xff, 0xff, 0xff]);
         }
+
+        // A device table with rows behind the end of the PROM is not used: all channels stay.
+        prom[0x214..0x218].copy_from_slice(&0xf_effau32.to_le_bytes());
+        let mut channels = VbiosThermalChannel::EMPTY;
+        {
+            let mut inside = prom_reader(&prom);
+            assert!(read_prom_vbios_thermal_channel_into(
+                |addr| match addr - 0x30_0000 {
+                    0xf_fff8 => 0x0410_0000,
+                    0xf_fffc => 0x0000_0400,
+                    _ => inside(addr),
+                },
+                &mut channels
+            ));
+        }
+        assert_eq!(channels.channel_mask, 0b1111);
 
         // Slot 0x14 == 0 => valid empty table (device_mask = 0).
         prom[0x214..0x218].copy_from_slice(&0u32.to_le_bytes());

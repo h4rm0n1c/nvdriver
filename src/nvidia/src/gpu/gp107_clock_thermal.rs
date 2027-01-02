@@ -69,7 +69,10 @@ impl<'a> ClockThermal<'a> {
             channels,
             left_out,
         };
-        if !le::idx::eq(&devices[0], &[GPU_DEVICE, 0, 0]) || channels[0][0] != DEVICE_CHANNEL {
+        if !le::idx::eq(&devices[0], &[GPU_DEVICE, 0, 0])
+            || channels[0][0] != DEVICE_CHANNEL
+            || !thermal.active(&channels[0])
+        {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         for row in channels.iter().filter(|row| thermal.active(row)) {
@@ -90,7 +93,11 @@ impl<'a> ClockThermal<'a> {
 
     fn active(&self, channel: &[u8; VBIOS_CHANNEL_BYTES]) -> bool {
         let &[class, device, ..] = channel;
-        class != DISABLED && (device >= 32 || self.left_out & 1 << device == 0)
+        match class {
+            DISABLED => false,
+            DEVICE_CHANNEL => device >= 32 || self.left_out & 1 << device == 0,
+            _ => true,
+        }
     }
 
     /// True when `index` addresses an enabled thermal channel in this ROM.
@@ -226,6 +233,7 @@ mod tests {
             (0x433, &[DEVICE_CHANNEL, 1, 0, 2, 1]),
             (0x438, &[DEVICE_CHANNEL, 1, 1, 2, 1]),
             (0x36, &[0x00, 0x07]),
+            (0x700, &[0x41, 35]),
             (0x706, &[0xcb, 0xbd, 0xdc, 0x4e]),
             (0x712, &[0x40, 0x07]),
             (0x740, &[0x40, 5, 10, 4]),
@@ -252,10 +260,19 @@ mod tests {
             .iter()
             .all(|&byte| byte == 0));
 
-        let rom = notebook_rom(0x02);
-        assert_eq!(
-            ClockThermal::from_rom(&rom).err(),
-            Some(NvStatus::NOT_SUPPORTED)
-        );
+        // The sensor is there; the first channel uses the missing sensor; an unknown channel class uses it.
+        for (i2c_type, at, byte) in [
+            (0x02, 0x429, DEVICE_CHANNEL),
+            (0xff, 0x42a, 1),
+            (0xff, 0x433, 2),
+        ] {
+            let mut rom = notebook_rom(i2c_type);
+            rom[at] = byte;
+            assert_eq!(
+                ClockThermal::from_rom(&rom).err(),
+                Some(NvStatus::NOT_SUPPORTED),
+                "{at:#x}"
+            );
+        }
     }
 }

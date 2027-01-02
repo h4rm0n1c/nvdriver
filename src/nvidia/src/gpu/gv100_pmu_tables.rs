@@ -2346,7 +2346,7 @@ fn pwr_sensor<S: FnMut(u32, u8)>(
                 // _nv013043rm resolves the original host slot, then
                 // _nv051512rm requires the PMU object and its feature byte.
                 if index >= 32
-                    || !rom_dcb::has_i2c_device(device[0])
+                    || !rom_dcb::has_i2c_device(device_type)
                     || !support.allows(device_type)
                 {
                     return None;
