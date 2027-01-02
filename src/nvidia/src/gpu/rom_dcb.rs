@@ -33,7 +33,14 @@ pub(crate) fn thermal_sensor_left_out<E>(
     }
     let mut word = |at: u32| Ok(u32::from(read(at)?) | u32::from(read(at + 1)?) << 8);
     let dcb = word(0x36)?;
-    if dcb == 0 || word(dcb + 6)? | word(dcb + 8)? << 16 != DCB_SIGNATURE {
+    if dcb == 0 {
+        return Ok(true);
+    }
+    // DCB 4.3 has another layout. None of the chips with this rule has it.
+    if word(dcb)? & 0xff == 0x43 {
+        return Ok(false);
+    }
+    if word(dcb + 6)? | word(dcb + 8)? << 16 != DCB_SIGNATURE {
         return Ok(true);
     }
     let table = word(dcb + 0x12)?;
@@ -852,6 +859,10 @@ mod tests {
         );
         let classes = (0..=0xff).filter(|&class| left_out(&rom, [class, 7]) == Ok(true));
         assert!(classes.eq([0x41, 0x43, 0x44, 0x45, 0x46]));
+        rom[0x40] = 0x43;
+        assert_eq!(left_out(&rom, [0x45, 1]), Ok(false));
+        rom[0x40] = 0x41;
+        assert_eq!(left_out(&rom, [0x45, 1]), Ok(true));
         // A failed read is an error, not a missing device.
         rom[0x52] = 0xfe;
         assert_eq!(left_out(&rom, [0x45, 0]), Err(()));
