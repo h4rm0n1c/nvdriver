@@ -9029,10 +9029,13 @@ impl LiveEngine {
         st
     }
 
-    /// The bit of `0x2100` that only the non-stall interrupt acknowledges (`host_events.rs`). Acknowledged
-    /// anywhere else, its event is lost and a program that waits for it is not woken.
+    /// The bit of `0x2100` that only the non-stall interrupt acknowledges (`host_events.rs`), on a GV100 and a GP100.
+    /// Acknowledged anywhere else, its event is lost and a program that waits for it is not woken.
     fn channel_intr_bit(&self) -> u32 {
-        if matches!(self.arch_mode, EngineArchMode::VoltaGv100) { PFIFO_INTR_0_CHANNEL_INTR } else { 0 }
+        match self.arch_mode {
+            EngineArchMode::VoltaGv100 | EngineArchMode::Pascal(ChipId::Gp100) => PFIFO_INTR_0_CHANNEL_INTR,
+            _ => 0,
+        }
     }
 
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
@@ -22645,7 +22648,7 @@ mod tests {
         // The enables: GR 0x1000, LCE 0 0x20, LCE 3 0x400 (a P100 PCIe does not have it), PFIFO 0x100, and for errors
         // on a GV100 also the hub MMU 0x200.
         let gv100 = EngineArchMode::VoltaGv100;
-        for (arch, stall, nonstall) in [(gp100, 0x1100, 0x1020), (gp102, 0x1100, 0x1420), (gv100, 0x1300, 0x1520)] {
+        for (arch, stall, nonstall) in [(gp100, 0x1100, 0x1120), (gp102, 0x1100, 0x1420), (gv100, 0x1300, 0x1520)] {
             let mut gpu = ColdOwner::new(arch, 3, true);
             let on = [stall, nonstall];
             assert_eq!((gpu.enabled(), crate::host_events::entries()), (on, 1), "{arch:?}");
@@ -22697,7 +22700,7 @@ mod tests {
         const GR: u64 = 0x40_0120;
         const CE0: u64 = 0x10_4410;
         let [gp100, gp102] = PASCALS_WITH_EVENTS;
-        for (arch, nonstall) in [(gp100, 0x1020), (gp102, 0x1420), (EngineArchMode::VoltaGv100, 0x1520)] {
+        for (arch, nonstall) in [(gp100, 0x1120), (gp102, 0x1420), (EngineArchMode::VoltaGv100, 0x1520)] {
             let gpu = ColdOwner::new(arch, 3, true);
             let top = |words: &[(u64, u32)]| {
                 gpu.irq.0.with(|m| {
@@ -22721,7 +22724,7 @@ mod tests {
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn events_have_the_vector_alone_without_the_stall_service() {
-        for (arch, nonstall) in PASCALS_WITH_EVENTS.into_iter().zip([0x1020, 0x1420]) {
+        for (arch, nonstall) in PASCALS_WITH_EVENTS.into_iter().zip([0x1120, 0x1420]) {
             let gpu = ColdOwner::new(arch, 3, false);
             assert_eq!(gpu.enabled(), [0, nonstall]);
             assert_eq!((gpu.interrupt(|p| p.gr = 2), gpu.posted()), (crate::irq::HANDLED, [0, 1, 0]));
@@ -22739,7 +22742,7 @@ mod tests {
             gpu.irq.0.with(|m| m.fail_reg_writes = registers.to_vec());
             FAILED_WRITE.store(registers.first().copied().unwrap_or(0), Ordering::Relaxed);
         };
-        for (arch, nonstall) in PASCALS_WITH_EVENTS.into_iter().zip([0x1020, 0x1420]) {
+        for (arch, nonstall) in PASCALS_WITH_EVENTS.into_iter().zip([0x1120, 0x1420]) {
             let mut gpu = ColdOwner::new(arch, 3, true);
             assert!(gpu.eng.disarm_pgraph_irq());
             fail(&gpu, &[STALL]);
@@ -22749,7 +22752,7 @@ mod tests {
             assert!(gpu.eng.arm_pgraph_irq());
             assert_eq!((gpu.enabled(), gpu.eng.irq_armed), ([0x1100, nonstall], true));
         }
-        for (arch, nonstall) in PASCALS_WITH_EVENTS.into_iter().zip([0x1020, 0x1420]) {
+        for (arch, nonstall) in PASCALS_WITH_EVENTS.into_iter().zip([0x1120, 0x1420]) {
             let mut gpu = ColdOwner::new(arch, 3, false);
             gpu.eng.irq_handle = core::ptr::null_mut();
             crate::host_events::owner_closed(Gv100Irq::OWNER);
@@ -22828,7 +22831,7 @@ mod tests {
         assert_eq!(gpu.interrupt(|p| (p.pending, p.stays) = (MMU_FAULT, MMU_FAULT)), WAKE_THREAD);
         gpu.thread();
         assert_eq!(POLL_RETRY_REQUESTS.get(), 1);
-        assert_eq!((source(&gpu), gpu.enabled()), (0x6fff_ffff, [0x1100, 0x1020]));
+        assert_eq!((source(&gpu), gpu.enabled()), (0x6fff_ffff, [0x1100, 0x1120]));
         // While the fault is pending the poll leaves its interrupt off and asks for another poll.
         assert_eq!(gpu.eng.service_interrupts_outcome(&mut FatalFaultBatch::new(0)), PfifoPollOutcome::RetryableIoError);
         assert_eq!(source(&gpu), 0x6fff_ffff);
@@ -22840,7 +22843,7 @@ mod tests {
         gpu.irq.pfifo(|p| (p.pending, p.stays) = (MMU_FAULT, MMU_FAULT));
         assert!(gpu.eng.arm_pgraph_irq());
         assert_eq!(POLL_RETRY_REQUESTS.get(), 2);
-        assert_eq!((source(&gpu), gpu.enabled()), (0x6fff_ffff, [0x1100, 0x1020]));
+        assert_eq!((source(&gpu), gpu.enabled()), (0x6fff_ffff, [0x1100, 0x1120]));
 
         assert!(gpu.eng.disarm_pgraph_irq());
         gpu.eng.restore_gp100_pfifo_sources();
@@ -22914,6 +22917,25 @@ mod tests {
         assert_eq!(irq.acknowledged(), Some(0x8000_0000));
     }
 
+    /// A GP100 gets the interrupt method of a channel (`NON_STALL_INTERRUPT`, `0x2100` bit 31 on the non-stall tree
+    /// through `0x2528` = `0x80000000`) as a GV100 does: the bit is enabled in the non-stall tree, acknowledged before
+    /// the post, and the HOST engine's listeners are woken. Before, the GP100 enabled only GR and the copy engines
+    /// there, so the MSI never came for it, and a blocking wait for the HOST event ended by libcuda's poll.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp100_interrupt_method_of_a_channel_posts_the_host_event() {
+        use crate::irq::HANDLED;
+        let gpu = ColdOwner::new(EngineArchMode::Pascal(ChipId::Gp100), 3, true);
+        assert_eq!(gpu.enabled()[1] & PMC_BIT_PFIFO, PMC_BIT_PFIFO);
+        gpu.irq.0.with(|m| m.reg_writes.clear());
+        assert_eq!((gpu.interrupt(|p| p.pending = 0x8000_0000), gpu.posted()), (HANDLED, [1, 0, 0]));
+        assert_eq!(POSTS_AT_ACK.load(Ordering::Relaxed), 0, "acknowledged before the post");
+        assert_eq!(gpu.irq.pfifo(|p| p.pending), 0);
+        assert_eq!(gpu.irq.acknowledged(), Some(0x8000_0000));
+        // Nothing pending: not ours.
+        assert_eq!((gpu.irq.top().0, gpu.posted()), (NONE, [1, 0, 0]));
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     fn counts() -> (u32, u32) {
         let (mut posts, mut slots, mut later) = (0, 0, 0);
@@ -22984,7 +23006,9 @@ mod tests {
         // The polled acknowledgements: of a channel stop, and of a fault recovery.
         let mut eng = LiveEngine::new();
         (eng.pci, eng.active) = (irq.0.pci(), true);
-        for (arch, left) in [(EngineArchMode::Pascal(ChipId::Gp100), 0), (EngineArchMode::VoltaGv100, 0x8000_0000)] {
+        // A GP100 routes the bit to the non-stall tree too; a GP102 does not.
+        let chips = [(ChipId::Gp102, 0), (ChipId::Gp100, 0x8000_0000)].map(|(chip, left)| (EngineArchMode::Pascal(chip), left));
+        for (arch, left) in chips.into_iter().chain([(EngineArchMode::VoltaGv100, 0x8000_0000)]) {
             eng.arch_mode = arch;
             irq.pfifo(|p| p.pending = 0x8000_0001);
             eng.clear_pfifo_pbdma_intrs();

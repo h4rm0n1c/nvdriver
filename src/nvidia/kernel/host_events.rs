@@ -3,9 +3,10 @@
 //!
 //! The interrupts are the PMC non-stall tree (`NV_PMC_INTR(1)` 0x104, enables set 0x164 / clear 0x184), one bit per
 //! engine as `NV_PTOP_DEVICE_INFO` gives it (nouveau `gk104_top_parse`). Sources: GR 0x400120 bit 1, each copy engine's
-//! `CE_INTR_STATUS` 0x104410 + 0x80 i bit 1 (write 1 to clear), and on a GV100 PFIFO 0x2100 bit 31, a channel's own
-//! interrupt method (stock 580.178.04's GV100 code `_nv028247rm`, run offline). The MSI re-arms by `NV_XVE` 0x88704 = 0
-//! (nouveau `gp100_pci_msi_rearm`).
+//! `CE_INTR_STATUS` 0x104410 + 0x80 i bit 1 (write 1 to clear), and on a GP100 and a GV100 PFIFO 0x2100 bit 31, a
+//! channel's own interrupt method (stock 580.178.04's GV100 code `_nv028247rm`, run offline). On a GP100 the live
+//! engine routes that bit to the non-stall tree as stock's FIFO load does (`0x2528` = `0x80000000`,
+//! `gp100_pfifo_intr.rs`). The MSI re-arms by `NV_XVE` 0x88704 = 0 (nouveau `gp100_pci_msi_rearm`).
 //!
 //! The GPU has one MSI vector, and its cold IRQ owner (`irq.rs`) holds it. So the callbacks here wrap nvdriver's own
 //! (`LIVE_IRQ_OPS`: PFIFO and PGRAPH errors) on that owner when `live_pci_irq` is on, or run alone on it when it is off.
@@ -85,7 +86,10 @@ static GP100: Chip = Chip {
     enabled: || unsafe { nv_rs_gp100_events() } & 1 != 0,
     ce_present: |pci| pci_present_mask(rd(pci, 0x8_8000)),
     gr_ack: 2,
-    fifo: false,
+    // `enable_gp100_pfifo_sources` writes `0x2528` = `0x80000000`, so the method's bit 31 raises PMC bit 8 of the
+    // non-stall tree. Without this source that bit is never enabled, and a wait for the HOST engine's event ends only
+    // by libcuda's poll.
+    fifo: true,
 };
 static GP102: Chip = Chip {
     // SAFETY: reads a module parameter.

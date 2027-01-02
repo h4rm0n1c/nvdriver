@@ -6977,14 +6977,17 @@ Existing entries keep their original numbers.
 - **Stock:** 580.178.04 `_nv057625rm` keeps one action for each notifier of the subdevice. SINGLE or REPEAT while the
   action is not DISABLE is `INVALID_STATE`. The channel's non-stall interrupt then posts the event to the listeners.
 - **nvdriver:** on GPUs without GSP-RM, but not on GV11B, notifier 0x23 with an event on the subdevice answers `OK` for
-  DISABLE, SINGLE and REPEAT, and keeps no action, so a second SINGLE or REPEAT is also `OK`. A GV100 posts the event
-  from the HOST engine's non-stall interrupt (`0x2100` bit 31), as stock does. Its GR and copy engine interrupts wake
-  these listeners too, which stock does not do on a GV100. More than 10,000 interrupts in a row, within a second, that
+  DISABLE, SINGLE and REPEAT, and keeps no action, so a second SINGLE or REPEAT is also `OK`. A GV100 and a GP100 post
+  the event from the HOST engine's non-stall interrupt (`0x2100` bit 31), as stock does on a GV100; on a GP100 only
+  with `live_pci_irq` on, because only the live engine routes that bit to the non-stall tree (`0x2528` =
+  `0x80000000`, the value of stock's FIFO load). Their GR and copy engine interrupts wake these listeners too, which
+  stock does not do on a GV100. More than 10,000 interrupts in a row, within a second, that
   leave PFIFO pending mask it until an owner reopen, with an error in the log. A temporary rearm preserves the mask
   and the count. On success it schedules delivery of saved events even if all non-stall sources are masked. That mask
   is for the whole GPU: one channel that sends the method again before each read-back can stop these events for all
   programs. On the other GPUs that interrupt
-  is not serviced. A GP100 and a GP102 wake these listeners from their GR and copy engine interrupts only; on the rest
+  is not serviced. A GP102, and a GP100 with `live_pci_irq` off, wake these listeners from their GR and copy engine
+  interrupts only; on the rest
   only `0x20800308` wakes them. Other notifiers, and GV11B for each notifier, keep `INVALID_STATE`, also with an event.
 - **Why:** the Vulkan and OpenGL libraries stop device creation when this control fails.
 - **Stock's likely reason:** the action says if the next interrupt wakes the listener once, each time or not at all.
