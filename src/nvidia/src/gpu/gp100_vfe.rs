@@ -615,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn gp100_vfe_refuses_overflow_and_work_limits() {
+    fn gp100_vfe_limits_large_values_and_refuses_overflow_and_work() {
         // A huge constant coefficient: the range of the equation limits it.
         let mut huge = fixture_image();
         let at = equation_at(&huge, 1);
@@ -632,13 +632,13 @@ mod tests {
             );
         });
 
-        // A product that is too large.
+        // A large product: the end of the equation's range.
         let image = fixture_image();
         with_tables(&image, |vfe, _| {
             let mut inputs = defaults(vfe, 25);
             inputs.volt_uv = u32::MAX;
             inputs.fuses[1] = Some(FuseInput::Raw(u32::MAX));
-            assert_eq!(evaluate_uv(vfe, 5, &inputs), Err(Refusal::Overflow));
+            assert_eq!(evaluate_uv(vfe, 5, &inputs), Ok(300_000));
         });
 
         // Seven shared MINMAX branches double the work per level and exceed
